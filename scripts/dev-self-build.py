@@ -677,10 +677,14 @@ class Developer:
         self.remote = self.sync_remote()
         require(self.branch != "HEAD" and self.git("symbolic-ref", "HEAD") == "refs/heads/" + self.branch,
                 "Detached HEAD / ブランチに切り替えてください")
-        for flag in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD",
-                     "rebase-merge", "rebase-apply", "BISECT_LOG", "sequencer", "index.lock"):
-            path = self.repo / self.git("rev-parse", "--git-path", flag)
-            require(not path.exists(), f"Git operation in progress / 操作中: {flag}")
+        # Ask Git once so linked worktrees still use their own operation markers.
+        flags = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD",
+                 "rebase-merge", "rebase-apply", "BISECT_LOG", "sequencer", "index.lock")
+        args = [arg for flag in flags for arg in ("--git-path", flag)]
+        paths = self.git("rev-parse", *args).split("\n")
+        require(len(paths) == len(flags) and all(paths), "Unexpected Git operation paths")
+        for flag, path in zip(flags, paths, strict=True):
+            require(not (self.repo / path).exists(), f"Git operation in progress / 操作中: {flag}")
         require(not self.git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"),
                 "Dirty checkout / 変更や未追跡ファイルを整理してください")
         return self.branch, self.head, self.source

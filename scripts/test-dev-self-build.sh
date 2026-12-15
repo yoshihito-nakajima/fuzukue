@@ -15,6 +15,7 @@ import runpy
 import shlex
 import subprocess as sp
 import tempfile
+from unittest.mock import patch
 
 module = runpy.run_path("scripts/dev-self-build.py")
 Developer = module["Developer"]
@@ -111,11 +112,21 @@ with tempfile.TemporaryDirectory() as tmp:
     git("switch", "-q", "--detach")
     refused(dev.build)
     git("switch", "-q", "topic")
-    for flag in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "rebase-apply", "BISECT_LOG", "sequencer"]:
+    with patch.object(dev, "git", wraps=dev.git) as calls:
+        dev.inspect()
+        assert sum("--git-path" in call.args for call in calls.call_args_list) == 1
+    for flag in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD",
+                 "rebase-merge", "rebase-apply", "BISECT_LOG", "sequencer", "index.lock"]:
         path = repo / ".git" / flag
         path.touch()
         refused(dev.build)
         path.unlink()
+
+    def partial_paths(*args):
+        return ".git/MERGE_HEAD" if "--git-path" in args else git(*args)
+
+    with patch.object(dev, "git", side_effect=partial_paths):
+        refused(dev.inspect)  # A partial response must not silently skip any guard.
     git("remote", "set-url", "upstream", "https://example.invalid/momota1029/fuzukue")
     refused(lambda: dev.build(True))
     git("remote", "set-url", "upstream", upstream)
@@ -347,7 +358,6 @@ for _ in range(500):
     good, bad = bundle(first), bundle(tip, True)
     supervisor.publish(current=good, pending=bad)
     # Mac sandboxes can disallow bind even inside the temporary home.
-    from unittest.mock import patch
     is_socket = Path.is_socket
     with patch.object(Path, "is_socket", lambda path: is_socket(path) or
                       (path == supervisor.root / "fixture.sock" and path.is_file())):
