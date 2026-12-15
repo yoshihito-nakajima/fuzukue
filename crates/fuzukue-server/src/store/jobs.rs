@@ -8,6 +8,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use toryo_core::AgentOutcome;
 
+mod orchestration;
+
+pub(super) const JOB_STATE: &str = "CASE
+    WHEN job.outcome = 'failed' AND json_extract(job.remote, '$.reported_outcome') = 'succeeded'
+         AND json_extract(job.remote, '$.integration.status') = 'integrated' THEN 'completed'
+    WHEN job.outcome IS NOT NULL THEN job.outcome
+    WHEN draft.job_id IS NOT NULL AND draft.start_origin IS NULL THEN 'draft'
+    WHEN job.cancelled THEN 'cancelling'
+    WHEN EXISTS (SELECT 1 FROM worker_prompts prompt WHERE prompt.job_id = job.id
+                 AND NOT prompt.closed AND prompt.kind = 'approval') THEN 'approval'
+    WHEN EXISTS (SELECT 1 FROM worker_prompts prompt WHERE prompt.job_id = job.id
+                 AND NOT prompt.closed AND prompt.kind = 'question') THEN 'question'
+    WHEN json_extract(job.remote, '$.dependency_state') IS NOT NULL THEN json_extract(job.remote, '$.dependency_state')
+    WHEN json_extract(job.remote, '$.started') = 1 OR json_extract(job.remote, '$.overview.queued') = 0 THEN 'running'
+    ELSE 'queued' END";
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct WorkerOutcome {
     pub kind: AgentOutcome,
@@ -116,7 +132,13 @@ pub(crate) struct JobStatus {
     job_id: String,
     workspace: String,
     instruction: String,
-    status: String,
+    pub(crate) status: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    after: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    blocked_by: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overlap_warning: Option<String>,
     prompts: Vec<WorkerPrompt>,
     implementation: Option<String>,
     worker_tests: Option<String>,
@@ -155,6 +177,14 @@ fn integration_summary(state: &Value) -> Value {
         "reason": state["reason"], "after": state["after"],
         "tests": state["tests"], "worker_tests": state["worker_tests"],
     });
+    if state["status"] == "stopped" {
+        if state["needs_rebase"] == true {
+            summary["status"] = "needs_rebase".into();
+        }
+        if state["conflicting_paths"].as_array().is_some_and(|paths| !paths.is_empty()) {
+            summary["conflicting_paths"] = state["conflicting_paths"].clone();
+        }
+    }
     if state["config"].is_object() {
         summary["target"] = state["config"]["checkout_branch"].as_str().unwrap_or("main").into();
         summary["staging_branch"] = state["config"]["branch"].clone();
@@ -213,25 +243,6 @@ pub(crate) fn worker_title(instruction: &str) -> Option<String> {
     instruction.trim().lines().next().map(|line| line.trim().to_owned())
 }
 
-fn active_job_count(conn: &Connection, thread: &str) -> Result<u32> {
-    Ok(conn.query_row(
-        "SELECT count(*) FROM worker_jobs WHERE thread_id = ?1 AND outcome IS NULL",
-        [thread], |row| row.get(0),
-    )?)
-}
-
-// A cancellation request does not release its slot until the job terminates.
-const JOB_STATE: &str = "CASE
-    WHEN job.outcome = 'failed' AND json_extract(job.remote, '$.reported_outcome') = 'succeeded'
-         AND json_extract(job.remote, '$.integration.status') = 'integrated' THEN 'completed'
-    WHEN job.outcome IS NOT NULL THEN job.outcome
-    WHEN draft.job_id IS NOT NULL AND draft.start_origin IS NULL THEN 'draft'
-    WHEN job.cancelled THEN 'cancelling'
-    WHEN EXISTS (SELECT 1 FROM worker_prompts WHERE job_id = job.id AND NOT closed AND kind = 'approval') THEN 'approval'
-    WHEN EXISTS (SELECT 1 FROM worker_prompts WHERE job_id = job.id AND NOT closed AND kind = 'question') THEN 'question'
-    WHEN json_extract(job.remote, '$.started') = 1 OR json_extract(job.remote, '$.overview.queued') = 0 THEN 'running'
-    ELSE 'queued' END";
-
 impl Store {
     // A direct list reply bypasses the resident model. Preserve references such
     // as "the second one" without replaying titles, specs or the whole chat.
@@ -270,7 +281,7 @@ impl Store {
                 jobs.push(job);
             }
             Ok(serde_json::json!({
-                "thread_queue_free": defaults.max_active_jobs_per_thread.saturating_sub(jobs.len() as u32),
+                "thread_queue_free": defaults.max_active_jobs_per_thread.saturating_sub(jobs.iter().filter(|row| !matches!(row["state"].as_str(), Some("waiting_dependency" | "dependency_held"))).count() as u32),
                 "workspace_concurrency_limit": defaults.toryo_slots_per_workspace,
                 "jobs": jobs,
             }))
@@ -323,7 +334,14 @@ impl Store {
                 ensure!(is_draft != start, "An identical job was already registered with a different start mode");
                 return Ok((id, false));
             }
-            ensure!(active_job_count(tx, thread)? < limit, "This thread has reached its limit of {limit} active jobs");
+            orchestration::validate(tx, thread, spec)?;
+            let count: u32 = tx.query_row(
+                "SELECT count(*) FROM worker_jobs WHERE thread_id = ?1 AND outcome IS NULL
+                 AND json_extract(remote, '$.dependency_state') IS NULL",
+                [thread], |row| row.get(0),
+            )?;
+            let dependent = start && spec["after"].as_array().is_some_and(|ids| !ids.is_empty());
+            ensure!(count < limit || dependent, "This thread has reached its limit of {limit} active jobs");
             todos::check_ready_to_close(tx, thread, spec)?;
             if start && turn.source() == "worker_event" {
                 todos::check_continuation(tx, turn, spec)?;
@@ -334,7 +352,7 @@ impl Store {
                 params![thread, origin, workspace, encoded_spec], |row| row.get(0),
             )?;
             if start {
-                todos::link_worker(tx, thread, &id, spec)?;
+                orchestration::enqueue(tx, thread, &id, spec)?;
             } else {
                 tx.execute("INSERT INTO worker_job_drafts(job_id) VALUES (?1)", [&id])?;
             }
@@ -350,22 +368,27 @@ impl Store {
     pub(crate) fn worker_status(&self, thread: &str, id: Option<&str>) -> Result<Vec<JobStatus>> {
         self.read(|conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT job.id, job.workspace, json_extract(job.spec, '$.instruction'),
-                        {JOB_STATE}, coalesce(json_extract(job.remote, '$.integration'), json_extract(job.remote, '$.preflight')),
-                        json_extract(job.remote, '$.reported_outcome')
+                "SELECT job.id, workspace, json_extract(spec, '$.instruction'), {JOB_STATE},
+                        coalesce(json_extract(remote, '$.integration'), json_extract(remote, '$.preflight')),
+                        json_extract(remote, '$.reported_outcome'),
+                        coalesce(json_extract(spec, '$.after'), '[]'),
+                        coalesce(json_extract(remote, '$.blocked_by'), '[]'),
+                        (SELECT json_extract(e.text, '$.text') FROM external_events e
+                         WHERE e.thread_id = job.thread_id AND e.event_key = char(0) || 'worker:overlap_warning-' || job.id)
                  FROM worker_jobs job LEFT JOIN worker_job_drafts draft ON draft.job_id = job.id
                  WHERE job.thread_id = ?1 AND (?2 IS NULL OR job.id = ?2)
-                 ORDER BY job.rowid DESC"
+                 ORDER BY job.rowid DESC",
             ))?;
             let mut prompts = conn.prepare(
                 "SELECT id, kind, text FROM worker_prompts WHERE job_id = ?1 AND closed = 0 ORDER BY rowid",
             )?;
             let rows = stmt.query_map(params![thread, id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?, row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?, row.get::<_, Option<String>>(5)?))
+                    row.get::<_, Option<String>>(4)?, row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?, row.get::<_, String>(7)?, row.get(8)?))
             })?;
             rows.map(|row| {
-                let (job_id, workspace, instruction, status, integration, mut implementation) = row?;
+                let (job_id, workspace, instruction, status, integration, mut implementation, after, blocked, overlap_warning) = row?;
                 let prompts = prompts.query_map([&job_id], |row| {
                     Ok(WorkerPrompt { prompt_id: row.get(0)?, kind: row.get(1)?, text: row.get(2)? })
                 })?.collect::<rusqlite::Result<_>>()?;
@@ -404,7 +427,9 @@ impl Store {
                             summary["result"] = state["result"].clone();
                             summary["base"] = state["base"].clone();
                         }
-                        if state["status"] == "stopped" {
+                        if summary["status"] == "needs_rebase" {
+                            summary["guidance"] = crate::jobs::REBASE.into();
+                        } else if summary["status"] == "stopped" {
                             summary["guidance"] = crate::jobs::MANUAL.into();
                         }
                     }
@@ -419,6 +444,7 @@ impl Store {
                 };
                 let worker_tests = view.as_ref().and_then(|state| state["worker_tests"].as_str()).map(str::to_owned);
                 Ok(JobStatus { job_id, workspace, instruction, status, prompts, handoff, followups,
+                    after: serde_json::from_str(&after)?, blocked_by: serde_json::from_str(&blocked)?, overlap_warning,
                     implementation, worker_tests, integration: view,
                 })
             }).collect()
@@ -450,6 +476,7 @@ impl Store {
             if changed == 0 {
                 return Ok(false);
             }
+            orchestration::refresh(tx, thread)?;
             append(tx, thread, &EventBody::Progress {
                 text: event.summary.clone(),
                 worker_report: Some(fuzukue_server_protocol::WorkerReport::Integration {
@@ -637,6 +664,7 @@ impl Store {
             if changed == 0 {
                 return Ok(());
             }
+            orchestration::refresh(tx, &job.thread_id)?;
             let status = checkpoint["integration"]["status"].as_str().context("Missing integration status")?;
             let reason = checkpoint["integration"]["reason"].as_str().context("Missing integration reason")?;
             let worker_report = event.map(|event| fuzukue_server_protocol::WorkerReport::Integration {
@@ -664,7 +692,9 @@ impl Store {
                  FROM worker_jobs job LEFT JOIN worker_job_drafts d ON d.job_id = job.id
                  JOIN turns turn ON turn.thread_id = job.thread_id AND turn.cursor = coalesce(d.start_origin, job.origin)
                  WHERE (job.outcome IS NULL OR json_extract(job.remote, '$.integration_retry') = 1)
-                   AND (d.job_id IS NULL OR d.start_origin IS NOT NULL)",
+                   AND (d.job_id IS NULL OR d.start_origin IS NOT NULL)
+                   AND json_extract(job.remote, '$.dependency_state') IS NULL
+                 ORDER BY job.remote IS NULL, job.rowid",
             )?;
             let rows = stmt.query_map([], |row| Ok(WorkerJob {
                 id: row.get(0)?, thread_id: row.get(1)?, origin: row.get(2)?,
@@ -720,7 +750,8 @@ impl Store {
             ensure!(tx.execute("UPDATE worker_job_drafts SET start_origin = ?1 WHERE job_id = ?2 AND start_origin IS NULL", params![origin, id])? == 1, "Job is not a draft");
             let spec: Value = serde_json::from_str(&spec)?;
             todos::check_ready_to_close(tx, thread, &spec)?;
-            todos::link_worker(tx, thread, id, &spec)?;
+            orchestration::validate(tx, thread, &spec)?;
+            orchestration::enqueue(tx, thread, id, &spec)?;
             append(tx, thread, &EventBody::WorkerStatus {
                 job_id: id.to_owned(), workspace, status: "queued".into(),
                 title: spec["instruction"].as_str().and_then(worker_title),
@@ -735,14 +766,18 @@ impl Store {
             live_origin(tx, thread)?;
             let draft = tx.execute("UPDATE worker_jobs SET cancelled = 1, outcome = 'cancelled' WHERE thread_id = ?1 AND id = ?2 AND outcome IS NULL AND EXISTS (SELECT 1 FROM worker_job_drafts d WHERE d.job_id = worker_jobs.id AND d.start_origin IS NULL)", params![thread, id])?;
             if draft != 0 {
+                orchestration::refresh(tx, thread)?;
                 let workspace: String = tx.query_row("SELECT workspace FROM worker_jobs WHERE id = ?1", [id], |row| row.get(0))?;
                 append(tx, thread, &EventBody::WorkerStatus { job_id: id.to_owned(), workspace, status: "cancelled".into(), title: None, model: None })?;
                 return Ok(());
             }
             let changed = tx.execute(
-                "UPDATE worker_jobs SET cancelled = 1 WHERE thread_id = ?1 AND id = ?2 AND outcome IS NULL AND cancelled = 0",
+                "UPDATE worker_jobs SET cancelled = 1,
+                    remote = CASE WHEN json_extract(remote, '$.dependency_state') IS NULL THEN remote END
+                 WHERE thread_id = ?1 AND id = ?2 AND outcome IS NULL AND cancelled = 0",
                 params![thread, id],
             )?;
+            orchestration::refresh(tx, thread)?;
             if changed == 0 {
                 ensure!(tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM worker_jobs WHERE thread_id = ?1 AND id = ?2 AND cancelled = 1)",
@@ -855,6 +890,12 @@ impl Store {
             }
             for event in events {
                 match event {
+                    EventBody::WorkerStatus { status, .. } if status == "running" => {
+                        if let Some(remote) = remote {
+                            orchestration::warn_overlap(tx, job, &serde_json::from_str(remote)?)?;
+                        }
+                        append(tx, &job.thread_id, event)?;
+                    }
                     EventBody::WorkerPrompt { prompt_id, kind, text, .. } => {
                         let status = match kind {
                             PromptKind::Question => "needs_answer",
@@ -1018,6 +1059,7 @@ impl Store {
             ).optional()? else {
                 return Ok(false);
             };
+            orchestration::refresh(tx, &job.thread_id)?;
             let label = outcome.map_or("unknown outcome", WorkerOutcome::label);
             let mut evidence = format!("{}: {status} ({label})", job.id);
             let snapshot = outcome.and_then(|outcome| outcome.snapshot.as_deref());
@@ -1201,6 +1243,8 @@ fn queue_conflict_resolution(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let (closes, refs): (Vec<_>, Vec<_>) = links.into_iter().partition(|(_, closes)| *closes);
     let mut spec: Value = serde_json::from_str(&job.spec)?;
+    // The follow-up starts from the original result's current promotion tip.
+    spec.as_object_mut().context("Missing original job spec")?.remove("after");
     let instruction = spec["instruction"].as_str().context("Missing original instruction")?;
     let title = worker_title(instruction).map(|title| format!("Resolve conflict: {title}"));
     spec["instruction"] = format!("{instruction}\n\nOriginal fuzukue job: {}", job.id).into();
@@ -1479,11 +1523,15 @@ fn notify(
             }
         }
     }
-    let text = serde_json::to_string(&event)?;
+    enqueue_notice(tx, &job.thread_id, key, &event)
+}
+
+fn enqueue_notice(tx: &Transaction<'_>, thread: &str, key: &str, event: &impl Serialize) -> Result<()> {
+    let text = serde_json::to_string(event)?;
     tx.execute(
         "INSERT INTO external_events(thread_id, event_key, text, worker) VALUES (?1, ?2, ?3, 1)
          ON CONFLICT(thread_id, event_key) DO NOTHING",
-        params![job.thread_id, format!("\0worker:{key}"), text],
+        params![thread, format!("\0worker:{key}"), text],
     )?;
     Ok(())
 }

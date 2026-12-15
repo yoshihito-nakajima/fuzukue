@@ -3,8 +3,8 @@
 use crate::settings::Toryo;
 use anyhow::{ensure, Context, Result};
 use fuzukue_server_protocol::negotiation::{
-    Hello, HelloAck, CONFLICT_RESOLUTION, DURABLE_REPLAY, FILE_STREAM, INCOMPATIBLE_VERSION,
-    DIRECTORY_JOB, DIRECTORY_MODE, INTEGRATION_QUEUE, INTEGRATION_PREFLIGHT, INTEGRATION_RETRY, UPDATE_REQUIRED, SYNCTEX_NAVIGATION, CITATIONS,
+    Hello, HelloAck, CITATION_LOCATIONS, CONFLICT_RESOLUTION, DURABLE_REPLAY, FILE_STREAM, INCOMPATIBLE_VERSION,
+    DIRECTORY_JOB, DIRECTORY_MODE, JOB_ORCHESTRATION, INTEGRATION_QUEUE, INTEGRATION_PREFLIGHT, INTEGRATION_RETRY, UPDATE_REQUIRED, SYNCTEX_NAVIGATION, CITATIONS,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -109,7 +109,7 @@ impl Session {
         let mut capability_available = required_capability.is_none();
         if let Some(peer) = greeting.hello {
             let offer = Hello::local(&[
-                DURABLE_REPLAY, INTEGRATION_QUEUE, INTEGRATION_PREFLIGHT, INTEGRATION_RETRY, CONFLICT_RESOLUTION,
+                DURABLE_REPLAY, JOB_ORCHESTRATION, INTEGRATION_QUEUE, INTEGRATION_PREFLIGHT, INTEGRATION_RETRY, CONFLICT_RESOLUTION,
                 FILE_STREAM, DIRECTORY_MODE, DIRECTORY_JOB,
             ]).with_writing();
             let hello = toryo_core::local::Request::Hello {
@@ -312,6 +312,7 @@ impl Toryo {
             Some("open_directory") if call.get("for_job").is_some() => Some(DIRECTORY_JOB),
             Some("open_directory") if call.get("mode").is_some() => Some(DIRECTORY_MODE),
             Some("observe_directory_job" | "submit_directory_job" | "start_directory_job") => Some(DIRECTORY_JOB),
+            Some("ordered_integration" | "observe_promotion") => Some(JOB_ORCHESTRATION),
             Some("integration" | "integration_status" | "push") => Some(INTEGRATION_QUEUE),
             Some("integration_preflight") => Some(INTEGRATION_PREFLIGHT),
             Some("retry_integration") => Some(INTEGRATION_RETRY),
@@ -319,6 +320,7 @@ impl Toryo {
             Some("read_file_stream" | "watch_file_revision") => Some(FILE_STREAM),
             Some("locate_pdf" | "locate_source_in_pdf") => Some(SYNCTEX_NAVIGATION),
             Some("search_citations" | "check_citations") => Some(CITATIONS),
+            Some("list_citation_locations") => Some(CITATION_LOCATIONS),
             _ => None,
         };
         let request = match scope {

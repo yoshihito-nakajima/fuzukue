@@ -293,6 +293,7 @@ async fn writing_queries_require_negotiation_before_document_resolution() -> Res
             json!({"op":"locate_source_in_pdf","document":"pdf","pdf_revision":build,"file":"main.tex","line":3}),
             json!({"op":"search_citations","document":"root","query":"foo","limit":8}),
             json!({"op":"check_citations","document":"root"}),
+            json!({"op":"list_citation_locations","document":"root","key":"a","offset":0}),
         ] {
             let query: Request = serde_json::from_value(frame.clone())?;
             let capability = query.writing_capability().unwrap();
@@ -1094,5 +1095,26 @@ async fn followups_and_live_activity_require_negotiation_and_skip_history() -> R
     drop(tracking);
     assert!(reply(&mut subscriber).await?["work"]["desk"].get("activity").is_none());
     assert_eq!(server.store.events_after(&id, 0)?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dependency_states_require_job_orchestration_negotiation() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let server = Arc::new(fixture(home.path())?);
+    let thread = server.store.create("Queue")?.id;
+    server.store.admit(&thread, "test", "start")?;
+    let (parent, _) = server.store.delegate(&thread, "ws", &json!({"instruction":"First"}), 1)?;
+    server.store.delegate(&thread, "ws", &json!({"instruction":"Second","after":[parent]}), 1)?;
+    for (enabled, expected) in [(false, "queued"), (true, "waiting_dependency")] {
+        let mut client = connect(server.clone()).await?;
+        if enabled {
+            hello(&mut client, Hello::local(&[negotiation::JOB_ORCHESTRATION])).await?;
+        }
+        request(&mut client, json!({"op":"watch_open_work","thread_id":thread})).await?;
+        let work = reply(&mut client).await?;
+        assert_eq!(work["work"]["jobs"][0]["state"], "queued");
+        assert_eq!(work["work"]["jobs"][1]["state"], expected);
+    }
     Ok(())
 }

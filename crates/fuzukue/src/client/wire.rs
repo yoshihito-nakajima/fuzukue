@@ -98,7 +98,7 @@ impl Connection {
             negotiation::DESK_REPLY_PREVIEW,
             negotiation::BATCH_WORK_ACTIONS,
             negotiation::CHAT_FOLLOWUPS,
-            negotiation::DESK_ACTIVITY,
+            negotiation::DESK_ACTIVITY, negotiation::JOB_ORCHESTRATION,
             negotiation::CLIENT_PUSH_UPDATE,
             negotiation::MANAGED_UPDATE,
         ]).with_writing();

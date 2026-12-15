@@ -25,6 +25,9 @@ mod attachments;
 mod bulk_approval;
 mod chat_message;
 mod chat_reply;
+mod chat_input;
+#[path = "../markdown_editor.rs"]
+mod markdown_editor;
 #[path = "../image_render.rs"]
 mod image_render;
 mod chat_settings;
@@ -242,6 +245,7 @@ struct Client {
     reference_folders: Vec<fuzukue_server_protocol::ReferenceFolder>,
     reference_roots: Option<Result<Vec<fuzukue_server_protocol::DocumentRoot>, String>>,
     reference_roots_task: Option<Task<()>>,
+    history_selection: gpui_kit::base::TextSelectionScopeId,
     scroll: ListState,
     paged_history: Option<history_pages::PagedHistory>,
     history_page_task: Option<Task<()>>,
@@ -341,6 +345,7 @@ impl Client {
             transcript: None,
             drafts: HashMap::new(),
             pending_compactions: 0,
+            history_selection: gpui_kit::base::TextSelectionScopeId::new(),
             scroll,
             paged_history: None,
             history_page_task: None,
@@ -474,8 +479,7 @@ impl Client {
         let locale = self.locale;
         self.drafts.entry(id.clone()).or_insert_with(|| {
             let input = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(1, 7)
+                chat_input::new(7, window, cx)
                     .placeholder(locale.text("chat-write-a-message"))
             });
             cx.observe(&input, |_, _, cx| cx.notify()).detach();
@@ -1294,12 +1298,12 @@ impl Client {
             ),
             Role::Reply => {
                 let copy_code = self.locale.text("chat-copy-code");
-                let reply = chat_reply::render(index, &text, copy_code, window, cx);
+                let reply = chat_reply::render(index, &text, copy_code, cx);
                 div()
                     .w_full()
                     .min_w_0()
                     .child(div().id(format!("conversation-reply-{index}"))
-                        .w_full().min_w_0().children(reply))
+                        .w_full().min_w_0().child(reply))
                     .children(self.transcript.as_ref()
                         .and_then(|transcript| transcript.document_edits.get(&index))
                         .map(|reference| self.proposal_controls(index, reference, cx)))
@@ -1427,6 +1431,7 @@ impl Client {
                 .into_any_element()
         }).or_else(|| status.map(|text| div().truncate().child(text).into_any_element()));
 
+        use gpui_kit::base::ElementExt as _;
         let transcript = div()
             .id("history")
             .focusable()
@@ -1457,7 +1462,7 @@ impl Client {
             .min_w_0()
             .h_full()
             .bg(background)
-            .child(transcript)
+            .child(transcript.text_selection_region(self.history_selection))
             .children(self.selected.as_ref().and_then(|id| {
                 use fuzukue_server_protocol::ConversationBackend;
                 let backend = self.transcript.as_ref().filter(|t| !t.active)?.reconnect?;
