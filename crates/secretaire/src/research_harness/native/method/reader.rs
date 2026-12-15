@@ -1,6 +1,7 @@
 pub(super) mod figures;
 mod paths;
 mod route_only;
+pub(super) mod textbook;
 mod translation;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -37,6 +38,40 @@ pub(super) fn load_local(path: &Path) -> Result<Root> {
     Root::load(&path)
 }
 
+// The index needs only fingerprint inputs. Do not load books, reader settings
+// or writing decks merely because a Method corpus references them.
+pub(in crate::research_harness::native) fn local_fingerprints(path: &Path) -> Result<BTreeMap<String, String>> {
+    let root = load_local(path)?;
+    let local = |name: &str| paths::local(&root.path, &root.path, name);
+    for (id, card) in &root.cards {
+        let code = card.get("code");
+        let check_file = |source: Option<&str>, file: &str| -> Result<()> {
+            if let Some(dir) = source.and_then(|name| root.card(name))
+                .and_then(|source| source.get("code_root").as_str()).filter(|s| !s.is_empty()) {
+                paths::local(&root.path, &local(dir)?, file)?;
+            }
+            Ok(())
+        };
+        match card.kind() {
+            "run" => {
+                ensure!(super::ID.is_match(id), "invalid run ID");
+                local(&format!("runs/{id}.json"))?;
+                for file in card.refs("files") {
+                    check_file(card.get("src").as_str(), file)?;
+                }
+            }
+            "step" => if let Some(file) = code["file"].as_str() {
+                check_file(code["src"].as_str(), file)?;
+            },
+            "figure" => if let Some(name) = card.get("image").as_str() {
+                local(name)?;
+            },
+            _ => {}
+        }
+    }
+    Ok(root.fingerprints()?.into_iter().map(|(id, value)| (id.to_owned(), value)).collect())
+}
+
 pub(super) fn ordered_routes<'a>(root: &'a Root, route: &str) -> Result<Vec<(&'a str, &'a Yaml)>> {
     let mut routes = Vec::new();
     route_only::collect_routes(
@@ -50,6 +85,10 @@ pub(super) fn ordered_routes<'a>(root: &'a Root, route: &str) -> Result<Vec<(&'a
 }
 
 pub(super) fn command(path: &Path, args: &Args<'_>) -> Result<i32> {
+    ensure!(
+        args.flags.len() + usize::from(args.get("--pin-new").is_some()) + usize::from(args.get("--out").is_some()) <= 1,
+        "choose --out, --plan-pins or --pin-new"
+    );
     let root = load_local(path)?;
     let route = args
         .get("--route")
@@ -72,7 +111,6 @@ pub(super) fn command(path: &Path, args: &Args<'_>) -> Result<i32> {
     } else {
         paths::Edition::RouteOnly
     };
-    let out = paths::out_path(&root.path, route, args.get("--out"), edition)?;
     let artifacts = match edition {
         paths::Edition::Full => {
             ensure!(
@@ -83,9 +121,37 @@ pub(super) fn command(path: &Path, args: &Args<'_>) -> Result<i32> {
         }
         paths::Edition::RouteOnly => {
             let figures = figures::FigureRoots::new(&root, &args.multi)?;
-            route_only::build(&root, route, &config, &figures)?
+            route_only::build(&root, route, &config, &figures, None)?
         }
+        _ => unreachable!(),
     };
+    publish(&root, route, args, edition, artifacts)
+}
+
+fn publish(root: &Root, route: &str, args: &Args<'_>, edition: paths::Edition, mut artifacts: Artifacts) -> Result<i32> {
+    if args.flags.contains("--plan-pins") || args.get("--pin-new").is_some() {
+        let kind = match edition {
+            paths::Edition::Full => "reader",
+            paths::Edition::RouteOnly => "route-only",
+            paths::Edition::Textbook => "textbook",
+            paths::Edition::Pinned => unreachable!(),
+        };
+        let files: BTreeMap<_, _> = artifacts.iter().map(|(name, bytes)| (name, super::hash(bytes))).collect();
+        let mut plan = serde_json::json!({"schema":"method-edition-v1","route":route,"kind":kind,"files":files});
+        let id = super::hash(serde_json::to_vec(&plan)?);
+        plan["pin_id"] = serde_json::json!(id);
+        if args.flags.contains("--plan-pins") {
+            println!("{plan}");
+            return Ok(0);
+        }
+        ensure!(args.get("--pin-new") == Some(id.as_str()), "edition changed; inspect --plan-pins");
+        artifacts.insert("edition.json".into(), serde_json::to_vec_pretty(&plan)?);
+        let out = paths::out_path(&root.path, &format!("{route}-{kind}-{id}"), None, paths::Edition::Pinned)?;
+        paths::publish(&out, &artifacts, paths::Edition::Pinned)?;
+        println!("-> {}", out.join("index.html").display());
+        return Ok(0);
+    }
+    let out = paths::out_path(&root.path, route, args.get("--out"), edition)?;
     paths::publish(&out, &artifacts, edition)?;
     println!("-> {}", out.join("index.html").display());
     Ok(0)

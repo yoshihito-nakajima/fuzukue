@@ -16,7 +16,10 @@ anchor ID [--to X Y] [--all]
 set-status ID STATUS
 run RUN-ID [--preview | --approved-plan SHA256]
 html --route R [--name N] [--out PATH]
-reader --route R [--out DIR] [--figure-root DIR ...]
+reader --route R [--out DIR | --plan-pins | --pin-new SHA256] [--figure-root DIR ...]
+textbook --route R [--prerequisites | --blind STEP [--after STEP] | --trace STEP | --plan-pins | --pin-new SHA256]
+excerpt --route R --target QUERY (--suggest | --plan | --reader PLAN_ID) [--mode MODE] [--max-cards N]
+rounds --job DIR
 list [--kind KIND] [--route R]
 search QUERY [--kind KIND]
 show ID...
@@ -336,7 +339,7 @@ Source locators with `pdf_page` can still link to the corresponding physical pag
 
 ## Selection and review planning
 
-Both commands read local files and emit JSON to stdout. They need no Python, network service or model session.
+The planning commands read local files and emit JSON to stdout. They need no Python, network service or model session.
 
 ### Plan a focused reading
 
@@ -350,6 +353,31 @@ topics:
 The route order includes prerequisites from included routes. Ambiguous selections and missing required cards stop the plan. For the default `--mode standard`, a selected claim brings in directly linked steps through `realizes`. Mode `summary` starts from the target alone. Mode `detailed` also follows references and explicit card mentions. Mode `implementation` requires a directly linked step. All modes follow `requires` and include the claim behind a selected step. The optional positive `--max-cards N` sets `over_limit` if exceeded and never truncates the reading.
 
 The `method-route-selection-v1` plan lists the reasons for selection, omitted cards, evidence locations and the digest of each selected code span. Check `plan_id` again after edits. It identifies this native selection only. It does not certify a typeset parent, publish TeX or HTML, refresh reviews, or validate an external lecture's publication receipt. Inspect the parent and reconcile evidence before sharing any excerpt.
+
+Repeat the query and options with `--reader PLAN_ID` in place of `--plan` for a reading copy. The command checks the selection ID, including the prerequisite files, and refuses an over-budget reading. It writes `selection.json`, the focused `index.html` and supporting `code.html` together in a fresh `out/R-excerpt-PLAN_ID-pinned/` directory. The evidence page may include other cards reached through references. Inspect it before sharing. The selection ID covers the plan only.
+
+### Prepare a lesson
+
+Use `textbook --route R --prerequisites` to print the dependencies, assumed background, teaching cards and future topics as JSON. The combined route must have unique cards with each `requires` and `realizes` target before its use. For a preparation guide, set `textbook: {prerequisites: true, reading: "例題を手で解く。"}` in the route and put the following structure in its own `route/R/prerequisites.yaml`.
+
+```yaml
+assumed: {vectors: ベクトルの加法}
+needs:
+  - {topic: 線形性, use: estimate, assume: vectors}
+  - {topic: 内積, use: estimate, teach: [inner-product]}
+later:
+  - {topic: 射影, where: 応用編, lookup: [直交射影]}
+```
+
+Each use names one declared assumption or an ordered list of earlier claims. A teaching claim needs a nonempty 内容 or Statement and a chain of cited `requires` links (`[[ID]]`, `[[proof:ID]]` or `[[eq:LABEL]]` with an `equations` entry). A card marked `supplement: true` needs a registered use. The report keeps lookup terms for a subsequent book search. It does not adopt or expand external book cards. Limit each preparation file to 1 MiB and 2,048 uses, and the course to 4,096 cards.
+
+Use `--blind STEP` to read the prerequisites and the calculation's 導入 and 説明 without showing implementation or saved results. Check author-provided explanations for spoilers. With `--after EARLIER_STEP` the reader skips covered dependencies while retaining direct requirements other than that step. Use `--trace STEP` for the proof, walkthrough or pseudocode, and numbered source lines. Keep the local code file within 16 MiB and the trace within 4,096 lines. An existing code fingerprint must match. These modes print text and never execute a card.
+
+Run `textbook --route R` for the local HTML lesson in `out/R-textbook/`. This uses the route reader, including evidence, diagnostics and TeX fallback. Inspect diagnostics before relying on a result. The command does not typeset a PDF or verify paper numbering.
+
+### Keep a reading edition
+
+Run `reader --route R --plan-pins` or `textbook --route R --plan-pins`. Compare the returned file hashes with the reviewed HTML and assets. Use `--pin-new PIN_ID` on the same command with the same figure options. A change to a rendered file invalidates the ID. Publication creates `out/R-KIND-PIN_ID-pinned/` once and records `edition.json`. A subsequent build cannot replace that directory. Original cards, anchors and review receipts stay unchanged. Independently verify the versions of PDFs and other resources linked from the pages.
 
 ### Inspect a local review job
 

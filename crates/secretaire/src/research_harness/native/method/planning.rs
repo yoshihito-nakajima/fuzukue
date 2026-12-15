@@ -1,4 +1,4 @@
-//! Read-only Method planning. No subprocess, receipt acceptance or publication.
+//! Method planning. Only --reader publishes a previously selected excerpt.
 use super::{hash, json_tokens, reader, sequence, Args, Json, ID};
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
@@ -14,7 +14,14 @@ pub(super) fn command(command: &str, path: &Path, args: &Args<'_>) -> Result<i32
     let data = if command == "rounds" {
         pending(&root, args.get("--job").context("missing job")?)?
     } else {
-        excerpt(&root, args)?
+        let project = reader::load_local(&root)?;
+        let plan = excerpt(&project, args)?;
+        if let Some(expected) = args.get("--reader") {
+            ensure!(plan["plan_id"] == expected, "excerpt changed; inspect a new --plan");
+            ensure!(plan["over_limit"] == false, "excerpt exceeds --max-cards");
+            return reader::textbook::excerpt(&project, &plan);
+        }
+        plan
     };
     serde_json::to_writer(std::io::stdout().lock(), &data)?;
     println!();
@@ -179,7 +186,8 @@ fn pending(workspace: &Path, name: &str) -> Result<Json> {
 
 // A selection is a reading plan over the native route, not a publication receipt
 // for a fully typeset lecture. Keep candidates, selected cards and omissions apart.
-fn excerpt(path: &Path, args: &Args<'_>) -> Result<Json> {
+fn excerpt(root: &super::Root, args: &Args<'_>) -> Result<Json> {
+    let path = &root.path;
     let route = args.get("--route").context("missing route")?;
     ensure!(ID.is_match(route), "invalid route");
     let query = args.get("--target").context("missing --target")?.trim();
@@ -188,11 +196,11 @@ fn excerpt(path: &Path, args: &Args<'_>) -> Result<Json> {
         .and_then(|q| q.strip_suffix("]]"))
         .unwrap_or(query)
         .trim();
-    ensure!(!query.is_empty(), "empty target");
+    ensure!(!query.is_empty() && query.len() <= 4096, "empty or oversized target");
     let suggest = args.flags.contains("--suggest");
     ensure!(
-        suggest != args.flags.contains("--plan"),
-        "choose --suggest or --plan"
+        args.flags.len() + usize::from(args.get("--reader").is_some()) == 1,
+        "choose --suggest, --plan or --reader"
     );
     let mode = args.get("--mode").unwrap_or("standard");
     ensure!(
@@ -204,9 +212,8 @@ fn excerpt(path: &Path, args: &Args<'_>) -> Result<Json> {
         .map(str::parse::<usize>)
         .transpose()?;
     ensure!(limit != Some(0), "expected a positive --max-cards");
-    let root = reader::load_local(path)?;
     ensure!(root.errors.is_empty(), "invalid or ambiguous Method cards");
-    let routes = reader::ordered_routes(&root, route)?;
+    let routes = reader::ordered_routes(root, route)?;
     let mut candidates = Vec::new();
     let mut order = Vec::<&str>::new();
     let mut revisions = BTreeMap::new();
@@ -217,6 +224,12 @@ fn excerpt(path: &Path, args: &Args<'_>) -> Result<Json> {
     for (name, data) in routes {
         let rel = format!("route/{name}/route.yaml");
         revisions.insert(rel.clone(), digest(&local(path, &rel)?)?);
+        let relative = format!("route/{name}/prerequisites.yaml");
+        let prerequisites = local(path, &relative)?;
+        if prerequisites.try_exists()? {
+            ensure!(prerequisites.is_file() && prerequisites.metadata()?.len() <= 1024 * 1024, "invalid or oversized prerequisites");
+            revisions.insert(relative, digest(&prerequisites)?);
+        }
         for section in sequence(&data["sections"]) {
             position += 1;
             let mut ids = Vec::new();
@@ -271,6 +284,7 @@ fn excerpt(path: &Path, args: &Args<'_>) -> Result<Json> {
     let relative = format!("route/{route}/excerpts.yaml");
     let topics = local(path, &relative)?;
     if topics.try_exists()? {
+        ensure!(topics.is_file() && topics.metadata()?.len() <= 4 * 1024 * 1024, "invalid or oversized excerpt topics");
         let data = super::legacy_harness_yaml(&fs::read_to_string(&topics)?)?;
         revisions.insert(relative, digest(&topics)?);
         if let Some(topics) = data.get("topics") {
@@ -403,8 +417,8 @@ fn excerpt(path: &Path, args: &Args<'_>) -> Result<Json> {
                     .as_str()
                     .context("missing implementation file")?,
             )?;
-            ensure!(file.is_file(), "missing code file");
-            let lines = super::check::code_lines(&root, card)?.map_err(anyhow::Error::msg)?;
+            ensure!(file.is_file() && file.metadata()?.len() <= 16 * 1024 * 1024, "missing or oversized code file");
+            let lines = super::check::code_lines(root, card)?.map_err(anyhow::Error::msg)?;
             ensure!(lines.path == file, "inconsistent implementation path");
             revisions.insert(
                 src.path.strip_prefix(path)?.to_string_lossy().into_owned(),

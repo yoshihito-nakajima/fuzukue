@@ -8,11 +8,13 @@ pub(super) fn build(
     route: &str,
     config: &toml::Table,
     figure_roots: &figures::FigureRoots<'_>,
+    study: Option<&textbook::Study<'_>>,
 ) -> Result<Artifacts> {
     ensure!(root.errors.is_empty(), "{}", root.errors.join("\n"));
     paths::preflight(root, config, Some(figure_roots))?;
 
     let routes = ordered_routes(root,route)?;
+    let selected = |id: &str| study.is_none_or(|study| study.cards.contains(id));
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
     let mut passages = HashSet::new();
@@ -20,10 +22,13 @@ pub(super) fn build(
     for &(name, data) in &routes {
         for item in sequence(&data["sections"]).flat_map(|section| sequence(&section["items"])) {
             let id = item_id(item)?;
+            if !selected(id) {
+                continue;
+            }
             explicit_cards.insert(id);
             add(&mut ids, &mut seen, id);
         }
-        for (id, _) in ledgers(root, name) {
+        for (id, _) in ledgers(root, name).filter(|(id, _)| selected(id)) {
             add(&mut ids, &mut seen, id);
         }
     }
@@ -124,26 +129,37 @@ pub(super) fn build(
         route_only: true,
     };
     let title = format!(
-        "{MODE} · {}",
+        "{} · {}",
+        study.map_or(MODE, |study| study.title),
         root.routes[route]["title"].as_str().unwrap_or(route)
     );
-    let mut body = String::new();
+    let mut body = study.map_or_else(String::new, |study| study.guide.clone());
     let mut placed = HashSet::new();
     let mut toc = String::new();
     for (index, (name, data)) in routes.into_iter().enumerate() {
+        let included = |section: &Yaml| sequence(&section["items"]).any(|item| item_id(item).is_ok_and(selected));
+        if study.is_some() && !sequence(&data["sections"]).any(included) {
+            continue;
+        }
         let route_title = escape(data["title"].as_str().unwrap_or(name));
         let path = escape(&format!("route/{name}/route.yaml"));
         let order = data["order"].as_str().unwrap_or("strict");
         write!(toc, "<li><a href=\"#route-{index}\">{route_title}</a></li>")?;
         write!(body, "<section id=\"route-{index}\"><h2>{route_title}</h2><p><code>{path}</code> · order: {order}</p>")?;
         for section in sequence(&data["sections"]) {
+            if study.is_some() && !included(section) {
+                continue;
+            }
             body.push_str("<section>");
             if let Some(title) = section["title"].as_str() {
                 write!(body, "<h3>{}</h3>", escape(title))?;
             }
             for item in sequence(&section["items"]) {
                 let id = item_id(item)?;
-                let gist = item["show"].as_str().or(data["show"].as_str()) == Some("gist");
+                if !selected(id) {
+                    continue;
+                }
+                let gist = study.is_none() && item["show"].as_str().or(data["show"].as_str()) == Some("gist");
                 render_card(
                     &mut renderer,
                     &mut body,
@@ -156,7 +172,7 @@ pub(super) fn build(
             body.push_str("</section>");
         }
         let mut ledger_open = false;
-        for (id, _) in ledgers(root, name) {
+        for (id, _) in ledgers(root, name).filter(|(id, _)| selected(id)) {
             if !explicit_cards.contains(id) && !placed.contains(id) {
                 if !ledger_open {
                     body.push_str("<section><h3>対応表・所見（ファイル順）</h3>");

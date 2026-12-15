@@ -1,6 +1,6 @@
 ---
 name: method-harness
-description: Read a legacy Method route with its recorded evidence or build a local Japanese paper-order reader with a source translation and proof and implementation appendices. Use the same cards to read or write a mathematical method paper.
+description: Read a Method route, prepare lessons and focused readings, compare a proof with code, or pin a local Japanese reader. Use the same evidence cards to read or write a mathematical method paper.
 ---
 
 # Read a mathematical method paper
@@ -21,6 +21,19 @@ m excerpt --route "$route" --target "$query" --mode standard --max-cards 12 --pl
 ```
 
 Review `target`, `cards`, `why`, `omitted`, `proofs`, `calculations` and `source_locations`. Check any missing evidence in the complete reader. The selection is a preview. It neither executes a run card nor publishes a lecture. For an existing local review job, use `secretaire research-harness method --root WORKSPACE rounds --job JOB` to inspect the next stage without changing a receipt. See [selection and review planning](references/harness.md#selection-and-review-planning).
+
+To read a reviewed selection locally, repeat the same options with `--reader "$plan_id"` in place of `--plan`. Stop if the selection changed or exceeds the budget. Read the selected cards in `index.html` and their supporting evidence in `code.html`.
+
+For a lesson, check the prerequisite report first. Use the initial reading alone to answer the question. After recording the answer, compare the argument with the implementation using the trace. The [lesson reference](references/harness.md#prepare-a-lesson) covers the preparation file and how to resume a reading.
+
+```sh
+m textbook --route "$route" --prerequisites
+m textbook --route "$route" --blind "$step"
+m textbook --route "$route" --trace "$step"
+m textbook --route "$route"
+```
+
+To keep a separate copy of a reviewed lesson or reader, inspect `m textbook --route "$route" --plan-pins` or the same option on `reader`. Repeat the chosen command with `--pin-new "$pin_id"` in place of `--plan-pins`. This saves the exact rendered files. Verify any linked external originals separately.
 
 Start with the stale or missing evidence reported by the check. Set `id` to a changed card and inspect its prerequisites, users and passage references. Open the reported source locations and affected passages.
 

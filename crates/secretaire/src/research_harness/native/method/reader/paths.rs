@@ -143,6 +143,8 @@ pub(super) fn preflight(root: &Root, config: &toml::Table, figures: Option<&Figu
 pub(super) enum Edition {
     Full,
     RouteOnly,
+    Textbook,
+    Pinned,
 }
 
 impl Edition {
@@ -150,13 +152,16 @@ impl Edition {
         match self {
             Self::Full => ".method-reader.json",
             Self::RouteOnly => ".method-route-reader.json",
+            Self::Textbook => ".method-textbook.json",
+            Self::Pinned => ".method-pinned.json",
         }
     }
 
     pub(super) fn asset_dir(self) -> &'static str {
         match self {
             Self::Full => "assets/translation",
-            Self::RouteOnly => "assets/route",
+            Self::RouteOnly | Self::Textbook => "assets/route",
+            Self::Pinned => unreachable!("pinned copies retain the original edition's assets"),
         }
     }
 }
@@ -184,27 +189,31 @@ pub(super) fn out_path(
         let suffix = match edition {
             Edition::Full => "reader",
             Edition::RouteOnly => "route-only",
+            Edition::Textbook => "textbook",
+            Edition::Pinned => "pinned",
         };
         local(root, root, &format!("out/{route}-{suffix}"))?
     };
-    if edition == Edition::RouteOnly {
+    if edition != Edition::Full {
         let output_root = root.join("out");
         ensure!(
             destination.starts_with(&output_root) && destination != output_root,
             "READER-OUT: route-only destination must be under the harness out directory"
         );
-        for ancestor in destination
-            .ancestors()
-            .skip(1)
-            .take_while(|path| path.starts_with(&output_root))
-        {
-            for kind in [Edition::Full, Edition::RouteOnly] {
+    }
+    // An explicit full-reader destination must not be able to write into a pin either.
+    for ancestor in destination.ancestors().skip(1) {
+        if edition != Edition::Full || ancestor.starts_with(root.join("out")) {
+            for kind in [Edition::Full, Edition::RouteOnly, Edition::Textbook, Edition::Pinned] {
                 ensure!(
                     fs::symlink_metadata(ancestor.join(kind.manifest()))
                         .is_err_and(|error| error.kind() == ErrorKind::NotFound),
                     "READER-OUT: destination is inside a managed edition"
                 );
             }
+        }
+        if ancestor == root {
+            break;
         }
     }
     Ok(destination)
@@ -234,6 +243,7 @@ pub(super) fn publish(
     checked(out)?;
     let exists = out.exists();
     if exists {
+        ensure!(edition != Edition::Pinned, "READER-OUT: pinned edition already exists");
         verify_previous(out, edition)?;
     }
     let stage = tempfile::Builder::new()
