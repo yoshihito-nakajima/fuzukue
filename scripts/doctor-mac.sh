@@ -6,6 +6,7 @@ if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import sys; sys.exit
     exit 1
 fi
 exec python3 -I -B - <<'PY'
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -53,6 +54,32 @@ def quarantine(name, path):
         except (OSError, subprocess.SubprocessError):
             status = "unknown"
     print(name, "quarantine=" + status)
+
+
+def method_cli(slot, folder, version):
+    name = slot + "/secretaire"
+    path = folder / "secretaire"
+    hashes = version.get("hashes", {})
+    try:
+        if root.is_symlink() or folder.is_symlink() or path.is_symlink():
+            status = "unsafe"
+        elif not isinstance(hashes, dict):
+            status = "invalid record"
+        elif ("method_cli" not in version and not path.exists()
+              and hashes.keys() == {"toryo", "toryo-server", "fuzukue-server", "fuzukue-client"}):
+            status = "legacy (not bundled)"
+        elif not path.is_file():
+            status = "missing"
+        elif not path.stat().st_size or not os.access(path, os.X_OK):
+            status = "not executable"
+        else:
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            status = "verified" if digest == hashes.get("secretaire") else "hash mismatch"
+            quarantine(name, path)
+    except OSError:
+        status = "unreadable"
+    print(name, status)
 
 
 def tool(name):
@@ -123,6 +150,7 @@ def report():
         if isinstance(folder, str) and re.fullmatch("[0-9a-f]{32}", folder):
             for name in ("fuzukue-client", "fuzukue-server", "toryo-server", "toryo"):
                 quarantine(slot + "/" + name, root / folder / name)
+            method_cli(slot, root / folder, version)
     config = document(server / "config.toml")
     adapter = config.get("desk", {}).get("adapter")
     print("desk CLI", adapter if adapter in ("codex", "claude") else "unspecified")

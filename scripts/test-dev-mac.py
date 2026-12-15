@@ -1,17 +1,33 @@
 """Offline Mac Dev launch, policy and redaction fixtures. No real CLI or profile."""
+import errno
+import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
 import runpy
 import shlex
+import shutil
 import socket
 import subprocess as sp
 import sys
 import tempfile
-import tomllib
 import unittest
 from unittest.mock import patch
+
+# macOS can put the Command Line Tools Python ahead of a supported interpreter.
+# Keep the whole suite (including the doctor subprocess) on Dev's Python 3.11+.
+if __name__ == "__main__" and sys.version_info < (3, 11):
+    search = [p for p in os.get_exec_path() if os.path.isabs(p)]
+    if sys.platform == "darwin":
+        search.extend(["/opt/homebrew/bin", "/usr/local/bin"])
+    for minor in range(11, 15):
+        python = shutil.which(f"python3.{minor}", path=os.pathsep.join(search))
+        if python and not os.path.samefile(python, sys.executable):
+            os.execv(python, [python, "-I", "-B", *sys.argv])
+    sys.exit("Mac Dev tests require Python 3.11 or newer")
+
+import tomllib
 
 scripts = Path(__file__).resolve().parent
 dev = runpy.run_path(str(scripts / "dev-self-build.py"))
@@ -39,6 +55,207 @@ class MacDev(unittest.TestCase):
         cli = self.bin / name
         cli.write_text(f"#!/bin/sh\necho '1.2.3 {secret}'\necho {secret} >&2\nexit {code}\n")
         cli.chmod(0o700)
+
+    def developer(self, platform="darwin"):
+        checkout = self.home / "作業 コピー"
+        checkout.mkdir(exist_ok=True)
+        root = self.home / (".fuzukue-dev" if platform == "darwin" else platform)
+        desktop_root = self.home / "desktop" if platform == "windows" else root
+        with patch.object(sys, "platform", platform):
+            supervisor = dev["Developer"](checkout, root, desktop_root)
+        self.addCleanup(supervisor.lock.close)
+        supervisor.head = "a" * 40
+        self.enterContext(patch.object(supervisor, "inspect", return_value=("main", supervisor.head, None)))
+        self.enterContext(patch.object(supervisor, "status"))
+        return supervisor
+
+    def legacy(self, supervisor, label="b"):
+        folder = supervisor.root / (label * 32)
+        folder.mkdir()
+        hashes = {}
+        for name in ("toryo", "toryo-server", "fuzukue-server", "fuzukue-client"):
+            path = folder / name
+            path.write_text(name)
+            path.chmod(0o700)
+            hashes[name] = dev["digest"](path)
+        return dict(id=folder.name, commit=supervisor.head, hashes=hashes)
+
+    def package(self, supervisor, *, help_text="--preview | --approved-plan SHA256", omit_cli=False):
+        # Simulate both Cargo invocations and the bytes changed by ad hoc signing.
+        # No checkout, compiler, candidate or user command runs in this fixture.
+        builds, signed, verified, probes = [], [], [], []
+
+        def cargo(args, *, cwd, env):
+            builds.append(args)
+            self.assertIn("--locked", args)
+            self.assertIn("--release", args)
+            self.assertEqual(env["FUZUKUE_SERVER_BUILD_ID"], supervisor.head)
+            release = cwd / "dev-target/release"
+            release.mkdir(parents=True, exist_ok=True)
+            for flag, name in zip(args, args[1:]):
+                if flag == "--bin" and not (omit_cli and name == "secretaire"):
+                    (release / name).write_text(name)
+                    (release / name).chmod(0o700)
+
+        def codesign(args):
+            path = args[-1]
+            if args[:-1] == ["codesign", "--force", "--sign", "-"]:
+                signed.append(path.name)
+                path.write_text(path.read_text() + "-signed")
+            else:
+                self.assertEqual(args[:-1], ["codesign", "--verify"])
+                self.assertEqual(path.read_text(), path.name + "-signed")
+                verified.append(path.name)
+
+        def output(exe, *args, **kwargs):
+            if exe == "git":
+                self.assertIn(args[2], ("read-tree", "checkout-index"))
+                return ""
+            probes.append(exe)
+            if exe.name == "secretaire":
+                self.assertEqual(args, ("research-harness", "method", "run", "--help"))
+                self.assertEqual(kwargs["stdin"], sp.DEVNULL)
+                return help_text
+            self.assertEqual(args, ("--build-id",))
+            return supervisor.head
+
+        with patch.object(supervisor, "cargo", cargo), patch.object(sp, "check_call", codesign), \
+                patch.dict(supervisor.build.__globals__, output=output):
+            supervisor.build()
+        self.assertEqual(len(builds), 2)
+        self.assertIn(("-p", "secretaire"), list(zip(builds[0], builds[0][1:])))
+        self.assertNotIn("secretaire", builds[1])
+        candidate = supervisor.state["pending"]
+        folder = supervisor.verify(candidate)
+        names = {"toryo", "toryo-server", "fuzukue-server", "fuzukue-client", "secretaire"}
+        self.assertEqual(candidate["hashes"].keys(), names)
+        self.assertCountEqual(signed, names)
+        self.assertCountEqual(verified, names)
+        self.assertCountEqual(probes, [folder / name for name in names])
+        return candidate
+
+    def test_mac_package_resolves_signed_sibling_and_stages_only_after_checks(self):
+        supervisor = self.developer()
+        self.stub("secretaire", 1)
+        candidate = self.package(supervisor)
+        client = supervisor.verify(candidate) / "fuzukue-client"
+        cli = client.resolve().with_name("secretaire")
+        self.assertTrue(os.access(cli, os.X_OK))
+        self.assertEqual(cli.read_bytes(), b"secretaire-signed")
+        self.assertEqual(candidate["hashes"]["secretaire"], hashlib.sha256(cli.read_bytes()).hexdigest())
+        original = supervisor.record.read_bytes()
+        with self.assertRaises(FileNotFoundError):
+            self.package(supervisor, omit_cli=True)
+        with self.assertRaisesRegex(RuntimeError, "approval"):
+            self.package(supervisor, help_text="--preview")
+        self.assertEqual(supervisor.record.read_bytes(), original)
+        self.assertEqual(supervisor.state["pending"], candidate)
+
+    def test_mac_install_replaces_legacy_candidate_once_without_switching(self):
+        supervisor = self.developer()
+        legacy = self.legacy(supervisor)
+        current = self.legacy(supervisor, "c")
+        pending = self.package(supervisor)
+        supervisor.publish(current=current, pending=legacy, mac_project=workspace)
+        profile = supervisor.root / "profile"
+        profile.mkdir()
+        (profile / "settings").write_text(secret)
+        for tool in ("git", "cargo"):
+            self.stub(tool)
+        script = supervisor.repo / "scripts/dev-self-build.py"
+        with (patch.dict(supervisor.install.__globals__, __file__=str(script), prerequisites=lambda _: None,
+                         mac_tools=lambda: {}),
+              patch.object(supervisor, "git"), patch.object(sp, "check_output", return_value=b"# fixture"),
+              patch.object(runpy, "run_path", return_value={"register": lambda *_: None}),
+              patch.object(sys, "stdin") as stdin, patch("builtins.print"),
+              patch.object(supervisor, "build", side_effect=lambda: supervisor.publish(pending=pending)) as build):
+            stdin.isatty.return_value = False
+            for _ in range(2):
+                self.assertIsNone(supervisor.install(rollback=False, dry_run=False, no_launch=True))
+                self.assertEqual(supervisor.state["next"], "pending")
+                self.assertEqual(supervisor.state["current"], current)
+                self.assertEqual(supervisor.state["pending"], pending)
+                self.assertEqual(supervisor.state["mac_project"], workspace)
+            build.assert_called_once_with()
+        self.assertEqual((profile / "settings").read_text(), secret)
+        supervisor.verify(legacy)
+        supervisor.verify(current)
+
+    def test_mac_legacy_recovery_same_commit_upgrade_and_rollback(self):
+        supervisor = self.developer()
+        old = self.legacy(supervisor)
+        supervisor.publish(current=old, mac_project=workspace)
+        launcher = supervisor.root / "fuzukue-dev"
+        launcher.touch()
+        self.assertIsNone(supervisor.reusable(supervisor.head))
+        folder = supervisor.verify(old)
+        untracked = folder / "secretaire"
+        untracked.symlink_to(folder / "toryo")
+        with self.assertRaisesRegex(RuntimeError, "secretaire"):
+            supervisor.verify(old)
+        untracked.unlink()
+        candidate = self.package(supervisor)
+        self.assertEqual(supervisor.reusable(supervisor.head), "pending")
+        self.assertEqual(supervisor.state["current"], old)
+        supervisor.publish(next="pending")
+        supervisor.install(rollback=True, dry_run=False)
+        self.assertEqual(supervisor.state["next"], "current")
+        self.assertEqual(supervisor.state["pending"], candidate)
+        supervisor.request("pending")
+        self.assertEqual(supervisor.queued, candidate)
+        supervisor.promote(candidate)
+        supervisor.install(rollback=True, dry_run=False)
+        self.assertEqual(supervisor.state["next"], "previous")
+        self.assertEqual(supervisor.verify(supervisor.state["previous"]), folder)
+        self.assertEqual(supervisor.state["mac_project"], workspace)
+
+    def test_mac_rejects_damaged_cli_and_recovers_current(self):
+        supervisor = self.developer()
+        old = self.legacy(supervisor)
+        supervisor.publish(current=old)
+        version = self.package(supervisor)
+        cli = supervisor.verify(version) / "secretaire"
+        saved = cli.read_bytes()
+        self.stub("secretaire")
+        cli.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError, "secretaire"):
+            supervisor.verify(version)
+        cli.chmod(0o700)
+        cli.write_bytes(b"modified")
+        supervisor.request("pending")
+        self.assertIsNone(supervisor.queued)
+        self.assertIsNone(supervisor.reusable(supervisor.head))
+        cli.unlink()
+        decoy = self.bin / "secretaire"
+        decoy.write_bytes(saved)
+        cli.symlink_to(decoy)
+        with self.assertRaisesRegex(RuntimeError, "secretaire"):
+            supervisor.verify(version)
+        cli.unlink()
+        with self.assertRaisesRegex(RuntimeError, "secretaire"):
+            supervisor.verify(version)
+        hashes = version["hashes"].copy()
+        del hashes["secretaire"]
+        with self.assertRaisesRegex(RuntimeError, "secretaire"):
+            supervisor.verify(dict(version, hashes=hashes))
+
+        attempted = []
+
+        def session(candidate):
+            attempted.append(candidate)
+            supervisor.verify(candidate)
+
+        supervisor.publish(next="pending")
+        with patch.object(supervisor, "session", session):
+            supervisor.run(None)
+        self.assertEqual(attempted, [version, old])
+        self.assertEqual(supervisor.state["current"], old)
+
+    def test_cli_is_mac_dev_only(self):
+        for platform in ("linux", "windows"):
+            supervisor = self.developer(platform)
+            self.assertNotIn("secretaire", supervisor.names)
+            self.assertEqual(len(supervisor.names), 5 if platform == "windows" else 4)
 
     def test_bundle_migrates_only_the_previous_exact_entry(self):
         launcher = self.home / "user's dev" / "fuzukue-dev"
@@ -77,7 +294,32 @@ class MacDev(unittest.TestCase):
         mac.launcher.chmod(0o700)
         return mac
 
+    def prepare_plist_fixture(self):
+        # Some macOS sandboxes deny even a hard link between two scratch files.
+        # Keep the real operation wherever available. Otherwise model exclusive
+        # creation and mode preservation only for the disposable LaunchAgent.
+        source = self.home / "link-source"
+        target = self.home / "link-target"
+        source.touch()
+        try:
+            os.link(source, target)
+        except PermissionError as error:
+            if error.errno != errno.EPERM:
+                raise
+
+            def publish(staged, plist):
+                self.assertTrue(plist.is_relative_to(self.home))
+                self.assertEqual(plist.parent, Path.home() / "Library/LaunchAgents")
+                self.assertEqual(staged.parent.parent, plist.parent)
+                self.assertEqual(staged.name, plist.name)
+                with plist.open("xb") as stream:
+                    stream.write(staged.read_bytes())
+                shutil.copymode(staged, plist)
+
+            self.enterContext(patch.object(os, "link", publish))
+
     def test_login_is_opt_in_scoped_and_never_replaces_an_unrelated_file(self):
+        self.prepare_plist_fixture()
         labels = set()
         for name in ("Mac Dev", "開発 & '資料'"):
             home = self.home / name
@@ -112,8 +354,13 @@ class MacDev(unittest.TestCase):
         self.assertEqual(len(labels), 2)
 
     def test_login_registration_rolls_back_failures_in_both_directions(self):
+        self.prepare_plist_fixture()
         mac = self.resident()
         agents = self.home / "Library/LaunchAgents"
+        with patch.object(os, "link", side_effect=PermissionError), self.assertRaises(PermissionError):
+            mac.configure(True)
+        self.assertFalse(list(agents.glob("*.plist")))
+        self.assertFalse(mac.enabled.exists())
         with patch.object(Path, "touch", side_effect=PermissionError), self.assertRaises(PermissionError):
             mac.configure(True)
         self.assertFalse(list(agents.glob("*.plist")))
@@ -201,6 +448,22 @@ class MacDev(unittest.TestCase):
         for forbidden in [secret, str(self.home)]:
             self.assertNotIn(forbidden, result.stdout + result.stderr)
         return result.stdout
+
+    def test_doctor_distinguishes_legacy_verified_and_damaged_method_cli(self):
+        for tool in ("node", "rustc", "cargo", "codex", "claude", "git"):
+            self.stub(tool)
+        supervisor = self.developer()
+        supervisor.publish(current=self.legacy(supervisor))
+        candidate = self.package(supervisor)
+        cli = supervisor.verify(candidate) / "secretaire"
+        report = self.doctor()
+        self.assertIn("current/secretaire legacy (not bundled)", report)
+        self.assertIn("pending/secretaire verified", report)
+        self.assertIn("pending/secretaire quarantine=", report)
+        cli.write_text(secret)
+        self.assertIn("pending/secretaire hash mismatch", self.doctor())
+        cli.unlink()
+        self.assertIn("pending/secretaire missing", self.doctor())
 
     @unittest.skipUnless(sys.platform == "darwin", "requires macOS extended attributes")
     def test_doctor_checks_quarantine_and_continues_with_an_installed_dev(self):

@@ -20,6 +20,8 @@ sh scripts/install-dev.sh --trusted-checkout "$(pwd -P)" --no-launch &&
 
 インストーラーは手元の HEAD を使います。自動で更新を取得したり push したりしません。アプリ内の自己ビルドだけでは、インストール済みの起動スクリプトと初回設定は更新されません。
 
+Method の実行には、開発版クライアントと同じディレクトリの `secretaire` が必要です。診断の `current/secretaire` は現行版、`pending/secretaire` は次の候補を示します。`verified` なら実行権限と記録済みの SHA-256 が確認できています。`legacy (not bundled)` は同梱前の版です。`missing` や `hash mismatch` の場合も、別の CLI をコピーせず、[常駐中の開発版を完全に停止](dev-self-build.md#mac-開発版でウィンドウを閉じた後も仕事を続ける)してから上の手順で再インストールします。診断では Method のコマンドを実行しません。
+
 ### 初回の確認
 
 1. **会話用 CLI**。自分のターミナルで `codex login` または `claude auth login` を済ませます。インストーラーはログイン状況の終了コードを確認し、両方使える場合は Codex を選びます。ログインの結果やトークンをチャットに貼る必要はありません。Finder 用に CLI と Node のあるディレクトリも保存します。導入先を変更したときは上の再インストールを行います。

@@ -78,7 +78,8 @@ with tempfile.TemporaryDirectory() as tmp:
             assert not (src / "ignored").exists()
             self.builds += 1
             for n in self.names:
-                (dest / n).write_text(f"#!/bin/sh\necho {sha}\n")
+                reply = "--preview --approved-plan" if n == "secretaire" else sha
+                (dest / n).write_text(f"#!/bin/sh\necho {reply}\n")
                 (dest / n).chmod(0o700)
                 if self.fail:
                     raise RuntimeError("simulated compile failure")
@@ -715,6 +716,12 @@ for i, arg in enumerate(sys.argv):
     if arg == '--bin':
         name = sys.argv[i+1]
         binary = target / (name + ('.exe' if windows else ''))
+        if name == 'secretaire':
+            assert os.environ['FAKE_OS'] == 'darwin' and os.environ['FUZUKUE_SERVER_BUILD_ID'] == sha
+            binary.write_text('#!/bin/sh\n[ "$*" = "research-harness method run --help" ] || exit 1\n'
+                              'echo "--preview --approved-plan"\n')
+            binary.chmod(0o700)
+            continue
         revision = 'mismatch' if name == os.environ.get('BAD_ID') else sha
         probe = 'if [ "$2" = --dev-update ]; then echo ' + revision + ' dev-client-v1; exit 0; fi\n'
         probe += 'if [ "$2" = --dev-head ]; then echo ' + revision + ' dev-head-v1; exit 0; fi\n'
@@ -860,7 +867,8 @@ for i, arg in enumerate(sys.argv):
         assert shortcut.exists() and state["desktop_installed"]
         assert state["platform"] == system and state["checkout"] == str(fork)
         assert state["next"] == "pending" and state["pending"]["commit"] == tree
-        assert len(state["pending"]["hashes"]) == (5 if system == "windows" else 4)
+        assert len(state["pending"]["hashes"]) == (4 if system == "linux" else 5)
+        assert ("secretaire" in state["pending"]["hashes"]) == (system == "darwin")
         assert os.access(launcher, os.X_OK) and not (root / "server").exists()
         assert (home / "sign").exists() == (system == "darwin")
         assert (home / "Windows Local/fuzukue-dev").exists() == (system == "windows")

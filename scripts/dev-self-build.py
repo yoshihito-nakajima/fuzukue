@@ -23,6 +23,7 @@ import uuid
 
 CANONICAL = "momota1029/fuzukue"
 SERVICES = ("toryo", "toryo-server", "fuzukue-server")
+METHOD_CLI = "secretaire"
 RELAY = "fuzukue-dev-relay.exe"
 REMOTE_CLIENT = "fuzukue-dev-client.exe"
 
@@ -584,7 +585,9 @@ class Developer:
         self.windows = desktop != root
         self.platform = "windows" if self.windows else sys.platform
         self.client = "fuzukue-client" + (".exe" if self.windows else "")
-        self.names = (*SERVICES, self.client, RELAY) if self.windows else (*SERVICES, self.client)
+        self.workspace_bins = (*SERVICES, METHOD_CLI) if self.platform == "darwin" else SERVICES
+        self.client_bins = (self.client, RELAY) if self.windows else (self.client,)
+        self.names = self.workspace_bins + self.client_bins
         for path in {root, desktop}:
             require(path.resolve() == path and not path.is_relative_to(checkout)
                     and not checkout.is_relative_to(path), "Unsafe developer directory")
@@ -745,6 +748,7 @@ class Developer:
             env["RUST_FONTCONFIG_DLOPEN"] = "1"
         if self.platform == "darwin":
             env.setdefault("MACOSX_DEPLOYMENT_TARGET", "15.0")
+            env["FUZUKUE_SERVER_BUILD_ID"] = sha
         # Transfer the pristine tracked tree locally before either Cargo build
         # can generate files. Windows never needs a second Git checkout.
         if self.windows:
@@ -754,8 +758,9 @@ class Developer:
         self.cargo(["cargo", "build", "--locked", "--release", "--target-dir", "dev-target",
                        "-p", "fuzukue-server", "-p", "toryo-core", "--bin", "fuzukue-server",
                        "--bin", "toryo-server", "--bin", "toryo",
+                       *(["-p", METHOD_CLI, "--bin", METHOD_CLI] if self.platform == "darwin" else []),
                        *(["--features", "fuzukue-server/dev-relay"] if self.windows else [])], cwd=src, env=env)
-        for name in SERVICES:
+        for name in self.workspace_bins:
             shutil.copy2(src / "dev-target/release" / name, dest / name)
         # Native builds share this export's target so Cargo can reuse compatible
         # dependencies. The entire export is discarded at the end of build().
@@ -771,7 +776,7 @@ class Developer:
                        "dev-relay" if self.windows else "fuzukue-client", "--bin", "fuzukue-client",
                        *(["--bin", "fuzukue-dev-relay"] if self.windows else []),
                        "--target-dir", "dev-target"], cwd=src, env=env)
-        for name in self.names[len(SERVICES):]:
+        for name in self.client_bins:
             shutil.copy2(src / "dev-target/release" / name, dest / name)
             (dest / name).chmod(0o700)
         if self.windows:
@@ -808,9 +813,19 @@ class Developer:
         if expected_head or self.windows:
             self.status("verify", sha)
         version = dict(id=dest.name, commit=sha, hashes={n: digest(dest / n) for n in self.names})
+        if self.platform == "darwin":
+            # A missing CLI hash must not turn a new candidate into a legacy build.
+            version["method_cli"] = True
         self.verify(version)
         for name in self.names:
             executable = dest / name
+            if name == METHOD_CLI:
+                # secretaire has no --build-id mode. Help exits before opening a workspace.
+                usage = output(executable, "research-harness", "method", "run", "--help",
+                               cwd=dest, stdin=sp.DEVNULL, timeout=30)
+                require("--preview" in usage and "--approved-plan" in usage,
+                        "Missing Method preview or approval support in secretaire")
+                continue
             if self.windows and name.endswith(".exe"):
                 executable = self.windows_copy(version, executable)
             require(self.probe(executable) == sha,
@@ -856,12 +871,19 @@ class Developer:
     def verify(self, version):
         require(version and re.fullmatch("[0-9a-f]{32}", version["id"]), "No such developer build")
         folder = self.root / version["id"]
+        hashes = version["hashes"]
         for name in self.names:
-            if name == RELAY and name not in version["hashes"]:
+            if name == RELAY and name not in hashes:
                 continue  # Pre-relay rollback builds can still run locally.
             path = folder / name
-            require(path.resolve() == path and path.stat().st_size and os.access(path, os.X_OK)
-                    and digest(path) == version["hashes"][name], f"Verification failed: {name}")
+            if name == METHOD_CLI and name not in hashes:
+                # Old clients also resolve this sibling. Never allow an untracked executable.
+                require("method_cli" not in version and hashes.keys() == {*SERVICES, self.client}
+                        and not os.path.lexists(path), f"Verification failed: {name}")
+                continue
+            require(path.resolve() == path and path.is_file() and path.stat().st_size
+                    and os.access(path, os.X_OK) and digest(path) == hashes.get(name),
+                    f"Verification failed: {name}")
         return folder
 
     def publish(self, **changes):
@@ -1204,6 +1226,23 @@ class Developer:
                 print("Restoring previous build:", error, file=sys.stderr)
                 version = current
 
+    def reusable(self, sha):
+        # Legacy builds remain launchable, but cannot supply a newly required
+        # executable even when built from the same commit.
+        for key in ("current", "pending"):
+            version = self.state.get(key)
+            if not version or version.get("commit") != sha:
+                continue
+            if not set(self.names).issubset(version.get("hashes", {})):
+                continue
+            try:
+                self.verify(version)
+            except (OSError, RuntimeError) as error:
+                print(f"Damaged {key} copy: {error}", file=sys.stderr)
+                continue
+            return key
+        return None
+
     def install(self, rollback, dry_run, no_launch=False):
         launcher = self.root / "fuzukue-dev"
         if rollback:
@@ -1228,18 +1267,9 @@ class Developer:
         print(f"Sync source: {source} → {CANONICAL}" if source else "Local HEAD only / 取得元なし")
         print(f"{self.platform}  {self.repo} [{branch}] {sha}\n"
               f"Developer state: {self.root}\nDesktop: {self.desktop}\nLauncher: {launcher}")
-        # An older installed supervisor could already have built this SHA
-        # without the Windows relay feature. Keep it for local rollback only.
-        choice = next((key for key in ("current", "pending")
-                       if (self.state.get(key) or {}).get("commit") == sha
-                       and (not self.windows or RELAY in self.state[key]["hashes"])), None)
-        if choice:
-            try:
-                self.verify(self.state[choice])
-            except (OSError, RuntimeError) as error:
-                print(f"Rebuilding damaged {choice} copy: {error}", file=sys.stderr)
-                choice = None
-        print(f"Reuse verified {choice}" if choice else "Build client, server and Toryo from local HEAD")
+        choice = self.reusable(sha)
+        extra = " plus secretaire" if self.platform == "darwin" else ""
+        print(f"Reuse verified {choice}" if choice else f"Build client, server and Toryo{extra} from local HEAD")
         first_launch = not (no_launch or self.state.get("desktop_installed") or self.state.get("current"))
         if dry_run:
             print("Would register per-user fuzukue Dev" +
