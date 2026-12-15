@@ -151,6 +151,12 @@ struct Root {
     errors: Vec<String>,
 }
 
+enum AnchorStatus {
+    Current,
+    Changed,
+    LegacyFigure,
+}
+
 impl Root {
     fn load(path: &Path) -> Result<Self> {
         let path = resolve(path)?;
@@ -296,9 +302,6 @@ impl Root {
     }
 
     fn fingerprint_with_figures(&self, id: &str, card: &Card, figures: Option<&reader::figures::Figures>) -> Result<String> {
-        let body = card.sections.iter().filter(|(name, _)| *name != LOCALE.fingerprint_skip)
-            .map(|(name, text)| format!("{name}\0{}", normalize_space(text)))
-            .collect::<Vec<_>>().join("\0");
         let extra = match card.kind() {
             "step" => self.code_hash(card)?.unwrap_or_default(),
             "figure" => {
@@ -322,8 +325,34 @@ impl Root {
             }
             _ => String::new(),
         };
+        Ok(Self::card_digest(card, &extra))
+    }
+
+    // Old figure stamps covered only the card text. Recognize them for a
+    // review warning, never as verification of the image or its source.
+    fn anchor_status(
+        &self,
+        id: &str,
+        card: &Card,
+        figures: Option<&reader::figures::Figures>,
+        stamp: Option<&str>,
+    ) -> Result<AnchorStatus> {
+        let current = self.fingerprint_with_figures(id, card, figures)?;
+        if stamp == Some(current.as_str()) {
+            Ok(AnchorStatus::Current)
+        } else if card.kind() == "figure" && stamp == Some(Self::card_digest(card, "").as_str()) {
+            Ok(AnchorStatus::LegacyFigure)
+        } else {
+            Ok(AnchorStatus::Changed)
+        }
+    }
+
+    fn card_digest(card: &Card, extra: &str) -> String {
+        let body = card.sections.iter().filter(|(name, _)| *name != LOCALE.fingerprint_skip)
+            .map(|(name, text)| format!("{name}\0{}", normalize_space(text)))
+            .collect::<Vec<_>>().join("\0");
         let text = format!("{}\0{}\0{body}\0{extra}", card.kind(), card.text("variant", ""));
-        Ok(hash(text)[..8].to_owned())
+        hash(text)[..8].to_owned()
     }
 }
 

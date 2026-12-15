@@ -356,6 +356,75 @@ fn method_reader_paper_order_and_evidence_without_python() {
 }
 
 #[test]
+fn legacy_figure_anchors_report_unverified_images_without_refreshing_the_map() {
+    let fixture = Fixture::new();
+    let config = fixture
+        .read("harness.toml")
+        .replace("translation = \"translation.yaml\"\n", "")
+        .replace("appendices = true\n", "");
+    fixture.write("harness.toml", &config);
+    let path = "route/paper/map/map-toy.md";
+    let current = fixture.read(path);
+    let (front, body) = fuzukue_cards::split_frontmatter(&current).unwrap();
+    let mut fields = fuzukue_cards::legacy_harness_yaml(front).unwrap();
+    // Python's figure fingerprint had a blank variant and no image payload.
+    let legacy = fingerprint("figure\0\0何を示すか\0Toy panel.\0Caption\0訳したキャプション\0");
+    assert_ne!(fields["anchors"]["fig-toy"], legacy.as_str());
+    fields["anchors"]["fig-toy"] = legacy.into();
+    let old = format!(
+        "---\n{}---\n{body}",
+        serde_yaml::to_string(&fields).unwrap()
+    );
+    fixture.write(path, &old);
+
+    let inspect = |case: &str, legacy: bool, expected: &str| {
+        let check = fixture.method(&["check", "--route", "paper"]);
+        let cli = String::from_utf8(check.stdout).unwrap();
+        let out = fixture.root.join("out").join(case);
+        assert_success(fixture.method(&["reader", "--route", "paper", "--out", out.to_str().unwrap()]));
+        let index = fs::read_to_string(out.join("index.html")).unwrap();
+        for diagnostics in [&cli, &index] {
+            assert_eq!(
+                diagnostics.contains("LEGACY-FIGURE map-toy:"),
+                legacy,
+                "{diagnostics}"
+            );
+            assert_eq!(
+                diagnostics.contains("STALE map-toy: fig-toy"),
+                !legacy,
+                "{diagnostics}"
+            );
+        }
+        let code = fs::read_to_string(out.join("code.html")).unwrap();
+        let header = code
+            .split_once("id=\"c-map-toy\"")
+            .unwrap()
+            .1
+            .split_once("</div>")
+            .unwrap()
+            .0;
+        assert_eq!(header.contains("旧形式・画像未確認"), legacy, "{header}");
+        assert_eq!(header.contains("STALE: 読み直し"), !legacy, "{header}");
+        assert_eq!(fixture.read(path), expected);
+    };
+    inspect("legacy", true, &old);
+    let card = "pool/toy/fig-toy.md";
+    let original = fixture.read(card);
+    fixture.write(card, &original.replace("Toy panel.", "Changed panel."));
+    inspect("changed-text", false, &old);
+
+    // An old text-only stamp cannot establish whether the image changed.
+    // The originally generated native stamp must still detect that edit.
+    fixture.write(card, &original);
+    image::RgbImage::new(3, 2)
+        .save(fixture.root.join("pixels.png"))
+        .unwrap();
+    inspect("legacy-changed-image", true, &old);
+    fixture.write(path, &current);
+    inspect("native-changed-image", false, &current);
+}
+
+#[test]
 fn method_reader_changed_and_missing_evidence() {
     let fixture = Fixture::new();
     fixture.write("implementation/update.txt", "let x = 1;\n  x + 2\n");

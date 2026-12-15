@@ -164,15 +164,23 @@ impl<'a> Preview<'a> {
             write!(page, "<span class=\"chip ai\">{}</span>", escape(&LOCALE.origins[origin]))?;
         }
         let mut stale = false;
+        let mut legacy_figure = false;
         for (id, stamp) in card.get("anchors").as_mapping().into_iter().flatten() {
             if let Some((id, target)) = id.as_str().and_then(|id| self.root.card(id).map(|card| (id, card))) {
-                stale |= stamp.as_str() != Some(&self.root.fingerprint_with_figures(id, target, self.route_figures)?);
+                match self.root.anchor_status(id, target, self.route_figures, stamp.as_str())? {
+                    super::AnchorStatus::Current => {}
+                    super::AnchorStatus::Changed => stale = true,
+                    super::AnchorStatus::LegacyFigure => legacy_figure = true,
+                }
             }
         }
         if kind == "step" {
             if let Some(fingerprint) = card.get("code")["fp"].as_str().filter(|fp| !fp.is_empty()) {
                 stale |= self.root.code_hash(card)?.as_deref() != Some(fingerprint);
             }
+        }
+        if legacy_figure {
+            write!(page, "<span class=\"chip stale\">{}</span>", message("html_legacy_figure", &[]))?;
         }
         if stale {
             write!(page, "<span class=\"chip stale\">{}</span>", message("html_stale", &[]))?;

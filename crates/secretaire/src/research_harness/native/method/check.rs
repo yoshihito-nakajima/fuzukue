@@ -245,9 +245,14 @@ fn check_card(
         let target = yaml_text(target);
         match root.card(&target) {
             None => add(Err, "UNKNOWN-REF", format!("anchors: {target}")),
-            Some(card) if LOCALE.kinds.contains_key(card.kind())
-                && anchor.as_str() != Some(root.fingerprint_with_figures(&target, card, figures)?.as_str()) => {
-                add(Warn, "STALE", message("stale_anchor", &[&target]));
+            Some(card) if LOCALE.kinds.contains_key(card.kind()) => {
+                match root.anchor_status(&target, card, figures, anchor.as_str())? {
+                    super::AnchorStatus::Current => {}
+                    super::AnchorStatus::Changed => add(Warn, "STALE", message("stale_anchor", &[&target])),
+                    super::AnchorStatus::LegacyFigure => {
+                        add(Warn, "LEGACY-FIGURE", message("legacy_figure", &[&target]));
+                    }
+                }
             }
             _ => {}
         }
