@@ -294,6 +294,50 @@ fn local_aliases_preserve_fingerprints_classification_and_review() {
 }
 
 #[test]
+#[ignore = "representative debug load across 300 synthetic record files"]
+fn loads_corpus_beyond_the_old_cumulative_event_estimate() {
+    let temp = corpus();
+    let root = Path::new(temp.path().file_name().unwrap());
+    source(root, "source-scale");
+    const FILES: usize = 300;
+    const RECORDS_PER_FILE: usize = 4;
+    const NULLS: usize = 1_000;
+    // Two document list delimiters, then two mapping delimiters, five
+    // key/scalar events, two payload list delimiters and its scalar items.
+    let events = FILES * (2 + RECORDS_PER_FILE * (2 + 5 + 2 + NULLS + 1));
+    assert!(events * 512 > 512 * 1024 * 1024);
+    let shared = format!("&shared [{}'共有']", "null, ".repeat(NULLS));
+    for file in 0..FILES {
+        let mut rows = String::new();
+        for row in 0..RECORDS_PER_FILE {
+            let value = if row == 0 { &shared } else { "*shared" };
+            writeln!(
+                rows,
+                "- {{id: record-{file:03}-{row}, src: source-scale, data: {value}}}"
+            )
+            .unwrap();
+        }
+        put(root, &format!("pool/records/file-{file:03}.yaml"), &rows);
+    }
+
+    let loaded = Harness::load(root).unwrap();
+    assert_eq!(loaded.records.len(), FILES * RECORDS_PER_FILE);
+    assert_eq!(loaded.fingerprints.len(), loaded.records.len());
+    assert!(loaded.diagnostics.is_empty());
+    for file in 0..FILES {
+        let data = &loaded.records[&format!("record-{file:03}-0")].fields["data"];
+        assert_eq!(data.as_sequence().unwrap().len(), NULLS + 1);
+        assert_eq!(data[NULLS].as_str(), Some("共有"));
+        for row in 1..RECORDS_PER_FILE {
+            assert_eq!(
+                loaded.records[&format!("record-{file:03}-{row}")].fields["data"],
+                *data
+            );
+        }
+    }
+}
+
+#[test]
 fn reject_malformed_duplicate_and_oversized_inputs() {
     let temp = corpus();
     let root = Path::new(temp.path().file_name().unwrap());

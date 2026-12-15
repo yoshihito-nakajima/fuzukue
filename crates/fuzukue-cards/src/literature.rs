@@ -4,6 +4,8 @@ mod format;
 mod input;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -12,7 +14,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 
-use self::format::{python_json, sha8, space};
+use self::format::{python_json_mapping, space, Fingerprint, ParsedYaml};
 use self::input::Input;
 use crate::{card_sections, split_frontmatter};
 
@@ -176,9 +178,14 @@ impl Harness {
         let mut diagnostics = Vec::new();
 
         for path in input.list(Path::new("pool/records"), "yaml")? {
-            let Value::Sequence(rows) = read_yaml(&mut input, &path)? else {
+            let ParsedYaml {
+                value: Value::Sequence(rows),
+                container_bytes,
+            } = read_yaml(&mut input, &path)?
+            else {
                 bail!("{}: expected a list of records", path.display());
             };
+            let row_bytes = rows.len() * size_of::<Mapping>();
             for (i, row) in rows.into_iter().enumerate() {
                 let (id, fields, hash) = (|| -> Result<(String, Mapping, String)> {
                     let fields = mapping(row)?;
@@ -188,8 +195,13 @@ impl Harness {
                     if !sources.contains_key(&src) {
                         diagnostics.push(diagnostic(&path, &id, "src", &src, "missing"));
                     }
-                    let hash = filtered_hash(&fields, &["status", "note"], None)
-                        .with_context(|| format!("record {id:?}"))?;
+                    let hash = filtered_hash(
+                        &fields,
+                        &["status", "note"],
+                        None,
+                        input.yaml_budget.fingerprint_scratch(),
+                    )
+                    .with_context(|| format!("record {id:?}"))?;
                     Ok((id, fields, hash))
                 })()
                 .with_context(|| format!("{}: record {}", path.display(), i + 1))?;
@@ -202,12 +214,15 @@ impl Harness {
                     },
                 );
             }
+            input
+                .yaml_budget
+                .release_container(container_bytes.saturating_sub(row_bytes));
         }
 
         for path in input.list(Path::new("search"), "yaml")? {
             let id = stem(&path)?;
             register(&mut seen, &id, &path)?;
-            let fields = mapping(read_yaml(&mut input, &path)?)
+            let fields = mapping(read_yaml(&mut input, &path)?.value)
                 .with_context(|| format!("{}: expected a search mapping", path.display()))?;
             let hash = search_hash(&mut input, &fields, &mut search_id_files, &mut ids_hashes)
                 .with_context(|| format!("{}: cannot fingerprint search {id:?}", path.display()))?;
@@ -228,12 +243,15 @@ impl Harness {
 
         let mut dependencies = BTreeMap::new();
         for (id, card) in &claims {
-            let (hash, inline) = claim_hash(card, &records).with_context(|| {
-                format!(
-                    "{}: cannot fingerprint claim {id:?}",
-                    card.metadata.path.display()
-                )
-            })?;
+            let (hash, inline) =
+                claim_hash(card, &records, input.yaml_budget.fingerprint_scratch()).with_context(
+                    || {
+                        format!(
+                            "{}: cannot fingerprint claim {id:?}",
+                            card.metadata.path.display()
+                        )
+                    },
+                )?;
             fingerprints.insert(id.clone(), hash);
             dependencies.insert(id.as_str(), inline);
         }
@@ -350,7 +368,7 @@ fn read_cards(
         let card = (|| -> Result<_> {
             let (front, body) =
                 split_frontmatter(&text).context("missing or incomplete YAML front matter")?;
-            let fields = mapping(input.parse_yaml(front)?)?;
+            let fields = mapping(input.parse_yaml(front)?.value)?;
             let id = id_field(&fields, "id")?;
             ensure!(
                 id == stem(&path)?,
@@ -372,9 +390,11 @@ fn read_cards(
     Ok(cards)
 }
 
-fn read_yaml(input: &mut Input<'_>, path: &Path) -> Result<Value> {
+fn read_yaml(input: &mut Input<'_>, path: &Path) -> Result<ParsedYaml> {
     let text = input.read(path)?;
-    input.parse_yaml(&text).with_context(|| format!("{}: invalid YAML", path.display()))
+    input
+        .parse_yaml(&text)
+        .with_context(|| format!("{}: invalid YAML", path.display()))
 }
 
 fn mapping(value: Value) -> Result<Mapping> {
@@ -513,17 +533,26 @@ fn classify(
     }
 }
 
-fn filtered_hash(fields: &Mapping, omitted: &[&str], ids: Option<Value>) -> Result<String> {
-    let mut content = fields.clone();
-    for key in omitted {
-        content.remove(*key);
-    }
-    if let Some(ids) = ids {
-        content.insert("_ids".into(), ids);
-    }
-    let mut serialized = String::new();
-    python_json(&Value::Mapping(content), false, &mut serialized)?;
-    Ok(sha8(&serialized))
+fn filtered_hash(
+    fields: &Mapping,
+    omitted: &[&str],
+    ids: Option<Value>,
+    scratch: usize,
+) -> Result<String> {
+    let entries = fields
+        .iter()
+        .map(|(key, value)| (key.as_str().expect("validated YAML key"), value))
+        .filter(|(key, _)| !omitted.contains(key) && (ids.is_none() || *key != "_ids"))
+        .chain(ids.as_ref().map(|value| ("_ids", value)));
+    let mut fingerprint = Fingerprint::default();
+    python_json_mapping(
+        entries,
+        fields.len() + usize::from(ids.is_some()),
+        false,
+        &mut fingerprint,
+        scratch,
+    )?;
+    Ok(fingerprint.finish())
 }
 
 fn search_hash(
@@ -540,35 +569,46 @@ fn search_hash(
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     let raw = input.read(path)?;
-                    let lines = raw
+                    let mut lines = raw
                         .split([
                             '\r', '\n', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}',
                             '\u{2028}', '\u{2029}',
                         ])
                         .map(|line| line.trim_matches(space))
-                        .filter(|line| !line.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                        .filter(|line| !line.is_empty());
+                    let mut fingerprint = Fingerprint::default();
+                    if let Some(first) = lines.next() {
+                        fingerprint.write_str(first)?;
+                        for line in lines {
+                            fingerprint.write_char('\n')?;
+                            fingerprint.write_str(line)?;
+                        }
+                    }
                     ids_files.insert(path.to_owned(), raw);
-                    entry.insert(sha8(&lines))
+                    entry.insert(fingerprint.finish())
                 }
             };
             Value::String(hash.clone())
         }
         _ => bail!("ids_file must be a relative path string or null"),
     };
-    filtered_hash(fields, &["note"], Some(ids))
+    filtered_hash(
+        fields,
+        &["note"],
+        Some(ids),
+        input.yaml_budget.fingerprint_scratch(),
+    )
 }
 
 fn claim_hash<'a>(
     card: &'a Card,
     records: &BTreeMap<String, Metadata>,
+    scratch: usize,
 ) -> Result<(String, BTreeSet<&'a str>)> {
     static RECORD_ID: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[A-Za-z0-9][A-Za-z0-9_-]{5,}").unwrap());
     let fields = &card.metadata.fields;
-    let mut selected = Mapping::new();
-    for key in [
+    let keys = [
         "kind",
         "scope",
         "supports",
@@ -576,14 +616,20 @@ fn claim_hash<'a>(
         "null",
         "relations",
         "searches",
-    ] {
-        selected.insert(key.into(), fields.get(key).cloned().unwrap_or(Value::Null));
-    }
-    if let Some(context) = fields.get("context").filter(|value| truthy(value)) {
-        selected.insert("context".into(), context.clone());
-    }
-    let mut text = String::new();
-    python_json(&Value::Mapping(selected), true, &mut text)?;
+    ];
+    let context = fields.get("context").filter(|value| truthy(value));
+    let selected = keys
+        .into_iter()
+        .map(|key| (key, fields.get(key).unwrap_or(&Value::Null)))
+        .chain(context.map(|value| ("context", value)));
+    let mut fingerprint = Fingerprint::default();
+    python_json_mapping(
+        selected,
+        keys.len() + usize::from(context.is_some()),
+        true,
+        &mut fingerprint,
+        scratch,
+    )?;
     let mut first = true;
     let mut inline = BTreeSet::new();
     for (heading, body) in card.sections() {
@@ -597,19 +643,19 @@ fn claim_hash<'a>(
             continue;
         }
         if !first {
-            text.push('\0');
+            fingerprint.write_char('\0')?;
         }
         first = false;
-        text.push_str(heading);
-        text.push('\0');
+        fingerprint.write_str(heading)?;
+        fingerprint.write_char('\0')?;
         for (i, part) in body.split(space).filter(|s| !s.is_empty()).enumerate() {
             if i != 0 {
-                text.push(' ');
+                fingerprint.write_char(' ')?;
             }
-            text.push_str(part);
+            fingerprint.write_str(part)?;
         }
     }
-    Ok((sha8(&text), inline))
+    Ok((fingerprint.finish(), inline))
 }
 
 fn read_reviews(input: &mut Input<'_>) -> Result<BTreeMap<String, StoredReview>> {
@@ -617,11 +663,19 @@ fn read_reviews(input: &mut Input<'_>) -> Result<BTreeMap<String, StoredReview>>
         return Ok(BTreeMap::new());
     };
     (|| {
-        mapping(input.parse_yaml(&text)?)?
+        let ParsedYaml {
+            value,
+            container_bytes,
+        } = input.parse_yaml(&text)?;
+        let fields = mapping(value)?;
+        let review_bytes = fields.len() * (size_of::<Mapping>() + size_of::<String>());
+        let reviews = fields
             .into_iter()
             .map(|(id, value)| {
-                let id = id.as_str().context("expected review claim ID")?;
-                valid_id(id)?;
+                let Value::String(id) = id else {
+                    bail!("expected review claim ID");
+                };
+                valid_id(&id)?;
                 let review = (|| {
                     let fields = mapping(value)?;
                     let result = string(fields.get("result"))
@@ -655,9 +709,13 @@ fn read_reviews(input: &mut Input<'_>) -> Result<BTreeMap<String, StoredReview>>
                     })
                 })()
                 .with_context(|| format!("invalid review {id:?}"))?;
-                Ok((id.into(), review))
+                Ok((id, review))
             })
-            .collect::<Result<BTreeMap<_, _>>>()
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        input
+            .yaml_budget
+            .release_container(container_bytes.saturating_sub(review_bytes));
+        Ok::<_, anyhow::Error>(reviews)
     })()
     .context("pool/reviews.yaml")
 }

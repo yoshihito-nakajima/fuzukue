@@ -4,6 +4,8 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 
+use super::format::{self, ParsedYaml, YamlBudget};
+
 const FILE_LIMIT: usize = 4 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 64 * 1024 * 1024;
 const ENTRY_LIMIT: usize = 40_000;
@@ -12,7 +14,7 @@ pub(super) struct Input<'a> {
     root: &'a Path,
     bytes: usize,
     entries: usize,
-    yaml_bytes: usize,
+    pub(super) yaml_budget: YamlBudget,
 }
 
 impl<'a> Input<'a> {
@@ -26,12 +28,12 @@ impl<'a> Input<'a> {
             root,
             bytes: 0,
             entries: 0,
-            yaml_bytes: 0,
+            yaml_budget: YamlBudget::default(),
         })
     }
 
-    pub(super) fn parse_yaml(&mut self, text: &str) -> Result<serde_yaml::Value> {
-        super::format::parse_yaml(text, &mut self.yaml_bytes)
+    pub(super) fn parse_yaml(&mut self, text: &str) -> Result<ParsedYaml> {
+        format::parse_yaml(text, &mut self.yaml_budget)
     }
 
     pub(super) fn list(&mut self, relative: &Path, extension: &str) -> Result<Vec<PathBuf>> {
