@@ -69,10 +69,13 @@ publication.
 
 Version 1 uses `<directory>.fuzukue-literature.json` for the manifest and searchable
 summaries. The manifest contains the format marker, version, generation,
-project title and up to 20,000 ordered summaries (4 MiB total). IDs are stable
+project title and up to 20,000 ordered entry, map and route summaries. The
+entire manifest, including facets and evidence summaries, is limited to 4 MiB.
+IDs are stable
 within each entry kind and project. A selection reads one detail file, bounded
 at 512 KiB, from `<directory>.literature-<generation>/<ordinal / 100>/<ordinal>.json`.
 Ordinals are zero-based within a generation. Refresh loads the new generation.
+An oversized manifest identifies the v1 manifest limit in the export error.
 An oversized manifest or detail aborts export before switching generations.
 Optional v1 fields list map and route summaries and facet labels. Each map and
 route loads from its own 512 KiB `maps-<ordinal>.json` or
@@ -82,6 +85,15 @@ route section order when composing a selection. V1 indexes without these fields 
 
 The detail includes claim Markdown, its four independent evidence groups
 (supporting, opposing, null and context), source metadata and search history.
+Search matches the entry title and ID as well as the summary's search text.
+The exporter builds that text in field order, removes NULs, and keeps the
+first occurrence of each nonempty value after taking its 512-byte UTF-8
+prefix. It joins the values with spaces and takes a final 192-byte UTF-8
+prefix. Records use source ID, locator, direction and conditions. Sources
+use the first populated field among tags, keywords and author. Claims use
+conditions (falling back to scope), tags (falling back to keywords), then
+evidence record IDs followed by source IDs, each in supports, against, null
+and context order. The search budget applies only to the summary search text.
 Classification and review are independent fields. Source and record entries
 also work in a corpus without claims. The exporter accepts group IDs or
 `{record, condition}` entries. For local originals, use project-relative filenames in the

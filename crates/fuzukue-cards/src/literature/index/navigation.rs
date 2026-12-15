@@ -274,7 +274,10 @@ impl Tags {
                 let caption = field(values, &[value])?;
                 let caption = fallback(&caption, value);
                 bytes += caption.len();
-                ensure!(bytes <= CATALOG_LIMIT, "facet labels exceed the size limit");
+                ensure!(
+                    bytes <= CATALOG_LIMIT,
+                    "{MANIFEST_OVERFLOW} (facet labels alone)"
+                );
                 positions.insert(value.to_owned(), captions.len());
                 captions.push(caption.to_owned());
             }

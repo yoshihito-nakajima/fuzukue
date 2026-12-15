@@ -1,6 +1,7 @@
 use super::*;
 
 const GROUPS: [&str; 4] = ["supports", "against", "null", "context"];
+const SEARCH_LIMIT: usize = 192;
 
 pub(super) fn project(
     harness: &Harness,
@@ -63,10 +64,12 @@ pub(super) fn project(
     let mut put = |summary: Json, detail: Json| -> Result<()> {
         let ordinal = entries.len();
         ensure!(ordinal < ENTRY_LIMIT, "too many literature entries");
-        summary_bytes += encode(&summary, CATALOG_LIMIT)?.len();
+        summary_bytes += encode(&summary, CATALOG_LIMIT)
+            .context(MANIFEST_OVERFLOW)?
+            .len();
         ensure!(
             summary_bytes <= CATALOG_LIMIT,
-            "literature summaries exceed the size limit"
+            "{MANIFEST_OVERFLOW} (entry summaries alone)"
         );
         edition.add(format!("{}/{ordinal}.json", ordinal / 100), &detail, false)?;
         entries.push(summary);
@@ -102,7 +105,6 @@ pub(super) fn project(
                 let mut row = record(rid)?;
                 if let Some(fields) = item.as_mapping() {
                     let condition = field(fields, &["conditions", "condition"])?;
-                    search.push(&condition);
                     if !condition.is_empty() {
                         row["group_conditions"] = json!(condition);
                     }
@@ -110,19 +112,6 @@ pub(super) fn project(
                 if let Some(record) = harness.records.get(rid) {
                     let source = string(record.fields.get("src")).unwrap_or("");
                     item_ids.extend(tags.linked(&record.fields, source));
-                }
-                search.push(rid);
-                for name in [
-                    "source",
-                    "about",
-                    "loc",
-                    "direction",
-                    "conditions",
-                    "comparisons",
-                ] {
-                    if let Some(value) = row[name].as_str() {
-                        search.push(value);
-                    }
                 }
                 detail_size += encode(&row, DETAIL_LIMIT)?.len();
                 ensure!(
@@ -132,6 +121,15 @@ pub(super) fn project(
                 rows.push(row);
             }
             groups.insert(group.into(), Json::Array(rows));
+        }
+        for key in ["id", "source"] {
+            for group in GROUPS {
+                for row in groups[group].as_array().unwrap() {
+                    if let Some(value) = row[key].as_str() {
+                        search.push(value);
+                    }
+                }
+            }
         }
         let mut searches = Vec::new();
         let mut found = BTreeSet::new();
@@ -169,7 +167,7 @@ pub(super) fn project(
         put(
             json!({
                 "id": id, "kind": "claim", "title": title,
-                "class": status.classification, "review": review, "search": search.text,
+                "class": status.classification, "review": review, "search": search.finish(),
                 "tags": tags.assign(fm, &item_ids),
             }),
             json!({
@@ -182,13 +180,11 @@ pub(super) fn project(
     for (id, info) in &sources {
         let fm = &harness.sources[*id].metadata.fields;
         let mut search = Search::default();
-        for key in ["tags", "keywords", "author", "year", "doi", "venue"] {
-            search.push(&field(fm, &[key])?);
-        }
+        search.push(&field(fm, &["tags", "keywords", "author"])?);
         put(
             json!({
                 "id": id, "kind": "source", "title": prefix(info["title"].as_str().unwrap_or(id), 512),
-                "search": search.text, "tags": tags.assign(fm, &tags.linked(fm, id)),
+                "search": search.finish(), "tags": tags.assign(fm, &tags.linked(fm, id)),
             }),
             json!({"id": id, "kind": "source", "source_info": info}),
         )?;
@@ -197,21 +193,14 @@ pub(super) fn project(
         let info = record(id)?;
         let fm = &metadata.fields;
         let mut search = Search::default();
-        for key in [
-            "source",
-            "loc",
-            "direction",
-            "conditions",
-            "comparisons",
-            "about",
-        ] {
+        for key in ["source", "loc", "direction", "conditions"] {
             search.push(info[key].as_str().unwrap_or(""));
         }
         let source = string(fm.get("src")).unwrap_or("");
         put(
             json!({
                 "id": id, "kind": "record", "title": fallback(prefix(info["about"].as_str().unwrap_or(""), 512), id),
-                "search": search.text, "tags": tags.assign(fm, &tags.linked(fm, source)),
+                "search": search.finish(), "tags": tags.assign(fm, &tags.linked(fm, source)),
             }),
             json!({"id": id, "kind": "record", "record": info}),
         )?;
@@ -232,13 +221,30 @@ struct Search {
 
 impl Search {
     fn push(&mut self, value: &str) {
+        if self.text.len() >= SEARCH_LIMIT {
+            return;
+        }
+        // Use the same NUL removal as the legacy label renderer before deduplication.
+        let normalized;
+        let value = if value.contains('\0') {
+            normalized = value.replace('\0', "");
+            normalized.as_str()
+        } else {
+            value
+        };
         let value = prefix(value, 512);
-        if !value.is_empty() && self.text.len() < 3072 && self.seen.insert(value.to_owned()) {
+        if !value.is_empty() && self.seen.insert(value.to_owned()) {
             if !self.text.is_empty() {
                 self.text.push(' ');
             }
-            self.text.push_str(prefix(value, 3072 - self.text.len()));
+            self.text.push_str(value);
         }
+    }
+
+    fn finish(mut self) -> String {
+        // Cut the joined prefix once so a split character cannot admit later values.
+        self.text.truncate(prefix(&self.text, SEARCH_LIMIT).len());
+        self.text
     }
 }
 
@@ -291,4 +297,32 @@ fn valid_terms(text: &str) -> bool {
         && !host.contains('@')
         && !rest.contains(['?', '#', '\\'])
         && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_normalizes_and_deduplicates_values_in_order() {
+        let mut search = Search::default();
+        for value in ["読\0書", "", "読書", "読書  記録", "記録", "読書  記録"] {
+            search.push(value);
+        }
+        assert_eq!(search.finish(), "読書 読書  記録 記録");
+    }
+
+    #[test]
+    fn search_cuts_the_joined_utf8_prefix() {
+        let leading = "a".repeat(189);
+        let mut search = Search::default();
+        search.push(&leading);
+        search.push("本");
+        search.push("x");
+        assert_eq!(search.finish(), format!("{leading} "));
+
+        let mut search = Search::default();
+        search.push(&"本".repeat(180));
+        assert_eq!(search.finish(), "本".repeat(64));
+    }
 }

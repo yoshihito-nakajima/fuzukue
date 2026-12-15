@@ -22,6 +22,7 @@ const FORMAT: &str = "fuzukue-literature";
 const EXPORTER: &str = "fuzukue-cards-v1";
 const PLACEHOLDER: &str = "00000000000000000000000000000000";
 const CATALOG_LIMIT: usize = 4 * 1024 * 1024;
+const MANIFEST_OVERFLOW: &str = "literature v1 manifest exceeds the 4 MiB size limit";
 pub(super) const DETAIL_LIMIT: usize = 512 * 1024;
 const ENTRY_LIMIT: usize = 20_000;
 const TOTAL_LIMIT: usize = 256 * 1024 * 1024;
@@ -132,37 +133,8 @@ impl Exporter {
         let imports = evidence::Imports::load(base, &self.root, &mut external, &self.options)?;
         let namespace = &self.options.namespace;
         let harness = Harness::load_input(&mut local, &imports.approved)?;
-        let tags = navigation::Tags::load(&mut local, &harness)?;
-        let (maps, routes) = navigation::documents(&mut local)?;
-        let mut edition = Edition::default();
-        let entries = entries::project(&harness, &mut local, &tags, &mut edition)?;
-        ensure!(
-            entries.len() + maps.len() + routes.len() <= ENTRY_LIMIT,
-            "too many literature summaries"
-        );
-        let evidence = evidence::graph(
-            &harness,
-            &mut local,
-            namespace,
-            &imports,
-            &entries,
-            &routes,
-            &mut edition,
-        )?;
-        let maps = edition.navigation("maps", maps)?;
-        let routes = edition.navigation("routes", routes)?;
-        let title = harness
-            .config
-            .get("project")
-            .and_then(|project| project.get("title"))
-            .and_then(toml::Value::as_str)
-            .filter(|title| !title.is_empty())
-            .unwrap_or(name);
-        let data = json!({
-            "format": FORMAT, "version": 1, "generation": PLACEHOLDER, "exporter": EXPORTER,
-            "title": title.replace('\0', ""), "entries": entries, "maps": maps, "routes": routes,
-            "facets": tags.facets, "evidence": evidence,
-        });
+        let (data, mut edition) =
+            project_manifest(&harness, &mut local, namespace, &imports, name)?;
         let local = local.snapshot.take().unwrap();
         let external = external.snapshot.take().unwrap();
         let verify = || -> Result<()> {
@@ -173,7 +145,7 @@ impl Exporter {
             Ok(())
         };
 
-        let mut bytes = encode(&data, CATALOG_LIMIT)?;
+        let mut bytes = encode(&data, CATALOG_LIMIT).context(MANIFEST_OVERFLOW)?;
         let old_generation = previous.as_ref().map(Previous::generation);
         let old_folder =
             old_generation.map(|generation| base.join(format!("{name}.literature-{generation}")));
@@ -318,9 +290,93 @@ impl Exporter {
     }
 }
 
+fn project_manifest(
+    harness: &Harness,
+    local: &mut Input<'_>,
+    namespace: &str,
+    imports: &evidence::Imports,
+    name: &str,
+) -> Result<(Json, Edition)> {
+    let tags = navigation::Tags::load(local, harness)?;
+    let (maps, routes) = navigation::documents(local)?;
+    let mut edition = Edition::default();
+    let entries = entries::project(harness, local, &tags, &mut edition)?;
+    ensure!(
+        entries.len() + maps.len() + routes.len() <= ENTRY_LIMIT,
+        "too many literature summaries"
+    );
+    let evidence = evidence::graph(
+        harness,
+        local,
+        namespace,
+        imports,
+        &entries,
+        &routes,
+        &mut edition,
+    )?;
+    let maps = edition.navigation("maps", maps)?;
+    let routes = edition.navigation("routes", routes)?;
+    let title = harness
+        .config
+        .get("project")
+        .and_then(|project| project.get("title"))
+        .and_then(toml::Value::as_str)
+        .filter(|title| !title.is_empty())
+        .unwrap_or(name);
+    let data = json!({
+        "format": FORMAT, "version": 1, "generation": PLACEHOLDER, "exporter": EXPORTER,
+        "title": title.replace('\0', ""), "entries": entries, "maps": maps, "routes": routes,
+        "facets": tags.facets, "evidence": evidence,
+    });
+    Ok((data, edition))
+}
+
 struct Previous {
     data: Json,
     bytes: Vec<u8>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_manifest_fits_with_all_entry_and_evidence_summaries() {
+        const COUNT: usize = 11_000;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("Atlas");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("harness.toml"), "").unwrap();
+        let mut local = Input::at(&root).unwrap();
+        let mut harness = Harness::load_input(&mut local, &BTreeMap::new()).unwrap();
+        let fields = Mapping::from_iter([
+            ("about".into(), "Invented field observation".into()),
+            ("loc".into(), "架".repeat(80).into()),
+            ("comparisons".into(), "別".repeat(160).into()),
+        ]);
+        for ordinal in 0..COUNT {
+            harness.records.insert(
+                format!("record-{ordinal:05}"),
+                Metadata {
+                    path: "pool/records/synthetic.yaml".into(),
+                    fields: fields.clone(),
+                },
+            );
+        }
+        let options = Options::default();
+        let imports =
+            evidence::Imports::load(&base, &root, &mut Input::at(&base).unwrap(), &options)
+                .unwrap();
+        let (manifest, edition) =
+            project_manifest(&harness, &mut local, &options.namespace, &imports, "Atlas").unwrap();
+        assert_eq!(manifest["entries"].as_array().unwrap().len(), COUNT);
+        assert_eq!(manifest["evidence"].as_array().unwrap().len(), COUNT);
+        assert_eq!(edition.files.len(), 2 * COUNT);
+        assert_eq!(manifest["entries"][COUNT - 1]["search"], "架".repeat(64));
+        assert_eq!(manifest["evidence"][COUNT - 1]["entry"], COUNT - 1);
+        assert!(encode(&manifest, CATALOG_LIMIT).is_ok());
+    }
 }
 
 impl Previous {

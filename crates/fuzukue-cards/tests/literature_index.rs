@@ -59,7 +59,7 @@ fn synthetic() -> (TempDir, PathBuf, Options) {
         "Lantern/harness.toml",
         "[project]\ntitle = '灯台図書館'\n[schema]\nsubject = 'intervention'\n",
     );
-    put(&base, "Lantern/src/ledger.md", "---\nid: ledger\ntitle: 巡回図書館の記録\nauthor: Ito\ndepth: primary\nlicense: CC0\nterms_url: https://example.invalid/terms\noriginals: [originals/reading.txt, ../outside.txt, originals/escape.txt]\n---\nCard body\n");
+    put(&base, "Lantern/src/ledger.md", "---\nid: ledger\ntitle: 巡回図書館の記録\nkeywords: bookmobile\nauthor: Ito\nyear: 2025\ndepth: primary\nlicense: CC0\nterms_url: https://example.invalid/terms\noriginals: [originals/reading.txt, ../outside.txt, originals/escape.txt]\n---\nCard body\n");
     put(
         &base,
         "Lantern/originals/reading.txt",
@@ -72,8 +72,8 @@ fn synthetic() -> (TempDir, PathBuf, Options) {
         base.join("Lantern/originals/escape.txt"),
     )
     .unwrap();
-    put(&base, "Lantern/pool/records/reading.yml", "- id: survey\n  src: ledger\n  loc: {page: 4}\n  about: {intervention: bookmobile, system: weekend}\n  comparisons: {control: fixed library}\n  direction: supports\n- id: counter\n  src: ledger\n  about: No increase\n");
-    put(&base, "Lantern/pool/claims/reader.md", "---\nid: reader\nscope: {system: 週末}\nsupports: [survey]\nagainst: [{record: counter, condition: 平日}]\nnull: [counter]\ncontext: [absent]\nsearches: [screening]\next: [method:estimate]\n---\n## 主\n巡回図書館の利用。\n");
+    put(&base, "Lantern/pool/records/reading.yml", "- id: survey\n  src: ledger\n  loc: {page: 4}\n  about: {intervention: bookmobile, system: weekend}\n  comparisons: {control: fixed library}\n  direction: supports\n  condition: 週末\n- id: counter\n  src: ledger\n  about: No increase\n");
+    put(&base, "Lantern/pool/claims/reader.md", "---\nid: reader\nscope: {system: 週末}\nkeywords: lending\nsupports: [survey]\nagainst: [{record: counter, condition: 平日}]\nnull: [counter]\ncontext: [absent]\nsearches: [screening]\next: [method:estimate]\n---\n## 主\n巡回図書館の利用。\n");
     put(
         &base,
         "Lantern/pool/claims/waiting.md",
@@ -227,6 +227,34 @@ fn fresh_repeat_one_change_and_invalid_refresh() {
 }
 
 #[test]
+fn manifest_overflow_preserves_the_published_edition() {
+    let (_temp, base, _) = synthetic();
+    let root = base.join("Lantern");
+    let mut exporter = Exporter::new(&root, Options::default()).unwrap();
+    exporter.refresh().unwrap();
+    let (before, shards) = payload(&base);
+    let previous_record = detail(&before, &shards, "record", "survey");
+    let config = format!(
+        "[project]\ntitle = '{}'\n",
+        "x".repeat(4 * 1024 * 1024 - 32)
+    );
+    put(&root, "harness.toml", &config);
+
+    let error = exporter.refresh().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("literature v1 manifest exceeds the 4 MiB size limit"),
+        "{error:#}"
+    );
+    assert_eq!(payload(&base), (before.clone(), shards.clone()));
+    assert_eq!(
+        detail(&before, &shards, "record", "survey"),
+        previous_record
+    );
+}
+
+#[test]
 fn compatibility_fields_order_review_and_reverse_evidence() {
     let (_temp, base, options) = synthetic();
     let root = base.join("Lantern");
@@ -243,10 +271,15 @@ fn compatibility_fields_order_review_and_reverse_evidence() {
     assert_eq!(index["entries"][0]["review"], Value::Null);
     assert_eq!(index["entries"][0]["tags"], json!([[0, 0]]));
     assert_eq!(index["entries"][1]["class"], "gap");
-    assert!(index["entries"][0]["search"]
-        .as_str()
-        .unwrap()
-        .contains("control: fixed library"));
+    let entries = index["entries"].as_array().unwrap();
+    assert_eq!(
+        entries[0]["search"],
+        "system: 週末 lending survey counter absent ledger"
+    );
+    assert_eq!(entries[1]["search"], "medium: catalogue");
+    assert_eq!(entries[2]["search"], "bookmobile");
+    assert_eq!(entries[3]["search"], "ledger");
+    assert_eq!(entries[4]["search"], "ledger page: 4 supports 週末");
     let claim = detail(&index, &shards, "claim", "reader");
     assert_eq!(claim["groups"]["against"][0]["group_conditions"], "平日");
     assert_eq!(claim["groups"]["context"][0]["missing"], true);
@@ -255,6 +288,7 @@ fn compatibility_fields_order_review_and_reverse_evidence() {
         json!({"id": "screening", "date": "2025-03-10", "hits": "12", "screened": "8"})
     );
     let survey = detail(&index, &shards, "record", "survey");
+    assert_eq!(survey["record"]["comparisons"], "control: fixed library");
     assert_eq!(survey["record"]["file"], "pool/records/reading.yml");
     assert_eq!(
         survey["record"]["source_info"]["originals"],
