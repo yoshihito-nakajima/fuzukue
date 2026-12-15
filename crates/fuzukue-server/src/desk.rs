@@ -220,6 +220,9 @@ impl Desk {
     ) -> Result<crate::store::compaction::Outcome> {
         let saved = &claim.session;
         let mut choice = server.resolve_role_model(&claim.thread, ModelRole::Front)?;
+        // Compaction runs on the saved thread's tier. Turning Fast off must
+        // never cause another priority operation on an older session.
+        anyhow::ensure!(!saved.fast || choice.fast, "Fast was turned off for this conversation");
         if choice.automatic {
             // Compaction must use the resident session, never a new automatic decision.
             choice.model = saved.model.clone().context("Missing session model for compaction")?;
@@ -238,6 +241,7 @@ impl Desk {
         let connection = self.codex.connection(cwd, &self.rate_limits).await?;
         connection.compact(saved, ThreadSettings {
             cwd, developer: &developer, model: &choice.model, effort: choice.effort.as_deref(),
+            fast: saved.fast,
             ephemeral: false, summary_only: false, mode: claim.mode, mcp_servers: Some(&servers),
         }).await
     }
@@ -293,13 +297,14 @@ impl Desk {
         let effort = next.effort.as_deref();
         let saved = store.conversation(&turn.thread_id)?;
         if next.backend == Some(ConversationBackend::Claude) {
+            anyhow::ensure!(!next.fast, "Claude does not support Fast");
             let saved = saved.as_ref().filter(|c| c.runtime == claude::RUNTIME);
             return claude::reply(server, turn, request, saved, model, effort, cwd).await;
         }
-        // Codex sessions pin their model. Reopen with transcript history if the setting changed.
+        // Codex sessions pin the model, reasoning effort and service tier.
         let previous = saved.filter(|c| c.runtime == codex::RUNTIME);
         let saved = previous.as_ref().filter(|c| {
-            c.model.as_deref() == Some(model) && c.effort.as_deref() == effort
+            c.model.as_deref() == Some(model) && c.effort.as_deref() == effort && c.fast == next.fast
         });
         let servers = memory::codex_servers(server, &turn.thread_id, turn.permission_mode)?;
         let mcp_servers = Some(&servers);
@@ -311,6 +316,7 @@ impl Desk {
                     developer: request.developer,
                     model,
                     effort,
+                    fast: next.fast,
                     ephemeral: false,
                     summary_only: false,
                     mode: turn.permission_mode,
@@ -367,6 +373,7 @@ impl Desk {
             developer: instruction,
             model: &choice.model,
             effort: choice.effort.as_deref(),
+            fast: choice.fast,
             ephemeral: true,
             summary_only: false,
             mode: PermissionMode::Plan,
@@ -400,6 +407,7 @@ impl Desk {
             developer: instruction,
             model: &choice.model,
             effort: choice.effort.as_deref(),
+            fast: choice.fast,
             ephemeral: true,
             summary_only: true,
             mode: PermissionMode::Plan,
@@ -580,6 +588,7 @@ mod model_cache_tests {
                 model: "fixture-model".into(),
                 label: "Fixture model".into(),
                 efforts: vec!["low".into()],
+                supports_fast: false,
             }, &serde_json::Value::Null)])
         };
         let unexpected_discovery = async { panic!("provider was queried again") };

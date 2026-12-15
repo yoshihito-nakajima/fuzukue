@@ -1144,10 +1144,18 @@ impl Server {
             };
             let configured = choice.backend == current.backend && choice.model == current.model
                 && (choice.effort.is_none() || choice.effort == current.effort);
-            if !configured && !self.desk.models(self, backend, true).await.unwrap_or_default().iter().any(|model| {
-                model.model == choice.model && choice.effort.as_ref().is_none_or(|effort| model.efforts.contains(effort))
-            }) {
-                return Ok(error("conversation_model", "The selected model or effort is unavailable"));
+            if choice.fast || !configured {
+                let available = self.desk.models(self, backend, true).await.unwrap_or_default();
+                if !configured && !available.iter().any(|model| {
+                    model.model == choice.model && choice.effort.as_ref().is_none_or(|e| model.efforts.contains(e))
+                }) {
+                    return Ok(error("conversation_model", "The selected model or effort is unavailable"));
+                }
+                if choice.fast && !available.iter().any(|model| {
+                    model.supports_fast && (choice.automatic || model.model == choice.model)
+                }) {
+                    return Ok(error("conversation_model", "Fast is unavailable for the selected model or service"));
+                }
             }
         }
         match self.store.set_role_model(thread, role, selection) {
@@ -1187,7 +1195,7 @@ impl Server {
                 return Ok(error("conversation_model", "Choose a backend for the model"));
             };
             let available = self.desk.models(self, backend, false).await.unwrap_or_default();
-            if !available.iter().any(|model| model.model == choice.model &&
+            if !available.iter().any(|model| model.model == choice.model && (!choice.fast || model.supports_fast) &&
                 choice.effort.as_ref().is_none_or(|effort| model.efforts.contains(effort)))
             {
                 return Ok(error("conversation_model", "The selected model or effort is unavailable"));

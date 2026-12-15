@@ -1305,9 +1305,12 @@ async fn prepare(
     };
     let adapter = crate::model_roles::adapter(choice.backend);
     let codex = adapter == toryo_core::AgentAdapter::Codex;
+    // Pin the role's service tier in the same checkpoint as its model and
+    // effort. Resuming a submission must not consult current role settings.
     let mut input = json!({
         "workspace":workspace, "snapshot":snapshot, "adapter":adapter,
-        "model":choice.model, "effort":choice.effort, "instruction":message.to_string(), "developer_instructions":developer,
+        "model":choice.model, "effort":choice.effort, "fast":choice.fast,
+        "instruction":message.to_string(), "developer_instructions":developer,
         "codex_approval":codex.then_some(approval),
         "plan":plan,
         "claude_prompts":!codex,
@@ -1666,6 +1669,39 @@ fn text_field<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_submission_preserves_fast_and_defaults_old_checkpoints_to_standard() -> Result<()> {
+        use toryo_core::local::AgentCall;
+        for fast in [None, Some(false), Some(true)] {
+            let mut input = json!({
+                "workspace":"project", "snapshot":"version", "adapter":"codex",
+                "model":"worker", "instruction":"Check",
+                "permissions":{"mode":"Writable", "allow_network":false}
+            });
+            if let Some(value) = fast {
+                input["fast"] = json!(value);
+            }
+            let mut remote: Remote = serde_json::from_value(json!({
+                "host":"host", "request":"request", "input":input, "output":""
+            }))?;
+            for test in [None, Some(ProjectTest { argv: vec!["check".into()], timeout: 500 })] {
+                remote.test = test;
+                let restored: Remote = serde_json::from_str(&serde_json::to_string(&remote)?)?;
+                for reconcile in [false, true] {
+                    let call = restored.submission(reconcile);
+                    assert_eq!(call["input"], input);
+                    let request = match serde_json::from_value(call)? {
+                        AgentCall::Submit { input, .. } | AgentCall::Develop { input, .. }
+                        | AgentCall::ReconcileSubmission { input, .. } | AgentCall::ReconcileDevelopment { input, .. } => input,
+                        _ => panic!("unexpected worker submission"),
+                    };
+                    assert_eq!(request.fast, fast.unwrap_or(false));
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn saved_worker_output_requires_a_commit_snapshot_or_artifact() {

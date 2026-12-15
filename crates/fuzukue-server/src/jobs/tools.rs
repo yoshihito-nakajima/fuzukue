@@ -511,6 +511,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delegate_cannot_override_fast() {
+        let tools = definitions();
+        let schema = &tools.iter().find(|tool| tool["name"] == "delegate").unwrap()["inputSchema"];
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(schema["properties"].get("fast").is_none());
+        for fast in [true, false] {
+            assert!(serde_json::from_value::<Delegate>(json!({
+                "instruction":"Check", "role":"bulk", "model":"worker", "fast":fast
+            })).is_err());
+        }
+    }
+
+    #[test]
     fn delegate_test_timeout_is_explicit_and_preserves_millisecond_limits() -> Result<()> {
         let tools = definitions();
         let schema = &tools.iter().find(|tool| tool["name"] == "delegate").unwrap()["inputSchema"];

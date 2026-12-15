@@ -24,6 +24,7 @@ pub(crate) fn adapter(backend: Option<ConversationBackend>) -> AgentAdapter {
 
 pub(crate) fn configured_worker_model(route: &Toryo) -> ConversationModelSelection {
     ConversationModelSelection {
+        fast: false,
         automatic: false,
         backend: Some(backend(route.project_adapter)),
         model: route.project_model.clone(),
@@ -41,6 +42,7 @@ impl Server {
 
     fn initial_role_model(&self, role: ModelRole) -> ConversationModelSelection {
         let front = || ConversationModelSelection {
+            fast: false,
             automatic: false,
             backend: Some(backend(self.settings.desk.adapter)),
             model: self.settings.models.front.clone(),
@@ -49,6 +51,7 @@ impl Server {
         match role {
             ModelRole::Front => front(),
             ModelRole::Consult => ConversationModelSelection {
+                fast: false,
                 automatic: false,
                 backend: Some(backend(self.settings.desk.adapter)),
                 model: self.settings.consult_model().to_owned(),
@@ -229,13 +232,15 @@ fn decide(
     models: &[Candidate],
     requested: Option<(&str, Option<&str>)>,
     image: bool,
+    fast: bool,
 ) -> Result<AutoModelDecision> {
     use AutoModelReason::*;
-    let candidates = models
-        .iter()
-        .filter(|c| c.option.backend == backend && (!image || c.images != Some(false)));
+    let candidates = models.iter().filter(|c| {
+        c.option.backend == backend && (!fast || c.option.supports_fast) && (!image || c.images != Some(false))
+    });
     let selection = |model: &str, effort: Option<&str>, reason| AutoModelDecision {
         selection: ConversationModelSelection {
+            fast,
             automatic: false,
             backend: Some(backend),
             model: model.to_owned(),
@@ -266,8 +271,8 @@ fn decide(
         c.option.efforts.iter().any(|e| e == desired),
         c.kind == Standard,
     )).ok_or_else(|| anyhow::anyhow!(
-        "No compatible {} models available for automatic selection. Check the model list or choose a model.",
-        backend.as_str()))?;
+        "No compatible {}{} models available for automatic selection. Check the model list or choose a model.",
+        backend.as_str(), if fast { " Fast" } else { "" }))?;
     let effort = chosen
         .option
         .efforts
@@ -287,6 +292,7 @@ impl Server {
                     .desk
                     .auto_catalog(&self.home, backend)
                     .into_iter()
+                    .filter(|entry| !choice.fast || entry.option.supports_fast)
                     .map(|entry| (entry.option.model, serde_json::json!(entry.option.efforts)))
                     .collect();
                 if !candidates.is_empty() {
@@ -316,7 +322,7 @@ impl Server {
             .backend
             .ok_or_else(|| anyhow::anyhow!("Choose a service for automatic selection"))?;
         let catalog = self.desk.routing_catalog(&self.home, backend).await?;
-        let decision = decide(backend, workload(role, text), &catalog, requested, image)?;
+        let decision = decide(backend, workload(role, text), &catalog, requested, image, setting.fast)?;
         if let Some(id) = thread {
             self.store.save_auto_model(id, role, &decision)?;
         }
@@ -331,6 +337,7 @@ mod tests {
     fn candidate(model: &str, description: &str) -> Candidate {
         Candidate::from_cli(
             ConversationModelOption {
+                supports_fast: false,
                 backend: ConversationBackend::Codex,
                 model: model.into(),
                 label: model.into(),
@@ -374,12 +381,19 @@ mod tests {
             (ModelRole::Heavy, "extend this", "a", "high"),
             (ModelRole::Bulk, "edit titles", "b", "low"),
         ] {
-            let result = decide(ConversationBackend::Codex, workload(role, text), &models, None, false)?;
+            let result = decide(
+                ConversationBackend::Codex,
+                workload(role, text),
+                &models,
+                None,
+                false,
+                false,
+            )?;
             assert_eq!(result.selection.model, name);
             assert_eq!(result.selection.effort.as_deref(), Some(effort));
             assert!(!result.selection.automatic);
         }
-        let pick = |request| decide(ConversationBackend::Codex, Quick, &models, request, false);
+        let pick = |request| decide(ConversationBackend::Codex, Quick, &models, request, false, false);
         assert_eq!(pick(Some(("a", Some("medium"))))?.reason, Delegated);
         assert_eq!(pick(Some(("a", Some("unknown"))))?, pick(None)?);
         assert_eq!(pick(Some(("unavailable", None)))?, pick(None)?);
@@ -398,16 +412,41 @@ mod tests {
         let mut other = candidate("c", "everyday");
         other.option.backend = Claude;
         let models = [text, visual, other];
-        assert!(decide(Codex, Standard, &[], None, false).is_err());
-        assert!(decide(Codex, Quick, &models[2..], None, false).is_err());
-        assert!(decide(Codex, Standard, &models[..1], None, true).is_err());
-        let image = decide(Codex, Standard, &models, Some(("a", None)), true)?;
+        assert!(decide(Codex, Standard, &[], None, false, false).is_err());
+        assert!(decide(Codex, Quick, &models[2..], None, false, false).is_err());
+        assert!(decide(Codex, Standard, &models[..1], None, true, false).is_err());
+        let image = decide(Codex, Standard, &models, Some(("a", None)), true, false)?;
         assert_eq!(image.selection.model, "b");
         assert_eq!(image.selection.effort, None);
         assert_eq!(image.reason, Standard);
-        let text = decide(Codex, Standard, &models, Some(("c", None)), false)?;
+        let text = decide(Codex, Standard, &models, Some(("c", None)), false, false)?;
         assert_eq!(text.selection.model, "a");
         assert_eq!(text.reason, Standard);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_limits_all_roles_and_worker_suggestions_without_changing_effort() -> Result<()> {
+        use ConversationBackend::Codex;
+        let plain = candidate("quick", "fast, affordable");
+        let mut eligible = candidate("eligible", "everyday");
+        eligible.option.supports_fast = true;
+        let models = [plain, eligible];
+        for role in ModelRole::ALL {
+            let reason = workload(role, "translate");
+            let picked = decide(Codex, reason, &models, Some(("quick", None)), false, true)?;
+            assert!(picked.selection.fast);
+            assert_eq!(picked.selection.model, "eligible");
+            assert_eq!(picked.reason, reason);
+            let regular = decide(Codex, reason, &models, Some(("quick", None)), false, false)?;
+            assert!(!regular.selection.fast);
+            assert_eq!(regular.selection.model, "quick");
+            let delegated = decide(Codex, reason, &models, Some(("eligible", Some("high"))), false, true)?;
+            assert_eq!(delegated.reason, AutoModelReason::Delegated);
+            assert_eq!(delegated.selection.effort.as_deref(), Some("high"));
+            assert!(delegated.selection.fast);
+            assert!(decide(Codex, reason, &models[..1], None, false, true).is_err());
+        }
         Ok(())
     }
 
@@ -415,7 +454,7 @@ mod tests {
     fn prior_settings_are_fixed_and_never_serialize_an_automatic_flag() {
         let prior = serde_json::json!({"backend":"codex","model":"base","effort":"high"});
         let old: ConversationModelSelection = serde_json::from_value(prior.clone()).unwrap();
-        assert!(!old.automatic);
+        assert!(!old.automatic && !old.fast);
         assert_eq!(serde_json::to_value(old).unwrap(), prior);
     }
 }

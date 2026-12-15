@@ -88,6 +88,8 @@ def codex_fixture():
             ]
             result = {"data": [{
                 "model": model, "displayName": label, "isDefault": model == "fixture-front",
+                "serviceTiers": [{"id": "priority" if model == "fixture-consult" else "default"}],
+                "additionalSpeedTiers": ["priority"] if model == "fixture-light" else [],
                 "supportedReasoningEfforts": [{"reasoningEffort": effort} for effort in
                     (("low", "medium", "high") if model == "fixture-consult" else ("low", "high"))],
             } for model, label in page], "nextCursor": "next-page" if first else None}
@@ -96,6 +98,7 @@ def codex_fixture():
             result = {"config": {"mcp_servers": {"registered": {}}}}
         elif method == "thread/start" and params["model"] == "fixture-chat-title":
             assert params["ephemeral"] and params["approvalPolicy"] == "never"
+            assert params["serviceTier"] == "default"
             assert params["config"]["mcp_servers"] == {"registered": {"enabled": False}}
             thread = f"{os.getpid()}-{len(state)}"
             state[thread] = [params["model"], None]
@@ -133,22 +136,24 @@ def codex_fixture():
             assert Path(params["cwd"]) == Path.cwd()
             assert "RESIDENT-FIXTURE" in Path("AGENTS.md").read_text(encoding="utf-8")
             assert "RESIDENT-FIXTURE" in params["developerInstructions"]
-            model_and_effort = [params["model"], params["config"]["model_reasoning_effort"]]
+            tier = params["serviceTier"]
+            assert tier == "default" or (tier == "priority" and params["model"] in {"fixture-consult", "fixture-light"})
+            settings = [params["model"], params["config"]["model_reasoning_effort"], tier]
             thread = params.get("threadId")
             if thread is None:
                 thread = f"{os.getpid()}-{len(state)}"
-                state[thread] = model_and_effort
+                state[thread] = settings
                 state_file.write_text(json.dumps(state))
             elif thread not in state:
                 emit(id=identifier, error={"code": -1, "message": "Missing rollout"})
                 continue
-            assert state[thread] == model_and_effort
+            assert state[thread] == settings
             if approval_server is not None:
                 mcp_threads.add(thread)
             memory_threads[thread] = memory
             result = {
                 "thread": {"id": thread}, "model": params["model"], "modelProvider": "fixture-provider",
-                "reasoningEffort": model_and_effort[1],
+                "reasoningEffort": settings[1],
                 "cwd": params["cwd"], "runtimeWorkspaceRoots": params["runtimeWorkspaceRoots"],
                 "approvalPolicy": params["approvalPolicy"], "sandbox": {
                     "type": {"read-only": "readOnly", "workspace-write": "workspaceWrite",
@@ -156,6 +161,9 @@ def codex_fixture():
                     "networkAccess": False,
                 },
             }
+            # Simulate an older CLI for fixture-front and a missing Fast acknowledgement on demand.
+            if params["model"] != "fixture-front" and not Path("omit-tier").exists():
+                result["serviceTier"] = tier
         elif method == "mcpServerStatus/list":
             result = {"data": [{"name": "registered", "runtimeStatus": "disabled", "tools": {}}]}
             if params["threadId"] in mcp_threads:
@@ -278,7 +286,7 @@ def codex_fixture():
                         choice = dict(model="fixture-front", effort="low")
                     elif task == "WAIT_BETA":
                         options = received["automatic_worker_models"]["bulk"]
-                        assert set(options) == {"fixture-front", "fixture-consult", "fixture-light", "fixture-heavy"}
+                        assert set(options) == {"fixture-consult", "fixture-light"}, options
                         assert "high" in options["fixture-light"], options
                         choice = dict(model="fixture-light", effort="high")
                     assert call_tool(thread, "delegate", instruction=task, role=role, **choice)["job_id"]
@@ -355,7 +363,7 @@ def codex_fixture():
             if original.startswith("snapshot-release"):
                 target = next(tid for tid, (_, text) in held.items() if text.startswith("snapshot-hold"))
                 held_turn, _ = held.pop(target)
-                answer(target, held_turn, "/".join(state[target]))
+                answer(target, held_turn, "/".join(state[target][:2]))
                 answer(thread, turn, original)
                 continue
             if original.startswith("parallel-") or original == "cancel":
@@ -573,7 +581,7 @@ def claude_fixture(args):
         emit(type="result", subtype="success", is_error=False, result=reply)
 
 
-def check_auto_models(address, home, create, saved, compact, stop, start):
+def check_auto_models(address, home, create, saved, compact, stop, start, reject):
     """Measure socket-to-body latency with a local echo model, including session changes."""
     thread = create("Automatic model selection")
     quick = "この一文を短くして"
@@ -606,12 +614,13 @@ def check_auto_models(address, home, create, saved, compact, stop, start):
         assert event["outcome"] == "completed" and "".join(reply) == text, (event, reply)
         session, model, effort = saved(thread)
         assert (model, effort) == (expected["model"], expected["effort"]), (label, model, effort)
-        assert json.loads((home / "mock-codex.json").read_text())[session] == [model, effort]
+        tier = "priority" if expected.get("fast") else "default"
+        assert json.loads((home / "mock-codex.json").read_text())[session] == [model, effort, tier]
         if reason:
             settings = request(address, op="get_role_model_settings", thread_id=thread)
             decision = settings["last_auto"]["front"]
             assert decision["reason"] == reason and decision["selection"] == expected, decision
-        print(f"fixture_reply case={label} model={model} effort={effort} "
+        print(f"fixture_reply case={label} model={model} effort={effort} tier={tier} "
               f"first_body_ms={1000*(first-started):.2f} finish_ms={1000*(finished-started):.2f}",
               flush=True)
         return session
@@ -619,6 +628,10 @@ def check_auto_models(address, home, create, saved, compact, stop, start):
     initial = request(address, op="get_role_model_settings", thread_id=thread, discover=True)
     assert not initial["defaults"]["front"].get("automatic") and not initial["last_auto"]
     assert {light["model"], heavy["model"]} <= {option["model"] for option in initial["catalog"]}
+    assert {option["model"] for option in initial["catalog"] if option.get("supports_fast")} == {
+        "fixture-consult", "fixture-light",
+    }
+    reject("conversation_model", op="set_role_model", role="front", selection=dict(heavy, fast=True))
     # Neither the quick nor the complex model is assigned to any role.
     assert not {light["model"], heavy["model"]} & {choice["model"] for choice in initial["defaults"].values()}
     enabled = set_role("front", automatic)
@@ -654,6 +667,35 @@ def check_auto_models(address, home, create, saved, compact, stop, start):
     assert inputs.read_text().splitlines() == previous + [
         quick, quick, complex_task, standard, quick, quick, quick, standard, complex_task, quick,
     ]
+
+    # Keep model and effort constant across tier changes. A CLI that omits the
+    # Fast acknowledgement must not receive any turn input.
+    fast = dict(light, fast=True)
+    set_role("front", light)
+    ordinary = turn("ordinary", quick, light)
+    set_role("front", fast)
+    before = inputs.read_bytes()
+    (home / "omit-tier").touch()
+    cursor = request(address, op="post_message", thread_id=thread,
+                     client_request_id="unconfirmed-fast", text=quick)["cursor"]
+    events = list(replay(address, thread, cursor - 1, terminal))
+    (home / "omit-tier").unlink()
+    assert events[-1]["outcome"] == "failed" and inputs.read_bytes() == before, events
+    priority = turn("fixed-fast", quick, fast)
+    assert priority != ordinary
+    stop()
+    start()
+    compact(thread, "normal", "completed", 18)
+    set_role("front", light)
+    compact(thread, "normal", "failed", 18)
+    normal = turn("fixed-normal", quick, light)
+    assert normal != priority
+    set_role("front", dict(chat_auto, fast=True), thread)
+    turn("auto-fast", quick, fast, "quick")
+    # fixture-heavy is not eligible for Fast, even for a complex request.
+    turn("auto-fast-complex", complex_task, dict(default, effort="high", fast=True), "complex")
+    set_role("front", chat_auto, thread)
+    turn("auto-normal", complex_task, heavy, "complex")
 
 
 def exercise(server_binary, shots=None):
@@ -835,7 +877,7 @@ project_model = "fixture-worker"
         try:
             start()
             if shots == "--auto-models":
-                check_auto_models(address, home, create, saved, compact, stop, start)
+                check_auto_models(address, home, create, saved, compact, stop, start, reject)
                 return
             if shots is not None:
                 root = Path(__file__).resolve().parents[3]
@@ -1172,7 +1214,7 @@ project_model = "fixture-worker"
             events = list(replay(address, approval_thread, cursor - 1, terminal))
             assert events[-1]["outcome"] == "failed", events
             assert sum(row["type"] == "approval" for row in events) == 1, events
-            check_auto_models(address, home, create, saved, compact, stop, start)
+            check_auto_models(address, home, create, saved, compact, stop, start, reject)
         except Exception:
             if fixture_log.exists():
                 print(fixture_log.read_text(), file=sys.stderr, end="")

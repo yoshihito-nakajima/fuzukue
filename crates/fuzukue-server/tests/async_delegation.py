@@ -44,7 +44,7 @@ def bridge(root):
             expected = root / "expected-role-models.json"
             if expected.exists() and task in (choices := json.loads(expected.read_text())):
                 worker = call["input"]
-                assert [worker["model"], worker["effort"]] == choices[task], worker
+                assert [worker["model"], worker["effort"], worker["fast"]] == choices[task], worker
             if task in {"DRAFT_JOB", "LOCAL_EDIT", "NATIVE_APPROVAL", "PLAN_JOB"}:
                 worker = call["input"]
                 plan = task == "PLAN_JOB"
@@ -281,9 +281,9 @@ timeout = 10000
         thread = created["id"]
         assert created["permission_mode"] == snapshot()["permission_mode"] == "accept_edits"
         if mock_desk:
-            heavy = dict(backend="codex", model="fixture-consult", effort="high")
-            bulk = dict(backend="codex", model="fixture-front", effort="low", automatic=True)
-            delegated = dict(backend="codex", model="fixture-light", effort="high")
+            heavy = dict(backend="codex", model="fixture-consult", effort="high", fast=True)
+            bulk = dict(backend="codex", model="fixture-consult", effort="low", automatic=True, fast=True)
+            delegated = dict(backend="codex", model="fixture-light", effort="high", fast=True)
             response = request(address, op="set_role_model", role="heavy", selection=heavy)
             assert response["defaults"]["heavy"] == heavy, response
             response = request(address, op="set_role_model", thread_id=thread, role="bulk", selection=bulk)
@@ -291,9 +291,9 @@ timeout = 10000
             for scope in ("defaults", "overrides"):
                 assert all(choice["model"] != delegated["model"] for choice in response[scope].values())
             (gate / "expected-role-models.json").write_text(json.dumps({
-                "WAIT_ALPHA": [heavy["model"], heavy["effort"]],
-                "WAIT_BETA": [delegated["model"], delegated["effort"]],
-                "NATIVE_FORM": ["fixture", None],
+                "WAIT_ALPHA": [heavy["model"], heavy["effort"], True],
+                "WAIT_BETA": [delegated["model"], delegated["effort"], True],
+                "NATIVE_FORM": ["fixture", None, False],
             }))
         ask("delegate", "Fixture delegate WAIT_ALPHA,WAIT_BETA",
             "Call the delegate tool twice now. Use exactly WAIT_ALPHA as the first instruction "
@@ -309,6 +309,10 @@ timeout = 10000
         wait_for(lambda: sum(e["type"] == "worker_status" and e.get("status") == "running"
                              for e in snapshot()["events"]) == 2, "two running jobs")
         assert not snapshot()["active"]
+        if mock_desk:
+            # Future heavy jobs use the standard tier, without changing bulk or either active job.
+            response = request(address, op="set_role_model", role="heavy", selection=dict(heavy, fast=False))
+            assert not response["defaults"]["heavy"].get("fast", False), response
         reply = ask("chat", "CHAT_DURING_JOBS", "Reply with CHAT_DURING_JOBS and finish. Keep both jobs running.")
         assert "CHAT_DURING_JOBS" in reply, reply
         ask("follow", f"Fixture follow up {alpha}",
@@ -320,6 +324,13 @@ timeout = 10000
 
         stop()
         start()
+        if mock_desk:
+            settings = request(address, op="get_role_model_settings", thread_id=thread)
+            assert not settings["defaults"]["heavy"].get("fast", False), settings
+            assert settings["overrides"]["bulk"] == bulk, settings
+            with closing(sqlite3.connect(home / "conversations.sqlite3")) as db:
+                saved, = db.execute("SELECT remote FROM worker_jobs WHERE id = ?", (alpha,)).fetchone()
+                assert json.loads(saved)["input"]["fast"] is True
         (gate / "WAIT_ALPHA-release").touch()
         wait_for(lambda: completed("completed", alpha), "completion after hard restart", timeout=120)
         stop()

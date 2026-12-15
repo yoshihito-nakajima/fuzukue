@@ -1391,20 +1391,24 @@ impl Runner {
             }
             self.assert_visible(cx, &model, true)?;
             self.assert_visible(cx, &effort, true)?;
+            self.assert_visible(cx, &format!("global-model-{role}-fast"), true)?;
         }
         self.scroll_settings_to(cx, &["global-model-front-model"])?;
         self.capture(cx, "fuzukue-client-global-models.png")?;
         self.scroll_settings_to(cx, &["global-model-heavy-model"])?;
+        self.click(cx, "global-model-heavy-fast")?;
+        self.wait_role_model(cx, None, "heavy", "fixture-model", None, false, true).await?;
         self.click(cx, "global-model-heavy-model")?;
         self.wait_visible(cx, "global-model-heavy-model-option-2").await?;
         self.capture(cx, "global-model-automatic-menu.png")?;
         self.click(cx, "global-model-heavy-model-option-0")?;
-        self.wait_role_model(cx, None, "heavy", "fixture-model", None, true).await?;
+        self.wait_role_model(cx, None, "heavy", "fixture-model", None, true, true).await?;
+        self.capture(cx, "global-model-fast.png")?;
         self.assert_visible(cx, "global-model-heavy-effort", false)?;
         self.assert_visible(cx, "global-model-heavy-base", false)?;
         self.assert_visible(cx, "global-model-heavy-last-auto", false)?;
         self.choose_model_option(cx, "global-model-heavy-model", 2).await?;
-        self.wait_role_model(cx, None, "heavy", "fixture-consult", None, false).await?;
+        self.wait_role_model(cx, None, "heavy", "fixture-consult", None, false, false).await?;
         self.key(cx, "escape")?;
 
         self.click(cx, "chat-settings")?;
@@ -1414,21 +1418,27 @@ impl Runner {
         self.wait_visible(cx, "chat-model-front-model-option-2").await?;
         self.capture(cx, "chat-model-automatic-menu.png")?;
         self.click(cx, "chat-model-front-model-option-2")?;
-        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", None, false).await?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", None, false, false).await?;
         self.choose_model_option(cx, "chat-model-front-effort", 2).await?;
-        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), false).await?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), false, false).await?;
         self.choose_model_option(cx, "chat-model-front-model", 0).await?;
-        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), true).await?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), true, false).await?;
         self.assert_visible(cx, "chat-model-front-base", false)?;
         self.assert_visible(cx, "chat-model-front-reset", true)?;
         self.assert_visible(cx, "chat-model-front-effort", false)?;
         self.capture(cx, "chat-model-automatic.png")?;
+        self.click(cx, "chat-model-front-fast")?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), true, true).await?;
+        self.capture(cx, "chat-model-fast.png")?;
+        self.click(cx, "chat-model-front-fast")?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), true, false).await?;
         self.choose_model_option(cx, "chat-model-front-model", 2).await?;
-        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), false).await?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), false, false).await?;
         for role in ["light", "heavy", "consult", "bulk"] {
             // The chat settings popover scrolls when the window is short.
             self.scroll_area_to(cx, "chat-settings-content", &[&format!("chat-model-{role}-model")])?;
             self.assert_visible(cx, &format!("chat-model-{role}-model"), true)?;
+            self.assert_visible(cx, &format!("chat-model-{role}-fast"), true)?;
             self.assert_visible(cx, &format!("chat-model-{role}-reset"), false)?;
         }
         self.scroll_area_to(cx, "chat-settings-content", &["chat-model-front-model"])?;
@@ -1685,7 +1695,7 @@ impl Runner {
 
     async fn wait_role_model(
         &self, cx: &mut AsyncApp, thread: Option<&str>, role: &str, model: &str, effort: Option<&str>,
-        automatic: bool,
+        automatic: bool, fast: bool,
     ) -> Result<()> {
         let address = self.update(cx, |view, _, _| view.address)?;
         let request = Request::GetRoleModelSettings { thread_id: thread.map(str::to_owned), discover: false };
@@ -1696,7 +1706,8 @@ impl Runner {
             let scope = if thread.is_some() { "overrides" } else { "defaults" };
             let choice = &response[scope][role];
             if choice["model"] == model && choice["effort"].as_str() == effort
-                && choice["automatic"].as_bool().unwrap_or(false) == automatic {
+                && choice["automatic"].as_bool().unwrap_or(false) == automatic
+                && choice["fast"].as_bool().unwrap_or(false) == fast {
                 // Let the settings pane consume the response before opening its next field.
                 smol::Timer::after(Duration::from_millis(50)).await;
                 return Ok(());
@@ -1717,9 +1728,9 @@ impl Runner {
             smol::Timer::after(Duration::from_millis(15)).await;
         }
         self.choose_model_option(cx, "chat-model-front-model", 5).await?;
-        self.wait_role_model(cx, Some(thread), "front", "fixture-sonnet", Some("low"), false).await?;
+        self.wait_role_model(cx, Some(thread), "front", "fixture-sonnet", Some("low"), false, false).await?;
         self.choose_model_option(cx, "chat-model-front-effort", 2).await?;
-        self.wait_role_model(cx, Some(thread), "front", "fixture-sonnet", Some("high"), false).await?;
+        self.wait_role_model(cx, Some(thread), "front", "fixture-sonnet", Some("high"), false, false).await?;
         self.capture(cx, "chat-model-picker.png")?;
         self.click(cx, "chat-settings")?;
 

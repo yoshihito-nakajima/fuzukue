@@ -52,6 +52,7 @@ fn fixture_role_models(s: &State, thread: Option<&str>, discover: bool) -> R {
     let defaults = ModelRole::ALL.into_iter().map(|role| {
         let selection = global.and_then(|settings| settings.get(&role)).cloned().unwrap_or_else(|| {
             ConversationModelSelection {
+                fast: false,
                 automatic: false,
                 backend: Some(ConversationBackend::Codex),
                 model: if role == ModelRole::Consult { "fixture-consult" } else { "fixture-model" }.into(),
@@ -63,6 +64,7 @@ fn fixture_role_models(s: &State, thread: Option<&str>, discover: bool) -> R {
     let mut overrides = thread.and_then(|thread| s.role_models.get(thread)).cloned().unwrap_or_default();
     if let Some(model) = thread.and_then(|thread| s.models.get(thread)) {
         overrides.entry(ModelRole::Front).or_insert_with(|| ConversationModelSelection {
+            fast: false,
             automatic: false,
             backend: Some(ConversationBackend::Codex),
             model: model.clone(),
@@ -71,6 +73,7 @@ fn fixture_role_models(s: &State, thread: Option<&str>, discover: bool) -> R {
     }
     let catalog = discover.then(|| ["fixture-model", "fixture-consult"].into_iter().map(|model| {
         ConversationModelOption {
+            supports_fast: model == "fixture-model",
             backend: ConversationBackend::Codex,
             model: model.into(),
             label: model.into(),

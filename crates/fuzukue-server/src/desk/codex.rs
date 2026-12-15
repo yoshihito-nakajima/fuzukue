@@ -41,6 +41,10 @@ pub(super) async fn models(home: &Path) -> Result<super::ModelList> {
                 backend: ConversationBackend::Codex,
                 model: model.to_owned(),
                 label: row["displayName"].as_str().unwrap_or(model).to_owned(),
+                supports_fast: row["serviceTiers"].as_array()
+                    .is_some_and(|tiers| tiers.iter().any(|tier| tier["id"] == "priority"))
+                    || row["additionalSpeedTiers"].as_array()
+                        .is_some_and(|tiers| tiers.iter().any(|tier| tier == "priority")),
                 efforts: row["supportedReasoningEfforts"].as_array().into_iter().flatten()
                     .filter_map(|effort| effort["reasoningEffort"].as_str().map(str::to_owned))
                     .collect(),
@@ -158,6 +162,7 @@ pub struct ThreadSettings<'a> {
     pub developer: &'a str,
     pub model: &'a str,
     pub effort: Option<&'a str>,
+    pub fast: bool,
     pub ephemeral: bool,
     pub summary_only: bool,
     pub mode: PermissionMode,
@@ -294,8 +299,9 @@ impl Connection {
         }
         let approval_policy = approval_policy(settings.mode);
         let (sandbox, sandbox_type) = sandbox(settings.mode);
+        let service_tier = if settings.fast { "priority" } else { "default" };
         let mut params = json!({
-            "model":model, "cwd":settings.cwd, "runtimeWorkspaceRoots":[settings.cwd],
+            "model":model, "serviceTier":service_tier, "cwd":settings.cwd, "runtimeWorkspaceRoots":[settings.cwd],
             "approvalPolicy":approval_policy, "approvalsReviewer":"user", "sandbox":sandbox,
             "developerInstructions":settings.developer,
             "config":{
@@ -316,6 +322,7 @@ impl Connection {
         }
         let expected_approval = params["approvalPolicy"].clone();
         let (opened, resumed) = if let Some(saved) = saved {
+            ensure!(saved.fast == settings.fast, "Codex service tier changed");
             let idle = self.idle.lock().expect("idle threads").remove(&saved.id);
             if let Some((_, mode)) = idle {
                 if mode == settings.mode {
@@ -353,6 +360,12 @@ impl Connection {
                     && (!resumed || saved.is_some_and(|saved| saved.id == id)),
                 "Codex did not confirm the desk conversation settings"
             );
+            // Older CLIs can omit the tier entirely. Only accept that for
+            // ordinary service, and reject any explicitly conflicting tier.
+            ensure!(
+                opened["serviceTier"] == service_tier || (!settings.fast && opened["serviceTier"].is_null()),
+                "Codex did not acknowledge the requested service tier {service_tier}"
+            );
             self.verify_mcp(id, &mcp, settings.summary_only).await
         }
         .await;
@@ -369,6 +382,7 @@ impl Connection {
                 model: Some(model.to_owned()),
                 // Preserve the requested setting so an omitted effort can resume with the CLI default.
                 effort: effort.map(str::to_owned),
+                fast: settings.fast,
             },
             resumed,
         })
@@ -1048,7 +1062,7 @@ mod tab_cleanup_tests {
         for (thread, native_id) in [(&thread, "native-closed"), (&other, "native-open")] {
             store.set_conversation(thread, &Conversation {
                 id: native_id.into(), runtime: RUNTIME.into(),
-                model: None, model_provider: None, effort: None,
+                model: None, model_provider: None, effort: None, fast: false,
             })?;
             connection.keep(native_id.into(), PermissionMode::Confirm);
         }

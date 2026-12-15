@@ -390,6 +390,7 @@ impl Settings {
             ConversationBackend::Codex => "gpt-6-luna",
         };
         ConversationModelSelection {
+            fast: false,
             automatic: false,
             backend: Some(backend),
             model: self.models.chat_title.as_deref().map(str::trim)

@@ -764,7 +764,10 @@ impl ConversationBackend {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationModelSelection {
-    /// When automatic, only the backend constrains selection. Model and effort are retained for switching back.
+    /// Fast is an explicit per-role opt-in, independent of model and reasoning effort.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast: bool,
+    /// When automatic, model and effort are retained only for switching back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automatic: bool,
     // A model saved by an older client uses the configured desk backend.
@@ -793,6 +796,8 @@ pub enum AutoModelReason {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationModelOption {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_fast: bool,
     pub backend: ConversationBackend,
     pub model: String,
     pub label: String,

@@ -21,6 +21,18 @@ pub(super) fn init(tx: &Transaction<'_>) -> Result<()> {
             backend TEXT NOT NULL,
             PRIMARY KEY (scope, role)
         );
+        CREATE TABLE IF NOT EXISTS fast_roles (
+            scope TEXT NOT NULL,
+            role TEXT NOT NULL,
+            PRIMARY KEY (scope, role)
+        );
+        CREATE TABLE IF NOT EXISTS fast_desk_sessions (
+            thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE
+        );
+        CREATE TRIGGER IF NOT EXISTS clear_fast_desk_update AFTER UPDATE OF conversation_id ON desk_conversations
+          BEGIN DELETE FROM fast_desk_sessions WHERE thread_id = OLD.thread_id; END;
+        CREATE TRIGGER IF NOT EXISTS clear_fast_desk_delete AFTER DELETE ON desk_conversations
+          BEGIN DELETE FROM fast_desk_sessions WHERE thread_id = OLD.thread_id; END;
         CREATE TABLE IF NOT EXISTS last_auto_models (
             thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
             role TEXT NOT NULL,
@@ -28,12 +40,16 @@ pub(super) fn init(tx: &Transaction<'_>) -> Result<()> {
             PRIMARY KEY (thread_id, role)
         );",
     )?;
-    // Keep the v25 tables intact. A write by an older server is a fixed
-    // selection. Current writers restore the opt-in in the same transaction.
+    // Keep v25 and earlier automatic-role installs intact. Older writers must
+    // clear Fast on a settings change. New writers restore it in the same transaction.
     for action in ["UPDATE", "DELETE"] {
         tx.execute_batch(&format!(
             "CREATE TRIGGER IF NOT EXISTS clear_role_auto_{action} AFTER {action} ON role_models
              BEGIN DELETE FROM automatic_roles WHERE scope = OLD.scope AND role = OLD.role; END;
+             CREATE TRIGGER IF NOT EXISTS clear_role_fast_{action} AFTER {action} ON role_models
+             BEGIN DELETE FROM fast_roles WHERE scope = OLD.scope AND role = OLD.role; END;
+             CREATE TRIGGER IF NOT EXISTS clear_chat_fast_{action} AFTER {action} ON conversation_models
+             BEGIN DELETE FROM fast_roles WHERE scope = OLD.thread_id AND role = 'front'; END;
              CREATE TRIGGER IF NOT EXISTS clear_chat_auto_{action} AFTER {action} ON conversation_models
              BEGIN DELETE FROM automatic_roles WHERE scope = OLD.thread_id AND role = 'front'; END;"
         ))?;
@@ -47,6 +63,16 @@ pub(super) fn opt_in(
     role: ModelRole,
     selection: Option<&ConversationModelSelection>,
 ) -> Result<()> {
+    if let Some(choice) = selection.filter(|s| s.fast) {
+        anyhow::ensure!(
+            choice.backend == Some(ConversationBackend::Codex),
+            "Fast requires Codex"
+        );
+        tx.execute(
+            "INSERT INTO fast_roles(scope, role) VALUES (?1, ?2)",
+            params![scope, role.as_str()],
+        )?;
+    }
     if let Some(choice) = selection.filter(|s| s.automatic) {
         let backend = choice
             .backend
@@ -72,11 +98,13 @@ impl Store {
             Ok(conn
                 .query_row(
                     "SELECT backend, model, effort,
-                        EXISTS(SELECT 1 FROM automatic_roles WHERE scope = ?1 AND role = ?2)
+                        EXISTS(SELECT 1 FROM automatic_roles WHERE scope = ?1 AND role = ?2),
+                        EXISTS(SELECT 1 FROM fast_roles WHERE scope = ?1 AND role = ?2)
                      FROM role_models WHERE scope = ?1 AND role = ?2",
                     params![thread.unwrap_or_default(), role.as_str()],
                     |row| {
                         Ok(ConversationModelSelection {
+                            fast: row.get(4)?,
                             automatic: row.get(3)?,
                             backend: model_backend(Some(&row.get::<_, String>(0)?)),
                             model: row.get(1)?,
@@ -183,12 +211,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fast_is_scoped_to_one_role_and_chat_across_restarts() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("fast.db");
+        let store = Store::open(&path)?;
+        let id = store.create("A")?.id;
+        let other = store.create("B")?.id;
+        let base = ConversationModelSelection {
+            fast: false,
+            automatic: false,
+            backend: Some(ConversationBackend::Codex),
+            model: "model".into(),
+            effort: Some("high".into()),
+        };
+        for role in ModelRole::ALL {
+            let fast = ConversationModelSelection {
+                fast: true,
+                ..base.clone()
+            };
+            let auto = ConversationModelSelection {
+                automatic: true,
+                ..base.clone()
+            };
+            store.set_role_model(None, role, Some(&fast))?;
+            store.set_role_model(Some(&id), role, Some(&auto))?;
+            let reopened = Store::open(&path)?;
+            assert_eq!(reopened.role_model(None, role)?.as_ref(), Some(&fast));
+            assert_eq!(reopened.role_model(Some(&id), role)?.as_ref(), Some(&auto));
+            assert!(reopened.role_model(Some(&other), role)?.is_none());
+            for sibling in ModelRole::ALL.into_iter().filter(|r| *r != role) {
+                assert!(reopened.role_model(None, sibling)?.is_none());
+                assert!(reopened.role_model(Some(&id), sibling)?.is_none());
+            }
+            store.set_role_model(Some(&id), role, Some(&fast))?;
+            assert_eq!(store.role_model(Some(&id), role)?.as_ref(), Some(&fast));
+            store.set_role_model(Some(&id), role, None)?;
+            store.set_role_model(None, role, Some(&base))?;
+            assert_eq!(store.role_model(None, role)?.as_ref(), Some(&base));
+            store.set_role_model(None, role, None)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn older_model_writes_clear_opt_in_without_changing_the_v25_tables() -> Result<()> {
         let home = tempfile::tempdir()?;
         let path = home.path().join("roles.db");
         let store = Store::open(&path)?;
         let thread = store.create("test")?.id;
         let choice = ConversationModelSelection {
+            fast: true,
             automatic: true,
             backend: Some(ConversationBackend::Codex),
             model: "baseline".into(),
@@ -199,6 +271,9 @@ mod tests {
         }
         let reopened = Store::open(&path)?;
         assert_eq!(reopened.automatic_backends()?, vec![ConversationBackend::Codex]);
+        for scope in [None, Some(thread.as_str())] {
+            assert_eq!(reopened.role_model(scope, ModelRole::Front)?.as_ref(), Some(&choice));
+        }
         reopened.write(|tx| {
             tx.execute("UPDATE role_models SET model = 'fixed'", [])?;
             tx.execute("UPDATE conversation_models SET model = 'fixed'", [])?;
@@ -206,7 +281,7 @@ mod tests {
         })?;
         for scope in [None, Some(thread.as_str())] {
             let saved = reopened.role_model(scope, ModelRole::Front)?.unwrap();
-            assert!(!saved.automatic);
+            assert!(!saved.automatic && !saved.fast);
             assert_eq!(saved.model, "fixed");
         }
         assert!(reopened.automatic_backends()?.is_empty());
