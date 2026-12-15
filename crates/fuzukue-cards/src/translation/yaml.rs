@@ -5,24 +5,24 @@ use std::ops::Range;
 use anyhow::{ensure, Result};
 use unsafe_libyaml as yaml;
 
-pub(super) struct Scalar<'a> {
+pub(crate) struct Scalar<'a> {
     pub value: &'a str,
     pub anchor: Option<&'a str>,
     pub tag: Option<&'a str>,
     pub plain: bool,
 }
 
-pub(super) enum Event<'a> {
+pub(crate) enum Event<'a> {
     Scalar(Scalar<'a>),
     Alias,
-    Mapping { flow: bool },
-    Sequence,
+    Mapping { flow: bool, has_properties: bool },
+    Sequence { has_properties: bool },
     End,
 }
 
 // serde_yaml uses the same parser but does not expose scalar styles or byte ranges.
 // The parser borrows input. Each event owns its decoded strings through the visit.
-pub(super) fn visit(
+pub(crate) fn visit(
     input: &str,
     mut visit: impl FnMut(Event<'_>, Range<usize>) -> Result<()>,
 ) -> Result<()> {
@@ -82,10 +82,18 @@ pub(super) fn visit(
                 yaml::YAML_MAPPING_START_EVENT => visit(
                     Event::Mapping {
                         flow: event.data.mapping_start.style == yaml::YAML_FLOW_MAPPING_STYLE,
+                        has_properties: !event.data.mapping_start.anchor.is_null()
+                            || !event.data.mapping_start.tag.is_null(),
                     },
                     span,
                 ),
-                yaml::YAML_SEQUENCE_START_EVENT => visit(Event::Sequence, span),
+                yaml::YAML_SEQUENCE_START_EVENT => visit(
+                    Event::Sequence {
+                        has_properties: !event.data.sequence_start.anchor.is_null()
+                            || !event.data.sequence_start.tag.is_null(),
+                    },
+                    span,
+                ),
                 yaml::YAML_MAPPING_END_EVENT | yaml::YAML_SEQUENCE_END_EVENT => {
                     visit(Event::End, span)
                 }
@@ -113,7 +121,7 @@ pub(super) fn replace_field(input: &str, name: &str, value: &str) -> Result<Stri
     let mut members = 0;
     visit(input, |event, span| {
         if depth == 0 {
-            if let Event::Mapping { flow } = event {
+            if let Event::Mapping { flow, .. } = event {
                 root = Some((span.clone(), flow));
             }
         } else if depth == 1 && !matches!(event, Event::End) {
@@ -122,7 +130,7 @@ pub(super) fn replace_field(input: &str, name: &str, value: &str) -> Result<Stri
                 selected = matches!(&event, Event::Scalar(scalar) if scalar.value == name);
             } else if selected {
                 match event {
-                    Event::Mapping { .. } | Event::Sequence => {
+                    Event::Mapping { .. } | Event::Sequence { .. } => {
                         field_start = Some(span.start);
                         field_end = span.end;
                     }
@@ -139,7 +147,7 @@ pub(super) fn replace_field(input: &str, name: &str, value: &str) -> Result<Stri
             }
         }
         match event {
-            Event::Mapping { .. } | Event::Sequence => depth += 1,
+            Event::Mapping { .. } | Event::Sequence { .. } => depth += 1,
             Event::End => depth -= 1,
             _ => {}
         }
