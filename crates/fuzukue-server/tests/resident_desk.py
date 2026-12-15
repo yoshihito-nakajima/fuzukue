@@ -87,8 +87,9 @@ def codex_fixture():
                 ("fixture-heavy", "Fixture Heavy"),
             ]
             result = {"data": [{
-                "model": model, "displayName": label,
-                "supportedReasoningEfforts": [{"reasoningEffort": effort} for effort in ("low", "high")],
+                "model": model, "displayName": label, "isDefault": model == "fixture-front",
+                "supportedReasoningEfforts": [{"reasoningEffort": effort} for effort in
+                    (("low", "medium", "high") if model == "fixture-consult" else ("low", "high"))],
             } for model, label in page], "nextCursor": "next-page" if first else None}
         elif method == "config/read":
             Path("app-server.pid").write_text(str(os.getpid()))
@@ -277,8 +278,9 @@ def codex_fixture():
                         choice = dict(model="fixture-front", effort="low")
                     elif task == "WAIT_BETA":
                         options = received["automatic_worker_models"]["bulk"]
-                        assert "low" in options["fixture-consult"], options
-                        choice = dict(model="fixture-consult", effort="low")
+                        assert set(options) == {"fixture-front", "fixture-consult", "fixture-light", "fixture-heavy"}
+                        assert "high" in options["fixture-light"], options
+                        choice = dict(model="fixture-light", effort="high")
                     assert call_tool(thread, "delegate", instruction=task, role=role, **choice)["job_id"]
                 answer(thread, turn, "Jobs queued")
                 continue
@@ -575,11 +577,14 @@ def check_auto_models(address, home, create, saved, compact, stop, start):
     """Measure socket-to-body latency with a local echo model, including session changes."""
     thread = create("Automatic model selection")
     quick = "この一文を短くして"
+    standard = "次の段落を続けて"
     complex_task = "この仕様に矛盾がないか調べて"
     front = dict(backend="codex", model="fixture-front", effort="high")
     light = dict(backend="codex", model="fixture-light", effort="low")
+    default = dict(backend="codex", model="fixture-consult", effort="medium")
     heavy = dict(backend="codex", model="fixture-heavy", effort="high")
     automatic = dict(front, automatic=True)
+    chat_auto = dict(default, effort="low", automatic=True)
     inputs = home / "desk-inputs"
     previous = inputs.read_text().splitlines() if inputs.exists() else []
 
@@ -614,8 +619,8 @@ def check_auto_models(address, home, create, saved, compact, stop, start):
     initial = request(address, op="get_role_model_settings", thread_id=thread, discover=True)
     assert not initial["defaults"]["front"].get("automatic") and not initial["last_auto"]
     assert {light["model"], heavy["model"]} <= {option["model"] for option in initial["catalog"]}
-    set_role("light", light)
-    set_role("heavy", heavy)
+    # Neither the quick nor the complex model is assigned to any role.
+    assert not {light["model"], heavy["model"]} & {choice["model"] for choice in initial["defaults"].values()}
     enabled = set_role("front", automatic)
     assert enabled["defaults"]["front"] == automatic
     first = turn("quick", quick, light, "quick")
@@ -624,6 +629,7 @@ def check_auto_models(address, home, create, saved, compact, stop, start):
     compact(thread, "normal", "completed", 18)
     third = turn("complex", complex_task, heavy, "complex")
     assert third != first
+    turn("standard", standard, default, "standard")
     fixed = set_role("front", front, thread)
     assert fixed["overrides"]["front"] == front
     turn("fixed", quick, front)
@@ -631,19 +637,22 @@ def check_auto_models(address, home, create, saved, compact, stop, start):
     assert "front" not in cleared["overrides"] and cleared["defaults"]["front"] == automatic
     turn("inherit", quick, light, "quick")
     set_role("front", front)
-    enabled = set_role("front", automatic, thread)
-    assert enabled["overrides"]["front"] == automatic
+    # A different stored model and effort must not bias automatic decisions.
+    enabled = set_role("front", chat_auto, thread)
+    assert enabled["overrides"]["front"] == chat_auto
+    turn("chat-quick", quick, light, "quick")
+    turn("chat-standard", standard, default, "standard")
     turn("chat-auto", complex_task, heavy, "complex")
     stop()
     start()
     restored = request(address, op="get_role_model_settings", thread_id=thread)
-    assert restored["overrides"]["front"] == automatic and restored["defaults"]["front"] == front
+    assert restored["overrides"]["front"] == chat_auto and restored["defaults"]["front"] == front
     assert restored["last_auto"]["front"] == dict(selection=heavy, reason="complex")
     set_role("front", None, thread)
     turn("inherit-fixed", quick, front)
     # Automatic routing must not add a classification turn.
     assert inputs.read_text().splitlines() == previous + [
-        quick, quick, complex_task, quick, quick, complex_task, quick,
+        quick, quick, complex_task, standard, quick, quick, quick, standard, complex_task, quick,
     ]
 
 
@@ -1050,7 +1059,7 @@ project_model = "fixture-worker"
             catalog = settings(discover=True)["catalog"]
             assert [(row["backend"], row["model"], row["efforts"]) for row in catalog] == [
                 ("codex", "fixture-front", ["low", "high"]),
-                ("codex", "fixture-consult", ["low", "high"]),
+                ("codex", "fixture-consult", ["low", "medium", "high"]),
                 ("codex", "fixture-light", ["low", "high"]),
                 ("codex", "fixture-heavy", ["low", "high"]),
                 ("claude", "fixture-sonnet", ["low", "high"]),

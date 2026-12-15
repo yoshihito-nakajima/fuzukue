@@ -25,7 +25,7 @@ pub(crate) mod source;
 
 pub(crate) use source::INSTRUCTIONS as SOURCE_INSTRUCTIONS;
 
-use crate::{service::Server, store::{Store, Turn}};
+use crate::{model_roles::Candidate, service::Server, store::{Store, Turn}};
 use anyhow::{Context, Result};
 use codex::{CodexDesk, ThreadSettings};
 use serde_json::Value;
@@ -44,7 +44,7 @@ pub struct Desk {
     claude_models: Arc<ModelCache>,
 }
 
-type ModelList = Vec<ConversationModelOption>;
+type ModelList = Vec<Candidate>;
 
 struct CachedModels {
     expires: Instant,
@@ -140,10 +140,10 @@ impl Desk {
         crate::model_roles::backend(adapter).as_str()
     }
 
-    pub(crate) fn ready_catalog(&self) -> Option<ModelList> {
+    pub(crate) fn ready_catalog(&self) -> Option<Vec<ConversationModelOption>> {
         let mut models = self.codex_models.ready()?;
         models.extend(self.claude_models.ready()?);
-        Some(models)
+        Some(models.into_iter().map(|m| m.option).collect())
     }
 
     pub(crate) async fn catalog(&self, server: &Server, cached: bool) -> Vec<ConversationModelOption> {
@@ -156,14 +156,15 @@ impl Desk {
 
     pub(crate) async fn models(
         &self, server: &Server, backend: ConversationBackend, cached: bool,
-    ) -> Result<ModelList> {
+    ) -> Result<Vec<ConversationModelOption>> {
         let cache = self.model_cache(backend);
         let discover = provider_models(&server.home, backend);
-        if cached {
-            cache.get(discover).await
+        let models = if cached {
+            cache.get(discover).await?
         } else {
-            discover_models(discover).await
-        }
+            discover_models(discover).await?
+        };
+        Ok(models.into_iter().map(|m| m.option).collect())
     }
 
     fn model_cache(&self, backend: ConversationBackend) -> &Arc<ModelCache> {
@@ -173,7 +174,7 @@ impl Desk {
         }
     }
 
-    // Never delay a turn for discovery. Refresh after 15 minutes of use.
+    // Preload at startup and refresh in the background after 15 minutes of use.
     // Reuse the last successful list during refresh for up to an hour.
     pub(crate) fn auto_catalog(&self, home: &Path, backend: ConversationBackend) -> ModelList {
         let cache = self.model_cache(backend);
@@ -203,17 +204,26 @@ impl Desk {
         previous
     }
 
+    // A cold start shares the bounded provider handshake. Never turn a failed
+    // lookup into permission to use a previously selected fixed model.
+    pub(crate) async fn routing_catalog(&self, home: &Path, backend: ConversationBackend) -> Result<ModelList> {
+        let candidates = self.auto_catalog(home, backend);
+        if !candidates.is_empty() {
+            return Ok(candidates);
+        }
+        self.model_cache(backend).get(provider_models(home, backend)).await
+            .with_context(|| format!("Could not load {} models for automatic selection", backend.as_str()))
+    }
+
     pub(crate) async fn compact(
         &self, server: &Server, claim: &crate::store::compaction::Claim,
     ) -> Result<crate::store::compaction::Outcome> {
         let saved = &claim.session;
         let mut choice = server.resolve_role_model(&claim.thread, ModelRole::Front)?;
         if choice.automatic {
-            // Compact the resident session, not the baseline for a future turn.
-            if let Some(model) = &saved.model {
-                choice.model.clone_from(model);
-                choice.effort.clone_from(&saved.effort);
-            }
+            // Compaction must use the resident session, never a new automatic decision.
+            choice.model = saved.model.clone().context("Missing session model for compaction")?;
+            choice.effort.clone_from(&saved.effort);
         }
         let cwd = prepare_workspace(&server.home)?;
         let developer = crate::jobs::front_instructions(cwd)?;
@@ -236,12 +246,13 @@ impl Desk {
         &self, server: &Server, turn: &mut Turn, request: Request<'_>, cwd: &Path,
     ) -> Result<Option<String>> {
         let developer = request.developer;
-        let text = if turn.source() == "user" && turn.attachments.is_empty() && request.input.get("document").is_none() {
+        let image = turn.attachments.iter().any(|file| file.media_type.starts_with("image/"));
+        let text = if turn.source() == "user" {
             turn.text.as_str()
         } else {
             ""
         };
-        let next = server.select_model(&turn.thread_id, ModelRole::Front, text, None)?;
+        let next = server.select_model(Some(&turn.thread_id), ModelRole::Front, text, None, image).await?;
         let first = self.reply_once(server, turn, request, cwd, &next).await?;
         retry_empty(first, || async {
             let mut retry_turn = Turn {
@@ -346,7 +357,7 @@ impl Desk {
     pub(crate) async fn isolated_reply(
         &self, server: &Server, turn: &Turn, input: &str, instruction: &str,
     ) -> Result<Option<String>> {
-        let choice = server.select_model(&turn.thread_id, ModelRole::Consult, input, None)?;
+        let choice = server.select_model(Some(&turn.thread_id), ModelRole::Consult, input, None, false).await?;
         if choice.backend == Some(ConversationBackend::Claude) {
             return claude::consult(server, input, instruction, &choice).await.map(Some);
         }
@@ -564,19 +575,19 @@ mod model_cache_tests {
         let discover = async {
             assert!(cache.ready().is_none(), "discovery must not block a settings preview");
             tokio::task::yield_now().await;
-            Ok(vec![ConversationModelOption {
+            Ok(vec![Candidate::from_cli(ConversationModelOption {
                 backend: ConversationBackend::Codex,
                 model: "fixture-model".into(),
                 label: "Fixture model".into(),
                 efforts: vec!["low".into()],
-            }])
+            }, &serde_json::Value::Null)])
         };
         let unexpected_discovery = async { panic!("provider was queried again") };
         let (cold, concurrent) = tokio::join!(cache.get(discover), cache.get(unexpected_discovery));
-        assert_eq!(cold?[0].model, "fixture-model");
-        assert_eq!(concurrent?[0].model, "fixture-model");
+        assert_eq!(cold?[0].option.model, "fixture-model");
+        assert_eq!(concurrent?[0].option.model, "fixture-model");
         let warm = cache.get(async { panic!("provider was queried while cached") }).await?;
-        assert_eq!(warm[0].efforts, ["low"]);
+        assert_eq!(warm[0].option.efforts, ["low"]);
         assert_eq!(cache.ready(), Some(warm));
 
         cache.snapshot.lock().unwrap().as_mut().unwrap().expires = Instant::now();

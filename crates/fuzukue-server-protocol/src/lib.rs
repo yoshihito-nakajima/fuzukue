@@ -764,7 +764,7 @@ impl ConversationBackend {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationModelSelection {
-    /// Keep the stored model and effort as the baseline for automatic selection.
+    /// When automatic, only the backend constrains selection. Model and effort are retained for switching back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automatic: bool,
     // A model saved by an older client uses the configured desk backend.

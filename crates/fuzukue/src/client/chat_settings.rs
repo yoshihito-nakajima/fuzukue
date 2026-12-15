@@ -310,7 +310,6 @@ type ModelMenuItem = (String, bool, ConversationModelSelection);
 struct ModelMenu {
     current: String,
     options: Vec<ModelMenuItem>,
-    baseline: Option<String>,
     effort: Option<(String, Vec<ModelMenuItem>)>,
 }
 
@@ -373,12 +372,6 @@ impl ModelSettings {
                 },
             ));
         }
-        let baseline = auto.then(|| {
-            let mut args = FluentArgs::new();
-            args.set("model", label.as_str());
-            args.set("effort", effort_label(&locale, choice.effort.as_deref()));
-            locale.format("fuzukue-client-model-base", &args)
-        });
         let current = if auto { automatic.to_owned() } else { label };
         let effort = (!auto).then(|| {
             let choices = std::iter::once(None)
@@ -403,7 +396,6 @@ impl ModelSettings {
         ModelMenu {
             current,
             options,
-            baseline,
             effort,
         }
     }
@@ -574,14 +566,6 @@ impl RoleModels {
             .thread
             .as_ref()
             .and_then(|_| settings.last_auto.as_ref()?.get(&role));
-        let note = |suffix: &str, text: String| {
-            div()
-                .id(format!("{id}-{suffix}"))
-                .text_xs()
-                .whitespace_normal()
-                .text_color(cx.theme().muted_foreground)
-                .child(text)
-        };
         v_flex()
             .gap_1()
             .child(
@@ -625,8 +609,14 @@ impl RoleModels {
                             ))
                     })),
             )
-            .children(menu.baseline.map(|base| note("base", base)))
-            .children(last.map(|decision| note("last-auto", auto_summary(*locale, decision))))
+            .children(last.map(|decision| {
+                div()
+                    .id(format!("{id}-last-auto"))
+                    .text_xs()
+                    .whitespace_normal()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(auto_summary(*locale, decision))
+            }))
     }
 
     fn dropdown(
@@ -908,7 +898,7 @@ impl Client {
 mod tests {
     use super::*;
 
-    fn baseline() -> ConversationModelSelection {
+    fn saved_auto() -> ConversationModelSelection {
         ConversationModelSelection {
             automatic: true,
             backend: Some(ConversationBackend::Codex),
@@ -919,7 +909,7 @@ mod tests {
 
     fn settings() -> ModelSettings {
         ModelSettings {
-            defaults: BTreeMap::from([(ModelRole::Front, baseline())]),
+            defaults: BTreeMap::from([(ModelRole::Front, saved_auto())]),
             overrides: BTreeMap::new(),
             catalog: vec![
                 ConversationModelOption {
@@ -946,17 +936,15 @@ mod tests {
         let mut settings = settings();
         let global = settings.model_menu(locale, role, false);
         assert_eq!(global.current, "自動");
-        assert_eq!(global.options[0], ("自動".into(), true, baseline()));
+        assert_eq!(global.options[0], ("自動".into(), true, saved_auto()));
         assert!(global.effort.is_none());
-        let base = global.baseline.unwrap();
-        assert!(base.contains("Codex · Astra") && base.contains("高"));
 
         let chat = settings.model_menu(locale, role, true);
         assert_eq!(chat.current, "自動");
         assert_eq!(chat.options, global.options);
         let fixed = ConversationModelSelection {
             automatic: false,
-            ..baseline()
+            ..saved_auto()
         };
         assert_eq!(
             chat.options[1],
@@ -969,25 +957,62 @@ mod tests {
         let explicit = settings.model_menu(locale, role, true);
         assert_eq!(explicit.current, "Codex · Astra");
         assert!(explicit.options[1].1);
-        assert!(explicit.baseline.is_none());
         assert_eq!(explicit.effort.unwrap().0, "高");
-        assert_eq!(explicit.options[0].2, baseline());
+        assert_eq!(explicit.options[0].2, saved_auto());
+    }
+
+    #[test]
+    fn automatic_never_marks_the_saved_model_or_effort_as_selected() {
+        let mut settings = settings();
+        for (model, effort) in [("fixture-front", "high"), ("fixture-other", "low")] {
+            let saved = settings.defaults.get_mut(&ModelRole::Front).unwrap();
+            saved.model = model.into();
+            saved.effort = Some(effort.into());
+            saved.backend = Some(
+                settings
+                    .catalog
+                    .iter()
+                    .find(|m| m.model == model)
+                    .unwrap()
+                    .backend,
+            );
+            for chat in [false, true] {
+                let menu = settings.model_menu(Locale::JAPANESE, ModelRole::Front, chat);
+                assert_eq!(menu.current, "自動");
+                assert!(menu.effort.is_none());
+                assert!(menu.options[0].1);
+                assert!(menu.options[1..].iter().all(|(_, checked, _)| !checked));
+            }
+        }
     }
 
     #[test]
     fn every_role_has_its_own_automatic_choice_in_both_menus() {
         let mut settings = settings();
-        let fixed = ConversationModelSelection { automatic: false, ..baseline() };
-        settings.defaults = ModelRole::ALL.into_iter().map(|role| (role, fixed.clone())).collect();
+        let fixed = ConversationModelSelection {
+            automatic: false,
+            ..saved_auto()
+        };
+        settings.defaults = ModelRole::ALL
+            .into_iter()
+            .map(|role| (role, fixed.clone()))
+            .collect();
         for selected in ModelRole::ALL {
             for chat in [false, true] {
                 let menu = settings.model_menu(Locale::JAPANESE, selected, chat);
-                assert_eq!(menu.options[0], ("自動".into(), false, baseline()));
-                assert_eq!(menu.options[1], ("Codex · Astra".into(), true, fixed.clone()));
+                assert_eq!(menu.options[0], ("自動".into(), false, saved_auto()));
+                assert_eq!(
+                    menu.options[1],
+                    ("Codex · Astra".into(), true, fixed.clone())
+                );
                 if chat {
-                    settings.overrides.insert(selected, menu.options[0].2.clone());
+                    settings
+                        .overrides
+                        .insert(selected, menu.options[0].2.clone());
                 } else {
-                    settings.defaults.insert(selected, menu.options[0].2.clone());
+                    settings
+                        .defaults
+                        .insert(selected, menu.options[0].2.clone());
                 }
                 for role in ModelRole::ALL {
                     let current = settings.model_menu(Locale::JAPANESE, role, chat);
@@ -1006,7 +1031,7 @@ mod tests {
         settings.catalog.clear();
         let fixed = ConversationModelSelection {
             automatic: false,
-            ..baseline()
+            ..saved_auto()
         };
         for chat in [false, true] {
             let menu = settings.model_menu(Locale::JAPANESE, ModelRole::Front, chat);
@@ -1034,22 +1059,35 @@ mod tests {
 
     #[test]
     fn last_automatic_choice_includes_model_effort_and_localized_reason() {
-        for (locale, effort, reason) in [
-            (Locale::JAPANESE, "高", "応対役が選択"),
+        let english = Locale::supported("en").unwrap();
+        for (reason, ja, en) in [
             (
-                Locale::supported("en").unwrap(),
-                "High",
+                AutoModelReason::Delegated,
+                "応対役が選択",
                 "Chosen by the front desk",
+            ),
+            (AutoModelReason::Standard, "通常の依頼", "Standard request"),
+            (
+                AutoModelReason::Fallback,
+                "候補を確認できなかったため",
+                "Available models could not be verified",
             ),
         ] {
             let decision = AutoModelDecision {
-                selection: baseline(),
-                reason: AutoModelReason::Delegated,
+                selection: ConversationModelSelection {
+                    automatic: false,
+                    backend: Some(ConversationBackend::Codex),
+                    model: "fixture-actual".into(),
+                    effort: Some("low".into()),
+                },
+                reason,
             };
-            let summary = auto_summary(locale, &decision);
-            assert!(summary.contains("Codex · fixture-front"));
-            assert!(summary.contains(effort));
-            assert!(summary.contains(reason));
+            for (locale, effort, cause) in [(Locale::JAPANESE, "低", ja), (english, "Low", en)] {
+                let summary = auto_summary(locale, &decision);
+                assert!(summary.contains("Codex · fixture-actual"));
+                assert!(summary.contains(effort));
+                assert!(summary.contains(cause));
+            }
         }
     }
 }

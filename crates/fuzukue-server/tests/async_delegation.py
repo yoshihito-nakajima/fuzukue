@@ -283,11 +283,13 @@ timeout = 10000
         if mock_desk:
             heavy = dict(backend="codex", model="fixture-consult", effort="high")
             bulk = dict(backend="codex", model="fixture-front", effort="low", automatic=True)
-            delegated = dict(heavy, effort="low")
+            delegated = dict(backend="codex", model="fixture-light", effort="high")
             response = request(address, op="set_role_model", role="heavy", selection=heavy)
             assert response["defaults"]["heavy"] == heavy, response
             response = request(address, op="set_role_model", thread_id=thread, role="bulk", selection=bulk)
             assert response["overrides"]["bulk"] == bulk, response
+            for scope in ("defaults", "overrides"):
+                assert all(choice["model"] != delegated["model"] for choice in response[scope].values())
             (gate / "expected-role-models.json").write_text(json.dumps({
                 "WAIT_ALPHA": [heavy["model"], heavy["effort"]],
                 "WAIT_BETA": [delegated["model"], delegated["effort"]],

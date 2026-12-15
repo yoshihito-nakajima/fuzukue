@@ -18,7 +18,7 @@ fn executable() -> OsString {
     std::env::var_os("FUZUKUE_SERVER_CLAUDE").unwrap_or_else(|| OsString::from("claude"))
 }
 
-pub(super) async fn models(home: &Path) -> Result<Vec<ConversationModelOption>> {
+pub(super) async fn models(home: &Path) -> Result<super::ModelList> {
     let executable = executable();
     let signed_in = tokio::process::Command::from(ClaudeProcess::command(&executable))
         .args(["auth", "status"])
@@ -56,13 +56,13 @@ pub(super) async fn models(home: &Path) -> Result<Vec<ConversationModelOption>> 
         let rows = response["response"]["models"].as_array().context("Claude omitted the model catalog")?;
         let models = rows.iter().filter_map(|row| {
             let model = row["value"].as_str().filter(|value| crate::store::valid_model_id(value))?;
-            Some(ConversationModelOption {
+            Some(super::Candidate::from_cli(ConversationModelOption {
                 backend: ConversationBackend::Claude,
                 model: model.to_owned(),
                 label: row["displayName"].as_str().unwrap_or(model).to_owned(),
                 efforts: row["supportedEffortLevels"].as_array().into_iter().flatten()
                     .filter_map(|effort| effort.as_str().map(str::to_owned)).collect(),
-            })
+            }, row))
         }).collect();
         process.shutdown().await.map_err(anyhow::Error::msg)?;
         return Ok(models);

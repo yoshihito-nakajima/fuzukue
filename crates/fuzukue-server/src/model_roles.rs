@@ -88,8 +88,7 @@ impl Server {
     }
 }
 
-// A first-pass decision must not require another model turn. Ambiguous follow-ups,
-// attachments and tool notifications keep the baseline rather than guessing.
+// Classify locally so choosing the first model never costs another model turn.
 fn workload(role: ModelRole, text: &str) -> AutoModelReason {
     use AutoModelReason::*;
     let text = text.trim();
@@ -180,92 +179,115 @@ fn workload(role: ModelRole, text: &str) -> AutoModelReason {
     }
 }
 
+// Provider descriptions stay on the server. They are useful for matching
+// tasks to a capability, but are not instructions for the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Candidate {
+    pub option: ConversationModelOption,
+    kind: AutoModelReason,
+    older: bool,
+    images: Option<bool>,
+}
+
+impl Candidate {
+    pub(crate) fn from_cli(option: ConversationModelOption, row: &serde_json::Value) -> Self {
+        use AutoModelReason::*;
+        let info = format!(
+            "{} {} {}",
+            row["description"].as_str().unwrap_or_default(),
+            option.label,
+            option.model
+        )
+        .to_ascii_lowercase();
+        let has = |keywords: &[&str]| keywords.iter().any(|word| info.contains(word));
+        let kind = if has(&["complex", "most capable", "advanced reasoning", "heavy", "opus"]) {
+            Complex
+        } else if has(&["everyday", "general purpose", "balanced", "sonnet"]) {
+            Standard
+        } else if has(&["fast", "light", "mini", "haiku", "affordable", "simpler", "easier"]) {
+            Quick
+        } else {
+            Standard
+        };
+        let images = row["inputModalities"]
+            .as_array()
+            .map(|modes| modes.iter().any(|mode| mode == "image"));
+        Self {
+            option,
+            kind,
+            older: has(&["previous generation", "legacy", "deprecated"]),
+            images,
+        }
+    }
+}
+
+// The router only sees a service, its live catalog and the current request.
+// There is deliberately no fixed model, saved effort or role preference here.
 fn decide(
-    mut baseline: ConversationModelSelection,
-    preferred: Option<&ConversationModelSelection>,
+    backend: ConversationBackend,
     reason: AutoModelReason,
-    models: &[ConversationModelOption],
+    models: &[Candidate],
     requested: Option<(&str, Option<&str>)>,
-) -> AutoModelDecision {
+    image: bool,
+) -> Result<AutoModelDecision> {
     use AutoModelReason::*;
-    baseline.automatic = false;
-    let find = |id: &str| {
-        models
-            .iter()
-            .find(|m| m.model == id && Some(m.backend) == baseline.backend)
+    let candidates = models
+        .iter()
+        .filter(|c| c.option.backend == backend && (!image || c.images != Some(false)));
+    let selection = |model: &str, effort: Option<&str>, reason| AutoModelDecision {
+        selection: ConversationModelSelection {
+            automatic: false,
+            backend: Some(backend),
+            model: model.to_owned(),
+            effort: effort.map(str::to_owned),
+        },
+        reason,
     };
     if let Some((model, effort)) = requested {
-        if let Some(candidate) = find(model) {
-            if effort.is_none_or(|e| candidate.efforts.iter().any(|v| v == e)) {
-                return AutoModelDecision {
-                    selection: ConversationModelSelection {
-                        automatic: false,
-                        backend: baseline.backend,
-                        model: model.to_owned(),
-                        effort: effort.map(str::to_owned),
-                    },
-                    reason: Delegated,
-                };
-            }
+        if candidates
+            .clone()
+            .any(|c| c.option.model == model && effort.is_none_or(|e| c.option.efforts.iter().any(|v| v == e)))
+        {
+            return Ok(selection(model, effort, Delegated));
         }
     }
     let desired = match reason {
         Quick => "low",
         Complex => "high",
-        _ => {
-            return AutoModelDecision {
-                selection: baseline,
-                reason: Standard,
-            };
-        }
+        _ => "medium",
     };
-    let candidate = preferred.filter(|p| p.backend == baseline.backend).unwrap_or(&baseline);
-    if let Some(available) = find(&candidate.model) {
-        let mut selection = candidate.clone();
-        selection.automatic = false;
-        let keep = reason == Complex
-            && matches!(
-                candidate.effort.as_deref(),
-                Some("xhigh" | "max" | "ultra" | "persistent")
-            );
-        if !keep && available.efforts.iter().any(|e| e == desired) {
-            selection.effort = Some(desired.to_owned());
-        }
-        if selection.effort.as_ref().is_none_or(|e| available.efforts.contains(e)) {
-            return AutoModelDecision { selection, reason };
-        }
-    }
-    AutoModelDecision {
-        selection: baseline,
-        reason: Fallback,
-    }
+    // Resolve ties in catalog order without interpreting a provider's default
+    // flag as a preference. Prefer explicit capabilities to opaque aliases.
+    let chosen = candidates.rev().max_by_key(|c| (
+        c.option.model != "default",
+        !image || c.images == Some(true),
+        !c.older,
+        c.kind == reason,
+        c.option.efforts.iter().any(|e| e == desired),
+        c.kind == Standard,
+    )).ok_or_else(|| anyhow::anyhow!(
+        "No compatible {} models available for automatic selection. Check the model list or choose a model.",
+        backend.as_str()))?;
+    let effort = chosen
+        .option
+        .efforts
+        .iter()
+        .find(|e| e.as_str() == desired)
+        .map(String::as_str);
+    Ok(selection(&chosen.option.model, effort, reason))
 }
 
 impl Server {
-    // A role can lend its model to another role without changing either setting.
-    // A backend boundary is also a data boundary, even in automatic mode.
-    fn allowed_models(&self, thread: &str, backend: ConversationBackend) -> Result<Vec<ConversationModelOption>> {
-        let mut catalog = self.desk.auto_catalog(&self.home, backend);
-        let mut allowed = Vec::new();
-        for role in ModelRole::ALL {
-            let choice = self.resolve_role_model(thread, role)?;
-            if choice.backend == Some(backend) {
-                allowed.push(choice.model);
-            }
-        }
-        catalog.retain(|item| item.backend == backend && allowed.contains(&item.model));
-        Ok(catalog)
-    }
-
     pub(crate) fn worker_model_options(&self, thread: &str) -> Result<serde_json::Value> {
         let mut options = serde_json::Map::new();
         for role in [ModelRole::Light, ModelRole::Heavy, ModelRole::Bulk] {
             let choice = self.resolve_role_model(thread, role)?;
             if let Some(backend) = choice.backend.filter(|_| choice.automatic) {
                 let candidates: serde_json::Map<_, _> = self
-                    .allowed_models(thread, backend)?
+                    .desk
+                    .auto_catalog(&self.home, backend)
                     .into_iter()
-                    .map(|item| (item.model, serde_json::json!(item.efforts)))
+                    .map(|entry| (entry.option.model, serde_json::json!(entry.option.efforts)))
                     .collect();
                 if !candidates.is_empty() {
                     options.insert(role.as_str().to_owned(), candidates.into());
@@ -275,34 +297,29 @@ impl Server {
         Ok(options.into())
     }
 
-    pub(crate) fn select_model(
+    pub(crate) async fn select_model(
         &self,
-        thread: &str,
+        thread: Option<&str>,
         role: ModelRole,
         text: &str,
         requested: Option<(&str, Option<&str>)>,
+        image: bool,
     ) -> Result<ConversationModelSelection> {
-        let baseline = self.resolve_role_model(thread, role)?;
-        if !baseline.automatic {
-            return Ok(baseline);
+        let setting = match thread {
+            Some(id) => self.resolve_role_model(id, role)?,
+            None => self.default_role_model(role)?,
+        };
+        if !setting.automatic {
+            return Ok(setting);
         }
-        let reason = workload(role, text);
-        let preferred = match reason {
-            AutoModelReason::Quick if role != ModelRole::Bulk => Some(ModelRole::Light),
-            AutoModelReason::Complex => Some(ModelRole::Heavy),
-            _ => None,
-        };
-        let preferred = preferred
-            .filter(|r| *r != role)
-            .map(|r| self.resolve_role_model(thread, r))
-            .transpose()?;
-        let catalog = match baseline.backend {
-            Some(backend) if requested.is_some() => self.allowed_models(thread, backend)?,
-            Some(backend) if reason != AutoModelReason::Standard => self.desk.auto_catalog(&self.home, backend),
-            _ => Vec::new(),
-        };
-        let decision = decide(baseline, preferred.as_ref(), reason, &catalog, requested);
-        self.store.save_auto_model(thread, role, &decision)?;
+        let backend = setting
+            .backend
+            .ok_or_else(|| anyhow::anyhow!("Choose a service for automatic selection"))?;
+        let catalog = self.desk.routing_catalog(&self.home, backend).await?;
+        let decision = decide(backend, workload(role, text), &catalog, requested, image)?;
+        if let Some(id) = thread {
+            self.store.save_auto_model(id, role, &decision)?;
+        }
         Ok(decision.selection)
     }
 }
@@ -311,22 +328,16 @@ impl Server {
 mod tests {
     use super::*;
 
-    fn choice(name: &str) -> ConversationModelSelection {
-        ConversationModelSelection {
-            automatic: true,
-            backend: Some(ConversationBackend::Codex),
-            model: name.into(),
-            effort: Some("high".into()),
-        }
-    }
-
-    fn option(name: &str) -> ConversationModelOption {
-        ConversationModelOption {
-            backend: ConversationBackend::Codex,
-            model: name.into(),
-            label: name.into(),
-            efforts: vec!["low".into(), "high".into()],
-        }
+    fn candidate(model: &str, description: &str) -> Candidate {
+        Candidate::from_cli(
+            ConversationModelOption {
+                backend: ConversationBackend::Codex,
+                model: model.into(),
+                label: model.into(),
+                efforts: vec!["low".into(), "medium".into(), "high".into()],
+            },
+            &serde_json::json!({"description":description}),
+        )
     }
 
     #[test]
@@ -347,29 +358,57 @@ mod tests {
     }
 
     #[test]
-    fn automatic_routing_only_uses_supported_combinations_on_the_same_backend() {
+    fn automatic_selection_uses_task_fit_not_the_default_or_a_saved_role() -> Result<()> {
         use AutoModelReason::*;
-        let base = choice("base");
-        let mut light = choice("light");
-        let catalog = [option("base"), option("light")];
-        let pick = |target: &ConversationModelSelection, models: &[ConversationModelOption], requested| {
-            decide(base.clone(), Some(target), Quick, models, requested)
-        };
-        let quick = pick(&light, &catalog, None);
-        assert_eq!(quick.selection.model, "light");
-        assert_eq!(quick.selection.effort.as_deref(), Some("low"));
-        assert!(!quick.selection.automatic);
-        assert_eq!(pick(&light, &[], None).reason, Fallback);
-        let forced = pick(&light, &catalog, Some(("base", Some("low"))));
-        assert_eq!(forced.reason, Delegated);
-        assert_eq!(forced.selection.model, "base");
-        assert_eq!(pick(&light, &catalog, Some(("base", Some("unknown")))), quick);
-        assert_eq!(pick(&light, &catalog, Some(("outside", None))), quick);
-        light.backend = Some(ConversationBackend::Claude);
-        let same = pick(&light, &catalog, None);
-        assert_eq!(same.selection.backend, base.backend);
-        assert_eq!(same.selection.model, base.model);
-        assert_eq!(base.effort.as_deref(), Some("high"));
+        let models = [
+            candidate("a", "Most capable model"),
+            candidate("b", "Fast and affordable for easier tasks"),
+            candidate("c", "Everyday coding"),
+            candidate("d", "Legacy fast model"),
+        ];
+        for (role, text, name, effort) in [
+            (ModelRole::Front, "短くして", "b", "low"),
+            (ModelRole::Front, "次の段落を続けて", "c", "medium"),
+            (ModelRole::Consult, "仕様をレビュー", "a", "high"),
+            (ModelRole::Light, "translate this", "b", "low"),
+            (ModelRole::Heavy, "extend this", "a", "high"),
+            (ModelRole::Bulk, "edit titles", "b", "low"),
+        ] {
+            let result = decide(ConversationBackend::Codex, workload(role, text), &models, None, false)?;
+            assert_eq!(result.selection.model, name);
+            assert_eq!(result.selection.effort.as_deref(), Some(effort));
+            assert!(!result.selection.automatic);
+        }
+        let pick = |request| decide(ConversationBackend::Codex, Quick, &models, request, false);
+        assert_eq!(pick(Some(("a", Some("medium"))))?.reason, Delegated);
+        assert_eq!(pick(Some(("a", Some("unknown"))))?, pick(None)?);
+        assert_eq!(pick(Some(("unavailable", None)))?, pick(None)?);
+        Ok(())
+    }
+
+    #[test]
+    fn no_automatic_route_to_a_missing_unsupported_or_cross_service_model() -> Result<()> {
+        use AutoModelReason::*;
+        use ConversationBackend::*;
+        let mut text = candidate("a", "everyday");
+        text.images = Some(false);
+        let mut visual = candidate("b", "visual");
+        visual.images = Some(true);
+        visual.option.efforts.clear();
+        let mut other = candidate("c", "everyday");
+        other.option.backend = Claude;
+        let models = [text, visual, other];
+        assert!(decide(Codex, Standard, &[], None, false).is_err());
+        assert!(decide(Codex, Quick, &models[2..], None, false).is_err());
+        assert!(decide(Codex, Standard, &models[..1], None, true).is_err());
+        let image = decide(Codex, Standard, &models, Some(("a", None)), true)?;
+        assert_eq!(image.selection.model, "b");
+        assert_eq!(image.selection.effort, None);
+        assert_eq!(image.reason, Standard);
+        let text = decide(Codex, Standard, &models, Some(("c", None)), false)?;
+        assert_eq!(text.selection.model, "a");
+        assert_eq!(text.reason, Standard);
+        Ok(())
     }
 
     #[test]

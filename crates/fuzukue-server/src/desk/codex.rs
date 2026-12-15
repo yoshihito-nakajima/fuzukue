@@ -18,7 +18,7 @@ use toryo_core::{CodexApproval, CodexTransport};
 
 pub const RUNTIME: &str = "codex";
 
-pub(super) async fn models(home: &Path) -> Result<Vec<ConversationModelOption>> {
+pub(super) async fn models(home: &Path) -> Result<super::ModelList> {
     let mut rpc = CodexTransport::start_resident(&executable(), home).map_err(anyhow::Error::msg)?;
     rpc.initialize_as("fuzukue-server").await.map_err(anyhow::Error::msg)?;
     let account = rpc.call("account/read", json!({"refreshToken":false}), None)
@@ -26,7 +26,7 @@ pub(super) async fn models(home: &Path) -> Result<Vec<ConversationModelOption>> 
     if !account["account"].is_object() {
         return Ok(Vec::new());
     }
-    let mut models: Vec<ConversationModelOption> = Vec::new();
+    let mut models: super::ModelList = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
         let page = rpc.call("model/list", json!({"cursor":cursor, "includeHidden":false}), None)
@@ -34,17 +34,17 @@ pub(super) async fn models(home: &Path) -> Result<Vec<ConversationModelOption>> 
         for row in page["data"].as_array().context("Codex omitted the model catalog")? {
             let Some(model) = row["model"].as_str().or_else(|| row["id"].as_str())
                 .filter(|model| crate::store::valid_model_id(model)) else { continue };
-            if models.iter().any(|option| option.model == model) {
+            if models.iter().any(|entry| entry.option.model == model) {
                 continue;
             }
-            models.push(ConversationModelOption {
+            models.push(super::Candidate::from_cli(ConversationModelOption {
                 backend: ConversationBackend::Codex,
                 model: model.to_owned(),
                 label: row["displayName"].as_str().unwrap_or(model).to_owned(),
                 efforts: row["supportedReasoningEfforts"].as_array().into_iter().flatten()
                     .filter_map(|effort| effort["reasoningEffort"].as_str().map(str::to_owned))
                     .collect(),
-            });
+            }, row));
         }
         let next = page["nextCursor"].as_str().map(str::to_owned);
         if next.is_none() || next == cursor {

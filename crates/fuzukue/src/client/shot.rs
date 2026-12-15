@@ -1401,6 +1401,8 @@ impl Runner {
         self.click(cx, "global-model-heavy-model-option-0")?;
         self.wait_role_model(cx, None, "heavy", "fixture-model", None, true).await?;
         self.assert_visible(cx, "global-model-heavy-effort", false)?;
+        self.assert_visible(cx, "global-model-heavy-base", false)?;
+        self.assert_visible(cx, "global-model-heavy-last-auto", false)?;
         self.choose_model_option(cx, "global-model-heavy-model", 2).await?;
         self.wait_role_model(cx, None, "heavy", "fixture-consult", None, false).await?;
         self.key(cx, "escape")?;
@@ -1417,7 +1419,8 @@ impl Runner {
         self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), false).await?;
         self.choose_model_option(cx, "chat-model-front-model", 0).await?;
         self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), true).await?;
-        self.wait_visible(cx, "chat-model-front-base").await?;
+        self.assert_visible(cx, "chat-model-front-base", false)?;
+        self.assert_visible(cx, "chat-model-front-reset", true)?;
         self.assert_visible(cx, "chat-model-front-effort", false)?;
         self.capture(cx, "chat-model-automatic.png")?;
         self.choose_model_option(cx, "chat-model-front-model", 2).await?;
