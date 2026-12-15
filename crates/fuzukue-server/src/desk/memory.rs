@@ -161,18 +161,16 @@ async fn handle(
             }
             let result = if name == "consult" {
                 match (turn.as_ref(), model_arguments::<Consultation>(args)) {
-                    (Some(turn), Ok((query, fast))) if !query.question.trim().is_empty() && query.question.len() <= 65536 =>
-                        server.desk.consult(&server, turn, &query.question, fast).await.map(|text| json!({"advice":text})),
+                    (Some(turn), Ok((query, hints))) if !query.question.trim().is_empty() && query.question.len() <= 65536 =>
+                        server.desk.consult(&server, turn, &query.question, hints).await.map(|text| json!({"advice":text})),
                     (_, Err(error)) => Err(error),
                     _ => Err(anyhow::anyhow!("Supply a question of 1 to 65536 bytes during an active turn")),
                 }
             } else if name == "running_work_status" {
                 match turn.as_ref().filter(|turn| turn.source() == "user") {
                     Some(turn) => match model_arguments::<fuzukue_server_protocol::RunningWorkQuery>(args) {
-                        Ok((query, fast)) if query.language.is_some() => server
-                            .running_work_status_with_hint(Some(&thread), query, crate::model_roles::ModelRequest {
-                                user: &turn.text, suggested_fast: fast, ..Default::default()
-                            })
+                        Ok((query, hints)) if query.language.is_some() => server
+                            .running_work_status_with_hint(Some(&thread), query, hints.request(turn))
                             .await.and_then(|report| Ok(serde_json::to_value(report)?)),
                         Ok(_) => Err(anyhow::anyhow!("Supply the conversation language")),
                         Err(error) => Err(error),
@@ -211,11 +209,14 @@ struct Consultation {
     question: String,
 }
 
-// Fast is an MCP hint only. Keep the signed RunningWorkQuery wire format unchanged.
-fn model_arguments<T: serde::de::DeserializeOwned>(mut args: Value) -> Result<(T, Option<bool>)> {
+// Keep MCP model hints outside the signed RunningWorkQuery wire format.
+fn model_arguments<T: serde::de::DeserializeOwned>(mut args: Value) -> Result<(T, super::ModelHints)> {
     let fast = args.as_object_mut().and_then(|fields| fields.remove("fast"))
         .map(serde_json::from_value).transpose()?;
-    Ok((serde_json::from_value(args)?, fast))
+    let effort: Option<String> = args.as_object_mut().and_then(|fields| fields.remove("effort"))
+        .map(serde_json::from_value).transpose()?;
+    anyhow::ensure!(effort.as_deref().is_none_or(crate::store::valid_model_id), "Invalid effort");
+    Ok((serde_json::from_value(args)?, super::ModelHints { fast, effort }))
 }
 
 #[derive(Deserialize)]
@@ -489,7 +490,7 @@ mod memo_tests {
     use super::*;
 
     #[test]
-    fn optional_fast_hints_stay_in_the_mcp_tools() -> Result<()> {
+    fn optional_model_hints_stay_in_the_mcp_tools() -> Result<()> {
         use fuzukue_server_protocol::RunningWorkQuery;
 
         let definitions = tools();
@@ -497,19 +498,24 @@ mod memo_tests {
             let tool = definitions.iter().find(|tool| tool["name"] == name).unwrap();
             let schema = &tool["inputSchema"];
             assert_eq!(schema["properties"]["fast"]["type"], "boolean");
+            assert_eq!(schema["properties"]["effort"]["type"], "string");
             assert_eq!(schema["required"], json!([required]));
         }
         for fast in [true, false] {
-            let (consult, hint) = model_arguments::<Consultation>(json!({"question":"Check", "fast":fast}))?;
-            assert_eq!((consult.question.as_str(), hint), ("Check", Some(fast)));
-            let args = json!({"language":"ja", "job_id":"job-1", "fast":fast});
+            let (consult, hint) = model_arguments::<Consultation>(json!({"question":"Check", "fast":fast, "effort":"high"}))?;
+            assert_eq!((consult.question.as_str(), hint.fast), ("Check", Some(fast)));
+            assert_eq!(hint.effort.as_deref(), Some("high"));
+            let args = json!({"language":"ja", "job_id":"job-1", "fast":fast, "effort":"ultra"});
             assert!(serde_json::from_value::<RunningWorkQuery>(args.clone()).is_err());
             let (query, hint) = model_arguments::<RunningWorkQuery>(args)?;
-            assert_eq!(hint, Some(fast));
+            assert_eq!(hint.fast, Some(fast));
+            assert_eq!(hint.effort.as_deref(), Some("ultra"));
             assert_eq!(serde_json::to_value(query)?, json!({"language":"ja","job_id":"job-1"}));
         }
-        assert_eq!(model_arguments::<RunningWorkQuery>(json!({"language":"ja"}))?.1, None);
-        assert_eq!(model_arguments::<Consultation>(json!({"question":"Check"}))?.1, None);
+        assert_eq!(model_arguments::<RunningWorkQuery>(json!({"language":"ja"}))?.1.fast, None);
+        assert_eq!(model_arguments::<Consultation>(json!({"question":"Check"}))?.1.effort, None);
+        assert!(model_arguments::<RunningWorkQuery>(json!({"language":"ja", "effort":"bad level"})).is_err());
+        assert!(model_arguments::<Consultation>(json!({"question":"Check", "effort":1})).is_err());
         assert!(model_arguments::<RunningWorkQuery>(json!({"language":"ja", "fast":"yes"})).is_err());
         assert!(model_arguments::<RunningWorkQuery>(json!({"language":"ja", "extra":true})).is_err());
         assert!(model_arguments::<Consultation>(json!({"question":"Check", "fast":1})).is_err());

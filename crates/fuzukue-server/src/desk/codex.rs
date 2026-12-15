@@ -181,6 +181,7 @@ enum Command {
 pub struct Opened {
     pub conversation: Conversation,
     pub resumed: bool,
+    pub effort_changed: bool,
 }
 
 pub struct ThreadSettings<'a> {
@@ -307,14 +308,26 @@ impl Connection {
     async fn open_session(
         &self, settings: ThreadSettings<'_>, saved: Option<&Conversation>, allow_new: bool,
     ) -> Result<Opened> {
-        let model = saved
-            .and_then(|c| c.model.as_deref())
-            .unwrap_or(settings.model);
+        let model = settings.model;
         let model_provider = saved.and_then(|c| c.model_provider.as_deref());
-        let effort = match saved.filter(|c| c.model.is_some()) {
-            Some(c) => c.effort.as_deref(),
-            None => settings.effort,
-        };
+        let effort = settings.effort;
+        let effort_changed = saved.is_some_and(|c| c.effort.as_deref() != effort);
+        if let Some(saved) = saved {
+            ensure!(saved.runtime == RUNTIME && saved.model.as_deref() == Some(model)
+                && saved.fast == settings.fast, "Codex desk session changed");
+            ensure!(!effort_changed || (allow_new && effort.is_some()), "Codex effort cannot be reset in place");
+            // A resident thread already passed policy and MCP verification.
+            // Check its permission mode before rebuilding the launch config.
+            let idle = self.idle.lock().expect("idle threads").remove(&saved.id);
+            if let Some((_, mode)) = idle {
+                if mode == settings.mode {
+                    let mut conversation = saved.clone();
+                    conversation.effort = effort.map(str::to_owned);
+                    return Ok(Opened { conversation, resumed: true, effort_changed });
+                }
+                self.disconnect(saved.id.clone()).await;
+            }
+        }
         let mut mcp = self.disabled_mcp.as_ref().clone();
         for (name, config) in settings.mcp_servers.into_iter().flatten() {
             let mut config = serde_json::to_value(config)?;
@@ -348,17 +361,18 @@ impl Connection {
         }
         let expected_approval = params["approvalPolicy"].clone();
         let (opened, resumed) = if let Some(saved) = saved {
-            ensure!(saved.fast == settings.fast, "Codex service tier changed");
-            let idle = self.idle.lock().expect("idle threads").remove(&saved.id);
-            if let Some((_, mode)) = idle {
-                if mode == settings.mode {
-                    return Ok(Opened { conversation: saved.clone(), resumed: true });
-                }
-                self.disconnect(saved.id.clone()).await;
-            }
             let mut resume = params.clone();
             resume["threadId"] = json!(saved.id);
             resume["excludeTurns"] = json!(true);
+            // Reattach with the saved settings, then change effort in
+            // turn/start. A missing rollout must start with the NEW effort.
+            if effort_changed {
+                if let Some(previous) = &saved.effort {
+                    resume["config"]["model_reasoning_effort"] = json!(previous);
+                } else {
+                    resume["config"].as_object_mut().unwrap().remove("model_reasoning_effort");
+                }
+            }
             match self.call("thread/resume", resume, None).await {
                 Ok(opened) => (opened, true),
                 Err(error) if allow_new && error.is::<Rejected>() => (self.start(params, false).await?, false),
@@ -370,6 +384,7 @@ impl Connection {
         };
 
         let id = field(&opened["thread"], "id")?;
+        let expected_effort = if resumed { saved.and_then(|c| c.effort.as_deref()) } else { effort };
         let verified = async {
             ensure!(
                 opened["cwd"] == json!(settings.cwd)
@@ -382,7 +397,7 @@ impl Connection {
             ensure!(
                 opened["model"] == model
                     && model_provider.is_none_or(|provider| opened["modelProvider"] == provider)
-                    && effort.is_none_or(|effort| opened["reasoningEffort"] == effort)
+                    && expected_effort.is_none_or(|effort| opened["reasoningEffort"] == effort)
                     && (!resumed || saved.is_some_and(|saved| saved.id == id)),
                 "Codex did not confirm the desk conversation settings"
             );
@@ -411,6 +426,7 @@ impl Connection {
                 fast: settings.fast,
             },
             resumed,
+            effort_changed: resumed && effort_changed,
         })
     }
 
@@ -545,7 +561,7 @@ impl Connection {
 
     pub async fn turn(
         &self,
-        conversation: &Conversation,
+        opened: &Opened,
         text: String,
         server: &Server,
         desk_turn: &Turn,
@@ -553,14 +569,15 @@ impl Connection {
         allow_steering: bool,
         allow_recovery: bool,
     ) -> Result<Option<String>> {
-        self.turn_inner(conversation, text, server, desk_turn, mcp_servers, allow_steering, allow_recovery, true).await
+        self.turn_inner(opened, text, server, desk_turn, mcp_servers, allow_steering, allow_recovery, true).await
     }
 
     async fn turn_inner(
-        &self, conversation: &Conversation, text: String, server: &Server, desk_turn: &Turn,
+        &self, opened: &Opened, text: String, server: &Server, desk_turn: &Turn,
         mcp_servers: Option<&BTreeMap<String, toml::Table>>, allow_steering: bool,
-        may_resume: bool, include_original_images: bool,
+        may_resume: bool, first_attempt: bool,
     ) -> Result<Option<String>> {
+        let conversation = &opened.conversation;
         let cancelled = || server.store.cancel_requested(desk_turn);
         if cancelled()? {
             return Ok(None);
@@ -568,7 +585,7 @@ impl Connection {
         let thread = &conversation.id;
         let (tx, mut events) = mpsc::unbounded_channel();
         let mut input = vec![json!({"type":"text","text":text,"text_elements":[]})];
-        if include_original_images {
+        if first_attempt {
             input.extend(desk_turn.attachments.iter().filter(|file| file.is_image()).map(|file| {
                 json!({"type":"localImage","path":crate::attachments::path(&server.home, file)})
             }));
@@ -605,8 +622,15 @@ impl Connection {
         let mut steering = (allow_steering && !terminal && matches!(desk_turn.source(), "user" | "worker_event"))
             .then(|| Steering::new(server, desk_turn, self, thread, turn, posts));
         let approval = McpApproval { connection: self, server, turn: desk_turn, mcp_servers };
-        let result = follow_with_idle(&mut events, thread, turn, conversation.fast, &cancelled,
-            Some(&approval), TURN_TIMEOUT, INTERACTIVE_BUDGET, &mut usage, steering.as_mut()).await;
+        let result = async {
+            // Only an acknowledged native turn has applied the override.
+            // Failed persistence goes through normal interruption and drain.
+            if first_attempt && opened.effort_changed {
+                server.store.update_conversation_effort(&desk_turn.thread_id, conversation)?;
+            }
+            follow_with_idle(&mut events, thread, turn, conversation.fast, &cancelled,
+                Some(&approval), TURN_TIMEOUT, INTERACTIVE_BUDGET, &mut usage, steering.as_mut()).await
+        }.await;
         if let Ok(output) = result {
             if let Some(steering) = &mut steering {
                 steering.settle(&mut usage).await?;
@@ -678,7 +702,7 @@ impl Connection {
                 && server.store.conversation(&desk_turn.thread_id)?.as_ref() == Some(conversation) {
                 // This follow-up cannot recover again, but a new user correction
                 // can still reach its own native turn while recovery is running.
-                return Box::pin(self.turn_inner(conversation, RESUME_CUE.to_owned(), server,
+                return Box::pin(self.turn_inner(opened, RESUME_CUE.to_owned(), server,
                     desk_turn, mcp_servers, allow_steering, false, false)).await;
             }
             bail!("Codex desk turn stopped after inactivity; recovery requires a fresh user message")
@@ -902,6 +926,45 @@ async fn follow_with_idle(
     follow_loop(events, thread, turn, fast, cancelled, approval, idle, Some(overall), usage, steering, None, None).await
 }
 
+// Publish each item's first token immediately. Adjacent deltas that have
+// already arrived can share a checkpoint. Never read ahead past a boundary:
+// cancellation and recovery still need the remaining events in the channel.
+#[derive(Default)]
+struct ReplyStream {
+    item: Option<String>,
+    text: String,
+    shown: usize,
+    pending: usize,
+}
+
+impl ReplyStream {
+    fn flush(&mut self, desk: Option<&McpApproval<'_>>) -> Result<()> {
+        if self.pending > 0 {
+            if let Some(desk) = desk {
+                super::preview(desk.server, desk.turn, &self.text[self.shown..], self.shown == 0)?;
+            }
+            self.shown = self.text.len();
+            self.pending = 0;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, item: &str, delta: &str, queued: bool, desk: Option<&McpApproval<'_>>) -> Result<()> {
+        let replace = self.item.as_deref() != Some(item);
+        if replace {
+            self.item = Some(item.to_owned());
+            self.text.clear();
+            self.shown = 0;
+        }
+        self.text.push_str(delta);
+        self.pending += 1;
+        if replace || !queued || self.pending >= 32 || self.text.len() - self.shown >= 4096 {
+            self.flush(desk)?;
+        }
+        Ok(())
+    }
+}
+
 async fn follow_loop(
     events: &mut mpsc::UnboundedReceiver<Value>, thread: &str, turn: &str, fast: bool,
     cancelled: &impl Fn() -> Result<bool>, approval: Option<&McpApproval<'_>>,
@@ -918,10 +981,9 @@ async fn follow_loop(
     let mut tick = interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut final_text = None;
-    let mut draft = String::new();
-    let mut draft_id = None;
-    let mut preview = String::new();
-    let mut tasks = approval.filter(|a| a.mcp_servers.is_some()).map(turn_tasks::Progress::new);
+    let mut preview = ReplyStream::default();
+    let desk = approval.filter(|a| a.mcp_servers.is_some());
+    let mut tasks = desk.map(turn_tasks::Progress::new);
     loop {
         // A stream of deltas must not starve a stop or a new correction.
         // During a submission, consume queued client-ID evidence before an
@@ -934,6 +996,7 @@ async fn follow_loop(
                 continue;
             }
             ready = Steering::ready(&mut steering), if !observe_first => {
+                preview.flush(desk)?;
                 if let Some(steering) = steering.as_mut() {
                     steering.process(ready, usage)?;
                 }
@@ -951,6 +1014,12 @@ async fn follow_loop(
             },
         };
         let params = &frame["params"];
+        if preview.pending > 0 && !(frame["method"] == "item/agentMessage/delta"
+            && params["threadId"] == thread && params["turnId"] == turn
+            && params["itemId"].as_str() == preview.item.as_deref()
+            && params["delta"].as_str().is_some_and(|delta| !delta.is_empty())) {
+            preview.flush(desk)?;
+        }
         if params["threadId"] != thread {
             continue;
         }
@@ -1063,8 +1132,7 @@ async fn follow_loop(
                 }
                 return match params["turn"]["status"].as_str() {
                     Some("completed") => Ok(Some(final_text.filter(|text: &String| !text.trim().is_empty())
-                        .or_else(|| (!preview.trim().is_empty()).then_some(preview))
-                        .unwrap_or(draft))),
+                        .unwrap_or(preview.text))),
                     _ => Ok(None),
                 };
             }
@@ -1081,18 +1149,7 @@ async fn follow_loop(
                 if delta.is_empty() {
                     continue;
                 }
-                let item_id = field(params, "itemId")?;
-                let replace = draft_id.as_deref() != Some(item_id);
-                if replace {
-                    draft.clear();
-                    preview.clear();
-                }
-                draft_id = Some(item_id.to_owned());
-                draft.push_str(delta);
-                preview.push_str(delta);
-                if let Some(approval) = approval.filter(|a| a.mcp_servers.is_some()) {
-                    super::preview(approval.server, approval.turn, delta, replace)?;
-                }
+                preview.push(field(params, "itemId")?, delta, !events.is_empty(), desk)?;
             }
             Some("item/completed")
                 if params["turnId"] == turn && params["item"]["type"] == "agentMessage" =>
@@ -1101,9 +1158,8 @@ async fn follow_loop(
                 if item["phase"] != "commentary" {
                     final_text = Some(field(item, "text")?.to_owned());
                 }
-                if draft_id.as_deref() == item["id"].as_str() {
-                    draft.clear();
-                    draft_id = None;
+                if preview.item.as_deref() == item["id"].as_str() {
+                    preview.item = None;
                 }
             }
             _ => {}
@@ -1124,8 +1180,6 @@ async fn drive(
     idle: IdleThreads,
     usage: Arc<crate::rate_limits::Usage>,
 ) -> Result<()> {
-    // An older app-server or an account without quotas may decline this read.
-    let _ = timeout(Duration::from_secs(1), rpc.call("account/rateLimits/read", json!({}), None)).await;
     if let Some(limits) = rpc.take_rate_limits() {
         usage.record(None, limits);
     }
@@ -1145,6 +1199,11 @@ async fn dispatch(
     let mut pending: HashMap<u64, (&'static str, Reply)> = HashMap::new();
     let mut streams: HashMap<String, mpsc::UnboundedSender<Value>> = HashMap::new();
     let mut sequence = rpc.request_sequence();
+    // Quota telemetry must never gate thread/start. Multiplex this optional
+    // request and ignore its snapshot if a newer push arrives first.
+    sequence += 1;
+    let mut quota_request = Some(sequence);
+    send(rpc, json!({"id":sequence, "method":"account/rateLimits/read", "params":{}})).await?;
     let mut clean = interval(Duration::from_secs(15));
     clean.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -1171,6 +1230,7 @@ async fn dispatch(
             frame = rpc.read() => {
                 let frame = frame.map_err(|_| anyhow::anyhow!("Codex app-server stream closed"))?;
                 if let Some(limits) = rpc.take_rate_limits() {
+                    quota_request = None;
                     usage.record(None, limits);
                 }
                 if let Some(method) = frame["method"].as_str() {
@@ -1202,6 +1262,12 @@ async fn dispatch(
                         send(rpc, json!({"id":id,"error":{
                             "code":-32601,"message":"The desk cannot handle this native request"
                         }})).await?;
+                    }
+                } else if quota_request.is_some_and(|id| frame["id"] == id) {
+                    use fuzukue_server_protocol::rate_limits::{self, RateLimits};
+                    quota_request = None;
+                    if let Some(result) = frame.get("result") {
+                        usage.record(None, RateLimits::codex_account(result, rate_limits::now()));
                     }
                 } else if let Some((method, reply)) = frame["id"].as_u64().and_then(|id| pending.remove(&id)) {
                     let value = frame.get("result").map(|result| {

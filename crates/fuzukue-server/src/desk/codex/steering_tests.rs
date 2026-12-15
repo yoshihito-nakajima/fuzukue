@@ -33,10 +33,18 @@ for line in sys.stdin:
     if method == "initialize":
         emit(id=request, result={"userAgent": "steering-fixture"})
     elif method == "account/rateLimits/read":
+        if mode == "slow-quota":
+            quota_request = request
+            continue
         emit(id=request, result={})
     elif method == "turn/start":
         assert params["threadId"] == thread
         starts += 1
+        if mode == "slow-quota":
+            emit(id=quota_request, error={"code": -32601, "message": "Unavailable"})
+            emit(id=request, result={"turn": {"id": turn, "status": "inProgress"}})
+            answer("Ready")
+            continue
         if mode.startswith("recover-"):
             if starts == 2:
                 assert params["input"] == [{"type":"text", "text": "Continue the interrupted work in this conversation. Check what already completed before taking any action; do not repeat tools or changes. Report the result or a blocking uncertainty.", "text_elements":[]}]
@@ -174,7 +182,7 @@ impl Fixture {
                 .context("missing fixture turn")?;
             connection
                 .turn(
-                    &conversation(),
+                    &Opened { conversation: conversation(), resumed: true, effort_changed: false },
                     turn.text.clone(),
                     &server,
                     &turn,
@@ -268,6 +276,53 @@ fn conversation() -> Conversation {
 
 async fn reply(task: JoinHandle<Result<Option<String>>>) -> Result<Option<String>> {
     timeout(Duration::from_secs(5), task).await??
+}
+
+#[tokio::test]
+async fn an_unanswered_quota_probe_does_not_delay_the_first_turn() -> Result<()> {
+    let f = Fixture::new("slow-quota").await?;
+    let reply = timeout(Duration::from_millis(800), f.start()).await???;
+    assert_eq!(reply.as_deref(), Some("Ready"));
+    f.check_requests(&["turn/start"]).await
+}
+
+#[tokio::test]
+async fn queued_previews_share_checkpoints_without_merging_items() -> Result<()> {
+    let f = Fixture::new("preview").await?;
+    let turn = f.server.store.active_turn(&f.id)?.unwrap();
+    let servers = BTreeMap::new();
+    let approval = McpApproval {
+        connection: &f.connection,
+        server: &f.server,
+        turn: &turn,
+        mcp_servers: Some(&servers),
+    };
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let delta = |item: &str, text: &str| json!({"method":"item/agentMessage/delta", "params":{
+        "threadId":"desk", "turnId":"turn", "itemId":item, "delta":text
+    }});
+    tx.send(delta("draft", "準"))?;
+    tx.send(delta("draft", "備"))?;
+    tx.send(delta("draft", "中"))?;
+    tx.send(delta("final", "答"))?;
+    for _ in 0..65 {
+        tx.send(delta("final", "え"))?;
+    }
+    tx.send(json!({"method":"turn/completed", "params":{
+        "threadId":"desk", "turn":{"id":"turn", "status":"completed"}
+    }}))?;
+    let reply = follow(&mut events, "desk", "turn", false, &|| Ok(false),
+        Some(&approval), RPC_TIMEOUT, &mut ContextUsage::default(), None).await?;
+    assert_eq!(reply.unwrap(), format!("答{}", "え".repeat(65)));
+    let previews = f.events()?.into_iter().filter_map(|event| match event.body {
+        EventBody::ReplyPreview { text, replace } => Some((text, replace)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(previews, [
+        ("準".into(), true), ("備中".into(), false), ("答".into(), true),
+        ("え".repeat(32), false), ("え".repeat(32), false), ("え".into(), false)
+    ]);
+    f.check_requests(&[]).await
 }
 
 #[tokio::test]

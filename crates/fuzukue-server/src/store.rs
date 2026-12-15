@@ -661,9 +661,9 @@ impl Store {
         self.write(|tx| {
             anyhow::ensure!(!compaction::running(tx, thread)?, "The conversation is busy");
             let changed = tx.execute(
-                "UPDATE desk_conversations SET effort = ?2
+                "UPDATE desk_conversations SET effort = ?2, model_provider = ?5
                  WHERE thread_id = ?1 AND resumable = 1 AND conversation_id = ?3
-                   AND runtime = ?4 AND model_provider IS ?5 AND model IS ?6
+                   AND runtime = ?4 AND (model_provider IS NULL OR model_provider = ?5) AND model IS ?6
                    AND EXISTS(SELECT 1 FROM fast_desk_sessions WHERE thread_id = ?1) = ?7",
                 params![thread, session.effort, session.id, session.runtime,
                     session.model_provider, session.model, session.fast],
@@ -1824,6 +1824,35 @@ mod tests {
             db.admit(&id, "post", "Continue")?;
             assert_eq!(db.active_turn(&id)?.unwrap().permission_mode, mode);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn effort_change_preserves_fast_and_native_context_only_for_the_same_session() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = Store::open(&temp.path().join("desk.db"))?;
+        let thread = db.create("effort")?.id;
+        let mut session = Conversation {
+            id: "native".into(), runtime: "codex".into(), model: Some("fixture".into()),
+            effort: Some("medium".into()), fast: true, model_provider: None,
+        };
+        db.set_conversation(&thread, &session)?;
+        let snapshot = || db.read(|conn| compaction::snapshot(conn, &thread));
+        let original = snapshot()?;
+        session.effort = Some("high".into());
+        session.model_provider = Some("openai".into());
+        db.update_conversation_effort(&thread, &session)?;
+        assert_eq!(snapshot()?, original);
+        for stale in [
+            Conversation { id: "replaced".into(), ..session.clone() },
+            Conversation { runtime: "claude".into(), ..session.clone() },
+            Conversation { model: Some("other".into()), ..session.clone() },
+            Conversation { model_provider: Some("other".into()), ..session.clone() },
+            Conversation { fast: false, ..session.clone() },
+        ] {
+            assert!(db.update_conversation_effort(&thread, &stale).is_err());
+        }
+        assert_eq!(db.conversation(&thread)?, Some(session));
         Ok(())
     }
 
