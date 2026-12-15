@@ -171,6 +171,9 @@ fn run_service(home: PathBuf, settings: Settings, native: Option<&NativeService<
                 document_paths: RwLock::new(()),
                 running_work_locks: Default::default(),
             });
+            for backend in server.store.automatic_backends()? {
+                server.desk.auto_catalog(&server.home, backend);
+            }
             let result = tokio::select! {
                 result = Arc::clone(&server).serve(native) => result,
                 result = memory::serve(listener, Arc::clone(&server)) => result,
@@ -1124,7 +1127,8 @@ impl Server {
             }
             defaults.insert(role, default);
         }
-        Ok(Response::RoleModelSettings { defaults, overrides, catalog })
+        let last_auto = thread.map(|id| self.store.last_auto_models(id)).transpose()?.unwrap_or_default();
+        Ok(Response::RoleModelSettings { defaults, overrides, catalog, last_auto: Some(last_auto) })
     }
 
     async fn set_role_model(
@@ -1147,7 +1151,12 @@ impl Server {
             }
         }
         match self.store.set_role_model(thread, role, selection) {
-            Ok(()) => self.role_model_settings(thread, None),
+            Ok(()) => {
+                if let Some(backend) = selection.filter(|s| s.automatic).and_then(|s| s.backend) {
+                    self.desk.auto_catalog(&self.home, backend);
+                }
+                self.role_model_settings(thread, None)
+            },
             Err(err) => Ok(error("conversation_model", &err.to_string())),
         }
     }

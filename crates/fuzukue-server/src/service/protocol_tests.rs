@@ -562,6 +562,7 @@ async fn role_model_settings_inherit_and_persist_per_conversation() -> Result<()
 
     let legacy_front = server.resolve_role_model(&first, ModelRole::Front)?;
     let changed_front = ConversationModelSelection {
+        automatic: false,
         backend: Some(fuzukue_server_protocol::ConversationBackend::Claude),
         model: "fixture-sonnet".into(),
         effort: Some("high".into()),

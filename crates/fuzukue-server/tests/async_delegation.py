@@ -282,14 +282,15 @@ timeout = 10000
         assert created["permission_mode"] == snapshot()["permission_mode"] == "accept_edits"
         if mock_desk:
             heavy = dict(backend="codex", model="fixture-consult", effort="high")
-            bulk = dict(backend="codex", model="fixture-front", effort="low")
+            bulk = dict(backend="codex", model="fixture-front", effort="low", automatic=True)
+            delegated = dict(heavy, effort="low")
             response = request(address, op="set_role_model", role="heavy", selection=heavy)
             assert response["defaults"]["heavy"] == heavy, response
             response = request(address, op="set_role_model", thread_id=thread, role="bulk", selection=bulk)
             assert response["overrides"]["bulk"] == bulk, response
             (gate / "expected-role-models.json").write_text(json.dumps({
                 "WAIT_ALPHA": [heavy["model"], heavy["effort"]],
-                "WAIT_BETA": [bulk["model"], bulk["effort"]],
+                "WAIT_BETA": [delegated["model"], delegated["effort"]],
                 "NATIVE_FORM": ["fixture", None],
             }))
         ask("delegate", "Fixture delegate WAIT_ALPHA,WAIT_BETA",
@@ -297,6 +298,10 @@ timeout = 10000
             "and exactly WAIT_BETA as the second. These are running-job fixtures. "
             "Give a short acknowledgment and end your turn.")
         wait_for(lambda: all((gate / name).exists() for name in ("WAIT_ALPHA", "WAIT_BETA")), "both Toryo jobs")
+        if mock_desk:
+            settings = request(address, op="get_role_model_settings", thread_id=thread)
+            assert settings["last_auto"] == {"bulk": dict(selection=delegated, reason="delegated")}, settings
+            assert settings["overrides"]["bulk"] == bulk
         alpha, beta = ((gate / name).read_text() for name in ("WAIT_ALPHA", "WAIT_BETA"))
         assert alpha != beta
         wait_for(lambda: sum(e["type"] == "worker_status" and e.get("status") == "running"

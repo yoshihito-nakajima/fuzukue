@@ -29,7 +29,7 @@ use crate::{service::Server, store::{Store, Turn}};
 use anyhow::{Context, Result};
 use codex::{CodexDesk, ThreadSettings};
 use serde_json::Value;
-use std::{future::Future, io::{self, Write}, path::Path, time::Duration};
+use std::{future::Future, io::{self, Write}, path::Path, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, time::Instant};
 use fuzukue_server_protocol::{
     ConversationBackend, ConversationModelOption, Event, EventBody,
@@ -40,8 +40,8 @@ use fuzukue_server_protocol::{
 pub struct Desk {
     codex: CodexDesk,
     pub(crate) rate_limits: std::sync::Arc<crate::rate_limits::Usage>,
-    codex_models: ModelCache,
-    claude_models: ModelCache,
+    codex_models: Arc<ModelCache>,
+    claude_models: Arc<ModelCache>,
 }
 
 type ModelList = Vec<ConversationModelOption>;
@@ -52,21 +52,23 @@ struct CachedModels {
 }
 
 #[derive(Default)]
-struct ModelCache(Mutex<Option<CachedModels>>);
+struct ModelCache {
+    snapshot: std::sync::Mutex<Option<CachedModels>>,
+    refresh: Mutex<()>,
+}
 
 impl ModelCache {
-    // A provider may hold the lock for the entire CLI handshake. Never
-    // queue the display of already saved settings behind that work.
+    // Discovery only locks refresh, so routing can still read the last snapshot.
     fn ready(&self) -> Option<ModelList> {
-        let cache = self.0.try_lock().ok()?;
+        let cache = self.snapshot.lock().expect("model cache");
         let entry = cache.as_ref().filter(|entry| Instant::now() < entry.expires)?;
         Some(entry.result.clone().unwrap_or_default())
     }
 
     async fn get(&self, discover: impl Future<Output = Result<ModelList>>) -> Result<ModelList> {
         // Share an in-flight discovery with other requests for this provider only.
-        let mut cache = self.0.lock().await;
-        if let Some(entry) = cache.as_ref().filter(|entry| Instant::now() < entry.expires) {
+        let _refresh = self.refresh.lock().await;
+        if let Some(entry) = self.snapshot.lock().expect("model cache").as_ref().filter(|entry| Instant::now() < entry.expires) {
             return entry.result.clone().map_err(anyhow::Error::msg);
         }
         let result = discover_models(discover).await;
@@ -76,11 +78,18 @@ impl ModelCache {
         } else {
             Duration::from_secs(5)
         };
-        *cache = Some(CachedModels {
+        *self.snapshot.lock().expect("model cache") = Some(CachedModels {
             expires: Instant::now() + ttl,
             result: result.as_ref().cloned().map_err(|error| format!("{error:#}")),
         });
         result
+    }
+}
+
+async fn provider_models(home: &Path, backend: ConversationBackend) -> Result<ModelList> {
+    match backend {
+        ConversationBackend::Codex => codex::models(home).await,
+        ConversationBackend::Claude => claude::models(home).await,
     }
 }
 
@@ -148,16 +157,8 @@ impl Desk {
     pub(crate) async fn models(
         &self, server: &Server, backend: ConversationBackend, cached: bool,
     ) -> Result<ModelList> {
-        let cache = match backend {
-            ConversationBackend::Codex => &self.codex_models,
-            ConversationBackend::Claude => &self.claude_models,
-        };
-        let discover = async {
-            match backend {
-                ConversationBackend::Codex => codex::models(&server.home).await,
-                ConversationBackend::Claude => claude::models(&server.home).await,
-            }
-        };
+        let cache = self.model_cache(backend);
+        let discover = provider_models(&server.home, backend);
         if cached {
             cache.get(discover).await
         } else {
@@ -165,11 +166,55 @@ impl Desk {
         }
     }
 
+    fn model_cache(&self, backend: ConversationBackend) -> &Arc<ModelCache> {
+        match backend {
+            ConversationBackend::Codex => &self.codex_models,
+            ConversationBackend::Claude => &self.claude_models,
+        }
+    }
+
+    // Never delay a turn for discovery. Refresh after 15 minutes of use.
+    // Reuse the last successful list during refresh for up to an hour.
+    pub(crate) fn auto_catalog(&self, home: &Path, backend: ConversationBackend) -> ModelList {
+        let cache = self.model_cache(backend);
+        let locked = cache.snapshot.lock().expect("model cache");
+        let mut previous = Vec::new();
+        if let Some(entry) = locked.as_ref() {
+            let now = Instant::now();
+            if now < entry.expires {
+                return entry.result.clone().unwrap_or_default();
+            }
+            if let Ok(models) = &entry.result {
+                let since_expiry = now.duration_since(entry.expires);
+                if !models.is_empty() && since_expiry < Duration::from_secs(14 * 60) {
+                    return models.clone();
+                }
+                if since_expiry < Duration::from_secs(59 * 60) {
+                    previous.clone_from(models);
+                }
+            }
+        }
+        if cache.refresh.try_lock().is_err() { return previous; }
+        let cache = Arc::clone(cache);
+        let home = home.to_owned();
+        tokio::spawn(async move {
+            let _ = cache.get(provider_models(&home, backend)).await;
+        });
+        previous
+    }
+
     pub(crate) async fn compact(
         &self, server: &Server, claim: &crate::store::compaction::Claim,
     ) -> Result<crate::store::compaction::Outcome> {
         let saved = &claim.session;
-        let choice = server.resolve_role_model(&claim.thread, ModelRole::Front)?;
+        let mut choice = server.resolve_role_model(&claim.thread, ModelRole::Front)?;
+        if choice.automatic {
+            // Compact the resident session, not the baseline for a future turn.
+            if let Some(model) = &saved.model {
+                choice.model.clone_from(model);
+                choice.effort.clone_from(&saved.effort);
+            }
+        }
         let cwd = prepare_workspace(&server.home)?;
         let developer = crate::jobs::front_instructions(cwd)?;
         if choice.backend == Some(ConversationBackend::Claude) {
@@ -191,7 +236,13 @@ impl Desk {
         &self, server: &Server, turn: &mut Turn, request: Request<'_>, cwd: &Path,
     ) -> Result<Option<String>> {
         let developer = request.developer;
-        let first = self.reply_once(server, turn, request, cwd).await?;
+        let text = if turn.source() == "user" && turn.attachments.is_empty() && request.input.get("document").is_none() {
+            turn.text.as_str()
+        } else {
+            ""
+        };
+        let next = server.select_model(&turn.thread_id, ModelRole::Front, text, None)?;
+        let first = self.reply_once(server, turn, request, cwd, &next).await?;
         retry_empty(first, || async {
             let mut retry_turn = Turn {
                 thread_id: turn.thread_id.clone(), cursor: turn.cursor, text: turn.text.clone(),
@@ -202,7 +253,7 @@ impl Desk {
                 developer,
                 input: serde_json::json!({"instruction": "Please reply to the user now in the conversation's language."}),
             };
-            self.reply_once(server, &mut retry_turn, request, cwd).await
+            self.reply_once(server, &mut retry_turn, request, cwd, &next).await
         }).await
     }
 
@@ -212,6 +263,7 @@ impl Desk {
         turn: &mut Turn,
         mut request: Request<'_>,
         cwd: &Path,
+        next: &fuzukue_server_protocol::ConversationModelSelection,
     ) -> Result<Option<String>> {
         let home = &server.home;
         let store = &server.store;
@@ -224,7 +276,6 @@ impl Desk {
                 })).collect()
             );
         }
-        let next = server.resolve_role_model(&turn.thread_id, ModelRole::Front)?;
         let backend = next.backend.unwrap_or(ConversationBackend::Codex);
         turn.work.get_or_insert_with(|| serde_json::json!({}))["desk_backend"] = serde_json::json!(backend);
         let model = next.model.as_str();
@@ -235,8 +286,9 @@ impl Desk {
             return claude::reply(server, turn, request, saved, model, effort, cwd).await;
         }
         // Codex sessions pin their model. Reopen with transcript history if the setting changed.
-        let saved = saved.filter(|c| {
-            c.runtime == codex::RUNTIME && c.model.as_deref() == Some(model) && c.effort.as_deref() == effort
+        let previous = saved.filter(|c| c.runtime == codex::RUNTIME);
+        let saved = previous.as_ref().filter(|c| {
+            c.model.as_deref() == Some(model) && c.effort.as_deref() == effort
         });
         let servers = memory::codex_servers(server, &turn.thread_id, turn.permission_mode)?;
         let mcp_servers = Some(&servers);
@@ -253,7 +305,7 @@ impl Desk {
                     mode: turn.permission_mode,
                     mcp_servers,
                 },
-                saved.as_ref(),
+                saved,
             )
             .await?;
         let conversation = opened.conversation;
@@ -262,8 +314,11 @@ impl Desk {
             if !opened.resumed {
                 request.input["history"] = serde_json::to_value(history(store, turn)?)?;
             }
-            if saved.as_ref() != Some(&conversation) {
+            if saved != Some(&conversation) {
                 store.set_conversation(&turn.thread_id, &conversation)?;
+                if let Some(old) = previous.as_ref().filter(|c| c.id != conversation.id) {
+                    connection.release_idle(&old.id);
+                }
             }
             // After sending turn/start, even a lost acknowledgement may mean
             // tools ran. A recovered checkpoint must never resubmit that input.
@@ -291,7 +346,7 @@ impl Desk {
     pub(crate) async fn isolated_reply(
         &self, server: &Server, turn: &Turn, input: &str, instruction: &str,
     ) -> Result<Option<String>> {
-        let choice = server.resolve_role_model(&turn.thread_id, ModelRole::Consult)?;
+        let choice = server.select_model(&turn.thread_id, ModelRole::Consult, input, None)?;
         if choice.backend == Some(ConversationBackend::Claude) {
             return claude::consult(server, input, instruction, &choice).await.map(Some);
         }
@@ -524,7 +579,7 @@ mod model_cache_tests {
         assert_eq!(warm[0].efforts, ["low"]);
         assert_eq!(cache.ready(), Some(warm));
 
-        cache.0.lock().await.as_mut().unwrap().expires = Instant::now();
+        cache.snapshot.lock().unwrap().as_mut().unwrap().expires = Instant::now();
         assert!(cache.ready().is_none());
         assert!(cache.get(async { Ok(Vec::new()) }).await?.is_empty());
         assert_eq!(cache.ready(), Some(Vec::new()));

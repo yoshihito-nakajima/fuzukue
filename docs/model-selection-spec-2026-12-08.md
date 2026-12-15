@@ -1,21 +1,18 @@
 # モデル選択仕様（2026-12-08）
 
-## 決定された仕様
+## 選択操作（2026-12-15 更新）
 
-1. There are 5 roles: 応対役 (front desk), 軽い作業 (light work), 重い作業 (heavy work), 相談役 (consult), 大量の作業 (bulk work).
-2. GLOBAL settings: reached from the app's Settings. For each role there are two pulldowns (`<select>`-like): one for the model, one for the effort. These are the defaults.
-3. PER-CHAT settings: the chat's settings pane, opened from the pane, NOT from the chat body. For each role, the user picks "デフォルト" (follow global) or "上書き" (override). Override reveals that role's model and effort pulldowns.
-4. Changes apply automatically from the next chat turn or next job. Work already running is not switched.
-5. NOTHING about models is shown in the chat view itself: no header selector, no chips.
+- 対象は応対役・軽い作業・重い作業・相談役・大量の作業の 5 役。全体設定とチャット設定の両方でモデル一覧の先頭に「自動」を置き、その下にモデル名を並べる。
+- モデル名を選ぶと固定になり、推論強度を選べる。変更先で使えない強度は CLI の既定値に戻す。旧版の保存値は固定として扱う。
+- 「自動」は設定済みのモデルと推論強度を基準として保持する。個別に指定していないチャットは全体設定と同じ選択になる。チャットで個別に指定した役だけ「全体設定に戻す」を表示し、上書きを解除できる。自動で最後に選択したモデル・推論強度・理由はチャット設定にだけ表示する。本文や判定に使った文言は選択履歴に残さない。
+- 保存は変更のたびに行う。新しい選択は次の応答やジョブから有効になる。実行中のジョブや空応答の再試行には開始時の選択を使う。Codex でモデルまたは強度が変わると、履歴を渡してセッションを開き直す。手動圧縮では既存セッションのモデル・強度を使う。
 
-Keep per-conversation overrides in the server; map the existing per-conversation storage onto this role-based shape.
+## 自動選択の範囲
 
-## 実装方針
-
-- アプリの「設定」で役割ごとの既定値を編集する。チャットの「チャット設定」は右ペインから開く。モデルと推論の強さはプルダウンで選び、チャット本文にはモデル情報を表示しない。
-- グローバル設定と会話単位の上書きをサーバーで管理する。設定は変更ごとに保存する。上書きに切り替えた時点では、その役割の既定値を使う。
-- ターンやジョブの開始時に設定を解決する。実行中に選択が変わっても、開始済みの処理には影響しない。Codex のモデルまたは推論強度が変わった場合は、履歴を引き継いで新しいセッションを開始する。Claude には次のターンから新しいモデルと推論強度を渡す。
-- 選択肢は Codex と Claude の CLI から取得する。モデルを変更したときは、変更先でも利用できる推論強度を引き継ぐ。利用できない場合は CLI の既定値に戻す。
+- 同じサービスの各役に設定したモデルを候補とする。設定確認時や自動選択を使うサーバーの起動時に CLI から一覧を取得する。選択のための追加の推論は行わない。候補を確認できない間は基準を使用する。
+- 応対役は呼び出し前にローカルで文量と依頼の語句を判定する。短い言い換えや質問は軽い作業のモデルと low、調査・設計・レビューなどは重い作業のモデルと high を優先する。添付・文書付きの応答や曖昧な指示は基準を使う。相談役は質問文をもとに判定する。実料金やサーバーの混雑を予測する仕組みは含まない。
+- 自動の作業役では、応対役が委譲時に候補からモデルと強度を指定できる。サーバーは作業開始時に役割の設定と CLI の対応状況を照合する。指定がない場合や候補外の場合は作業区分・指示文から判定する。固定の役では指定を無視する。
+- 自動対応の有無は `role_model_settings` の `last_auto` で判別する。旧サーバーでは「自動」を表示しない。選択に `automatic` がない場合は固定とする。
 
 ## モデル一覧の段階的な取得
 
@@ -23,7 +20,7 @@ Keep per-conversation overrides in the server; map the existing per-conversation
 
 単体の所要時間と再取得回数は `python3 crates/fuzukue-server/tests/model_latency.py target/debug/fuzukue-server` で測定する。`--installed` を付けるとインストール済み CLI に一覧を問い合わせる。どちらも会話ターンを開始しない。
 
-## 推測
+## 既存設定との互換性
 
 - 既存の会話単位のモデル選択は「応対役」の上書きとして引き継ぐ。他の役割は既定値を継承する。
 - グローバル設定の初期値には既存の応対役・相談役の設定を使う。作業用の 3 役には既定の作業環境のモデルと推論強度を使い、既定の作業環境がない場合は応対役の初期値を使う。役割の導入前に保存されたジョブでは、該当する設定が追加されるまで既存のジョブまたは作業環境の設定を使う。

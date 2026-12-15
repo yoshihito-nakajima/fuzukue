@@ -80,11 +80,16 @@ def codex_fixture():
             result = {"account": {"type": "chatgpt"} if not Path("codex-signed-out").exists() else None}
         elif method == "model/list":
             assert params["includeHidden"] is False
-            model = "fixture-front" if params["cursor"] is None else "fixture-consult"
+            first = params["cursor"] is None
+            page = [("fixture-front", "Fixture Codex")] if first else [
+                ("fixture-consult", "Fixture Consult"),
+                ("fixture-light", "Fixture Light"),
+                ("fixture-heavy", "Fixture Heavy"),
+            ]
             result = {"data": [{
-                "model": model, "displayName": "Fixture Codex" if params["cursor"] is None else "Fixture Consult",
+                "model": model, "displayName": label,
                 "supportedReasoningEfforts": [{"reasoningEffort": effort} for effort in ("low", "high")],
-            }], "nextCursor": "next-page" if params["cursor"] is None else None}
+            } for model, label in page], "nextCursor": "next-page" if first else None}
         elif method == "config/read":
             Path("app-server.pid").write_text(str(os.getpid()))
             result = {"config": {"mcp_servers": {"registered": {}}}}
@@ -265,7 +270,16 @@ def codex_fixture():
             if original.startswith("Fixture delegate "):
                 for task in original.removeprefix("Fixture delegate ").split(","):
                     role = {"WAIT_ALPHA": "heavy", "WAIT_BETA": "bulk"}.get(task, "light")
-                    assert call_tool(thread, "delegate", instruction=task, role=role)["job_id"]
+                    choice = {}
+                    if task == "WAIT_ALPHA":
+                        # A fixed role must ignore a conflicting suggestion.
+                        assert "heavy" not in received["automatic_worker_models"]
+                        choice = dict(model="fixture-front", effort="low")
+                    elif task == "WAIT_BETA":
+                        options = received["automatic_worker_models"]["bulk"]
+                        assert "low" in options["fixture-consult"], options
+                        choice = dict(model="fixture-consult", effort="low")
+                    assert call_tool(thread, "delegate", instruction=task, role=role, **choice)["job_id"]
                 answer(thread, turn, "Jobs queued")
                 continue
             if original.startswith("Fixture cancel "):
@@ -557,9 +571,86 @@ def claude_fixture(args):
         emit(type="result", subtype="success", is_error=False, result=reply)
 
 
+def check_auto_models(address, home, create, saved, compact, stop, start):
+    """Measure socket-to-body latency with a local echo model, including session changes."""
+    thread = create("Automatic model selection")
+    quick = "この一文を短くして"
+    complex_task = "この仕様に矛盾がないか調べて"
+    front = dict(backend="codex", model="fixture-front", effort="high")
+    light = dict(backend="codex", model="fixture-light", effort="low")
+    heavy = dict(backend="codex", model="fixture-heavy", effort="high")
+    automatic = dict(front, automatic=True)
+    inputs = home / "desk-inputs"
+    previous = inputs.read_text().splitlines() if inputs.exists() else []
+
+    def set_role(role, selection, scope=None):
+        return request(address, op="set_role_model", thread_id=scope, role=role, selection=selection)
+
+    def turn(label, text, expected, reason=None):
+        started = time.perf_counter()
+        cursor = request(address, op="post_message", thread_id=thread,
+                         client_request_id=label, text=text)["cursor"]
+        first = None
+        reply = []
+        for event in replay(address, thread, cursor - 1, terminal):
+            if event["type"] == "reply_delta" and event["text"].strip():
+                if first is None:
+                    first = time.perf_counter()
+                reply.append(event["text"])
+        finished = time.perf_counter()
+        assert event["outcome"] == "completed" and "".join(reply) == text, (event, reply)
+        session, model, effort = saved(thread)
+        assert (model, effort) == (expected["model"], expected["effort"]), (label, model, effort)
+        assert json.loads((home / "mock-codex.json").read_text())[session] == [model, effort]
+        if reason:
+            settings = request(address, op="get_role_model_settings", thread_id=thread)
+            decision = settings["last_auto"]["front"]
+            assert decision["reason"] == reason and decision["selection"] == expected, decision
+        print(f"fixture_reply case={label} model={model} effort={effort} "
+              f"first_body_ms={1000*(first-started):.2f} finish_ms={1000*(finished-started):.2f}",
+              flush=True)
+        return session
+
+    initial = request(address, op="get_role_model_settings", thread_id=thread, discover=True)
+    assert not initial["defaults"]["front"].get("automatic") and not initial["last_auto"]
+    assert {light["model"], heavy["model"]} <= {option["model"] for option in initial["catalog"]}
+    set_role("light", light)
+    set_role("heavy", heavy)
+    enabled = set_role("front", automatic)
+    assert enabled["defaults"]["front"] == automatic
+    first = turn("quick", quick, light, "quick")
+    second = turn("reuse", quick, light, "quick")
+    assert second == first
+    compact(thread, "normal", "completed", 18)
+    third = turn("complex", complex_task, heavy, "complex")
+    assert third != first
+    fixed = set_role("front", front, thread)
+    assert fixed["overrides"]["front"] == front
+    turn("fixed", quick, front)
+    cleared = set_role("front", None, thread)
+    assert "front" not in cleared["overrides"] and cleared["defaults"]["front"] == automatic
+    turn("inherit", quick, light, "quick")
+    set_role("front", front)
+    enabled = set_role("front", automatic, thread)
+    assert enabled["overrides"]["front"] == automatic
+    turn("chat-auto", complex_task, heavy, "complex")
+    stop()
+    start()
+    restored = request(address, op="get_role_model_settings", thread_id=thread)
+    assert restored["overrides"]["front"] == automatic and restored["defaults"]["front"] == front
+    assert restored["last_auto"]["front"] == dict(selection=heavy, reason="complex")
+    set_role("front", None, thread)
+    turn("inherit-fixed", quick, front)
+    # Automatic routing must not add a classification turn.
+    assert inputs.read_text().splitlines() == previous + [
+        quick, quick, complex_task, quick, quick, complex_task, quick,
+    ]
+
+
 def exercise(server_binary, shots=None):
     with tempfile.TemporaryDirectory(prefix="fuzukue-server-resident-") as directory:
-        home = Path(directory)
+        # macOS can expose the same temporary directory as /var and /private/var.
+        home = Path(directory).resolve()
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
@@ -734,6 +825,9 @@ project_model = "fixture-worker"
 
         try:
             start()
+            if shots == "--auto-models":
+                check_auto_models(address, home, create, saved, compact, stop, start)
+                return
             if shots is not None:
                 root = Path(__file__).resolve().parents[3]
                 subprocess.run(
@@ -957,6 +1051,8 @@ project_model = "fixture-worker"
             assert [(row["backend"], row["model"], row["efforts"]) for row in catalog] == [
                 ("codex", "fixture-front", ["low", "high"]),
                 ("codex", "fixture-consult", ["low", "high"]),
+                ("codex", "fixture-light", ["low", "high"]),
+                ("codex", "fixture-heavy", ["low", "high"]),
                 ("claude", "fixture-sonnet", ["low", "high"]),
                 ("claude", "fixture-haiku", []),
             ], catalog
@@ -1067,6 +1163,7 @@ project_model = "fixture-worker"
             events = list(replay(address, approval_thread, cursor - 1, terminal))
             assert events[-1]["outcome"] == "failed", events
             assert sum(row["type"] == "approval" for row in events) == 1, events
+            check_auto_models(address, home, create, saved, compact, stop, start)
         except Exception:
             if fixture_log.exists():
                 print(fixture_log.read_text(), file=sys.stderr, end="")

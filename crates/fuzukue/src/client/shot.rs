@@ -1376,7 +1376,7 @@ impl Runner {
         let roles = ["front", "light", "heavy", "consult", "bulk"];
         for role in roles {
             self.assert_visible(cx, &format!("chat-model-{role}-model"), false)?;
-            self.assert_visible(cx, &format!("chat-model-{role}-effort"), false)?;
+            self.assert_visible(cx, &format!("chat-model-{role}-reset"), false)?;
         }
         self.click(cx, "title-settings")?;
         for role in roles {
@@ -1395,37 +1395,50 @@ impl Runner {
         self.scroll_settings_to(cx, &["global-model-front-model"])?;
         self.capture(cx, "fuzukue-client-global-models.png")?;
         self.scroll_settings_to(cx, &["global-model-heavy-model"])?;
-        self.choose_model_option(cx, "global-model-heavy-model", 1).await?;
-        self.wait_role_model(cx, None, "heavy", "fixture-consult", None).await?;
+        self.click(cx, "global-model-heavy-model")?;
+        self.wait_visible(cx, "global-model-heavy-model-option-2").await?;
+        self.capture(cx, "global-model-automatic-menu.png")?;
+        self.click(cx, "global-model-heavy-model-option-0")?;
+        self.wait_role_model(cx, None, "heavy", "fixture-model", None, true).await?;
+        self.assert_visible(cx, "global-model-heavy-effort", false)?;
+        self.choose_model_option(cx, "global-model-heavy-model", 2).await?;
+        self.wait_role_model(cx, None, "heavy", "fixture-consult", None, false).await?;
         self.key(cx, "escape")?;
 
         self.click(cx, "chat-settings")?;
         self.wait_visible(cx, "chat-model-front-model").await?;
-        self.assert_visible(cx, "chat-model-front-effort", false)?;
+        self.assert_visible(cx, "chat-model-front-reset", false)?;
         self.click(cx, "chat-model-front-model")?;
-        self.wait_visible(cx, "chat-model-front-model-option-0").await?;
-        self.capture(cx, "chat-model-inherit-menu.png")?;
+        self.wait_visible(cx, "chat-model-front-model-option-2").await?;
+        self.capture(cx, "chat-model-automatic-menu.png")?;
         self.click(cx, "chat-model-front-model-option-2")?;
-        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", None).await?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", None, false).await?;
         self.choose_model_option(cx, "chat-model-front-effort", 2).await?;
-        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high")).await?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), false).await?;
+        self.choose_model_option(cx, "chat-model-front-model", 0).await?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), true).await?;
+        self.wait_visible(cx, "chat-model-front-base").await?;
+        self.assert_visible(cx, "chat-model-front-effort", false)?;
+        self.capture(cx, "chat-model-automatic.png")?;
+        self.choose_model_option(cx, "chat-model-front-model", 2).await?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), false).await?;
         for role in ["light", "heavy", "consult", "bulk"] {
             // The chat settings popover scrolls when the window is short.
             self.scroll_area_to(cx, "chat-settings-content", &[&format!("chat-model-{role}-model")])?;
             self.assert_visible(cx, &format!("chat-model-{role}-model"), true)?;
-            self.assert_visible(cx, &format!("chat-model-{role}-effort"), false)?;
+            self.assert_visible(cx, &format!("chat-model-{role}-reset"), false)?;
         }
         self.scroll_area_to(cx, "chat-settings-content", &["chat-model-front-model"])?;
         self.capture(cx, "fuzukue-client-chat-settings.png")?;
         self.capture(cx, "dogfood-chat-model.png")?;
         ensure!(matches!(wire::command(address, &Request::GetConversationModel { thread_id: review.clone() }).await?,
             Response::ConversationModel { model: None, .. }));
-        self.choose_model_option(cx, "chat-model-front-model", 0).await?;
+        self.click(cx, "chat-model-front-reset")?;
         let until = Instant::now() + Duration::from_secs(12);
         loop {
             let visible = cx.update_window(self.handle, |_, window, cx| {
                 window.draw(cx).clear(cx);
-                window.shot_element_bounds("chat-model-front-effort").is_some()
+                window.shot_element_bounds("chat-model-front-reset").is_some()
             })?;
             if !visible { break; }
             ensure!(Instant::now() < until, "The inherited role still shows override controls");
@@ -1669,6 +1682,7 @@ impl Runner {
 
     async fn wait_role_model(
         &self, cx: &mut AsyncApp, thread: Option<&str>, role: &str, model: &str, effort: Option<&str>,
+        automatic: bool,
     ) -> Result<()> {
         let address = self.update(cx, |view, _, _| view.address)?;
         let request = Request::GetRoleModelSettings { thread_id: thread.map(str::to_owned), discover: false };
@@ -1678,7 +1692,8 @@ impl Runner {
             let response = serde_json::to_value(response)?;
             let scope = if thread.is_some() { "overrides" } else { "defaults" };
             let choice = &response[scope][role];
-            if choice["model"] == model && choice["effort"].as_str() == effort {
+            if choice["model"] == model && choice["effort"].as_str() == effort
+                && choice["automatic"].as_bool().unwrap_or(false) == automatic {
                 // Let the settings pane consume the response before opening its next field.
                 smol::Timer::after(Duration::from_millis(50)).await;
                 return Ok(());
@@ -1692,10 +1707,16 @@ impl Runner {
         use fuzukue_server_protocol::{ConversationBackend, ModelRole};
         self.click(cx, "chat-settings")?;
         self.wait_visible(cx, "chat-model-front-model").await?;
-        self.choose_model_option(cx, "chat-model-front-model", 3).await?;
-        self.wait_role_model(cx, Some(thread), "front", "fixture-sonnet", Some("low")).await?;
+        // The automatic option is available before the model catalog arrives.
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while self.update(cx, |view, _, cx| view.chat_role_models.as_ref().unwrap().read(cx).discovering)? {
+            ensure!(Instant::now() < deadline, "Waiting for the model catalog");
+            smol::Timer::after(Duration::from_millis(15)).await;
+        }
+        self.choose_model_option(cx, "chat-model-front-model", 5).await?;
+        self.wait_role_model(cx, Some(thread), "front", "fixture-sonnet", Some("low"), false).await?;
         self.choose_model_option(cx, "chat-model-front-effort", 2).await?;
-        self.wait_role_model(cx, Some(thread), "front", "fixture-sonnet", Some("high")).await?;
+        self.wait_role_model(cx, Some(thread), "front", "fixture-sonnet", Some("high"), false).await?;
         self.capture(cx, "chat-model-picker.png")?;
         self.click(cx, "chat-settings")?;
 
@@ -1737,7 +1758,7 @@ impl Runner {
 
         self.click(cx, "chat-settings")?;
         self.wait_visible(cx, "chat-model-front-model").await?;
-        self.choose_model_option(cx, "chat-model-front-model", 0).await?;
+        self.click(cx, "chat-model-front-reset")?;
         self.wait(cx, "the inherited Codex model restores the image limit", |view| {
             view.chat_image_limit.is_none() && view.chat_image_limit_task.is_none()
         }).await?;

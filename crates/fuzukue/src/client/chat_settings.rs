@@ -4,10 +4,11 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
 use anyhow::{Result, bail};
-use fuzukue_i18n::Locale;
+use fuzukue_i18n::{FluentArgs, Locale};
 use fuzukue_server_protocol::{
-    CLAUDE_IMAGE_LIMIT, ConversationBackend, ConversationModelOption, ConversationModelSelection,
-    ACTIVE_JOB_LIMIT_RANGE, TORYO_SLOTS_PER_WORKSPACE_RANGE, ChatDefaults, ModelRole, PermissionMode, Request, Response, negotiation,
+    ACTIVE_JOB_LIMIT_RANGE, AutoModelDecision, AutoModelReason, CLAUDE_IMAGE_LIMIT, ChatDefaults,
+    ConversationBackend, ConversationModelOption, ConversationModelSelection, ModelRole,
+    PermissionMode, Request, Response, TORYO_SLOTS_PER_WORKSPACE_RANGE, negotiation,
 };
 use gpui_kit::{
     Anchor, AnyElement, Context, Entity, WeakEntity, Window,
@@ -301,6 +302,111 @@ pub(super) struct ModelSettings {
     pub(super) defaults: BTreeMap<ModelRole, ConversationModelSelection>,
     pub(super) overrides: BTreeMap<ModelRole, ConversationModelSelection>,
     pub(super) catalog: Vec<ConversationModelOption>,
+    last_auto: Option<BTreeMap<ModelRole, AutoModelDecision>>,
+}
+
+type ModelMenuItem = (String, bool, ConversationModelSelection);
+
+struct ModelMenu {
+    current: String,
+    options: Vec<ModelMenuItem>,
+    baseline: Option<String>,
+    effort: Option<(String, Vec<ModelMenuItem>)>,
+}
+
+impl ModelSettings {
+    fn model_menu(&self, locale: Locale, role: ModelRole, chat: bool) -> ModelMenu {
+        let default = &self.defaults[&role];
+        let selection = if chat {
+            self.overrides.get(&role)
+        } else {
+            Some(default)
+        };
+        let choice = selection.unwrap_or(default);
+        let automatic = locale.text("fuzukue-client-model-automatic");
+        let auto = self.last_auto.is_some() && choice.automatic;
+        let mut options = Vec::new();
+        // Older servers silently ignore the automatic flag.
+        if self.last_auto.is_some() {
+            options.push((
+                automatic.to_owned(),
+                auto,
+                ConversationModelSelection {
+                    automatic: true,
+                    ..choice.clone()
+                },
+            ));
+        }
+
+        let mut model = None;
+        for option in &self.catalog {
+            let same = Some(option.backend) == choice.backend && option.model == choice.model;
+            if same {
+                model = Some(option);
+            }
+            options.push((
+                model_label(Some(option.backend), &option.label),
+                !auto && same,
+                ConversationModelSelection {
+                    automatic: false,
+                    backend: Some(option.backend),
+                    model: option.model.clone(),
+                    effort: choice
+                        .effort
+                        .clone()
+                        .filter(|e| same || option.efforts.contains(e)),
+                },
+            ));
+        }
+        let label = model_label(
+            choice.backend,
+            model.map_or(choice.model.as_str(), |option| &option.label),
+        );
+        // Keep the saved model selectable while discovery is pending or unavailable.
+        if model.is_none() && choice.backend.is_some() {
+            options.push((
+                label.clone(),
+                !auto,
+                ConversationModelSelection {
+                    automatic: false,
+                    ..choice.clone()
+                },
+            ));
+        }
+        let baseline = auto.then(|| {
+            let mut args = FluentArgs::new();
+            args.set("model", label.as_str());
+            args.set("effort", effort_label(&locale, choice.effort.as_deref()));
+            locale.format("fuzukue-client-model-base", &args)
+        });
+        let current = if auto { automatic.to_owned() } else { label };
+        let effort = (!auto).then(|| {
+            let choices = std::iter::once(None)
+                .chain(
+                    model
+                        .into_iter()
+                        .flat_map(|option| option.efforts.iter().cloned().map(Some)),
+                )
+                .map(|effort| {
+                    (
+                        effort_label(&locale, effort.as_deref()),
+                        choice.effort == effort,
+                        ConversationModelSelection {
+                            effort,
+                            ..choice.clone()
+                        },
+                    )
+                })
+                .collect();
+            (effort_label(&locale, choice.effort.as_deref()), choices)
+        });
+        ModelMenu {
+            current,
+            options,
+            baseline,
+            effort,
+        }
+    }
 }
 
 impl RoleModels {
@@ -364,6 +470,7 @@ impl RoleModels {
                 defaults,
                 overrides,
                 catalog,
+                last_auto,
             }) if ModelRole::ALL
                 .iter()
                 .all(|role| defaults.contains_key(role)) =>
@@ -375,6 +482,7 @@ impl RoleModels {
                     defaults,
                     overrides,
                     catalog,
+                    last_auto,
                 });
             }
             result => {
@@ -461,122 +569,64 @@ impl RoleModels {
             ModelRole::Consult => "fuzukue-client-model-role-consult",
             ModelRole::Bulk => "fuzukue-client-model-role-bulk",
         });
-        let default = &settings.defaults[&role];
-        let selection = settings.overrides.get(&role);
-        let editable = self.thread.is_none() || selection.is_some();
+        let menu = settings.model_menu(*locale, role, self.thread.is_some());
+        let last = self
+            .thread
+            .as_ref()
+            .and_then(|_| settings.last_auto.as_ref()?.get(&role));
+        let note = |suffix: &str, text: String| {
+            div()
+                .id(format!("{id}-{suffix}"))
+                .text_xs()
+                .whitespace_normal()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+        };
         v_flex()
             .gap_1()
-            .child(div().font_semibold().child(label))
-            .child(self.model_fields(
-                &id,
-                role,
-                selection.unwrap_or(default),
-                editable,
-                settings,
-                cx,
-            ))
-    }
-
-    fn model_fields(
-        &self,
-        id: &str,
-        role: ModelRole,
-        choice: &ConversationModelSelection,
-        editable: bool,
-        settings: &ModelSettings,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let model = settings
-            .catalog
-            .iter()
-            .find(|option| Some(option.backend) == choice.backend && option.model == choice.model);
-        let inherit = self.locale.text("fuzukue-client-model-inherit");
-        let mut model_options = Vec::new();
-        if self.thread.is_some() {
-            model_options.push((inherit.to_string(), !editable, None));
-        }
-        model_options.extend(settings.catalog.iter().map(|option| {
-            let selected =
-                editable && Some(option.backend) == choice.backend && option.model == choice.model;
-            let selection = ConversationModelSelection {
-                backend: Some(option.backend),
-                model: option.model.clone(),
-                effort: choice
-                    .effort
-                    .clone()
-                    .filter(|effort| option.efforts.contains(effort)),
-            };
-            (
-                model_label(selection.backend, &option.label),
-                selected,
-                Some(selection),
-            )
-        }));
-        if self.thread.is_some() && !editable && model.is_none() && choice.backend.is_some() {
-            model_options.push((
-                model_label(choice.backend, &choice.model),
-                false,
-                Some(choice.clone()),
-            ));
-        }
-        let effort_options = std::iter::once(None)
-            .chain(
-                model
-                    .into_iter()
-                    .flat_map(|option| option.efforts.iter().cloned().map(Some)),
-            )
-            .map(|effort| {
-                (
-                    effort_label(&self.locale, effort.as_deref()),
-                    choice.effort == effort,
-                    Some(ConversationModelSelection {
-                        effort,
-                        ..choice.clone()
-                    }),
-                )
-            })
-            .collect();
-        let model_field = self.locale.text("fuzukue-client-model-field");
-        let effort_field = self.locale.text("fuzukue-client-model-effort");
-        let label = model_label(
-            choice.backend,
-            model.map_or(choice.model.as_str(), |option| &option.label),
-        );
-        let current = if editable {
-            label
-        } else {
-            format!("{inherit} · {label}")
-        };
-
-        h_flex()
-            .items_end()
-            .gap_2()
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.dropdown(
-                        format!("{id}-model"),
-                        model_field,
-                        current,
-                        role,
-                        model_options,
-                        cx,
-                    )),
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().font_semibold().child(label))
+                    .when(self.thread.is_some() && settings.overrides.contains_key(&role), |row| {
+                        row.child(
+                            touch_button(format!("{id}-reset"))
+                                .label(locale.text("fuzukue-client-model-reset"))
+                                .disabled(self.pending)
+                                .on_click(cx.listener(move |panel, _, _, cx| panel.save(role, None, cx))),
+                        )
+                    }),
             )
-            .children(editable.then(|| {
-                v_flex()
-                    .gap_1()
-                    .child(div().text_xs().child(effort_field))
-                    .child(self.dropdown(
-                        format!("{id}-effort"),
-                        effort_field,
-                        effort_label(&self.locale, choice.effort.as_deref()),
+            .child(
+                h_flex()
+                    .items_end()
+                    .gap_2()
+                    .child(v_flex().flex_1().min_w_0().child(self.dropdown(
+                        format!("{id}-model"),
+                        locale.text("fuzukue-client-model-field"),
+                        menu.current,
                         role,
-                        effort_options,
+                        menu.options,
                         cx,
-                    ))
-            }))
+                    )))
+                    .children(menu.effort.map(|(current, options)| {
+                        let field = locale.text("fuzukue-client-model-effort");
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().child(field))
+                            .child(self.dropdown(
+                                format!("{id}-effort"),
+                                field,
+                                current,
+                                role,
+                                options,
+                                cx,
+                            ))
+                    })),
+            )
+            .children(menu.baseline.map(|base| note("base", base)))
+            .children(last.map(|decision| note("last-auto", auto_summary(*locale, decision))))
     }
 
     fn dropdown(
@@ -585,10 +635,12 @@ impl RoleModels {
         field: &str,
         current: String,
         role: ModelRole,
-        options: Vec<(String, bool, Option<ConversationModelSelection>)>,
+        options: Vec<ModelMenuItem>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let view = cx.weak_entity();
+        let using_global = self.thread.is_some()
+            && self.settings.as_ref().is_some_and(|s| !s.overrides.contains_key(&role));
         touch_button(id.clone())
             .outline()
             .w_full()
@@ -612,9 +664,10 @@ impl RoleModels {
                         })
                         .checked(checked)
                         .on_click(move |_, _, cx| {
-                            if !checked {
+                            // Selecting the same model explicitly pins it to this chat.
+                            if !checked || using_global {
                                 let _ = view
-                                    .update(cx, |this, cx| this.save(role, selection.clone(), cx));
+                                    .update(cx, |this, cx| this.save(role, Some(selection.clone()), cx));
                             }
                         }),
                     );
@@ -630,6 +683,18 @@ impl Render for RoleModels {
         v_flex()
             .gap_3()
             .text_sm()
+            .when(
+                self.settings.as_ref().is_some_and(|s| s.last_auto.is_some()),
+                |panel| {
+                    panel.child(
+                        div()
+                            .text_xs()
+                            .whitespace_normal()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(self.locale.text("fuzukue-client-model-automatic-help")),
+                    )
+                },
+            )
             .children(
                 self.settings.as_ref().into_iter().flat_map(|settings| {
                     ModelRole::ALL.map(|role| self.role_row(role, settings, cx))
@@ -644,6 +709,22 @@ impl Render for RoleModels {
                     .map(|error| div().text_color(cx.theme().danger).child(error.clone())),
             )
     }
+}
+
+fn auto_summary(locale: Locale, decision: &AutoModelDecision) -> String {
+    let choice = &decision.selection;
+    let reason = locale.text(match decision.reason {
+        AutoModelReason::Quick => "fuzukue-client-model-auto-quick",
+        AutoModelReason::Complex => "fuzukue-client-model-auto-complex",
+        AutoModelReason::Standard => "fuzukue-client-model-auto-standard",
+        AutoModelReason::Delegated => "fuzukue-client-model-auto-delegated",
+        AutoModelReason::Fallback => "fuzukue-client-model-auto-fallback",
+    });
+    let mut args = FluentArgs::new();
+    args.set("model", model_label(choice.backend, &choice.model));
+    args.set("effort", effort_label(&locale, choice.effort.as_deref()));
+    args.set("reason", reason);
+    locale.format("fuzukue-client-model-last-auto", &args)
 }
 
 fn model_label(backend: Option<ConversationBackend>, label: &str) -> String {
@@ -820,5 +901,155 @@ impl Client {
                 }
             });
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn baseline() -> ConversationModelSelection {
+        ConversationModelSelection {
+            automatic: true,
+            backend: Some(ConversationBackend::Codex),
+            model: "fixture-front".into(),
+            effort: Some("high".into()),
+        }
+    }
+
+    fn settings() -> ModelSettings {
+        ModelSettings {
+            defaults: BTreeMap::from([(ModelRole::Front, baseline())]),
+            overrides: BTreeMap::new(),
+            catalog: vec![
+                ConversationModelOption {
+                    backend: ConversationBackend::Codex,
+                    model: "fixture-front".into(),
+                    label: "Astra".into(),
+                    efforts: vec!["high".into()],
+                },
+                ConversationModelOption {
+                    backend: ConversationBackend::Claude,
+                    model: "fixture-other".into(),
+                    label: "Other".into(),
+                    efforts: vec!["low".into()],
+                },
+            ],
+            last_auto: Some(BTreeMap::new()),
+        }
+    }
+
+    #[test]
+    fn both_model_menus_start_with_automatic_followed_by_model_names() {
+        let role = ModelRole::Front;
+        let locale = Locale::JAPANESE;
+        let mut settings = settings();
+        let global = settings.model_menu(locale, role, false);
+        assert_eq!(global.current, "自動");
+        assert_eq!(global.options[0], ("自動".into(), true, baseline()));
+        assert!(global.effort.is_none());
+        let base = global.baseline.unwrap();
+        assert!(base.contains("Codex · Astra") && base.contains("高"));
+
+        let chat = settings.model_menu(locale, role, true);
+        assert_eq!(chat.current, "自動");
+        assert_eq!(chat.options, global.options);
+        let fixed = ConversationModelSelection {
+            automatic: false,
+            ..baseline()
+        };
+        assert_eq!(
+            chat.options[1],
+            ("Codex · Astra".into(), false, fixed.clone())
+        );
+        let other = &chat.options[2].2;
+        assert!(!other.automatic && other.effort.is_none());
+
+        settings.overrides.insert(role, fixed);
+        let explicit = settings.model_menu(locale, role, true);
+        assert_eq!(explicit.current, "Codex · Astra");
+        assert!(explicit.options[1].1);
+        assert!(explicit.baseline.is_none());
+        assert_eq!(explicit.effort.unwrap().0, "高");
+        assert_eq!(explicit.options[0].2, baseline());
+    }
+
+    #[test]
+    fn every_role_has_its_own_automatic_choice_in_both_menus() {
+        let mut settings = settings();
+        let fixed = ConversationModelSelection { automatic: false, ..baseline() };
+        settings.defaults = ModelRole::ALL.into_iter().map(|role| (role, fixed.clone())).collect();
+        for selected in ModelRole::ALL {
+            for chat in [false, true] {
+                let menu = settings.model_menu(Locale::JAPANESE, selected, chat);
+                assert_eq!(menu.options[0], ("自動".into(), false, baseline()));
+                assert_eq!(menu.options[1], ("Codex · Astra".into(), true, fixed.clone()));
+                if chat {
+                    settings.overrides.insert(selected, menu.options[0].2.clone());
+                } else {
+                    settings.defaults.insert(selected, menu.options[0].2.clone());
+                }
+                for role in ModelRole::ALL {
+                    let current = settings.model_menu(Locale::JAPANESE, role, chat);
+                    assert_eq!(current.options[0].1, role == selected);
+                    assert_eq!(current.effort.is_some(), role != selected);
+                }
+                settings.overrides.clear();
+                settings.defaults.insert(selected, fixed.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn missing_catalog_keeps_a_path_back_to_the_fixed_model() {
+        let mut settings = settings();
+        settings.catalog.clear();
+        let fixed = ConversationModelSelection {
+            automatic: false,
+            ..baseline()
+        };
+        for chat in [false, true] {
+            let menu = settings.model_menu(Locale::JAPANESE, ModelRole::Front, chat);
+            let last = menu.options.last().unwrap();
+            assert_eq!(last.0, "Codex · fixture-front");
+            assert_eq!(last.2, fixed);
+        }
+    }
+
+    #[test]
+    fn older_servers_have_no_automatic_option() {
+        let mut settings = settings();
+        settings.last_auto = None;
+        settings
+            .defaults
+            .get_mut(&ModelRole::Front)
+            .unwrap()
+            .automatic = false;
+        let global = settings.model_menu(Locale::JAPANESE, ModelRole::Front, false);
+        assert_eq!(global.options.len(), 2);
+        assert_eq!(global.options[0].0, "Codex · Astra");
+        let chat = settings.model_menu(Locale::JAPANESE, ModelRole::Front, true);
+        assert_eq!(chat.options, global.options);
+    }
+
+    #[test]
+    fn last_automatic_choice_includes_model_effort_and_localized_reason() {
+        for (locale, effort, reason) in [
+            (Locale::JAPANESE, "高", "応対役が選択"),
+            (
+                Locale::supported("en").unwrap(),
+                "High",
+                "Chosen by the front desk",
+            ),
+        ] {
+            let decision = AutoModelDecision {
+                selection: baseline(),
+                reason: AutoModelReason::Delegated,
+            };
+            let summary = auto_summary(locale, &decision);
+            assert!(summary.contains("Codex · fixture-front"));
+            assert!(summary.contains(effort));
+            assert!(summary.contains(reason));
+        }
     }
 }

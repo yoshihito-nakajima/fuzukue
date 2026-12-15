@@ -424,14 +424,16 @@ impl Connection {
         if self.idle.lock().expect("idle threads").is_empty() {
             return Ok(());
         }
-        store.release_closed_desk_threads(RUNTIME, |id| {
-            let mut idle = self.idle.lock().expect("idle threads");
-            if idle.contains_key(&id)
-                && self.commands.try_send(Command::Disconnect(id.clone())).is_ok()
-            {
-                idle.remove(&id);
-            }
-        })
+        store.release_closed_desk_threads(RUNTIME, |id| self.release_idle(&id))
+    }
+
+    // Once an automatic switch replaces the saved session, it cannot be
+    // resumed. Leave the idle timeout in charge if the command queue is full.
+    pub(super) fn release_idle(&self, id: &str) {
+        let mut idle = self.idle.lock().expect("idle threads");
+        if idle.contains_key(id) && self.commands.try_send(Command::Disconnect(id.to_owned())).is_ok() {
+            idle.remove(id);
+        }
     }
 
     pub async fn disconnect(&self, id: String) {

@@ -764,12 +764,31 @@ impl ConversationBackend {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationModelSelection {
+    /// Keep the stored model and effort as the baseline for automatic selection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
     // A model saved by an older client uses the configured desk backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<ConversationBackend>,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoModelDecision {
+    pub selection: ConversationModelSelection,
+    pub reason: AutoModelReason,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoModelReason {
+    Delegated,
+    Quick,
+    Complex,
+    Standard,
+    Fallback,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1051,6 +1070,9 @@ pub enum Response {
     RoleModelSettings {
         defaults: std::collections::BTreeMap<ModelRole, ConversationModelSelection>,
         overrides: std::collections::BTreeMap<ModelRole, ConversationModelSelection>,
+        /// Absent on servers that do not support automatic selection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_auto: Option<std::collections::BTreeMap<ModelRole, AutoModelDecision>>,
         catalog: Option<Vec<ConversationModelOption>>,
     },
     RoleModelCatalog {
