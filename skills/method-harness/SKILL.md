@@ -22,7 +22,9 @@ m impact "$id"
 rg -n -F -- "$id" "$project/route"
 ```
 
-When fresh execution evidence is needed, inspect the affected run card's command, directory and inputs, then use `m run "$run_id"` for that card. After rereading an affected correspondence, refresh its map with `m anchor "$map_id" --to "$id"`. Check the route again and generate the reading edition in one build.
+When fresh execution evidence is needed, select one run card. Inspect it with `m show "$run_id"`, then obtain a non-executing preview with `m run "$run_id" --preview`. Review the resolved argument list, working directory, declared inputs and existing record with the user. Only after approval of that exact plan, pass its token to `m run "$run_id" --approved-plan "$token"`. A changed plan needs a fresh preview and approval. Never fall back to an unguarded run after an error.
+
+Check the exit status and `runs/$run_id.json`. Compare the affected sources, output and cited passages before refreshing a map with `m anchor "$map_id" --to "$id"`. Check the route again and generate the reading edition in one build.
 
 ```sh
 m check --route "$route"

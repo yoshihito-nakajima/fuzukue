@@ -13,6 +13,9 @@ mod writing;
 pub(super) const USAGE: &str = "Usage: secretaire research-harness <command>\n\
     \x20 export-skills <new-dir>\n\
     \x20 cards <workspace> <deck>\n\
+    \x20 book [--root WORKSPACE] <structure|excerpt|course-structure|sync>\n\
+    \x20 literature [--root DIR] <status|compare --json|ledger|import|screen|record|export>\n\
+    \x20 slide [--root WORKSPACE] <check|anchor|export|map>\n\
     \x20 method [--root DIR] <init|check|status|anchor|set-status|run|html|reader|list|show|search|new|closure|impact|graph|fingerprints>\n\
     \x20 writing [--root DIR] <init|check|build|render|read|anchor|load|html|exemplar|status|graph|impact|terms|new|inspect|preview-edit|save-edit|save-comments>\n\
     \x20 comment-layer PAGE [--lang TAG] [--out FILE]";
@@ -47,6 +50,22 @@ fn run(args: &[OsString]) -> Result<i32> {
     if matches!(args, ["--help" | "-h"]) || args.is_empty() && group != "comment-layer" {
         println!("{USAGE}");
         return Ok(if args.is_empty() { 2 } else { 0 });
+    }
+
+    if matches!(group, "book" | "literature" | "slide") {
+        // Mac Dev ships this executable, even when fuzukue-cards is absent.
+        // Use the same parsers and protection of sources as that executable.
+        if root.is_some_and(|path| path.as_os_str().is_empty() || path.to_string_lossy().starts_with('-')) {
+            bail!("--root requires a directory");
+        }
+        let path = root.unwrap_or_else(|| Path::new("."));
+        let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let ok = match group {
+            "book" => fuzukue_cards::book_harness::run(path, &args)?,
+            "slide" => fuzukue_cards::slide_harness::run(path, &args)?,
+            _ => fuzukue_cards::literature::cli::run(path, root.is_some(), &args)?,
+        };
+        return Ok(i32::from(!ok));
     }
 
     let (command, rest) = if group == "comment-layer" {
@@ -84,7 +103,12 @@ fn run(args: &[OsString]) -> Result<i32> {
             let source = Path::new(parsed.pos[0]);
             let output = parsed.get("--out").map(Path::new).unwrap_or(source);
             let html = fuzukue_reading::html::inject_comment_layer(&read(source)?, parsed.get("--lang"));
-            fs::write(output, html).with_context(|| format!("write {}", output.display()))?;
+            if parsed.get("--out").is_some() {
+                // An explicit destination is a copy. Do not overwrite review notes.
+                create(output, html)?;
+            } else {
+                fs::write(output, html).with_context(|| format!("write {}", output.display()))?;
+            }
             println!("-> {}", display_path(output));
             Ok(0)
         }

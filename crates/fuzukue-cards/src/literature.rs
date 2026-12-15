@@ -1,7 +1,9 @@
-//! Read-only loading and review of a canonical literature harness.
+//! Loading, screening and review of a canonical literature harness.
 
+pub mod cli;
 mod format;
 mod input;
+mod ledger;
 pub mod index;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -156,7 +158,7 @@ pub struct Harness {
 }
 
 impl Harness {
-    /// Read direct canonical inputs under a relative root. Malformed inputs
+    /// Read direct canonical inputs under a local corpus root. Malformed inputs
     /// fail loading. Unresolved links appear in the returned diagnostics.
     pub fn load(root: &Path) -> Result<Self> {
         Self::load_input(&mut Input::new(root)?, &BTreeMap::new())

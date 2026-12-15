@@ -1,5 +1,7 @@
 //! Local Book exports. Source decks and course ledgers are read-only inputs.
 
+mod legacy;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
@@ -39,32 +41,23 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
         [flag, slug, rest @ ..]
             if flag == "--route" && matches!(command.as_str(), "structure" | "excerpt") =>
         {
-            ensure!(
-                !slug.is_empty()
-                    && slug
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')),
-                "invalid route slug"
-            );
-            let base = Path::new("route").join(slug);
-            cfg.structure = base.join("route.yaml");
-            cfg.dirs = vec!["pool".into(), base.join("cards")];
-            ensure!(
-                workspace_paths::resolve(&workspace, &deck, &cfg.structure)?.is_file(),
-                "missing route {slug}"
-            );
-            (Some(slug.as_str()), rest)
+            (
+                Some(legacy::Route::load(&workspace, &deck, &mut cfg, slug)?),
+                rest,
+            )
         }
         _ => (None, options),
     };
     match (command.as_str(), options) {
         ("structure", output) => {
             let out = output_path(&workspace, output)?;
-            let (layout, sections) = layout(&workspace, &deck, &cfg)?;
-            emit_json(
-                out.as_deref(),
-                &json!({ "sections": sections, "layout": layout }),
-            )?;
+            let result = if let Some(route) = route {
+                json!({ "sections": route.sections, "layout": route.layout, "route_order": route.order })
+            } else {
+                let (layout, sections) = layout(&workspace, &deck, &cfg)?;
+                json!({ "sections": sections, "layout": layout })
+            };
+            emit_json(out.as_deref(), &result)?;
         }
         ("sync", []) => {
             let report = reading_sync::check(&workspace, &deck)?;
@@ -222,7 +215,7 @@ struct Excerpt<'a> {
     schema: u32,
     deck: &'a Path,
     #[serde(skip_serializing_if = "Option::is_none")]
-    route: Option<&'a str>,
+    route: Option<String>,
     source_base: PathBuf,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -241,6 +234,10 @@ struct ExcerptCard {
     sources: Value,
     #[serde(skip_serializing_if = "Value::is_null")]
     proves: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    aliases: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    owner_route: Value,
     manuscript_ranges: Vec<ManuscriptRange>,
     parts: Vec<ExcerptPart>,
 }
@@ -270,10 +267,13 @@ fn excerpt<'a>(
     cfg: &DeckConfig,
     mode: &str,
     selection: &str,
-    route: Option<&'a str>,
+    mut route: Option<legacy::Route>,
 ) -> Result<Excerpt<'a>> {
     let section = if mode == "--section" {
-        let (_, sections) = layout(workspace, deck, cfg)?;
+        let sections = match &mut route {
+            Some(route) => std::mem::take(&mut route.sections),
+            None => layout(workspace, deck, cfg)?.1,
+        };
         Some(
             sections
                 .into_iter()
@@ -283,11 +283,20 @@ fn excerpt<'a>(
     } else {
         None
     };
-    let ids = section
-        .as_ref()
-        .map_or_else(|| vec![selection.to_owned()], |s| s.cards.clone());
+    let ids = section.as_ref().map_or_else(
+        || {
+            vec![route
+                .as_ref()
+                .map_or(selection, |route| route.canonical(selection))
+                .to_owned()]
+        },
+        |s| s.cards.clone(),
+    );
     ensure!(!ids.is_empty(), "empty book section {selection}");
-    let mut graph = load_cards(workspace, deck, cfg)?;
+    let mut graph = match &mut route {
+        Some(route) => std::mem::take(&mut route.graph),
+        None => load_cards(workspace, deck, cfg)?,
+    };
     let main = reading_sync::manuscript_main(workspace, deck, cfg)?;
     let source_root = main.as_deref().and_then(Path::parent).unwrap_or(deck);
     let source_base = source_root.strip_prefix(workspace)?.to_owned();
@@ -295,7 +304,7 @@ fn excerpt<'a>(
     let mut files = BTreeMap::new();
     let mut cards = Vec::new();
     for id in ids {
-        let mut card = graph
+        let card = graph
             .cards
             .remove(&id)
             .with_context(|| format!("missing book card {id}"))?;
@@ -338,26 +347,12 @@ fn excerpt<'a>(
                 }
             })
             .collect();
-        let mut metadata = Value::Null;
-        if route.is_some() {
-            // Pool cards keep a separate proof card and a source catalogue.
-            // Preserve their references without claiming manuscript verification.
-            let path = workspace_paths::resolve(workspace, deck, &card.path)?;
-            let text = fs::read_to_string(path)?;
-            let (front, body) =
-                crate::split_frontmatter(&text).context("missing pool card metadata")?;
-            metadata = serde_yaml::from_str(front)?;
-            ensure!(
-                metadata["id"].as_str() == Some(id.as_str()),
-                "pool card changed: {id}"
-            );
-            if card.statement.is_none() {
-                card.statement = crate::markdown::section(&text, body, "本文");
-            }
-            if card.proof.is_none() {
-                card.proof = crate::markdown::section(&text, body, "証明");
-            }
-        }
+        // Preserve references and recorded ownership independently of the
+        // manuscript's verified source ranges.
+        let metadata = route
+            .as_ref()
+            .and_then(|route| route.metadata.get(&id))
+            .unwrap_or(&Value::Null);
         let parts = excerpt_parts(&card, deck_relative);
         ensure!(
             !parts.is_empty(),
@@ -370,13 +365,15 @@ fn excerpt<'a>(
             citation: card.source,
             sources: metadata["sources"].clone(),
             proves: metadata["proves"].clone(),
+            aliases: metadata["aliases"].clone(),
+            owner_route: metadata["owner_route"].clone(),
             manuscript_ranges,
             parts,
         });
     }
     Ok(Excerpt {
         schema: 1,
-        route,
+        route: route.map(|route| route.slug),
         deck: deck_relative,
         source_base,
         section,

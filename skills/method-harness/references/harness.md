@@ -14,9 +14,9 @@ check [--route R] [--info]
 status [--route R]
 anchor ID [--to X Y] [--all]
 set-status ID STATUS
-run RUN-ID
+run RUN-ID [--preview | --approved-plan SHA256]
 html --route R [--name N] [--out PATH]
-reader --route R [--out DIR]
+reader --route R [--out DIR] [--figure-root DIR ...]
 list [--kind KIND] [--route R]
 search QUERY [--kind KIND]
 show ID...
@@ -41,6 +41,12 @@ cards and source maps), `runs/` (run records), `harness.toml`.
 The reader uses local inputs and saved run records. The separate `run` command
 executes the selected run card. Inspect its source, working directory and inputs
 before invoking it. Keep generated pages with the local research materials.
+
+## Preview and approve one run
+
+`m run "$run_id" --preview` prints JSON with `id`, `argv`, `cwd` and `token`. It executes no project commands and changes no run record. Check the selected card, command arguments, executable, working directory, declared input files and any existing `runs/$run_id.json`. List all relevant scripts and data under `files`. The preview cannot discover undeclared dependencies or predict the effects of arbitrary code.
+
+After the user approves the exact plan, use `m run "$run_id" --approved-plan "$token"`. The command rechecks the plan before execution. Changed inputs or a replaced run record invalidate that preview. If the record changes during execution, the other record is preserved. Check the result before retrying, since the command may already have run. Reopen the reader to see the new record and revisit stale evidence. The legacy unflagged `run RUN-ID` executes immediately and does not verify a preview.
 
 ## Read an existing route
 

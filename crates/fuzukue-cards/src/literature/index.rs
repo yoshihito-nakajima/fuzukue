@@ -559,7 +559,7 @@ fn encode(data: &Json, limit: usize) -> Result<Vec<u8>> {
     Ok(writer.bytes)
 }
 
-fn relative(path: &str) -> bool {
+pub(super) fn relative(path: &str) -> bool {
     path.len() <= 1024
         && path.split('/').all(|part| {
             !part.is_empty()

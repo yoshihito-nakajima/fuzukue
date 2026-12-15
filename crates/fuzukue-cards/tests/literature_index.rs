@@ -91,16 +91,16 @@ fn point_resolves_section_claims_and_refreshes_on_section_edits() {
     assert_eq!(
         link_ids(&point, "links"),
         [
+            "lit:reader",
+            "lit:waiting",
+            "lit:absent",
             "lit:first",
             "lit:second",
             "lit:missing",
-            "lit:survey",
-            "lit:reader",
-            "lit:waiting",
-            "lit:absent"
+            "lit:survey"
         ]
     );
-    assert_eq!(point["links"][2]["status"], "missing");
+    assert_eq!(point["links"][5]["status"], "missing");
     let incoming = link_ids(&evidence(&index, &shards, "lit:waiting").1, "incoming");
     assert!(incoming.contains(&"lit:observation".to_owned()));
     assert_eq!(
@@ -121,12 +121,12 @@ fn point_resolves_section_claims_and_refreshes_on_section_edits() {
     assert_eq!(
         link_ids(&evidence(&updated, &shards, "lit:observation").1, "links"),
         [
+            "lit:reader",
+            "lit:absent",
             "lit:first",
             "lit:second",
             "lit:missing",
-            "lit:survey",
-            "lit:reader",
-            "lit:absent"
+            "lit:survey"
         ]
     );
     assert!(
@@ -143,11 +143,11 @@ fn point_resolves_section_claims_and_refreshes_on_section_edits() {
     assert_eq!(
         link_ids(&evidence(&removed, &shards, "lit:observation").1, "links"),
         [
+            "lit:reader",
             "lit:first",
             "lit:second",
             "lit:missing",
-            "lit:survey",
-            "lit:reader"
+            "lit:survey"
         ]
     );
 }
@@ -174,7 +174,7 @@ fn source_depth_search_counts_and_evidence_order_refresh() {
     assert!(incoming.iter().position(|id| id == "lit:summary").unwrap()
         < incoming.iter().position(|id| id == "lit:observation").unwrap());
     assert_eq!(link_ids(&evidence(&index, &shards, "lit:observation").1, "links"),
-        ["lit:summary", "lit:survey", "lit:reader"]);
+        ["lit:reader", "lit:summary", "lit:survey"]);
 
     put(&root, "src/ledger.md", "---\nid: ledger\ntitle: Ledger\ntype: list\ndepth: primary\n---\n");
     put(&root, "search/screening.txt", " {\"id\":1} \n");
@@ -220,6 +220,66 @@ fn plain_ids_match_search_yaml_decisions_and_share_counts() {
         assert_eq!(search["hits"], "133");
         assert_eq!(search["screened"], "132");
     }
+}
+
+#[test]
+fn bare_search_ids_resolve_before_inline_and_authored_evidence() {
+    let (_temp, base, _) = synthetic();
+    let root = base.join("Lantern");
+    put(
+        &root,
+        "pool/claims/reader.md",
+        "---\nid: reader\next: [screening]\nsupports: [counter, survey]\n---\n## Results\nSee survey.\n",
+    );
+    put(
+        &root,
+        "pool/records/linked.yaml",
+        "- id: linked\n  src: ledger\n  ext: [screening]\n",
+    );
+    Exporter::new(&root, Options::default()).unwrap().refresh().unwrap();
+    let (manifest, shards) = payload(&base);
+    let links = |id| link_ids(&evidence(&manifest, &shards, id).1, "links");
+    assert_eq!(links("lit:reader"), ["lit:screening", "lit:survey", "lit:counter"]);
+    assert_eq!(links("lit:linked"), ["lit:screening", "lit:ledger"]);
+    let incoming = link_ids(&evidence(&manifest, &shards, "lit:screening").1, "incoming");
+    assert_eq!(incoming, ["lit:reader", "lit:linked"]);
+}
+
+#[test]
+fn nested_writing_keeps_method_incoming_before_writing() {
+    let (_temp, base, options) = synthetic();
+    for id in ["alpha", "beta"] {
+        put(
+            &base,
+            &format!("Books/Demo/pool/local/{id}.md"),
+            &format!("---\nid: {id}\nevidence: [method:estimate]\n---\n"),
+        );
+        put(
+            &base,
+            &format!("Books/Demo/Manuscript/cards/chapter/{id}.md"),
+            &format!("---\nid: {id}\nevidence: [method:estimate]\n---\n"),
+        );
+    }
+    let root = base.join("Lantern");
+    let mut exporter = Exporter::new(&root, options).unwrap();
+    exporter.refresh().unwrap();
+    let (index, shards) = payload(&base);
+    let incoming = link_ids(&evidence(&index, &shards, "method:estimate").1, "incoming");
+    let imports: Vec<_> = incoming
+        .iter()
+        .filter(|id| id.starts_with("method:") || id.starts_with("writing:"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        imports,
+        [
+            "method:alpha",
+            "method:beta",
+            "writing:alpha",
+            "writing:beta",
+            "writing:chapter"
+        ]
+    );
 }
 
 fn synthetic() -> (TempDir, PathBuf, Options) {
@@ -381,11 +441,11 @@ fn split_layout_refresh_and_reverse_evidence() {
     assert_eq!(
         links,
         [
+            "lit:reader",
+            "lit:waiting",
             "lit:summary",
             "lit:survey",
-            "lit:counter",
-            "lit:reader",
-            "lit:waiting"
+            "lit:counter"
         ]
     );
     assert!(evidence(&manifest, &shards, "lit:reader").1["incoming"]

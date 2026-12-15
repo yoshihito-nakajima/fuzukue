@@ -1,0 +1,102 @@
+//! Shared argument handling for the standalone and packaged Literature commands.
+
+use anyhow::{bail, Result};
+
+pub fn run(root: &std::path::Path, root_selected: bool, args: &[String]) -> Result<bool> {
+    if let [export, options @ ..] = args {
+        if export == "export" {
+            literature_export(root, root_selected, options)?;
+            return Ok(true);
+        }
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("ledger" | "import" | "screen" | "record")
+    ) {
+        return super::ledger::run(root, root_selected, args);
+    }
+    let json = match args {
+        [status] if status == "status" => false,
+        [compare, flag] if compare == "compare" && flag == "--json" => true,
+        _ => bail!("usage: fuzukue-cards [--root DIR] literature (status | compare --json | ledger [SEARCH] --json | import SEARCH FILE | screen SEARCH HIT include|exclude [REASON] | record SEARCH HIT FILE | export [--watch])"),
+    };
+    let harness = super::Harness::load(root)?;
+    if json {
+        let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer(&mut stdout, &harness.comparison())?;
+        use std::io::Write;
+        writeln!(stdout)?;
+    } else {
+        let summary = harness.summary();
+        println!(
+            "{} sources, {} records, {} claims, {} searches, {} diagnostics",
+            summary.sources, summary.records, summary.claims, summary.searches, summary.diagnostics
+        );
+        for (class, count) in summary.classifications {
+            println!("{class:?} {count}");
+        }
+        for (review, count) in summary.reviews {
+            println!("review {review} {count}");
+        }
+        for diagnostic in &harness.diagnostics {
+            eprintln!(
+                "{}: {} dependency {:?} in {} for {:?}",
+                diagnostic.path.display(),
+                diagnostic.code,
+                diagnostic.target,
+                diagnostic.field,
+                diagnostic.owner
+            );
+        }
+    }
+    Ok(harness.diagnostics.is_empty())
+}
+
+fn literature_export(root: &std::path::Path, root_selected: bool, args: &[String]) -> Result<()> {
+    use super::index::{CorpusKind, Exporter, Options, Refresh};
+    use std::io::{self, Write};
+
+    let mut options = Options::default();
+    let mut watch = false;
+    let mut flags = args.iter();
+    while let Some(flag) = flags.next() {
+        if flag == "--watch" {
+            watch = true;
+            continue;
+        }
+        let value = flags
+            .next()
+            .filter(|arg| !arg.starts_with("--"))
+            .ok_or_else(|| anyhow::anyhow!("{flag} requires a value"))?;
+        if flag == "--literature-namespace" {
+            options.namespace.clone_from(value);
+            continue;
+        }
+        let (namespace, path) = value
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("{flag} requires NAMESPACE=RELATIVE_PATH"))?;
+        let (namespace, path) = (namespace.into(), path.into());
+        match flag.as_str() {
+            "--method" => options.corpora.push((CorpusKind::Method, namespace, path)),
+            "--writing" => options.corpora.push((CorpusKind::Writing, namespace, path)),
+            "--fingerprints" => options.fingerprints.push((namespace, path)),
+            _ => bail!("unknown literature export option {flag}"),
+        }
+    }
+    if watch && !root_selected {
+        bail!("literature export --watch requires an explicit --root");
+    }
+    let mut exporter = Exporter::new(root, options)?;
+    let report = |result: &Refresh| -> Result<()> {
+        let mut stdout = io::stdout().lock();
+        serde_json::to_writer(&mut stdout, result)?;
+        writeln!(stdout)?;
+        stdout.flush()?;
+        Ok(())
+    };
+    if watch {
+        exporter.watch(report)
+    } else {
+        report(&exporter.refresh()?)
+    }
+}

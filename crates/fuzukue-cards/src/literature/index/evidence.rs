@@ -211,7 +211,16 @@ impl Imports {
                 }
             }
         }
-        result.cards.sort_by(|a, b| a.2.cmp(&b.2));
+        // The legacy graph visits Method corpora before Writing corpora. Sort
+        // paths within each group so a nested Writing root cannot move ahead
+        // of Method cards solely because its directory name sorts first.
+        result.cards.sort_by(|a, b| {
+            let rank = |kind: CorpusKind| match kind {
+                CorpusKind::Method => 0,
+                CorpusKind::Writing => 1,
+            };
+            rank(a.1).cmp(&rank(b.1)).then_with(|| a.2.cmp(&b.2))
+        });
         Ok(result)
     }
 }
@@ -459,8 +468,8 @@ pub(super) fn graph(
             "record" => (&harness.records[id].fields, &["src"][..]),
             _ => (&harness.sources[id].metadata.fields, &[][..]),
         };
+        // The legacy traversal visits local dependencies before authored fields.
         let refs = targets(meta, &["ext"], Some(ns))
-            .chain(targets(meta, fields, Some(ns)))
             .chain(
                 harness
                     .dependencies
@@ -469,6 +478,7 @@ pub(super) fn graph(
                     .flatten()
                     .map(|key| format!("{ns}:{key}")),
             )
+            .chain(targets(meta, fields, Some(ns)))
             .collect();
         let title = safe_title(entry["title"].as_str(), id);
         let mut node = json!({"kind": kind, "entry": ordinal});
@@ -509,23 +519,14 @@ pub(super) fn graph(
                     sections.insert(id.clone(), Some(claims));
                 }
             }
-            let mut refs: Vec<String> = targets(&meta, &["ext"], None)
-                .chain(targets(
-                    &meta,
-                    &[
-                        "items", "claims", "evidence", "points", "sections", "records", "main",
-                        "also", "says", "against",
-                    ],
-                    Some(ns),
-                ))
-                .collect();
+            let mut derived = Vec::new();
             if kind == "point" {
                 if let Some(claims) = meta.get("claims").and_then(Value::as_mapping) {
-                    refs.extend(targets(claims, &["main", "also"], Some(ns)));
+                    derived.extend(targets(claims, &["main", "also"], Some(ns)));
                 }
                 for section in one_or_many(meta.get("sections")) {
                     if let Some(fields) = section.as_mapping() {
-                        refs.extend(targets(
+                        derived.extend(targets(
                             fields,
                             &["main", "also", "says", "against"],
                             Some(ns),
@@ -537,14 +538,26 @@ pub(super) fn graph(
                             .or_else(|| token(id).then_some(id));
                         if let Some(Some(claims)) = local.and_then(|id| sections.get(id)) {
                             ensure!(
-                                refs.len() + claims.len() <= EDGE_LIMIT,
+                                derived.len() + claims.len() <= EDGE_LIMIT,
                                 "too many evidence references"
                             );
-                            refs.extend(claims.iter().cloned());
+                            derived.extend(claims.iter().cloned());
                         }
                     }
                 }
             }
+            // Keep the order of local claim dependencies, including claims
+            // reached through sections. Section IDs follow those claims.
+            let mut seen = BTreeSet::new();
+            derived.retain(|target| seen.insert(target.clone()));
+            let refs: Vec<String> = targets(&meta, &["ext"], None)
+                .chain(derived)
+                .chain(targets(
+                    &meta,
+                    &["items", "claims", "evidence", "points", "sections", "records", "main", "also", "says", "against"],
+                    Some(ns),
+                ))
+                .collect();
             graph.add(ns, &id, json!({"kind": kind, "title": safe_title(string(meta.get("title").or_else(|| meta.get("label"))), &id)}),
                 refs, anchors.get(&id).or_else(|| meta.get("anchors")))?;
         }

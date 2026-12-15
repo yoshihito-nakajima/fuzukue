@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use super::format::{self, ParsedYaml, YamlBudget};
 
-const FILE_LIMIT: usize = 4 * 1024 * 1024;
+pub(super) const FILE_LIMIT: usize = 4 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 64 * 1024 * 1024;
 const ENTRY_LIMIT: usize = 40_000;
 const HEADER_LIMIT: usize = 512 * 1024;
@@ -68,6 +68,10 @@ pub(super) struct Input<'a> {
 
 impl<'a> Input<'a> {
     pub(super) fn new(root: &'a Path) -> Result<Self> {
+        if root.is_absolute() {
+            // open_directory checks every component, including the root itself.
+            return Self::at(root);
+        }
         ensure!(
             checked_metadata(Path::new("."), root)?.is_some_and(|m| m.is_dir()),
             "{}: expected a directory",

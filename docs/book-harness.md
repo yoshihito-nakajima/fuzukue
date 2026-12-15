@@ -4,6 +4,8 @@
 
 `fuzukue-cards --root WORKSPACE book --help` で引数を確認できる。デッキと出力先は
 ワークスペース相対で指定する。次の処理は Rust で実行し、Python・Pandoc・TeX を起動しない。
+Mac Dev に同梱の CLI では `secretaire research-harness book --root WORKSPACE` の後に
+`structure` などの操作を指定する。
 
 | コマンド | 出力 |
 | --- | --- |
@@ -49,8 +51,12 @@ fuzukue-cards --root WORKSPACE book excerpt BOOK --route SLUG --card ID
 
 ルートの Markdown では `## 本文` と `## 証明` も抜粋できる。`sources` と
 `proves` はカードに記録された値をそのまま返す。独立した証明カードはその ID で読む。
-出典台帳の内容はハッシュ照合済みとは限らない。ルートの取り込み指定や別名の解決、
-所有権の変更、旧形式への書き出し、旧形式での `sync` は対象外。
+出典台帳の内容はハッシュ照合済みとは限らない。
+
+`includes` にルート名のリストがあるときは、各ルートを指定順に一度ずつ取り込み元より先に読む。
+`route_order` で訪問順を、`sections` で全体の節キーを確認する。`layout` は選んだルートの元の配置を保つ。
+カードの `aliases` リストにある別名は正規 ID に解決する。循環、ルートの欠落、別名の重複はエラーになる。
+`owner_route` は記録されていれば抜粋に含む。所有権の変更、旧形式への書き出し、旧形式での `sync` は対象外。
 
 ## 取り込んで開く
 

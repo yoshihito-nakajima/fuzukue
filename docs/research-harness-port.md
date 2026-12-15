@@ -12,6 +12,10 @@ The released `secretaire` binary embeds the card templates, method scaffolds and
 
 These commands run without Python. Method `run` executes the command recorded in the run card. Method `html` uses Pandoc for MathML and displays the TeX source when Pandoc is unavailable. Writing `build` runs an external PDF builder when one is configured and PDFs are enabled. The method and writing references describe the arguments and file formats. [Method reference](../skills/method-harness/references/harness.md), [writing reference](../skills/writing-harness/references/cards.md)
 
+The packaged `secretaire research-harness` command also runs `book`, `slide` and `literature` in-process. Move the root flag after the family name, as in `secretaire research-harness book --root WORKSPACE structure BOOK`. For Literature use a relative corpus root and consult the [Literature skill](../skills/literature-harness/SKILL.md) for the ledger operations. All five exported skills include the path to this executable.
+
+Use `method --root DIR run ID --preview` to inspect a selected run, then `run ID --approved-plan SHA256` only after approval of the exact command. The token covers the executable, working directory, cards, declared files, configuration and previous record. The unflagged form executes immediately. A separate `comment-layer PAGE --out COPY` requires a fresh destination.
+
 The standalone Book CLI exports ordered structure, course outlines and excerpts with card coordinates and manuscript hash status. Use `--route SLUG` for read-only access to legacy pool cards and route outlines. [Book reference](book-harness.md#構成抜粋講義ノートのための-cli)
 
 The Slide CLI checks revisions, writes Beamer source and maps exported frames to one-based SyncTeX query lines. Only `map --pdf` needs an external `synctex` executable. [Slide reference](slide-harness.md)

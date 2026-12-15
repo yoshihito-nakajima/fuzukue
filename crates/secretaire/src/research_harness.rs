@@ -17,7 +17,15 @@ macro_rules! assets {
 }
 
 const ASSETS: &[(&str, &[u8])] = assets![
+    "book-harness/SKILL.md",
+    "literature-harness/SKILL.md",
+    "slide-harness/SKILL.md",
     "method-harness/SKILL.md",
+    "method-harness/assets/native-check.toml",
+    "method-harness/assets/native-preview-scripts.html",
+    "method-harness/assets/native-preview.css",
+    "method-harness/assets/native-reader.html",
+    "method-harness/assets/native.toml",
     "method-harness/agents/openai.yaml",
     "method-harness/references/harness.md",
     "method-harness/scripts/book_links.py",
@@ -42,6 +50,9 @@ const ASSETS: &[(&str, &[u8])] = assets![
     "writing-harness/assets/card-templates/ja/explanation.md",
     "writing-harness/assets/card-templates/ja/proposition.md",
     "writing-harness/assets/comment-layer.js",
+    "writing-harness/assets/native-reader.html",
+    "writing-harness/assets/native-viewer.html",
+    "writing-harness/assets/native.toml",
     "writing-harness/assets/review-README.md",
     "writing-harness/assets/template/harness.toml",
     "writing-harness/assets/template/story.md",
@@ -69,7 +80,7 @@ pub(crate) fn stage(dir: &Path) -> Result<()> {
     }
     let executable = std::env::current_exe()?;
     let executable = executable.to_str().context("Server executable path is not UTF-8")?;
-    for skill in ["method-harness", "writing-harness"] {
+    for skill in ["book-harness", "literature-harness", "method-harness", "slide-harness", "writing-harness"] {
         fs::write(dir.join(skill).join("secretaire-path.txt"), executable)?;
     }
     Ok(())
@@ -138,7 +149,7 @@ mod native;
 
 pub(crate) fn cli(args: impl Iterator<Item = OsString>) -> Result<()> {
     let args: Vec<_> = args.collect();
-    if matches!(args.first().and_then(|value| value.to_str()), Some("method" | "writing" | "comment-layer")) {
+    if matches!(args.first().and_then(|value| value.to_str()), Some("book" | "literature" | "method" | "slide" | "writing" | "comment-layer")) {
         let status = native::dispatch(&args);
         if status != 0 {
             std::process::exit(status);

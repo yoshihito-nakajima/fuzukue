@@ -21,6 +21,8 @@ After reviewing changed facts or evidence, run `anchor ID --revision SHA256` wit
 
 If refreshing a mapping would discard a YAML comment between entries, the command stops without saving. Keep the note with the review and reconcile that field explicitly. New explanation cards quote numeric fingerprints so legacy YAML readers keep them as strings.
 
+To prepare a separate review copy of an existing HTML page, use `secretaire research-harness comment-layer PAGE --out COPY.html` with a fresh destination. The command rejects an existing destination. Omitting `--out` modifies the input page in place. Export any open comments before replacing a generated page.
+
 ## Build the writing preview
 
 Use `secretaire research-harness writing build --no-pdf` with an existing author-led harness or create one with `init`. The build checks the cards before writing TeX, a card viewer and the reading page. It records input fingerprints so `check` can report `OUTDATED` after edits. Native fuzukue decks use `build_paper` for manuscript production.

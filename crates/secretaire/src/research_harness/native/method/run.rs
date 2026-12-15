@@ -35,6 +35,8 @@ struct Preview {
     argv: Vec<String>,
     cwd: String,
     token: String,
+    #[serde(skip)]
+    previous: Option<[u8; 32]>,
 }
 
 fn safe_child(base: &Path, relative: &str) -> Result<PathBuf> {
@@ -55,8 +57,14 @@ fn safe_child(base: &Path, relative: &str) -> Result<PathBuf> {
 fn digest_file(path: &Path, digest: &mut Sha256) -> Result<()> {
     ensure!(path.is_file() && path.canonicalize()? == path && !path.symlink_metadata()?.file_type().is_symlink(), "Unsafe Method input: {}", path.display());
     effective_access(path, libc::R_OK)?;
-    digest.update(path.to_string_lossy().as_bytes());
-    digest.update(fs::read(path)?);
+    // Frame each path and file separately. Adjacent files may contain one
+    // another's path bytes, and the executable can be large.
+    let path_bytes = path.as_os_str().as_encoded_bytes();
+    digest.update((path_bytes.len() as u64).to_le_bytes());
+    digest.update(path_bytes);
+    let mut file_digest = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut file_digest)?;
+    digest.update(file_digest.finalize());
     Ok(())
 }
 
@@ -68,6 +76,35 @@ fn effective_access(path: &Path, mode: i32) -> Result<()> {
     Ok(())
 }
 
+fn arguments(invocation: &Yaml) -> Result<Vec<String>> {
+    let argv = match invocation {
+        Yaml::String(command) => shlex::split(command),
+        Yaml::Sequence(args) => args.iter().map(|arg| arg.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>(),
+        _ => None,
+    };
+    Ok(argv.filter(|argv| !argv.is_empty()).with_context(|| message("run_command", &[]))?
+        .into_iter().map(|arg| arg.replace("{python}", "python3")).collect())
+}
+
+fn record_revision(root: &Path, id: &str) -> Result<Option<[u8; 32]>> {
+    let records = root.join("runs");
+    if records.is_symlink() || records.try_exists()? {
+        ensure!(records.symlink_metadata()?.is_dir(), "Unsafe Method records directory");
+        effective_access(&records, libc::W_OK | libc::X_OK)?;
+    } else {
+        effective_access(root, libc::W_OK | libc::X_OK)?;
+    }
+    let record = records.join(format!("{id}.json"));
+    if record.is_symlink() || record.try_exists()? {
+        ensure!(record.symlink_metadata()?.is_file(), "Unsafe Method record target");
+        let mut digest = Sha256::new();
+        digest_file(&record, &mut digest)?;
+        Ok(Some(digest.finalize().into()))
+    } else {
+        Ok(None)
+    }
+}
+
 fn preview(root: &Root, id: &str) -> Result<Preview> {
     ensure!(root.errors.is_empty(), "Method card index is ambiguous or invalid");
     ensure!(super::ID.is_match(id), "Invalid run ID");
@@ -75,7 +112,8 @@ fn preview(root: &Root, id: &str) -> Result<Preview> {
         .with_context(|| message("not_run", &[id]))?;
     ensure!(!root.path.join("harness.toml").symlink_metadata()?.file_type().is_symlink(), "Method config is a symlink");
     let source = root.card(card.get("src").as_str().context("Missing Method source")?).context("Missing Method source card")?;
-    let code_root = source.get("code_root").as_str().context("Missing Method code root")?;
+    ensure!(source.kind() == "source", "Invalid Method source card");
+    let code_root = source.get("code_root").as_str().filter(|root| !root.is_empty()).context("Missing Method code root")?;
     let directory = safe_child(&root.path, code_root)?.canonicalize()?;
     ensure!(directory.starts_with(&root.path) && directory.is_dir(), "Unsafe Method code root");
     ensure!(card.path.canonicalize()? == card.path, "Method card path contains a symlink");
@@ -83,14 +121,7 @@ fn preview(root: &Root, id: &str) -> Result<Preview> {
     let working = safe_child(&directory, cwd)?.canonicalize()?;
     ensure!(working.is_dir(), "Method working directory is unavailable");
     effective_access(&working, libc::R_OK | libc::X_OK)?;
-    let invocation = card.get("command");
-    let argv = match invocation {
-        Yaml::String(command) => shlex::split(command),
-        Yaml::Sequence(args) => args.iter().map(|arg| arg.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>(),
-        _ => None,
-    };
-    let mut argv = argv.filter(|argv| !argv.is_empty()).context("Invalid Method command")?
-        .into_iter().map(|arg| arg.replace("{python}", "python3")).collect::<Vec<_>>();
+    let mut argv = arguments(card.get("command"))?;
     let command = external_command_for(&argv[0], Some(&working), true)?;
     let executable = PathBuf::from(command.get_program()).canonicalize()?;
     ensure!(executable.is_file(), "Method executable is unavailable");
@@ -100,19 +131,9 @@ fn preview(root: &Root, id: &str) -> Result<Preview> {
         ensure!(executable.metadata()?.permissions().mode() & 0o111 != 0, "Method executable lacks execute permission");
     }
     argv[0] = executable.to_string_lossy().into_owned();
-    let records = root.path.join("runs");
-    if records.exists() {
-        ensure!(records.is_dir() && !records.symlink_metadata()?.file_type().is_symlink(), "Unsafe Method records directory");
-        effective_access(&records, libc::W_OK | libc::X_OK)?;
-    } else {
-        effective_access(&root.path, libc::W_OK | libc::X_OK)?;
-    }
-    let record = records.join(format!("{id}.json"));
-    if record.exists() {
-        ensure!(!record.symlink_metadata()?.file_type().is_symlink() && record.is_file(), "Unsafe Method record target");
-    }
+    let previous = record_revision(&root.path, id)?;
     let mut digest = Sha256::new();
-    digest.update(serde_json::to_vec(&(id, &argv, &working, cwd, card.get("command")))?);
+    digest.update(serde_json::to_vec(&(id, &argv, &working, cwd, card.get("command"), previous))?);
     for path in [&root.path.join("harness.toml"), &card.path, &source.path, &executable] {
         digest_file(path, &mut digest)?;
     }
@@ -120,7 +141,7 @@ fn preview(root: &Root, id: &str) -> Result<Preview> {
         let input = safe_child(&directory, path)?;
         digest_file(&input, &mut digest)?;
     }
-    Ok(Preview { id: id.into(), argv, cwd: working.to_string_lossy().into_owned(), token: format!("{:x}", digest.finalize()) })
+    Ok(Preview { id: id.into(), argv, previous, cwd: working.to_string_lossy().into_owned(), token: format!("{:x}", digest.finalize()) })
 }
 
 pub(super) fn run(root: &Root, args: &Args<'_>) -> Result<i32> {
@@ -141,17 +162,12 @@ pub(super) fn run(root: &Root, args: &Args<'_>) -> Result<i32> {
     let directory = root.code_root(card.get("src").as_str()).with_context(|| message("run_missing_source", &[]))?;
     let directory = resolve(&directory)?;
     let invocation = card.get("command");
-    let argv = match invocation {
-        Yaml::String(command) => shlex::split(command),
-        Yaml::Sequence(args) => args.iter().map(|arg| arg.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>(),
-        _ => None,
-    };
-    let mut argv = argv.filter(|argv| !argv.is_empty()).with_context(|| message("run_command", &[]))?
-        .into_iter().map(|arg| arg.replace("{python}", "python3")).collect::<Vec<_>>();
     let cwd = card.get("cwd").as_str().unwrap_or(".");
-    let working = approved.as_ref().map(|plan| PathBuf::from(&plan.cwd))
-        .unwrap_or_else(|| directory.join(cwd).components().collect::<PathBuf>());
-    if let Some(plan) = &approved { argv[0] = plan.argv[0].clone(); }
+    let (argv, working) = if let Some(plan) = &approved {
+        (plan.argv.clone(), PathBuf::from(&plan.cwd))
+    } else {
+        (arguments(invocation)?, directory.join(cwd).components().collect::<PathBuf>())
+    };
     println!("{}", message("run_start", &[&shell_display(&argv)]));
     println!("{}", message("run_directory", &[&working.to_string_lossy()]));
     std::io::stdout().flush()?;
@@ -179,6 +195,10 @@ pub(super) fn run(root: &Root, args: &Args<'_>) -> Result<i32> {
         stdout: stdout.chars().take(4000).collect(), stderr: stderr.chars().take(1000).collect(),
         date: start, platform, files,
     };
+    if let Some(plan) = approved {
+        ensure!(record_revision(&root.path, id)? == plan.previous,
+            "Method record changed during execution. Preserved the existing record.");
+    }
     write_record(&root.path.join("runs"), &record)?;
     println!("{}", message("run_exit", &[&exit.to_string()]));
     println!("{}", stdout.chars().take(600).collect::<String>());

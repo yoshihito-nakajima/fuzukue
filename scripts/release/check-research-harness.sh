@@ -2,17 +2,20 @@
 set -euo pipefail
 
 exe=$1
+[[ $exe == /* ]] || exe=$PWD/$exe
 stage=$2
-mkdir -p -- "$stage/method/route/smoke"
+mkdir -p -- "$stage/method/route/smoke" "$stage/book/cards" "$stage/slides/cards" "$stage/corpus"
 
 # The packaged binary embeds the templates and the comment layer. Test the
 # installed command with a PATH that cannot supply an interpreter.
 export PATH=
 "$exe" research-harness export-skills "$stage/skills"
-[[ -f "$stage/skills/writing-harness/SKILL.md" ]]
-[[ -f "$stage/skills/method-harness/SKILL.md" ]]
-[[ $(<"$stage/skills/writing-harness/secretaire-path.txt") -ef "$exe" ]]
-[[ $(<"$stage/skills/method-harness/secretaire-path.txt") -ef "$exe" ]]
+for family in book literature method slide writing; do
+    skill="$stage/skills/$family-harness"
+    [[ -s "$skill/SKILL.md" && $(<"$skill/secretaire-path.txt") -ef "$exe" ]]
+done
+[[ -s "$stage/skills/writing-harness/assets/native-reader.html" ]]
+[[ -s "$stage/skills/method-harness/assets/native.toml" ]]
 [[ -f "$stage/skills/writing-harness/scripts/external_tools.py" ]]
 [[ -f "$stage/skills/writing-harness/scripts/cards.py" ]]
 [[ -f "$stage/skills/method-harness/scripts/method.py" ]]
@@ -31,3 +34,26 @@ printf '%s\n' 'title: Release smoke' 'sections: []' > "$stage/method/route/smoke
 printf '%s\n' '<body>A synthetic reading page.</body>' > "$stage/page.html"
 "$exe" research-harness comment-layer "$stage/page.html" --lang ja
 [[ $(<"$stage/page.html") == *'<!-- comment-layer -->'* ]]
+
+# A packaged Mac Dev installation has no separate fuzukue-cards command.
+for deck in book slides; do
+    printf "kind = '%s'\ntitle = 'Release smoke'\n" "$deck" > "$stage/$deck/deck.toml"
+    printf '%s\n' 'sections:' '- title: Example' '  items: [example]' > "$stage/$deck/structure.yaml"
+    printf '%s\n' '---' 'id: example' 'kind: definition' '---' 'Smoke card.' > "$stage/$deck/cards/example.md"
+done
+"$exe" research-harness book --root "$stage" structure book
+"$exe" research-harness book --root "$stage" excerpt book --card example --out excerpt.json
+[[ $(<"$stage/excerpt.json") == *'Smoke card.'* ]]
+"$exe" research-harness slide --root "$stage" anchor slides --all
+"$exe" research-harness slide --root "$stage" check slides
+"$exe" research-harness slide --root "$stage" export slides --out deck.tex
+"$exe" research-harness slide --root "$stage" map slides --tex deck.tex
+printf 'name = "Smoke corpus"\n' > "$stage/corpus/harness.toml"
+(
+    cd "$stage"
+    "$exe" research-harness literature --root corpus status
+    "$exe" research-harness literature --root corpus compare --json
+    "$exe" research-harness literature --root corpus ledger --json
+    "$exe" research-harness literature --root corpus export
+    [[ -s corpus.fuzukue-literature.json ]]
+)

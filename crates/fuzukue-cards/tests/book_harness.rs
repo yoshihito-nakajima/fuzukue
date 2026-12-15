@@ -403,3 +403,141 @@ fn old_outline_uses_card_ids_and_protects_existing_structure_output() {
         .success());
     assert_eq!(snapshot(root), before);
 }
+
+#[test]
+fn included_routes_expand_once_and_resolve_aliases_without_changing_ownership() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let book = root.join("legacy");
+    for (route, includes, items) in [
+        ("base", "[]", "[old, theorem]"),
+        ("left", "[base]", "[bridge]"),
+        ("right", "[base]", "[{proof_of: old}]"),
+        ("main", "[left, right]", "[{card: old, proof: later}]"),
+    ] {
+        let folder = book.join("route").join(route);
+        fs::create_dir_all(folder.join("cards")).unwrap();
+        fs::write(folder.join("route.yaml"), format!(
+            "# Preserve outline comments\nincludes: {includes}\nsections:\n- key: start\n  title: {route}\n  items: {items}\n"
+        )).unwrap();
+    }
+    fs::create_dir_all(book.join("pool")).unwrap();
+    fs::write(book.join("pool/theorem.md"), "---\nid: theorem\nkind: theorem\naliases: [old]\nowner_route: base  # keep\n---\n## 本文\nStatement.\n## Review\nNot part of an excerpt.\n").unwrap();
+    fs::write(
+        book.join("route/left/cards/bridge.md"),
+        "---\nid: bridge\nkind: bridge\n---\n## 本文\nBridge.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(book.join("route/wrapper")).unwrap();
+    fs::write(book.join("route/wrapper/route.yaml"), "includes: [main]\n").unwrap();
+    let original = snapshot(root);
+    let layout = json(root, &["book", "structure", "legacy", "--route", "main"]);
+    assert_eq!(
+        layout["route_order"],
+        serde_json::json!(["base", "left", "right", "main"])
+    );
+    let wrapper = json(root, &["book", "structure", "legacy", "--route", "wrapper"]);
+    assert_eq!(wrapper["sections"], layout["sections"]);
+    assert_eq!(layout["layout"]["sections"][0]["items"][0]["card"], "old");
+    assert_eq!(
+        layout["sections"][0]["cards"],
+        serde_json::json!(["theorem"])
+    );
+    assert_eq!(
+        layout["sections"][2]["cards"],
+        serde_json::json!(["theorem"])
+    );
+    assert_eq!(layout["sections"][3]["key"], "start-4");
+    let excerpt = [
+        "book", "excerpt", "legacy", "--route", "main", "--card", "old",
+    ];
+    let card = &json(root, &excerpt)["cards"][0];
+    assert_eq!(card["id"], "theorem");
+    assert_eq!(card["aliases"], serde_json::json!(["old"]));
+    assert_eq!(card["owner_route"], "base");
+    assert_eq!(card["parts"][0]["text"], "Statement.");
+    let section = json(
+        root,
+        &[
+            "book",
+            "excerpt",
+            "legacy",
+            "--route",
+            "main",
+            "--section",
+            "start-2",
+        ],
+    );
+    assert_eq!(
+        section["cards"][0]["parts"][0]["path"],
+        "legacy/route/left/cards/bridge.md"
+    );
+    for args in [
+        &[
+            "book",
+            "structure",
+            "legacy",
+            "--route",
+            "main",
+            "--out",
+            "legacy/route/main/route.yaml",
+        ][..],
+        &[
+            "book", "excerpt", "legacy", "--route", "main", "--card", "old", "--owner", "main",
+        ],
+        &["book", "sync", "legacy", "--route", "main"],
+    ] {
+        assert!(!cli(root, args).status.success());
+    }
+    assert_eq!(snapshot(root), original);
+}
+
+#[test]
+fn ambiguous_aliases_invalid_includes_and_cycles_fail_before_export() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let book = root.join("legacy");
+    fs::create_dir_all(book.join("route/main")).unwrap();
+    fs::create_dir_all(book.join("pool")).unwrap();
+    fs::write(
+        book.join("pool/a.md"),
+        "---\nid: a\naliases: [old]\n---\nOriginal\n",
+    )
+    .unwrap();
+    for (includes, alias) in [
+        ("[main]", "other"),
+        ("[missing]", "other"),
+        ("[../outside]", "other"),
+        ("oops", "other"),
+        ("[]", "old"),
+        ("[]", "a"),
+    ] {
+        fs::write(
+            book.join("route/main/route.yaml"),
+            format!("includes: {includes}\nsections: []\n"),
+        )
+        .unwrap();
+        fs::write(
+            book.join("pool/b.md"),
+            format!("---\nid: b\naliases: [{alias}]\n---\nOther\n"),
+        )
+        .unwrap();
+        let before = snapshot(root);
+        let result = cli(
+            root,
+            &[
+                "book",
+                "excerpt",
+                "legacy",
+                "--route",
+                "main",
+                "--card",
+                "old",
+                "--out",
+                "result.json",
+            ],
+        );
+        assert!(!result.status.success(), "{includes} {alias}");
+        assert_eq!(snapshot(root), before);
+    }
+}

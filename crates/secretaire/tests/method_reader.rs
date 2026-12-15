@@ -1210,3 +1210,68 @@ fn method_reader_rejects_symlink_figure_roots_and_components() {
     }
     assert!(!fixture.root.join("out/paper-route-only").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn selected_run_requires_the_previewed_files_and_round_trips_into_the_reader() {
+    let fx = Fixture::new();
+    let name = "pool/toy/run-toy.md";
+    let original = fx.read(name).replace(
+        r#"["fixture-command-must-never-run"]"#,
+        r#"["/bin/sh", "-c", "printf selected >> called; printf result-42"]"#,
+    );
+    fx.write(name, &original);
+    let record = "runs/run-toy.json";
+    let before = fx.read(record);
+    let fingerprints = fx.method(&["fingerprints"]).stdout;
+    let preview = fx.method(&["run", "run-toy", "--preview"]);
+    assert!(preview.status.success(), "{}", String::from_utf8_lossy(&preview.stderr));
+    let plan: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(plan["id"], "run-toy");
+    assert_eq!(plan["cwd"], fx.root.join("implementation").to_str().unwrap());
+    let approved = ["run", "run-toy", "--approved-plan", plan["token"].as_str().unwrap()];
+    let marker = fx.root.join("implementation/called");
+    assert!(!marker.exists());
+    assert_eq!(fx.read(record), before);
+    let input = fx.read("implementation/update.txt");
+    fx.write("implementation/update.txt", "changed");
+    assert_failure(fx.method(&approved), "changed after confirmation");
+    fx.write("implementation/update.txt", &input);
+    fx.write(record, r#"{"stdout":"other run"}"#);
+    assert_failure(fx.method(&approved), "changed after confirmation");
+    assert!(!marker.exists());
+    fx.write(record, &before);
+    assert_success(fx.method(&approved));
+    let saved = fx.read(record);
+    let new: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(new["stdout"], "result-42");
+    assert_eq!(new["files"]["update.txt"], fingerprint(&input));
+    assert_ne!(fx.method(&["fingerprints"]).stdout, fingerprints);
+    assert_failure(fx.method(&approved), "changed after confirmation");
+    assert_success(fx.reader());
+    assert!(fx.page("code").contains("result-42"));
+    assert_eq!(fx.read("implementation/called"), "selected");
+    assert_eq!(fx.read(record), saved);
+    assert_eq!(fx.read(name), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn selected_run_preserves_records_replaced_while_it_executes() {
+    let fx = Fixture::new();
+    let name = "pool/toy/run-toy.md";
+    fx.write(name, &fx.read(name).replace(
+        r#"["fixture-command-must-never-run"]"#,
+        r#"["/bin/sh", "-c", "printf other > ../runs/run-toy.json"]"#,
+    ));
+    let preview = fx.method(&["run", "run-toy", "--preview"]);
+    let plan: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_failure(fx.method(&["run", "run-toy", "--approved-plan", plan["token"].as_str().unwrap()]),
+                   "record changed during execution");
+    assert_eq!(fx.read("runs/run-toy.json"), "other");
+    let record = fx.root.join("runs/run-toy.json");
+    fs::remove_file(&record).unwrap();
+    std::os::unix::fs::symlink(fx.root.join("not-created"), &record).unwrap();
+    assert_failure(fx.method(&["run", "run-toy", "--preview"]), "Unsafe Method record target");
+    assert!(record.is_symlink());
+}

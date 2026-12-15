@@ -5,7 +5,7 @@ description: Check and anchor slide inputs, export ordered Beamer source and map
 
 # Slide harness
 
-Use `fuzukue-cards --root WORKSPACE slide` followed by the operations below. Paths are workspace-relative. Keep the original cards, TeX fragments and review comments in place.
+Use `secretaire research-harness slide --root WORKSPACE` followed by the operations below. Use the executable recorded in `secretaire-path.txt` in an exported skill. The standalone prefix `fuzukue-cards --root WORKSPACE slide` runs the same commands. Paths are workspace-relative. Keep the original cards, TeX fragments and review comments in place.
 
 1. Read `structure.yaml` and run `check DECK`. Resolve invalid references first. Inspect changed statements, proofs and cited ranges before renewing any anchor.
 2. Run `anchor DECK ID...` for reviewed inputs. Use `tex:fragment.tex` for a fragment. Use `--all` only after reviewing the whole deck. Keep `slide-anchors.json` with the deck. Run `check DECK` again.
