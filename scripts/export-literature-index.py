@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -57,14 +58,29 @@ def card_path(root, card, folder):
     return local_path(root, name, {".md"}) if name.startswith(folder + "/") else None
 
 
-def label(value, limit=512):
+def utf8_prefix(value, limit):
+    return value.encode("utf-8")[:limit].decode("utf-8", "ignore")
+
+
+def label(value, limit=DETAIL_LIMIT):
     if isinstance(value, date):
         value = value.isoformat()
-    if isinstance(value, (list, tuple)):
-        value = " / ".join(label(item) for item in value)
-    if isinstance(value, int) and not isinstance(value, bool):
+    if isinstance(value, Mapping):
+        value = "; ".join(f"{key}: {label(item, limit)}" for key, item in
+                          sorted(((key, item) for key, item in value.items() if isinstance(key, str)))
+                          if label(item, limit))
+    elif isinstance(value, (list, tuple)):
+        value = " / ".join(filter(None, (label(item, limit) for item in value)))
+    elif isinstance(value, bool):
         value = str(value)
-    return value.replace("\x00", "")[:limit] if isinstance(value, str) else ""
+    elif isinstance(value, (int, float)):
+        value = str(value)
+    if not isinstance(value, str):
+        return ""
+    value = value.replace("\x00", "")
+    if len(value.encode("utf-8")) > limit:
+        raise ExportError("A display field exceeds its byte limit")
+    return value
 
 
 def mapping(value):
@@ -102,7 +118,7 @@ def terms_url(value):
     return ""
 
 
-def source_info(root, sid, card, closure=None):
+def source_info(root, sid, card, closure=None, project=None):
     fm = mapping(card.fm) if card is not None else {}
     extra = mapping(closure)
     originals = []
@@ -115,11 +131,14 @@ def source_info(root, sid, card, closure=None):
                 originals.append(path)
     if len(originals) > 32:
         raise ExportError("A source has more than 32 local originals")
+    canonical_depth = None
+    if project is not None and callable(getattr(project, "depth", None)):
+        canonical_depth = project.depth(sid)
     return {
         "id": sid, "title": field(fm, "title", "name") or sid,
         "card": card_path(root, card, "src") if card is not None else None,
         "originals": originals,
-        "depth": field(extra, "depth") or field(fm, "depth"),
+        "depth": label(canonical_depth) or field(extra, "depth") or field(fm, "depth"),
         "license": field(extra, "license") or field(fm, "license"),
         "terms_url": terms_url(extra.get("terms_url") or fm.get("terms_url")),
     }
@@ -137,9 +156,10 @@ def record_info(root, rid, record, sources, record_files):
     return {
         "id": rid, "source": sid, "source_info": sources.get(sid),
         "file": local_path(root, path, {".yaml", ".yml"}) if path.startswith("pool/records/") else None,
-        "loc": field(record, "loc"), "about": field(record, "about"),
+        "loc": field(record, "loc", "locator"), "about": field(record, "about"),
         "direction": field(record, "direction"),
         "conditions": field(record, "conditions", "condition"),
+        "comparisons": field(record, "comparisons", "comparison"),
     }
 
 
@@ -169,11 +189,48 @@ def markdown_body(path):
     return text
 
 
+def prose_title(body):
+    """Choose a descriptive heading, or the first prose in a generic section."""
+    generic = {"主", "本文", "概要", "内容", "claim", "statement"}
+    in_fence = False
+    for raw in body.splitlines():
+        line = raw.strip()
+        if line.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence or not line or line.startswith((">", "|", "<!--")):
+            continue
+        heading = re.match(r"^#{1,6}\s+(.+?)\s*#*\s*$", line)
+        if heading:
+            candidate = heading.group(1).strip()
+            if candidate.lower() not in generic and len(candidate) > 1:
+                return utf8_prefix(label(candidate), 512)
+            continue
+        if line.startswith(("- ", "* ")) or re.match(r"^\d+[.)]\s", line):
+            continue
+        prose = re.sub(r"\[([^]]+)\]\([^)]*\)", r"\1", line)
+        prose = re.sub(r"[*_`]+", "", prose).strip()
+        if prose:
+            return utf8_prefix(label(prose), 512)
+    return ""
+
+
+def summary_search(*parts):
+    seen = set()
+    words = []
+    for part in parts:
+        value = utf8_prefix(label(part), 512)
+        if value and value not in seen:
+            seen.add(value)
+            words.append(value)
+    return utf8_prefix(" ".join(words), 192)
+
+
 def index_entries(lit, project, root):
     records = keyed(project.records)
     record_files = mapping(project.record_file)
     searches = keyed(project.searches)
-    sources = {identifier(sid): source_info(root, sid, card)
+    sources = {identifier(sid): source_info(root, sid, card, project=project)
                for sid, card in project.sources.items()}
     claims = project.claims
     reviews = mapping(lit.review_state(project)) if claims else {}
@@ -189,7 +246,7 @@ def index_entries(lit, project, root):
         closure = mapping(lit.closure(project, cid))
         closure_records = keyed(closure.get("records"))
         closure_sources = {
-            sid: source_info(root, identifier(sid), project.sources.get(sid), info)
+            sid: source_info(root, identifier(sid), project.sources.get(sid), info, project)
             for sid, info in keyed(closure.get("sources")).items()
         }
         groups = {}
@@ -199,6 +256,8 @@ def index_entries(lit, project, root):
                 record = records.get(rid)
                 extra = mapping(closure_records.get(rid))
                 merged = mapping(record) | extra if record is not None else None
+                if merged is not None and extra.get("conditions") is not None and record.get("conditions") is not None:
+                    merged["conditions"] = [record["conditions"], extra["conditions"]]
                 sid = field(merged or {}, "src")
                 selected_sources = closure_sources if sid in closure_sources else sources
                 evidence = record_info(root, rid, merged, selected_sources, record_files)
@@ -218,26 +277,27 @@ def index_entries(lit, project, root):
                 "hits": field(data, "hits"), "screened": field(data, "screened"),
             })
         path = card_path(root, card, "pool/claims")
-        title = field(fm, "title", "claim", "statement") or cid
+        body = markdown_body(root / path) if path else ""
+        title = field(fm, "title", "claim", "statement") or prose_title(body) or field(fm, "scope") or cid
         conditions = field(fm, "conditions", "condition", "scope")
-        keywords = " ".join(filter(None, [conditions, field(fm, "tags", "keywords"),
+        keywords = summary_search(conditions, field(fm, "tags", "keywords"),
             *(item["id"] for group in groups.values() for item in group),
-            *(item.get("source", "") for group in groups.values() for item in group)]))
+            *(item.get("source", "") for group in groups.values() for item in group))
         yield {"id": cid, "kind": "claim", "title": title, "class": classification,
-               "review": review, "search": keywords[:768]}, {
-            "id": cid, "card": path, "body": markdown_body(root / path) if path else "",
+               "review": review, "search": keywords}, {
+            "id": cid, "card": path, "body": body,
             "conditions": conditions, "groups": groups, "searches": search_details,
         }
     for sid, info in sorted(sources.items()):
-        yield {"id": sid, "kind": "source", "title": info["title"],
-               "search": field(mapping(project.sources[sid].fm), "tags", "keywords", "author")}, {
+        yield {"id": sid, "kind": "source", "title": utf8_prefix(info["title"], 512),
+               "search": summary_search(field(mapping(project.sources[sid].fm), "tags", "keywords", "author"))}, {
             "id": sid, "source_info": info,
         }
     for rid, record in sorted(records.items()):
         rid = identifier(rid)
         info = record_info(root, rid, mapping(record), sources, record_files)
-        yield {"id": rid, "kind": "record", "title": info["about"] or rid,
-               "search": " ".join(info[key] for key in ("source", "loc", "direction", "conditions"))[:768]}, {
+        yield {"id": rid, "kind": "record", "title": utf8_prefix(info["about"], 512) or rid,
+               "search": summary_search(*(info[key] for key in ("source", "loc", "direction", "conditions")))}, {
             "id": rid, "record": info,
         }
 
@@ -249,6 +309,8 @@ def snapshot(root):
         ("src", ("*.md",)), ("pool/claims", ("*.md",)),
         ("pool/records", ("*.yaml", "*.yml")), ("pool/searches", ("*.yaml", "*.yml", "*.md")),
         ("searches", ("*.yaml", "*.yml", "*.md")),
+        ("search", ("*.yaml", "*.yml")), ("pool", ("*.yaml", "*.yml")),
+        ("coverage", ("*.yaml", "*.yml", "*.md")),
     ):
         parent = root / folder
         if parent.resolve() == parent:
@@ -285,7 +347,7 @@ def load_trusted(path):
 def write_json(path, data, limit):
     raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
     if len(raw) > limit:
-        raise ExportError("A catalogue or detail exceeds the index size limit")
+        raise ExportError(f"{path.name} exceeds the {limit}-byte index size limit")
     with path.open("xb") as handle:
         os.fchmod(handle.fileno(), 0o600)
         handle.write(raw)
@@ -320,6 +382,8 @@ def export(root, trusted):
         for index, (summary, detail) in enumerate(index_entries(lit, project, root)):
             if index >= ENTRY_LIMIT:
                 raise ExportError("The catalogue exceeds the entry limit")
+            if len(summary["title"].encode()) > 2048 or len(summary["search"].encode()) > 3072:
+                raise ExportError("A search title or summary exceeds the client byte limit")
             bucket = detail_folder / str(index // BUCKET)
             if index % BUCKET == 0:
                 bucket.mkdir(mode=0o700)

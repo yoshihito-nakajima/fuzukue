@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Test the offline literature contract, or prepare the headless catalogue."""
 import json
+import importlib.util
 from pathlib import Path
 import subprocess
 import sys
@@ -171,6 +172,84 @@ class IndexTests(unittest.TestCase):
         destination.symlink_to(self.root.parent / "outside.txt")
         self.assertEqual(run_export(other).returncode, 1)
         self.assertEqual(destination.read_text(encoding="utf-8"), "Synthetic boundary sentinel\n")
+
+    def test_generic_heading_structured_evidence_and_japanese_search(self):
+        fixture(self.root)
+        config = self.root / "catalogue.toml"
+        data = json.loads(config.read_text(encoding="utf-8").split("\n", 1)[1][2:])
+        data["claims"]["reader"].pop("title")
+        data["claims"]["reader"].pop("conditions")
+        data["claims"]["waiting"].pop("title")
+        data["claims"]["reader"]["scope"] = {"region": "北部", "count": 0, "active": False,
+                                                 "rules": ["雨天", {"age": 12}]}
+        config.write_text("# fixture\n# " + json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        (self.root / "pool/claims/reader.md").write_text("# 主\n\n週末は巡回図書館の利用が増える。\n", encoding="utf-8")
+        (self.root / "pool/claims/waiting.md").write_text("# 主\n\n予約待ちは長期化する。\n", encoding="utf-8")
+        records = self.root / "pool/records/reading.yaml"
+        items = json.loads(records.read_text(encoding="utf-8"))
+        items[0].update(about={"outcome": "貸出増", "count": 0}, conditions={"rain": False},
+                        comparisons=[{"group": "平日", "value": 12}], locator="p. 7")
+        items[0].pop("loc")
+        records.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+        index, shards = self.run_ok()
+        claims = index["entries"][:2]
+        self.assertEqual([entry["title"] for entry in claims],
+                         ["週末は巡回図書館の利用が増える。", "予約待ちは長期化する。"])
+        self.assertTrue(all("主" not in entry["title"] for entry in claims))
+        detail = json.loads((shards / "0/0.json").read_bytes())
+        self.assertIn("active: False", detail["conditions"])
+        self.assertIn("count: 0", detail["conditions"])
+        self.assertIn("age: 12", detail["conditions"])
+        evidence = detail["groups"]["supports"][0]
+        self.assertEqual(evidence["loc"], "p. 7")
+        self.assertIn("貸出増", evidence["about"])
+        self.assertIn("rain: False", evidence["conditions"])
+        self.assertIn("平日", evidence["comparisons"])
+        record = next(entry for entry in index["entries"] if entry["id"] == "survey")
+        self.assertIn("貸出増", record["title"])
+
+    def test_snapshot_includes_all_authoritative_folders(self):
+        fixture(self.root)
+        spec = importlib.util.spec_from_file_location("exporter", EXPORTER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for name in ("search/query.yaml", "pool/reviews.yaml", "pool/anchors.yml",
+                     "coverage/status.md"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("first\n", encoding="utf-8")
+            first = module.snapshot(self.root)
+            path.write_text("second\n", encoding="utf-8")
+            self.assertNotEqual(first, module.snapshot(self.root), name)
+
+    def test_canonical_depth_and_structured_search_values(self):
+        fixture(self.root)
+        with self.trusted.open("a", encoding="utf-8") as handle:
+            handle.write("\nProject.depth = lambda self, sid: 'canonical-' + sid\n")
+            handle.write("_old_init = Project.__init__\n")
+            handle.write("def _init(self, root):\n")
+            handle.write("    _old_init(self, root)\n")
+            handle.write("    self.searches['search-cards']['hits'] = {'total': 0, 'reviewed': False}\n")
+            handle.write("Project.__init__ = _init\n")
+        _, shards = self.run_ok()
+        claim = json.loads((shards / "0/0.json").read_bytes())
+        self.assertEqual(claim["groups"]["supports"][0]["source_info"]["depth"], "canonical-log")
+        self.assertEqual(claim["searches"][0]["hits"], "reviewed: False; total: 0")
+        source = json.loads((shards / "0/2.json").read_bytes())
+        self.assertEqual(source["source_info"]["depth"], "canonical-log")
+
+    def test_ten_thousand_structured_records_fit_manifest(self):
+        fixture(self.root, claims=False, extra_records=9997)
+        path = self.root / "pool/records/reading.yaml"
+        records = json.loads(path.read_text(encoding="utf-8"))
+        for record in records:
+            record["conditions"] = {"weather": "雨", "count": 0, "active": False}
+        path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+        index, shards = self.run_ok()
+        self.assertEqual(len(index["entries"]), 10002)
+        self.assertLessEqual(len(self.root.with_name(self.root.name + ".fuzukue-literature.json").read_bytes()),
+                             4 * 1024 * 1024)
+        self.assertLessEqual(max(p.stat().st_size for p in shards.rglob("*.json")), 512 * 1024)
 
 
 if __name__ == "__main__":
