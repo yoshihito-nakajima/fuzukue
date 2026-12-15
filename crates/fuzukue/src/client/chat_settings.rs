@@ -352,7 +352,6 @@ impl ModelSettings {
                 auto,
                 ConversationModelSelection {
                     automatic: true,
-                    fast: choice.fast && fast_provider,
                     ..choice.clone()
                 },
             ));
@@ -383,14 +382,14 @@ impl ModelSettings {
             choice.backend,
             model.map_or(choice.model.as_str(), |option| &option.label),
         );
-        // Keep the saved model selectable while discovery is pending or unavailable.
+        // No catalog entry yet is not evidence that Fast is unsupported.
+        // Keep the current tier until the user chooses a known incompatible model.
         if model.is_none() && choice.backend.is_some() {
             options.push((
                 label.clone(),
                 !auto,
                 ConversationModelSelection {
                     automatic: false,
-                    fast: false,
                     ..choice.clone()
                 },
             ));
@@ -414,7 +413,6 @@ impl ModelSettings {
                         choice.effort == effort,
                         ConversationModelSelection {
                             effort,
-                            fast: choice.fast && supports_fast,
                             ..choice.clone()
                         },
                     )
@@ -1203,9 +1201,14 @@ mod tests {
         // Discovery failure must not prevent opting out of an existing setting.
         settings.catalog.clear();
         let stale = settings.model_menu(locale, role, false);
-        assert!(!stale.options[1].2.fast);
+        assert!(stale.options[1].2.fast);
         assert_eq!(stale.toggle_fast(true), Some(saved_auto()));
         assert_eq!(stale.toggle_fast(false), Some(saved_auto()));
+        let fast_fixed = stale.options[1].2.clone();
+        settings.defaults.insert(role, fast_fixed);
+        let pending = settings.model_menu(locale, role, false);
+        assert!(pending.options[0].2.fast);
+        assert!(pending.effort.unwrap().1.iter().all(|(_, _, option)| option.fast));
         settings.defaults.insert(role, fixed);
         assert!(settings
             .model_menu(locale, role, false)

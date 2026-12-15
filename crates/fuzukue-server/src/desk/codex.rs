@@ -510,7 +510,7 @@ impl Connection {
         }), Some(tx))).await.context("Model summary start timed out")??;
         let turn = field(&started["turn"], "id")?;
         let remaining = deadline.saturating_duration_since(TokioInstant::now());
-        let result = follow(&mut events, thread, turn, &|| Ok(false), None, remaining, &mut Default::default()).await;
+        let result = follow(&mut events, thread, turn, conversation.fast, &|| Ok(false), None, remaining, &mut Default::default()).await;
         if result.is_err() {
             let _ = self.call("turn/interrupt", json!({"threadId":thread,"turnId":turn}), None).await;
         }
@@ -559,7 +559,7 @@ impl Connection {
         let turn = field(&started["turn"], "id")?;
         let approval = McpApproval { connection: self, server, turn: desk_turn, mcp_servers };
         let mut usage = ContextUsage::default();
-        let result = follow(&mut events, thread, turn, &cancelled, Some(&approval), TURN_TIMEOUT, &mut usage).await;
+        let result = follow(&mut events, thread, turn, conversation.fast, &cancelled, Some(&approval), TURN_TIMEOUT, &mut usage).await;
         if let Ok(output) = result {
             // Failed and interrupted are terminal. Never turn them into empty
             // successful replies (which would send a follow-up), or interrupt twice.
@@ -588,7 +588,7 @@ impl Connection {
                 return Err(error);
             }
         }
-        follow(&mut events, thread, turn, &|| Ok(false), None, RPC_TIMEOUT, &mut usage)
+        follow(&mut events, thread, turn, false, &|| Ok(false), None, RPC_TIMEOUT, &mut usage)
             .await
             .context("Codex did not finish its interrupted desk turn")?;
         if cancelled()? {
@@ -783,6 +783,7 @@ async fn follow(
     events: &mut mpsc::UnboundedReceiver<Value>,
     thread: &str,
     turn: &str,
+    fast: bool,
     cancelled: &impl Fn() -> Result<bool>,
     approval: Option<&McpApproval<'_>>,
     budget: Duration,
@@ -809,6 +810,11 @@ async fn follow(
             continue;
         }
         match frame["method"].as_str() {
+            Some("model/rerouted") if fast && (params["turnId"].is_null() || params["turnId"] == turn) => {
+                // The original model's Fast acknowledgement no longer applies.
+                // The caller interrupts this turn and discards the connection.
+                bail!("Codex rerouted the Fast request to a different model")
+            }
             Some("error" | "item/completed") if params["turnId"] == turn
                 && (missing_helper(&params["error"]) || missing_helper(&params["item"]["error"])) =>
             {
@@ -942,7 +948,7 @@ async fn dispatch(
                 }
                 if let Some(method) = frame["method"].as_str() {
                     let native = native_request(method) && frame.get("id").is_some();
-                    if native || matches!(method, "error" | "turn/started" | "thread/compacted" | "turn/completed" | "item/agentMessage/delta" | "item/completed" | "thread/tokenUsage/updated") {
+                    if native || matches!(method, "error" | "model/rerouted" | "turn/started" | "thread/compacted" | "turn/completed" | "item/agentMessage/delta" | "item/completed" | "thread/tokenUsage/updated") {
                         if let Some(thread) = frame["params"]["threadId"].as_str().map(str::to_owned) {
                             if let Some(stream) = streams.get(&thread) {
                                 // A desk may be persisting deltas or waiting on an approval.
@@ -1019,9 +1025,24 @@ async fn only_a_successful_matching_thread_and_turn_can_supply_the_reply() -> Re
             "threadId":"desk", "turn":{"id":"current","status":status}
         }}))?;
         drop(tx);
-        let reply = follow(&mut events, "desk", "current", &|| Ok(false), None,
+        let reply = follow(&mut events, "desk", "current", false, &|| Ok(false), None,
             RPC_TIMEOUT, &mut ContextUsage::default()).await?;
         assert_eq!(reply.as_deref(), (status == "completed").then_some("new"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn fast_never_accepts_a_rerouted_model_for_the_current_turn() -> Result<()> {
+    for (fast, id, rejected) in [(true, "t1", true), (true, "t0", false), (false, "t1", false)] {
+        let (tx, mut events) = mpsc::unbounded_channel();
+        tx.send(json!({"method":"model/rerouted","params":{"threadId":"desk","turnId":id,"toModel":"other"}}))?;
+        tx.send(json!({"method":"turn/completed","params":{"threadId":"desk","turn":{"id":"t1","status":"completed"}}}))?;
+        drop(tx);
+        let reply = follow(&mut events, "desk", "t1", fast, &|| Ok(false), None,
+            RPC_TIMEOUT, &mut ContextUsage::default()).await;
+        assert_eq!(reply.is_err(), rejected);
     }
     Ok(())
 }
