@@ -958,7 +958,8 @@ async fn launch_assignment(
     if request.selection.is_none() {
         route.keep_thread_model(app, session, agent.is_some());
     }
-    route = route.with_codex_defaults(app, agent.as_ref().is_none_or(|agent| agent.info.path.is_none()));
+    route = route.with_codex_defaults(app, agent.as_ref().is_none_or(|agent| agent.info.path.is_none()))
+        .for_task(app, &prompt, &routing);
     route.urgent = matches!(caller, None | Some(AgentCaller::FrontDesk));
     route.sensitive |= crate::tiers::sensitive(&prompt, &routing);
     // The blind path uses the provider API and its own quota, so it needs no CLI session for admission.

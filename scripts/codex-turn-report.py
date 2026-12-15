@@ -120,13 +120,18 @@ def turns(lines):
         yield turn
 
 
-def report(directory, model=None, effort=None):
+def report(directory, model=None, effort=None, since=None, until=None):
     groups = defaultdict(list)
     excluded = unreadable = 0
     for path in directory.glob("*.jsonl"):
         try:
             with path.open("rb") as lines:
                 for turn in turns(lines):
+                    started = turn["start"]
+                    if since is not None and (started is None or started < since):
+                        continue
+                    if until is not None and (started is None or started >= until):
+                        continue
                     if (model and model != turn["model"]) or (effort and effort != turn["effort"]):
                         continue
                     if turn["source"] == "excluded":
@@ -158,5 +163,10 @@ if __name__ == "__main__":
     parser.add_argument("--sessions-root", type=Path, default=Path.home() / ".codex" / "sessions")
     parser.add_argument("--model", help="Filter by exact model, e.g. gpt-6.3-astra")
     parser.add_argument("--effort", choices=EFFORTS)
+    parser.add_argument("--since", type=datetime.fromisoformat, help="Inclusive turn start time, ISO 8601")
+    parser.add_argument("--until", type=datetime.fromisoformat, help="Exclusive turn start time, ISO 8601")
     args = parser.parse_args()
-    report(args.sessions_root / args.date.strftime("%Y/%m/%d"), args.model, args.effort)
+    since, until = (timestamp_ms(v.isoformat()) if v else None for v in (args.since, args.until))
+    if since is not None and until is not None and until <= since:
+        parser.error("empty turn window")
+    report(args.sessions_root / args.date.strftime("%Y/%m/%d"), args.model, args.effort, since, until)

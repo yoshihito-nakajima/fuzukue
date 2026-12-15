@@ -31,6 +31,20 @@ END = row("event_msg", 9, type="task_complete", duration_ms=9040, time_to_first_
 
 
 class Report(unittest.TestCase):
+    def test_turn_filter_uses_the_start_time_across_timezones(self):
+        with tempfile.TemporaryDirectory() as root:
+            day = Path(root) / "2026/12/15"
+            day.mkdir(parents=True)
+            (day / "trial.jsonl").write_text("\n".join([
+                meta(), START, CONTEXT, USER, END,
+                row("event_msg", 10, type="task_started"), CONTEXT, USER, END,
+            ]), encoding="utf-8")
+            cmd = [sys.executable, str(SCRIPT), "--sessions-root", root, "--date", "2026-12-15",
+                   "--since", "2026-12-15T10:00:00+09:00", "--until", "2026-12-15T01:00:10Z"]
+            text = subprocess.check_output(cmd, text=True)
+            self.assertIn("ultra fuzukue 1 0 0", text)
+            self.assertNotIn("secret", text)
+
     def test_per_call_usage_and_first_response_items(self):
         lines = [
             meta(), START, CONTEXT, message("user", "secret-instructions"), USER,

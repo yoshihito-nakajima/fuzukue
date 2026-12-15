@@ -248,6 +248,25 @@ impl Route {
         self
     }
 
+    pub fn for_task(mut self, app: &Workspace, text: &str, request: &TierRequest) -> Self {
+        use toryo_core::codex_family::Family;
+        if self.codex_defaults.is_none() || request.tier.is_some() { return self; }
+        let family = Family::for_task(text, self.decision.tier == Tier::Light, false);
+        let tier = match family {
+            Family::Astra => Tier::Heavy,
+            Family::Sol => Tier::Standard,
+            Family::Terra | Family::Luna => Tier::Light,
+        };
+        if family == Family::Terra {
+            if let (Some(choices), Some(defaults)) = (&mut self.codex_defaults, app.codex_defaults()) {
+                choices[0] = defaults.visual();
+            }
+        }
+        if family == Family::Astra { self.min = Tier::Heavy; }
+        self.decision.tier = tier.max(self.min);
+        self
+    }
+
     pub fn repeat(&self, tier: Tier, model: &TierModel, reason: &str) -> Self {
         let mut route = self.clone();
         route.decision = TierDecision { tier, reason: reason.into() };

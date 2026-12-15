@@ -43,7 +43,7 @@ pub struct App {
     default: String,
     addr: String,
     mail: Option<Arc<mail::Store>>,
-    models: tokio::sync::OnceCell<Vec<fuzukue_proto::CodexModel>>,
+    models: crate::codex::ModelCache,
     codex_usage: Arc<crate::usage::CodexUsage>,
     entries: Mutex<BTreeMap<String, Entry>>,
     foreground_loads: AtomicUsize,
@@ -283,7 +283,7 @@ impl App {
             return crate::codex::cached_models();
         }
         self.models
-            .get_or_init(|| async {
+            .get(async {
                 // Model discovery only needs one temporary process per server.
                 #[cfg(test)]
                 let _ = workspace;
@@ -301,7 +301,6 @@ impl App {
                 crate::codex::cached_models()
             })
             .await
-            .clone()
     }
 
     pub fn complete(&self, prefix: &str) -> Vec<String> {

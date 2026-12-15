@@ -507,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_codex_restricts_suggestions_and_execution_to_current_astra() -> Result<()> {
+    fn automatic_codex_reconsiders_task_and_limits_each_family_to_current_generation() -> Result<()> {
         let models = vec![
             candidate("gpt-6-sol", "Legacy model"),
             candidate("gpt-6.2-sol", "Fast, go-to model for coding and everyday work."),
@@ -521,7 +521,8 @@ mod tests {
             let catalog = AutomaticCatalog::new(ConversationBackend::Codex, role, models.clone())?;
             let mut options = catalog.candidates(false, false);
             let only = options.next().expect("one current Astra");
-            assert!(options.next().is_none());
+            assert_eq!(options.map(|c| c.option.model.as_str()).collect::<Vec<_>>(),
+                ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]);
             assert_eq!(only.option.model, "gpt-6.3-astra");
             let efforts: &[&str] = match role {
                 ModelRole::Light | ModelRole::Bulk => &["low", "medium", "high"],
@@ -531,16 +532,48 @@ mod tests {
             assert_eq!(only.option.efforts, efforts);
             for stale in ["gpt-6-sol", "gpt-6.2-sol", "gpt-6.2-astra", "missing"] {
                 let request = ModelRequest {
-                    user: "要約",
+                    user: "設計を実装して",
                     requested: Some((stale, Some("high"))),
                     suggested_fast: Some(true),
                     ..Default::default()
                 };
-                let decision = catalog.choose(&automatic_codex(), role, "要約", request)?;
+                let decision = catalog.choose(&automatic_codex(), role, "設計を実装して", request)?;
                 assert_eq!(decision.selection.model, "gpt-6.3-astra");
                 assert_eq!(decision.selection.effort.as_deref(), Some("high"));
                 assert!(decision.selection.fast);
                 assert_ne!(decision.reason, AutoModelReason::Delegated);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changing_tasks_ignore_old_models_and_compare_minor_versions_numerically() -> Result<()> {
+        let mut models = vec![current_astra()];
+        for name in ["gpt-6-sol", "gpt-6.2-sol", "gpt-6.10-sol", "gpt-6.9-sol",
+                     "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-luna"] {
+            models.push(candidate(name, "fixture"));
+        }
+        for role in ModelRole::ALL {
+            let catalog = AutomaticCatalog::new(ConversationBackend::Codex, role, models.clone())?;
+            for (text, id) in [
+                ("Implement changes to the skill and harness", "gpt-6.3-astra"),
+                ("変更せずに原因を調査して", "gpt-6.10-sol"),
+                ("Review the design. No edits", "gpt-6.10-sol"),
+                ("実装の問題点と修正案を調べて", "gpt-6.10-sol"),
+                ("Investigate the prefix handling", "gpt-6.10-sol"),
+                ("Review how to implement the new design", "gpt-6.10-sol"),
+                ("画面を確認", "gpt-6.1-terra"),
+                ("短く要約", "gpt-6-luna"),
+                ("設計と実装と検証", "gpt-6.3-astra"),
+            ] {
+                let req = ModelRequest { requested: Some(("gpt-6-sol", None)), ..Default::default() };
+                let decision = catalog.choose(&automatic_codex(), role, text, req)?;
+                assert_eq!(decision.selection.model, id, "{role:?}, {text}");
+                if id.ends_with("luna") || id.ends_with("terra") {
+                    assert_eq!(decision.selection.effort.as_deref(), Some("low"));
+                }
+                assert!(!decision.selection.fast);
             }
         }
         Ok(())
@@ -662,7 +695,7 @@ mod tests {
         let mut other = current_astra();
         other.option.backend = Claude;
         let mut models = vec![text, other, candidate("gpt-7-astra", "")];
-        for name in ["gpt-6.2-astra", "gpt-8-sol", "gpt-9-astra-mini", "default"] {
+        for name in ["gpt-6.2-astra", "gpt-6.1-sol", "gpt-9-astra-mini", "default"] {
             let mut excluded = current_astra();
             excluded.option.model = name.into();
             models.push(excluded);
@@ -713,7 +746,7 @@ mod tests {
         let role = ModelRole::Heavy;
         let mut incompatible = current_astra();
         incompatible.option.efforts = vec!["low".into()];
-        let mut misleading = candidate("gpt-6.2-sol", "Newest model");
+        let mut misleading = candidate("gpt-6-sol", "Newest model");
         misleading.option.label = "Astra 6.3 or newer".into();
         for model in [
             misleading,

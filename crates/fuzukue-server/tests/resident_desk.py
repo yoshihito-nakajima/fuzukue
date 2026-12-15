@@ -88,13 +88,14 @@ def codex_fixture():
             ]
             if not first and Path("astra-catalog").exists():
                 page.extend([("gpt-6-sol", "Sol"), ("gpt-6.2-sol", "Sol 6.2"),
+                             ("gpt-6.1-terra", "Terra"), ("gpt-6-luna", "Luna"),
                              ("gpt-6.2-astra", "Astra 6.2"), ("gpt-6.3-astra", "Astra")])
             result = {"data": [{
                 "model": model, "displayName": label, "isDefault": model == "fixture-front",
                 "serviceTiers": [{"id": "priority" if model == "fixture-consult" else "default"}],
                 "additionalSpeedTiers": ["priority"] if model == "fixture-light" else [],
                 "supportedReasoningEfforts": [{"reasoningEffort": effort} for effort in
-                    (("low", "medium", "high", "xhigh", "max", "ultra") if model.endswith("-astra")
+                    (("low", "medium", "high", "xhigh", "max", "ultra") if model.startswith("gpt-")
                      else ("low", "medium", "high") if model == "fixture-consult" else ("low", "high"))],
             } for model, label in page], "nextCursor": "next-page" if first else None}
         elif method == "config/read":
@@ -738,7 +739,7 @@ def check_auto_models(address, home, create, saved, compact, stop, start, reject
     set_role("front", dict(chat_auto, fast=True), thread)
     turn("auto-fast", quick, fast, "quick")
     # fixture-heavy is not eligible for Fast, even for a complex request.
-    turn("auto-fast-complex", complex_task, dict(default, effort="high", fast=True), "complex")
+    turn("auto-fast-complex", complex_task, dict(default, effort="high", fast=True), "fallback")
     set_role("front", chat_auto, thread)
     turn("auto-normal", complex_task, heavy, "complex")
 
@@ -754,13 +755,13 @@ def check_auto_models(address, home, create, saved, compact, stop, start, reject
     assert ordinary != priority
     economical = turn("adaptive-economy", economy, light, "quick", "economy")
     assert economical == ordinary
-    eligible = dict(default, effort="high", fast=True)
-    turn("adaptive-complex", urgent_complex, eligible, "complex", "urgent")
+    # Optional Fast must not displace a better model on task fit.
+    turn("adaptive-complex", urgent_complex, heavy, "complex", "unsupported")
     stop()
     start()
     restored = request(address, op="get_role_model_settings", thread_id=thread)
     assert restored["overrides"]["front"] == adaptive
-    assert restored["last_auto"]["front"] == dict(selection=eligible, reason="complex", fast_reason="urgent")
+    assert restored["last_auto"]["front"] == dict(selection=heavy, reason="complex", fast_reason="unsupported")
     turn("adaptive-after-restart", quick, light, "quick", "standard")
     set_role("front", chat_auto, thread)
     turn("adaptive-disabled", urgent, light, "quick")
@@ -769,7 +770,7 @@ def check_auto_models(address, home, create, saved, compact, stop, start, reject
     ]
 
     # A manual Sol choice survives. Automatic requests on the same chat use
-    # one Astra thread even as effort changes, with no classification calls.
+    # current models by task, with no classification calls.
     stop()
     (home / "astra-catalog").touch()
     start()
@@ -779,7 +780,7 @@ def check_auto_models(address, home, create, saved, compact, stop, start, reject
     set_role("front", legacy, thread)
     turn("fixed-sol", quick, legacy)
     set_role("front", dict(legacy, automatic=True), thread)
-    session = turn("auto-astra", quick, astra, "quick")
+    turn("auto-luna", quick, dict(astra, model="gpt-6-luna", effort="low"), "quick")
     started = time.perf_counter()
     cursor = request(address, op="post_message", thread_id=thread,
                      client_request_id="instant-list", text="TODO一覧")["cursor"]
@@ -788,8 +789,14 @@ def check_auto_models(address, home, create, saved, compact, stop, start, reject
     assert [e["text"] for e in events if e["type"] == "reply_delta"] == ["このチャットの未完了 TODO (0)"]
     print(f"fixture_reply case=todo-list calls=0 finish_ms={1000*(time.perf_counter()-started):.2f}")
     deep = "デッドロックの根本原因を調べて"
-    assert turn("auto-deep", deep, dict(astra, effort="ultra"), "complex") == session
-    assert inputs.read_text().splitlines() == previous + [quick, quick, deep]
+    sol = dict(astra, model="gpt-6.2-sol")
+    session = turn("auto-deep", deep, dict(sol, effort="ultra"), "complex")
+    assert turn("auto-review", complex_task, dict(sol, effort="high"), "complex") == session
+    change = "skill と harness を変更して実装"
+    turn("auto-astra", change, dict(astra, effort="high"), "complex")
+    visual = "画面を確認して"
+    turn("auto-terra", visual, dict(astra, model="gpt-6.1-terra", effort="low"))
+    assert inputs.read_text().splitlines() == previous + [quick, quick, deep, complex_task, change, visual]
 
 
 def exercise(server_binary, shots=None):

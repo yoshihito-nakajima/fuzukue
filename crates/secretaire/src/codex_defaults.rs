@@ -1,9 +1,11 @@
 use fuzukue_proto::{AgentBackend, AgentSelection, ChatSettings, CodexModel, Tier};
 
 use crate::Workspace;
+use toryo_core::codex_family::Family;
 
 pub(crate) struct Defaults {
     light: AgentSelection,
+    visual: Option<AgentSelection>,
     standard: AgentSelection,
     heavy: AgentSelection,
     catalog_fallback: [Option<Tier>; 3],
@@ -11,14 +13,12 @@ pub(crate) struct Defaults {
 
 impl Defaults {
     fn from_catalog(models: &[CodexModel]) -> Option<Self> {
-        let slugs: [&[&str]; 3] = [
-            &["gpt-6-luna", "gpt-5.6-luna", "gpt-6.1-terra"],
-            &["gpt-6.1-terra", "gpt-5.6-terra"],
-            &["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"],
-        ];
-        let available = slugs.map(|names| {
-            names.iter().find_map(|slug| models.iter().find(|model| model.slug == *slug))
-        });
+        let latest = |family| models.iter().filter_map(|m| {
+            let (kind, version) = Family::parse(&m.slug)?;
+            (kind == family).then_some((version,m))
+        }).max_by_key(|(version,_)| *version).map(|(_,model)| model);
+        let visual = latest(Family::Terra);
+        let available = [latest(Family::Luna).or(visual), latest(Family::Sol), latest(Family::Astra)];
         let select = |tier: Tier, effort: &str, order: [usize; 3]| {
             let (source, model) = order.into_iter()
                 .find_map(|index| available[index].map(|model| (Tier::ALL[index], model)))?;
@@ -32,10 +32,16 @@ impl Defaults {
             Some((selection, (source != tier).then_some(source)))
         };
         let (light, light_fallback) = select(Tier::Light, "low", [0, 1, 2])?;
-        let (standard, standard_fallback) = select(Tier::Standard, "medium", [1, 0, 2])?;
+        let (standard, standard_fallback) = select(Tier::Standard, "medium", [1, 2, 0])?;
         let (heavy, heavy_fallback) = select(Tier::Heavy, "high", [2, 1, 0])?;
         Some(Self {
             light,
+            visual: visual.map(|model| AgentSelection {
+                backend: AgentBackend::Codex,
+                model: Some(model.slug.clone()),
+                effort: model.effort_levels.iter().find(|e| e.as_str() == "low").cloned()
+                    .or_else(|| model.default_effort.clone()),
+            }),
             standard,
             heavy,
             catalog_fallback: [light_fallback, standard_fallback, heavy_fallback],
@@ -44,6 +50,10 @@ impl Defaults {
 
     pub(crate) fn catalog_fallback(&self, tier: Tier) -> Option<Tier> {
         self.catalog_fallback[match tier { Tier::Light => 0, Tier::Standard => 1, Tier::Heavy => 2 }]
+    }
+
+    pub(crate) fn visual(&self) -> AgentSelection {
+        self.visual.clone().unwrap_or_else(|| self.light.clone())
     }
 
     pub(crate) fn worker(&self, tier: Tier) -> AgentSelection {
@@ -57,21 +67,23 @@ impl Defaults {
 
 impl Workspace {
     pub(crate) async fn prepare_codex_defaults(&self) {
-        self.codex_defaults.get_or_init(|| async {
-            #[cfg(test)]
-            if !self.codex_only_fixture.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
-            }
-            #[cfg(not(test))]
-            if tokio::task::spawn_blocking(crate::claude::cli_efforts).await.map_or(true, |levels| levels.is_some()) {
-                return None;
-            }
-            Defaults::from_catalog(&self.codex_models().await)
-        }).await;
+        use std::time::{Duration, Instant};
+        let mut next = self.codex_probe.lock().await;
+        if next.is_some_and(|time| time > Instant::now()) { return; }
+        #[cfg(test)]
+        if !self.codex_only_fixture.load(std::sync::atomic::Ordering::Relaxed) { return; }
+        #[cfg(not(test))]
+        let use_codex = tokio::task::spawn_blocking(crate::claude::cli_efforts).await.is_ok_and(|l| l.is_none());
+        #[cfg(test)]
+        let use_codex = true;
+        let defaults = if use_codex { Defaults::from_catalog(&self.codex_models().await) } else { None };
+        let ttl = if use_codex && defaults.is_none() { 30 } else { 300 };
+        *self.codex_defaults.write().unwrap() = defaults.map(std::sync::Arc::new);
+        *next = Some(Instant::now() + Duration::from_secs(ttl));
     }
 
-    pub(crate) fn codex_defaults(&self) -> Option<&Defaults> {
-        self.codex_defaults.get()?.as_ref()
+    pub(crate) fn codex_defaults(&self) -> Option<std::sync::Arc<Defaults>> {
+        self.codex_defaults.read().unwrap().clone()
     }
 
     pub(crate) fn automatic_summary_model(&self, title: bool) -> AgentSelection {
@@ -109,8 +121,8 @@ mod tests {
         let defaults = Defaults::from_catalog(&[
             model("unrelated"), model("gpt-6.2-sol"), model("gpt-6-luna"),
         ]).unwrap();
-        assert_eq!(defaults.worker(Tier::Standard).model.as_deref(), Some("gpt-6-luna"));
-        assert_eq!(defaults.catalog_fallback(Tier::Standard), Some(Tier::Light));
+        assert_eq!(defaults.worker(Tier::Standard).model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(defaults.catalog_fallback(Tier::Standard), None);
         assert!(Defaults::from_catalog(&[model("unrelated")]).is_none());
         let heavy = Defaults::from_catalog(&[model("gpt-6-luna")]).unwrap();
         assert_eq!(heavy.catalog_fallback(Tier::Heavy), Some(Tier::Light));
@@ -127,7 +139,7 @@ mod tests {
             slug: "gpt-6-luna".into(), label: "Luna".into(),
             effort_levels: vec!["low".into(), "medium".into()], default_effort: None,
         }]).unwrap();
-        assert!(app.codex_defaults.set(Some(defaults)).is_ok());
+        *app.codex_defaults.write().unwrap() = Some(std::sync::Arc::new(defaults));
         let primary = AgentSelection::from_model(Some("gpt-6.2-sol".into()), None);
         let decision = crate::tiers::classify_in_english("Check the notes", None, &Default::default());
         let route = crate::tiers::Route::new(&app, "fixture", crate::planner::ROLE, primary, false, decision)
@@ -143,19 +155,25 @@ mod tests {
     }
 
     #[test]
-    fn catalog_fallback_records_when_standard_preferences_are_missing() {
+    fn sol_is_standard_and_legacy_models_are_excluded() {
         let model = |slug: &str| CodexModel {
             slug: slug.into(),
             label: slug.into(),
             effort_levels: vec!["high".into(), "medium".into()],
             default_effort: None,
         };
+        assert!(Defaults::from_catalog(&[model("gpt-6-sol")]).is_none());
+        let all = Defaults::from_catalog(&["gpt-6.2-sol","gpt-6.10-sol","gpt-6.9-sol","gpt-6.1-terra","gpt-6-luna","gpt-6.3-astra"].map(model)).unwrap();
+        assert_eq!(all.worker(Tier::Standard).model.as_deref(), Some("gpt-6.10-sol"));
+        assert_eq!(all.worker(Tier::Heavy).model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(all.visual().model.as_deref(), Some("gpt-6.1-terra"));
+        assert_eq!(all.worker(Tier::Light).model.as_deref(), Some("gpt-6-luna"));
         let defaults = Defaults::from_catalog(&[model("gpt-6.2-sol")]).unwrap();
         assert_eq!(defaults.worker(Tier::Standard).model.as_deref(), Some("gpt-6.2-sol"));
-        assert_eq!(defaults.catalog_fallback(Tier::Standard), Some(Tier::Heavy));
-        assert_eq!(defaults.catalog_fallback(Tier::Heavy), None);
+        assert_eq!(defaults.catalog_fallback(Tier::Standard), None);
+        assert_eq!(defaults.catalog_fallback(Tier::Heavy), Some(Tier::Standard));
         let defaults = Defaults::from_catalog(&[model("gpt-6.2-sol"), model("gpt-6.1-terra")]).unwrap();
-        assert_eq!(defaults.worker(Tier::Standard).model.as_deref(), Some("gpt-6.1-terra"));
+        assert_eq!(defaults.worker(Tier::Standard).model.as_deref(), Some("gpt-6.2-sol"));
         assert_eq!(defaults.catalog_fallback(Tier::Standard), None);
     }
 }

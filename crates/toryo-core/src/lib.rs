@@ -13,6 +13,7 @@ mod build_copies;
 #[cfg(any(windows, test))]
 mod codex_build_permissions;
 pub mod build_cache;
+pub mod codex_family;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod client;
 mod command_session;

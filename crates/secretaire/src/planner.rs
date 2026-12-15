@@ -1888,7 +1888,7 @@ fn planner_route(
     }
     let classified = crate::tiers::classify(scope, agent.tier, &routing);
     Ok(crate::tiers::Route::new(app, session, ROLE, agent.default_selection(), false, classified)
-        .with_codex_defaults(app, agent.path.is_none()))
+        .with_codex_defaults(app, agent.path.is_none()).for_task(app, scope, &routing))
 }
 
 async fn revise(

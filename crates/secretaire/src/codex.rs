@@ -15,7 +15,7 @@ use fuzukue_proto::{Actor, AgentBackend, ChatSettings, CodexModel, PermissionMod
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
-use tokio::sync::{oneshot, OnceCell};
+use tokio::sync::oneshot;
 
 use crate::agent_usage::RunMetadata;
 use crate::front_desk::{self, RelayReply, TurnKind};
@@ -162,6 +162,7 @@ fn model_entry(entry: &Value) -> Option<CodexModel> {
     }
     let effort_levels = entry["supportedReasoningEfforts"].as_array()
         .or_else(|| entry["supported_reasoning_efforts"].as_array())
+        .or_else(|| entry["supported_reasoning_levels"].as_array())
         .into_iter().flatten()
         .filter_map(|v| v["reasoningEffort"].as_str().or_else(|| v["effort"].as_str()))
         .map(str::to_owned).collect();
@@ -179,6 +180,25 @@ pub(crate) async fn cli_available() -> bool {
     tokio::time::timeout(std::time::Duration::from_secs(5), Command::new("codex")
         .arg("--version").kill_on_drop(true).output())
         .await.is_ok_and(|result| result.is_ok_and(|output| output.status.success()))
+}
+
+// Cache discovery for a bounded time. A failed or empty lookup must not
+// pin a workspace to missing models until it is restarted.
+#[derive(Default)]
+pub(crate) struct ModelCache(tokio::sync::Mutex<Option<(std::time::Instant, Vec<CodexModel>)>>);
+
+impl ModelCache {
+    pub(crate) async fn get(&self, discover: impl std::future::Future<Output=Vec<CodexModel>>) -> Vec<CodexModel> {
+        use std::time::{Duration, Instant};
+        let mut cache = self.0.lock().await;
+        if let Some((_, models)) = cache.as_ref().filter(|(until, _)| *until > Instant::now()) {
+            return models.clone();
+        }
+        let models = discover.await;
+        let ttl = if models.is_empty() { 30 } else { 300 };
+        *cache = Some((Instant::now() + Duration::from_secs(ttl), models.clone()));
+        models
+    }
 }
 
 #[cfg(test)]
@@ -397,7 +417,7 @@ pub struct Codex {
     request_context: Mutex<Option<(String, Option<String>)>>,
     /// クライアントに見せる承認 ID → JSON-RPC の要求 ID
     approvals: Mutex<HashMap<String, PendingApproval>>,
-    models: OnceCell<Vec<CodexModel>>,
+    models: ModelCache,
     hub: Arc<Hub>,
     usage: Arc<Usage>,
     session_stats: Arc<SessionStatsStore>,
@@ -453,7 +473,7 @@ impl Codex {
             threads: Mutex::new(HashMap::new()),
             request_context: Mutex::new(None),
             approvals: Mutex::new(HashMap::new()),
-            models: OnceCell::new(),
+            models: ModelCache::default(),
             hub,
             usage,
             session_stats,
@@ -558,12 +578,12 @@ impl Codex {
     }
 
     pub async fn models(&self) -> Vec<CodexModel> {
-        self.models.get_or_init(|| async {
+        self.models.get(async {
             match tokio::time::timeout(std::time::Duration::from_secs(5), self.list_models()).await {
                 Ok(Ok(models)) if !models.is_empty() => models,
                 _ => cached_models(),
             }
-        }).await.clone()
+        }).await
     }
 
     async fn list_models(&self) -> Result<Vec<CodexModel>> {
