@@ -12,6 +12,8 @@ pub(super) const COMMANDS: &[&str] = &[
     "show",
     "impact",
     "closure",
+    "search",
+    "diagram",
     "search-diff",
     "review-input",
     "record-review",
@@ -42,6 +44,14 @@ pub(super) fn run(root: &Path, explicit: bool, command: &str, args: &[String]) -
         ("check", []) => json!({"summary":h.summary(),"diagnostics":h.diagnostics}),
         ("fingerprints", []) => json!(h.fingerprints),
         ("queue", []) => queue(&h)?,
+        ("search", [query]) => lookup::search(&h, query, 20)?,
+        ("search", [query, flag, limit]) if flag == "--limit" => {
+            lookup::search(&h, query, limit.parse()?)?
+        }
+        ("diagram", ids) => {
+            println!("{}", lookup::diagram(&h, ids)?);
+            return Ok(true);
+        }
         ("show", [id]) => {
             if let Some(c) = h.claims.get(id) {
                 json!({"id":id,"fields":c.metadata.fields,"body":c.body,"status":h.statuses[id],"review":h.reviews.get(id).map(|r|&r.fields)})

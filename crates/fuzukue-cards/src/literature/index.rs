@@ -56,6 +56,9 @@ pub struct Refresh {
     pub elapsed_ms: u128,
 }
 
+/// Resolve fingerprints in process for a trusted, explicitly selected deck.
+pub type FingerprintResolver = fn(CorpusKind, &Path) -> Result<BTreeMap<String, String>>;
+
 pub struct Exporter {
     root: PathBuf,
     options: Options,
@@ -92,6 +95,22 @@ impl Exporter {
     }
 
     pub fn refresh(&mut self) -> Result<Refresh> {
+        self.refresh_with_resolver(None)
+    }
+
+    pub(super) fn refresh_with_resolver(
+        &mut self,
+        resolver: Option<FingerprintResolver>,
+    ) -> Result<Refresh> {
+        if resolver.is_some() {
+            // Native hashes also depend on code, figures and run results outside
+            // the indexer's front-matter snapshot. Never cache these for watch.
+            self.last = None;
+            ensure!(
+                !self.options.corpora.is_empty() && self.options.fingerprints.is_empty(),
+                "select --method or --writing and omit --fingerprints with --native-fingerprints"
+            );
+        }
         let start = std::time::Instant::now();
         let base = self
             .root
@@ -130,7 +149,12 @@ impl Exporter {
         let mut external = Input::at(base)?;
         local.snapshot = Some(Snapshot::default());
         external.snapshot = Some(Snapshot::default());
-        let imports = evidence::Imports::load(base, &self.root, &mut external, &self.options)?;
+        let mut imports = evidence::Imports::load(base, &self.root, &mut external, &self.options)?;
+        // Validate namespaces, directory identities and overlaps before
+        // handing a path to the application.
+        if let Some(resolve) = resolver {
+            imports.approved = evidence::native_hashes(base, &self.options, resolve)?;
+        }
         let namespace = &self.options.namespace;
         let harness = Harness::load_input(&mut local, &imports.approved)?;
         let (data, mut edition) =
@@ -138,6 +162,12 @@ impl Exporter {
         let local = local.snapshot.take().unwrap();
         let external = external.snapshot.take().unwrap();
         let verify = || -> Result<()> {
+            if let Some(resolve) = resolver {
+                ensure!(
+                    imports.approved == evidence::native_hashes(base, &self.options, resolve)?,
+                    "external fingerprints changed during export; retry"
+                );
+            }
             ensure!(
                 local.matches(&self.root)? && external.matches(base)?,
                 "literature inputs changed during export; retry"

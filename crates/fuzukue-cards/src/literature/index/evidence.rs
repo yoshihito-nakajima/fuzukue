@@ -39,6 +39,25 @@ fn split(value: &str) -> Option<(&str, &str)> {
     (namespace(ns) && token(id)).then_some((ns, id))
 }
 
+pub(super) fn native_hashes(
+    base: &Path,
+    options: &Options,
+    resolve: FingerprintResolver,
+) -> Result<BTreeMap<String, String>> {
+    let mut hashes = BTreeMap::new();
+    for (kind, ns, path) in &options.corpora {
+        for (id, hash) in resolve(*kind, &base.join(path))? {
+            ensure!(
+                token(&id) && token(&hash),
+                "invalid native fingerprint in {ns}"
+            );
+            ensure!(hashes.len() < ENTRY_LIMIT, "too many native fingerprints");
+            hashes.insert(format!("{ns}:{id}"), hash);
+        }
+    }
+    Ok(hashes)
+}
+
 pub(super) struct Imports {
     names: BTreeSet<String>,
     pub approved: BTreeMap<String, String>,
@@ -556,7 +575,10 @@ pub(super) fn graph(
                 .chain(derived)
                 .chain(targets(
                     &meta,
-                    &["items", "claims", "evidence", "points", "sections", "records", "main", "also", "says", "against"],
+                    &[
+                        "items", "claims", "evidence", "points", "sections", "records", "main",
+                        "also", "says", "against",
+                    ],
                     Some(ns),
                 ))
                 .collect();

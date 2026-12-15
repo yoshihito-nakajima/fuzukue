@@ -3,12 +3,21 @@
 use anyhow::{bail, Result};
 
 pub fn run(root: &std::path::Path, root_selected: bool, args: &[String]) -> Result<bool> {
+    run_with_resolver(root, root_selected, args, None)
+}
+
+pub fn run_with_resolver(
+    root: &std::path::Path,
+    root_selected: bool,
+    args: &[String],
+    resolver: Option<super::index::FingerprintResolver>,
+) -> Result<bool> {
     if let [export, options @ ..] = args {
         if super::review::COMMANDS.contains(&export.as_str()) {
             return super::review::run(root, root_selected, export, options);
         }
         if export == "export" {
-            literature_export(root, root_selected, options)?;
+            literature_export(root, root_selected, options, resolver)?;
             return Ok(true);
         }
     }
@@ -21,7 +30,7 @@ pub fn run(root: &std::path::Path, root_selected: bool, args: &[String]) -> Resu
     let json = match args {
         [status] if status == "status" => false,
         [compare, flag] if compare == "compare" && flag == "--json" => true,
-        _ => bail!("usage: fuzukue-cards [--root DIR] literature (status | check | compare --json | queue | show ID | fingerprints | impact ID | closure ID | search-diff SEARCH FILE | review-input --out DIR | record-review --manifest FILE --report FILE | ledger [SEARCH] --json | import SEARCH FILE | screen SEARCH HIT include|exclude [REASON] | record SEARCH HIT FILE | export [--watch])"),
+        _ => bail!("usage: fuzukue-cards [--root DIR] literature (status | check | compare --json | queue | show ID | search QUERY [--limit N] | diagram CLAIM... | fingerprints | impact ID | closure ID | search-diff SEARCH FILE | review-input --out DIR | record-review --manifest FILE --report FILE | ledger [SEARCH] --json | import SEARCH FILE | screen SEARCH HIT include|exclude [REASON] | record SEARCH HIT FILE | export [--watch])"),
     };
     let harness = super::Harness::load(root)?;
     if json {
@@ -55,14 +64,25 @@ pub fn run(root: &std::path::Path, root_selected: bool, args: &[String]) -> Resu
     Ok(harness.diagnostics.is_empty())
 }
 
-fn literature_export(root: &std::path::Path, root_selected: bool, args: &[String]) -> Result<()> {
+fn literature_export(
+    root: &std::path::Path,
+    root_selected: bool,
+    args: &[String],
+    resolver: Option<super::index::FingerprintResolver>,
+) -> Result<()> {
     use super::index::{CorpusKind, Exporter, Options, Refresh};
     use std::io::{self, Write};
 
     let mut options = Options::default();
     let mut watch = false;
+    let mut native = false;
     let mut flags = args.iter();
     while let Some(flag) = flags.next() {
+        if flag == "--native-fingerprints" {
+            anyhow::ensure!(!native, "duplicate --native-fingerprints");
+            native = true;
+            continue;
+        }
         if flag == "--watch" {
             watch = true;
             continue;
@@ -89,6 +109,17 @@ fn literature_export(root: &std::path::Path, root_selected: bool, args: &[String
     if watch && !root_selected {
         bail!("literature export --watch requires an explicit --root");
     }
+    let resolver = if native {
+        anyhow::ensure!(
+            root_selected && !watch,
+            "--native-fingerprints needs an explicit --root and a single export"
+        );
+        Some(resolver.ok_or_else(|| {
+            anyhow::anyhow!("use secretaire research-harness for --native-fingerprints")
+        })?)
+    } else {
+        None
+    };
     let mut exporter = Exporter::new(root, options)?;
     let report = |result: &Refresh| -> Result<()> {
         let mut stdout = io::stdout().lock();
@@ -100,6 +131,6 @@ fn literature_export(root: &std::path::Path, root_selected: bool, args: &[String
     if watch {
         exporter.watch(report)
     } else {
-        report(&exporter.refresh()?)
+        report(&exporter.refresh_with_resolver(resolver)?)
     }
 }

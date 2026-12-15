@@ -4,6 +4,7 @@ pub mod cli;
 mod format;
 mod input;
 mod ledger;
+mod lookup;
 mod review;
 pub mod index;
 

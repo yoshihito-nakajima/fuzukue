@@ -31,6 +31,10 @@ Review entries contain `result` and `basis` under the claim ID. The basis contai
 
 ## Search and screening
 
+Use `search QUERY [--limit N]` to find local claims, records, sources and saved searches. Matching is case-insensitive and literal. IDs rank above titles, selected metadata and body matches. The response includes the total and up to 20 rows by default (1–200). Open only selected results with `show ID`. The result omits raw queries and bodies. Keep IDs and titles local too.
+
+`diagram CLAIM...` prints a Graphviz DOT diagram of the selected claims with edges for supporting, opposing, null and context records. It marks missing records and incomplete bases. It accepts up to 100 selected claims and 2,000 edges. It runs no rendering program.
+
 `ledger --json` lists local searches with hit counts and review totals. Use `ledger SEARCH --json` locally for the query, ID file, decisions and linked records. A hit list contains one ID per nonblank line, or JSON objects with a string or numeric `id`. The `results` list includes the IDs and any inline decisions. The separate `decisions` mapping holds choices made on the search. Import accepts at most 40,000 distinct IDs.
 
 Use the following steps when the user authorizes recording specific results. The input files are relative to the corpus root. Prepare the search and evidence metadata in separate local files outside `search/` and `pool/records/`. Use verified source cards under `src/`. Preserve each card's title, license and terms URL.
@@ -83,12 +87,21 @@ secretaire research-harness literature --root Corpus export --watch \
   --fingerprints method=Books/Demo/fingerprints.json
 ```
 
-The exporter reads only external card front matter and approved fingerprint
+By default the exporter reads only external card front matter and approved fingerprint
 JSON. Approved qualified fingerprints can resolve direct `ext` links in an
 exported review basis. The index includes outgoing and reverse evidence links,
 missing targets and change propagation. See the
 [index documentation](../../docs/literature-index.md) for native input paths,
 scope rules, and the legacy comparison command.
+
+For a one-off export from **trusted** local Method and Writing decks, let the bundled command calculate the selected fingerprints directly.
+
+```sh
+secretaire research-harness literature --root Corpus export --native-fingerprints \
+  --method method=Books/Demo --writing writing=Books/Demo/Manuscript
+```
+
+Supply at least one deck and an explicit corpus root. This mode reads full cards and the files referenced by Method fingerprints, including figures, code and saved run data. Review the paths and access grant first. Keep fingerprint inputs within each deck. Use explicit fingerprint files for trusted inputs outside the selected deck. It never executes card commands. It checks the fingerprints again before publication, without writing intermediate fingerprint files. Use the explicit file mode for an external reviewer, for `--watch` or for an untrusted deck. A changed fingerprint only affects the index when a link or review depends on it.
 
 ## Review a local selection
 
