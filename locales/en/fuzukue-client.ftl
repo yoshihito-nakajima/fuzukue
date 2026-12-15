@@ -16,6 +16,7 @@ fuzukue-client-details = Details
 fuzukue-client-work-details = Work details
 fuzukue-client-approval-needed = Approval required
 fuzukue-client-work-failed = Failed
+fuzukue-client-steering-unconfirmed = Codex delivery could not be confirmed. Check the reply before sending this message again.
 fuzukue-client-reconnect-codex = Reconnect the Codex app-server. This won’t resend the request. Check what ran before retrying.
 fuzukue-client-reconnect-claude = Reconnect Claude Code. This won’t resend the request. Check what ran before retrying.
 fuzukue-client-reconnect-backend = Reconnect backend

@@ -101,7 +101,18 @@ impl Transcript {
         }
         self.cursor = event.cursor;
         match event.body {
-            EventBody::UserMessage { text, attachments, client_request_id, regenerates } => {
+            EventBody::UserMessage { text, attachments, steering: Some(steering), .. } => {
+                if let Some(row) = self.reply_preview.take() {
+                    self.hidden_replies.insert(row);
+                    self.changed_row = Some(row);
+                }
+                self.lines.push(Line { cursor: self.cursor, role: Role::User, text, attachments, result_id: None });
+                self.regenerate_current_turn = false;
+                if !steering.confirmed {
+                    self.diagnostic(Role::Status, "fuzukue-client-steering-unconfirmed", String::new());
+                }
+            }
+            EventBody::UserMessage { text, attachments, client_request_id, regenerates, steering: None } => {
                 self.reconnect = None;
                 self.active = true;
                 self.turn_started = Some((self.cursor, std::time::Instant::now()));
@@ -450,10 +461,39 @@ impl Transcript {
 
 #[cfg(test)]
 #[test]
+fn steering_keeps_the_stop_cursor_and_orders_the_final_reply_after_user_text() {
+    use fuzukue_server_protocol::{Request, Steering};
+
+    for confirmed in [true, false] {
+        let mut transcript = Transcript::default();
+        for (index, body) in [
+            EventBody::UserMessage {
+                client_request_id: "first".into(), text: "Start".into(), attachments: Vec::new(),
+                regenerates: None, steering: None,
+            },
+            EventBody::ReplyPreview { text: "Working".into(), replace: true },
+            EventBody::UserMessage {
+                client_request_id: "correction".into(), text: "  訂正\n".into(), attachments: Vec::new(),
+                regenerates: None, steering: Some(Steering { turn_cursor: 1, confirmed }),
+            },
+            EventBody::ReplyDelta { text: "Final reply".into(), document_edit: None },
+        ].into_iter().enumerate() {
+            transcript.apply(Event { cursor: index as u64 + 1, body });
+        }
+        assert!(matches!(transcript.stop_request("thread"), Some(Request::Cancel { expected_cursor: Some(1), .. })));
+        assert!(transcript.hidden_replies.contains(&1));
+        assert_eq!(transcript.lines[2].text, "  訂正\n");
+        assert_eq!(transcript.lines.last().unwrap().text, "Final reply");
+        assert_eq!(transcript.lines.len(), if confirmed { 4 } else { 5 });
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn failed_preview_and_reconnect_action_do_not_carry_into_the_next_request() {
     let mut transcript = Transcript::default();
     let message = |id: &str| EventBody::UserMessage {
-        client_request_id: id.into(), text: id.into(), attachments: vec![], regenerates: None,
+        client_request_id: id.into(), text: id.into(), attachments: vec![], regenerates: None, steering: None,
     };
     for (index, body) in [
         message("first"),
@@ -571,6 +611,7 @@ fn replay_preserves_prompt_and_job_progress_without_duplicates() {
                 text: "hello".into(),
                 attachments: Vec::new(),
                 regenerates: None,
+                steering: None,
             },
         },
         Event {

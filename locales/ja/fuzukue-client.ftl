@@ -16,6 +16,7 @@ fuzukue-client-details = 詳細
 fuzukue-client-work-details = 作業の詳細
 fuzukue-client-approval-needed = 承認が必要
 fuzukue-client-work-failed = 失敗
+fuzukue-client-steering-unconfirmed = Codex への配信を確認できませんでした。再送する前に、返信を確認してください。
 fuzukue-client-reconnect-codex = Codex の app-server に再接続してください。依頼は再送されません。再試行の前に、どこまで実行されたか確認してください。
 fuzukue-client-reconnect-claude = Claude Code に再接続してください。依頼は再送されません。再試行の前に、どこまで実行されたか確認してください。
 fuzukue-client-reconnect-backend = バックエンドに再接続

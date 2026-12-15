@@ -165,7 +165,7 @@ impl Runner {
             for (index, body) in [
                 EventBody::UserMessage {
                     client_request_id: "fixture".into(), text: "前回の観測記録を開いて".into(),
-                    attachments: vec![], regenerates: None,
+                    attachments: vec![], regenerates: None, steering: None,
                 },
                 EventBody::Progress {
                     text: "Front desk: Codex app-server stopped".into(),
@@ -1907,6 +1907,7 @@ impl Runner {
                         text: format!("Review heading {pair} and the related notes."),
                         attachments: Vec::new(),
                         regenerates: None,
+                        steering: None,
                     },
                 });
                 transcript.apply(Event {
@@ -1998,6 +1999,7 @@ impl Runner {
                     text: "A new message at the end.".into(),
                     attachments: Vec::new(),
                     regenerates: None,
+                    steering: None,
                 },
             });
             cx.notify();

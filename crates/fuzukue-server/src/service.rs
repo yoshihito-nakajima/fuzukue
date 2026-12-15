@@ -46,6 +46,8 @@ mod dev_relay;
 
 #[cfg(test)]
 mod document_tests;
+#[cfg(all(test, unix))]
+pub(crate) use document_tests::fixture as test_fixture;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod environment_tests;
 #[cfg(test)]
