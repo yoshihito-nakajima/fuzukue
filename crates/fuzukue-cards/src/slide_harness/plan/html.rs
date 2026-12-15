@@ -1,4 +1,5 @@
-//! Static HTML versioning for the legacy preview. No rendering or JavaScript.
+//! Static HTML versioning and offline preview. No JavaScript or external resources.
+mod preview;
 use super::*;
 use sources::digest;
 
@@ -16,6 +17,7 @@ pub(super) fn annotate(
     dir: &Path,
     cfg: &Config,
     frames: &mut [(String, Value)],
+    mut preview: Option<&mut String>,
 ) -> Result<()> {
     let opt: Options = cfg.html.clone().context("missing [html]")?.try_into()?;
     let path = |name: &str| workspace_paths::resolve(workspace, dir, Path::new(name));
@@ -72,7 +74,10 @@ pub(super) fn annotate(
     ensure!(!files.is_empty(), "missing HTML frames");
     let image = Regex::new(r#"src="/html/asset/([a-z][a-z0-9-]*)""#)?;
     let mut earlier = BTreeMap::<String, String>::new();
-    for (id, frame) in frames {
+    if let Some(out) = preview.as_deref_mut() {
+        out.push_str(preview::HEADER);
+    }
+    for (number, (id, frame)) in frames.iter_mut().enumerate() {
         let Some(file) = files.get(id) else {
             frame["html"] = Value::Null;
             continue;
@@ -90,7 +95,13 @@ pub(super) fn annotate(
             offset = m.end();
         }
         body.push_str(&raw[offset..]);
-        let (targets, links) = targets(&body)?;
+        let mut render = preview
+            .as_deref_mut()
+            .map(|out| preview::Slide::start(out, id, number + 1, workspace, dir, cfg, &assets));
+        let (targets, links) = targets(&body, render.as_mut())?;
+        if let Some(slide) = render {
+            slide.finish(frame)?;
+        }
         let fingerprint = format!("{:x}", Sha256::digest(&body));
         let mut version = json!({"frame":&fingerprint[..16],"style":styles});
         for link in links {
@@ -104,12 +115,18 @@ pub(super) fn annotate(
         }
         frame["html"] = version;
     }
+    if let Some(out) = preview {
+        out.push_str("</main></body></html>\n");
+    }
     Ok(())
 }
 
 // Restrict target extraction to balanced static fragments. Hash the exact extent
 // of each element, including nested children and both tags. Never hash just text.
-fn targets(body: &str) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
+fn targets(
+    body: &str,
+    mut render: Option<&mut preview::Slide<'_>>,
+) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
     use std::sync::LazyLock;
     static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?s)<!--.*?-->|<(/?)([a-zA-Z][a-zA-Z0-9:-]*)(?:[^'"<>]|"[^"]*"|'[^']*')*>"#)
@@ -131,6 +148,9 @@ fn targets(body: &str) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
             !body[last..range.start()].contains('<'),
             "unsupported HTML syntax"
         );
+        if let Some(slide) = render.as_deref_mut() {
+            slide.out.push_str(&body[last..range.start()]);
+        }
         last = range.end();
         if range.as_str().starts_with("<!--") {
             continue;
@@ -140,6 +160,9 @@ fn targets(body: &str) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
             !matches!(name.as_str(), "script" | "style" | "textarea" | "title"),
             "unsupported raw HTML element {name}"
         );
+        if let Some(slide) = render.as_deref_mut() {
+            slide.tag(&name, &tag[0], !tag[1].is_empty(), &ATTR)?;
+        }
         if !tag[1].is_empty() {
             let (open, id, start) = stack.pop().context("unmatched HTML closing tag")?;
             ensure!(open == name, "unbalanced HTML fragment");
@@ -205,5 +228,8 @@ fn targets(body: &str) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
         stack.is_empty() && !body[last..].contains('<'),
         "unclosed or unsupported HTML fragment"
     );
+    if let Some(slide) = render {
+        slide.out.push_str(&body[last..]);
+    }
     Ok((targets, links))
 }

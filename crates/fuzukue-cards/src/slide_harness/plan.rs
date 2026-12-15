@@ -27,9 +27,17 @@ struct Config {
 struct Source {
     kind: String,
     path: String,
+    route: Option<String>,
+    #[serde(default)]
+    evidence: BTreeMap<String, String>,
 }
 
-fn live(workspace: &Path, config: &Path, with_html: bool) -> Result<Vec<(String, Value)>> {
+fn live(
+    workspace: &Path,
+    config: &Path,
+    with_html: bool,
+    preview: Option<&mut String>,
+) -> Result<Vec<(String, Value)>> {
     let cfg: Config = toml::from_str(&fs::read_to_string(config)?)?;
     let dir = config.parent().context("missing slide directory")?;
     let plan = workspace_paths::resolve(workspace, dir, Path::new(&cfg.plan))?;
@@ -69,7 +77,8 @@ fn live(workspace: &Path, config: &Path, with_html: bool) -> Result<Vec<(String,
     ensure!(!blocks.is_empty(), "empty PLAN");
     let mut seen = BTreeSet::new();
     let mut frames = Vec::new();
-    let mut cache = BTreeMap::new();
+    let mut cache = sources::Cache::default();
+    let mut resolved = BTreeMap::<String, Value>::new();
     for lines in blocks {
         let mut fields = BTreeMap::new();
         let mut used = Vec::new();
@@ -123,7 +132,15 @@ fn live(workspace: &Path, config: &Path, with_html: bool) -> Result<Vec<(String,
                         !locator.trim().is_empty() && !sources.contains_key(name),
                         "missing or repeated evidence locator"
                     );
-                    let value = sources::version(workspace, dir, source, locator, &mut cache)?;
+                    let value = if let Some(version) = resolved.get(name) {
+                        version.clone()
+                    } else {
+                        let value =
+                            sources::version(workspace, dir, &cfg, source, locator, &mut cache)
+                                .with_context(|| format!("{id}: {name}"))?;
+                        resolved.insert(name.to_owned(), value.clone());
+                        value
+                    };
                     sources.insert(name.to_owned(), value);
                 }
             }
@@ -133,7 +150,7 @@ fn live(workspace: &Path, config: &Path, with_html: bool) -> Result<Vec<(String,
         frames.push((id, json!({"plan":plan,"sources":sources})));
     }
     if with_html {
-        html::annotate(workspace, dir, &cfg, &mut frames)?;
+        html::annotate(workspace, dir, &cfg, &mut frames, preview)?;
     }
     Ok(frames)
 }
@@ -175,14 +192,20 @@ fn pdf_order(destinations: &str, ids: &[&str]) -> Result<()> {
 }
 
 pub(super) fn run(workspace: &Path, config: &Path, command: &str, args: &[String]) -> Result<bool> {
-    let with_html = args.iter().any(|a| a == "--html");
+    let with_html = command == "preview" || args.iter().any(|a| a == "--html");
     let filtered = args
         .iter()
         .filter(|a| *a != "--html")
         .cloned()
         .collect::<Vec<_>>();
     let args = filtered.as_slice();
-    let frames = live(workspace, config, with_html)?;
+    let mut content = String::new();
+    let frames = live(
+        workspace,
+        config,
+        with_html,
+        (command == "preview").then_some(&mut content),
+    )?;
     let ids = frames.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>();
     let path = config.with_file_name("slide-anchors.json");
     let original = read_anchors(&path)?;
@@ -198,8 +221,13 @@ pub(super) fn run(workspace: &Path, config: &Path, command: &str, args: &[String
         "invalid PLAN anchors"
     );
     match command {
-        "check" => {
-            if let [flag, file] = args {
+        "check" | "preview" => {
+            if command == "preview" {
+                ensure!(
+                    matches!(args,[flag, file] if flag == "--out" && file.ends_with(".html")),
+                    "preview requires --out FILE.html"
+                );
+            } else if let [flag, file] = args {
                 ensure!(flag == "--pdf", "expected --pdf FILE");
                 let pdf = workspace_paths::resolve(workspace, workspace, Path::new(file))?;
                 ensure!(pdf.is_file(), "expected a PDF");
@@ -234,7 +262,11 @@ pub(super) fn run(workspace: &Path, config: &Path, command: &str, args: &[String
                 ok = false;
             }
             if ok {
-                println!("Slide plan and evidence anchors are current.");
+                if command == "preview" {
+                    super::write_export(workspace, &args[1], content.as_bytes())?;
+                } else {
+                    println!("Slide plan and evidence anchors are current.");
+                }
             }
             Ok(ok)
         }
@@ -265,13 +297,13 @@ pub(super) fn run(workspace: &Path, config: &Path, command: &str, args: &[String
                 }
             }
             ensure!(
-                frames == live(workspace, config, with_html)?,
+                frames == live(workspace, config, with_html, None)?,
                 "PLAN or evidence changed during review"
             );
             save_anchors(&path, &serde_json::to_vec_pretty(&saved)?, &original)?;
             Ok(true)
         }
-        _ => bail!("expected PLAN check or anchor"),
+        _ => bail!("expected PLAN check, preview or anchor"),
     }
 }
 

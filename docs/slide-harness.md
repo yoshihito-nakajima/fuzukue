@@ -34,6 +34,7 @@ For the Markdown PLAN format, pass the talk's configuration file in place of a d
 fuzukue-cards --root WORKSPACE slide check TALK/slide-harness.toml --html
 fuzukue-cards --root WORKSPACE slide anchor TALK/slide-harness.toml intro result --html
 fuzukue-cards --root WORKSPACE slide check TALK/slide-harness.toml --html --pdf TALK/talk.pdf
+fuzukue-cards --root WORKSPACE slide preview TALK/slide-harness.toml --out TALK/review.html
 ```
 
 Inspect changes before updating named slide IDs. Use `--all` only after reviewing the whole PLAN. It removes obsolete entries, stopping if a removed frame has extra metadata. Unknown IDs, missing sources and unsupported versions fail without replacing the anchor file. The HTML comments under `reviews/html-comments/` remain separate.
@@ -48,9 +49,16 @@ path = "../Manuscript"
 [sources.demo]
 kind = "method"
 path = "../Algorithm"
+[sources.math]
+kind = "book"
+path = "../local/Book"
+route = "course"
 [sources.survey]
 kind = "literature"
 path = "../Corpus"
+[sources.survey.evidence]
+article = "paper"
+code = "demo"
 [sources.diagram]
 kind = "file"
 path = "diagram.svg"
@@ -61,9 +69,22 @@ stylesheet = "talk.css"
 assets = ["diagram"]
 ```
 
-File and Writing inputs use SHA-256 over the file bytes. Method cards also use the legacy section fingerprint and include selected source lines for steps. Local Literature claims include the fingerprints of their records, searches and transitive dependencies. A stale Literature pin must be reconciled before updating slide anchors. Missing pins are reported separately. This adapter cannot authenticate Book proof closures, Method run or reading-claim versions, Method claims with pinned Book bases or external Literature dependencies.
+### Verify sources
 
-With `--html`, the checker reads static `SLIDE-ID.html` fragments in PLAN order, checks the two optional style files and fingerprints referenced images using the legacy `src="/html/asset/diagram"` convention. A `data-from="intro#proof"` element tracks the complete earlier element marked `data-target="proof"`, including its nested content. A change can make several slides stale. A partial HTML trial can omit frames. The checker requires balanced markup and rejects raw script and style elements. It runs no JavaScript and does not render the presentation. Omitting `--html` leaves existing HTML versions untouched.
+File and direct Writing inputs use SHA-256 over the file bytes. The same locator is resolved once per check. Anchoring takes a second snapshot before writing. A mismatch stops the update. Additional review fields and the HTML comment directory remain in place.
+
+- A Book reference such as `math:claim` needs a route. The version includes the selected proof, required facts, conventions and well-definedness obligations. The checker follows route includes, deferred and appendix proofs, and B5 borrows across routes. It rejects missing prerequisites, ambiguous proofs, cycles, repeated route includes and stale upstream pins. Book fingerprints use the recognized Japanese or English A1–A6 template sections, including the imported body. Review-only sections such as Caution and Remarks stay outside the version. Unrecognized sections require manual review.
+- Method steps include the selected code lines. Runs require a successful existing `runs/ID.json` with matching command, working directory and file hashes. A changed output fingerprint invalidates the slide anchor. No command is executed. A claim with `book_basis` must match the current version of the selected Book proof and its dependencies. In the Method manifest, set `[book_harnesses.math]` with `root = "local/Book"` and `route = "course"`. This root is workspace-relative.
+- A Method locator such as `demo:intro--claim--cost` selects statement `cost` from the unique mapped passage `intro`. Set `[reader].claim_readings` in the Method manifest to a YAML file inside the Method project. The version covers the passage location, statement, transitive prerequisites and the evidence links used by those statements. Run the Method checker separately to validate formula syntax and reader requirements.
+- Literature versions include local claims, records, searches and transitive evidence. For an external reference such as `article:lemma`, explicitly bind its namespace in `[sources.survey.evidence]` to a local Writing or Method source alias. Writing facts use the normalized Statement and Proof for this cross-project reference. The checker never runs commands in the imported Literature manifest. A missing binding or stale pin stops the update. Missing Literature pins produce a separate diagnostic.
+
+### Review offline
+
+With `--html`, the checker reads static `SLIDE-ID.html` fragments in PLAN order, checks the two optional style files and fingerprints referenced images using the legacy `src="/html/asset/diagram"` convention. A `data-from="intro#proof"` element tracks the complete earlier element marked `data-target="proof"`, including its nested content. A change can make several slides stale. A partial HTML trial can omit frames. The checker requires balanced markup and rejects raw script and style elements. Omitting `--html` on check and anchor leaves existing HTML versions untouched.
+
+The `preview` command requires current PLAN, evidence and HTML anchors. Choose a fresh HTML filename outside the fragment directory. The output includes the available fragments in PLAN order, their original sequence numbers, source locators and declared images. It uses a built-in print stylesheet, plain text and a limited set of formatting elements. Project styles are checked for changes and omitted from the output. Links lose their destinations. Raw math stays in source form. Images are embedded as data URLs, limited to 16 MiB each and 96 MiB of accumulated output at each image. A missing or external image stops the preview. No server, script, remote font or MathJax is needed.
+
+Keep the snapshot private. It includes the visible content and original image bytes. PLAN speaker notes and separate review comments stay out of the file. Text inside fragments remains visible even if the original project CSS would hide it.
 
 ## Compatibility and limits
 

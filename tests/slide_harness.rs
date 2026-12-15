@@ -272,3 +272,373 @@ fn fragile_forward_search_uses_closing_hit_instead_of_previous_page() {
     write(root, "bin/synctex", "#!/bin/sh\nexit 0\n");
     assert!(!lookup().status.success());
 }
+
+#[test]
+fn preview_is_an_offline_snapshot_of_reviewed_frames_only() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let config = "talk/slide-harness.toml";
+    write(root,config,"plan='PLAN.md'\n[sources.figure]\nkind='file'\npath='graph.svg'\n[html]\nslides='html'\nassets=['figure']\n");
+    write(root,"talk/PLAN.md","- **1. Start**\n  - **Slide ID**: `z`\n  - **Structural**: Opening\n  - **Spoken**: private notes\n- **2. Result**\n  - **Slide ID**: `a`\n  - **Evidence**: `figure:a<b`\n");
+    write(root, "talk/reviews/html-comments/a.json", "private comment");
+    write(root, "talk/graph.svg", "<svg/>");
+    write(
+        root,
+        "talk/html/z.html",
+        r#"<h2 data-target="start" onclick="alert(1)">Opening</h2><a href="https://example.com">Label</a><!-- confidential -->"#,
+    );
+    write(
+        root,
+        "talk/html/a.html",
+        r#"<p data-from="z#start">Second</p><img src="/html/asset/figure" alt='Graph "1"' onload="alert(2)">"#,
+    );
+    let preview = |out: &str| cli(root, &["preview", config, "--out", out]);
+    assert!(!preview("bad.html").status.success());
+    assert!(!root.join("bad.html").exists());
+    let anchor = cli(root, &["anchor", config, "--all", "--html"]);
+    assert!(anchor.status.success(), "{}", output(&anchor));
+    let anchors = fs::read(root.join("talk/slide-anchors.json")).unwrap();
+    let result = preview("review.html");
+    assert!(result.status.success(), "{}", output(&result));
+    let page = fs::read_to_string(root.join("review.html")).unwrap();
+    assert!(page.find("Opening").unwrap() < page.find("Second").unwrap());
+    assert!(page.contains("default-src 'none'"));
+    assert!(page.contains("data:image/svg+xml,%3C%73%76%67%2F%3E"));
+    assert!(page.contains("figure:a&lt;b"));
+    assert!(page.contains("Graph &quot;1&quot;"));
+    for forbidden in [
+        "onload",
+        "onclick",
+        "https:",
+        "private",
+        "confidential",
+        "<script",
+    ] {
+        assert!(!page.contains(forbidden), "{forbidden}");
+    }
+    assert!(!preview("review.html").status.success());
+    assert!(!preview("../escape.html").status.success());
+    write(root, "talk/graph.svg", "<svg id='edited'/>");
+    assert!(!preview("stale.html").status.success());
+    assert!(!root.join("stale.html").exists());
+    assert_eq!(
+        fs::read(root.join("talk/slide-anchors.json")).unwrap(),
+        anchors
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("talk/reviews/html-comments/a.json")).unwrap(),
+        "private comment"
+    );
+    write(
+        root,
+        "talk/html/a.html",
+        r#"<img src="https://example.com/file">"#,
+    );
+    assert!(cli(root, &["anchor", config, "--all", "--html"])
+        .status
+        .success());
+    assert!(!preview("network.html").status.success());
+    assert!(!root.join("network.html").exists());
+}
+
+#[test]
+fn book_and_method_share_proof_sensitive_pins() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let config = "talk/slide-harness.toml";
+    write(root,config,"plan='PLAN.md'\n[sources.math]\nkind='book'\npath='../local/Book'\nroute='course'\n[sources.alg]\nkind='method'\npath='../Method'\n");
+    write(
+        root,
+        "talk/PLAN.md",
+        "- **1. Claim**\n  - **Slide ID**: `a`\n  - **Evidence**: `math:claim`, `alg:theorem`\n",
+    );
+    let base = "sha256:1a6eab17c2cbc35af69760543f81aa99f18479fb30104bbdeeaedb6b9ab4b7ac";
+    let version = "sha256:85f643482d1a3e3953cb94d9c439350740cfcfac7ffd8ea5a91a3b329d6bf5d5";
+    let put = |name: &str, text: &str| write(root, &format!("local/Book/{name}"), text);
+    put("route/base/route.yaml", "sections: [{items: [datum]}]\n");
+    put(
+        "route/course/route.yaml",
+        "includes: [opening]\nsections: [{items: [{card: claim, proof: demo}]}]\n",
+    );
+    put("route/opening/route.yaml", "sections: [{items: [intro]}]\n");
+    put("route/opening/card/intro.md",&format!("---\nid: intro\nkind: B5\nborrows: [{{card: datum, owner: base, version: '{base}'}}]\n---\n"));
+    put(
+        "pool/x/datum.md",
+        "---\nid: datum\nkind: A1\n---\n## 定義\na number\n",
+    );
+    put(
+        "pool/x/claim.md",
+        "---\nid: claim\nkind: A2\nrequires: [datum]\n---\n## Conclusion\nCorrect.\n",
+    );
+    let proof = "---\nid: demo\nkind: A3\nproves: claim\n---\n## 段階\nBy inspection.\n";
+    put("pool/x/demo.md", proof);
+    put(
+        "pool/x/other.md",
+        "---\nid: other\nkind: A3\nproves: claim\nowner: true\n---\n## Steps\nOther proof.\n",
+    );
+    write(
+        root,
+        "Method/harness.toml",
+        "[book_harnesses.math]\nroot='local/Book'\nroute='course'\n",
+    );
+    write(root,"Method/pool/theorem.md",&format!("---\nid: theorem\nkind: claim\nbook_basis: {{ref: 'math:claim', mode: inline, reason: 確認, version: '{version}'}}\n---\n## 内容\nStatement.\n"));
+    let anchor = || cli(root, &["anchor", config, "--all"]);
+    let result = anchor();
+    assert!(result.status.success(), "{}", output(&result));
+    let path = root.join("talk/slide-anchors.json");
+    let original = fs::read(&path).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(data["a"]["sources"]["math:claim"][3], version);
+    assert_eq!(data["a"]["sources"]["alg:theorem"][3], "997442b8");
+    put(
+        "pool/x/demo.md",
+        &format!("{proof}## 証明の概略\nOnly notes.\n"),
+    );
+    assert!(cli(root, &["check", config]).status.success());
+    put("pool/x/demo.md", &proof.replace("inspection", "induction"));
+    assert!(output(&anchor()).contains("stale Method book_basis"));
+    put("pool/x/demo.md", proof);
+    put(
+        "pool/x/datum.md",
+        "---\nid: datum\nkind: A1\n---\n## 定義\nchanged premise\n",
+    );
+    assert!(output(&anchor()).contains("stale Book borrow"));
+    put(
+        "pool/x/datum.md",
+        "---\nid: datum\nkind: A1\nwell_defined: [datum]\n---\n## 定義\na number\n",
+    );
+    assert!(output(&anchor()).contains("Book dependency cycle"));
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn method_run_requires_a_successful_current_record_without_executing_it() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let config = "talk/slide-harness.toml";
+    write(
+        root,
+        config,
+        "plan='PLAN.md'\n[sources.alg]\nkind='method'\npath='../Method'\n",
+    );
+    write(
+        root,
+        "talk/PLAN.md",
+        "- **1. Test**\n  - **Slide ID**: `a`\n  - **Evidence**: `alg:verify`\n",
+    );
+    write(root, "Method/harness.toml", "[project]\nname='Synthetic'\n");
+    write(
+        root,
+        "Method/src/impl.md",
+        "---\nid: impl\nkind: source\ncode_root: impl\n---\n",
+    );
+    write(root, "Method/impl/input.txt", "abc");
+    write(root,"Method/pool/verify.md","---\nid: verify\nkind: run\nsrc: impl\ncommand: 'echo unexpected > executed'\nfiles: [input.txt]\n---\n## 内容\nCheck.\n");
+    let anchor = || cli(root, &["anchor", config, "--all"]);
+    assert!(!anchor().status.success());
+    let record = r#"{"id":"verify","command":"echo unexpected > executed","cwd":".","exit":0,"stdout_fp":"12345678","files":{"input.txt":"ba7816bf"}}"#;
+    write(root, "Method/runs/verify.json", record);
+    let result = anchor();
+    assert!(result.status.success(), "{}", output(&result));
+    let path = root.join("talk/slide-anchors.json");
+    let original = fs::read(&path).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(data["a"]["sources"]["alg:verify"][3], "2b7355be");
+    write(
+        root,
+        "Method/runs/verify.json",
+        &record.replace("12345678", "12345679"),
+    );
+    assert!(!cli(root, &["check", config]).status.success());
+    write(
+        root,
+        "Method/runs/verify.json",
+        &record.replace("\"exit\":0", "\"exit\":1"),
+    );
+    assert!(!anchor().status.success());
+    write(root, "Method/runs/verify.json", record);
+    write(root, "Method/impl/input.txt", "changed");
+    assert!(!anchor().status.success());
+    assert!(!root.join("Method/impl/executed").exists());
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn method_run_accepts_exact_argument_arrays_and_rejects_stale_or_invalid_records() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let config = "talk/slide-harness.toml";
+    write(
+        root,
+        config,
+        "plan='PLAN.md'\n[sources.alg]\nkind='method'\npath='../Method'\n",
+    );
+    write(
+        root,
+        "talk/PLAN.md",
+        "- **1. Test**\n  - **Slide ID**: `a`\n  - **Evidence**: `alg:verify`\n",
+    );
+    write(root, "Method/harness.toml", "[project]\nname='Synthetic'\n");
+    let card = |command: &str| {
+        write(
+            root,
+            "Method/pool/verify.md",
+            &format!("---\nid: verify\nkind: run\ncommand: {command}\n---\n## 内容\nCheck.\n"),
+        )
+    };
+    let record = |command: &str| {
+        write(
+            root,
+            "Method/runs/verify.json",
+            &format!(
+                r#"{{"id":"verify","command":{command},"cwd":".","exit":0,"stdout_fp":"12345678","files":{{}}}}"#
+            ),
+        )
+    };
+    let anchor = || cli(root, &["anchor", config, "--all"]);
+    let command = r#"["never-run-this","two words",""]"#;
+    card(command);
+    record(command);
+    let result = anchor();
+    assert!(result.status.success(), "{}", output(&result));
+    let path = root.join("talk/slide-anchors.json");
+    let original = fs::read(&path).unwrap();
+    record(r#"["never-run-this","two","words",""]"#);
+    assert!(!anchor().status.success());
+    for invalid in ["[]", r#"[""]"#, r#"["never-run-this", 42]"#] {
+        card(invalid);
+        record(invalid);
+        assert!(!anchor().status.success());
+    }
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn literature_uses_explicit_local_decks_for_external_references() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let config = "talk/slide-harness.toml";
+    let sources="plan='PLAN.md'\n[sources.paper]\nkind='writing'\npath='../Writing'\n[sources.alg]\nkind='method'\npath='../Method'\n[sources.lit]\nkind='literature'\npath='../Corpus'\n";
+    write(root, config, sources);
+    write(
+        root,
+        "talk/PLAN.md",
+        "- **1. Test**\n  - **Slide ID**: `a`\n  - **Evidence**: `lit:result`\n",
+    );
+    write(
+        root,
+        "Corpus/harness.toml",
+        "[evidence.article]\ncommand=['never-run-this']\n",
+    );
+    write(root,"Corpus/pool/claims/result.md","---\nid: result\nkind: claim\next: ['article:lemma', 'code:step']\n---\n## Finding\nTest.\n");
+    write(
+        root,
+        "Corpus/pool/anchors.yaml",
+        "result: {'article:lemma': 'e206c3d0', 'code:step': '7d386101'}\n",
+    );
+    write(root, "Writing/harness.toml", "[project]\nname='Writing'\n");
+    write(root,"Writing/cards/facts/lemma.md","---\nid: lemma\nkind: lemma\n---\n## Statement\nThe statement.\n## Proof\nBy inspection.\n");
+    write(root, "Method/harness.toml", "[project]\nname='Method'\n");
+    write(
+        root,
+        "Method/pool/step.md",
+        "---\nid: step\nkind: claim\n---\n## 内容\nCurrent.\n",
+    );
+    let anchor = || cli(root, &["anchor", config, "--all"]);
+    let missing = anchor();
+    assert!(
+        output(&missing).contains("bind Literature namespace"),
+        "{}",
+        output(&missing)
+    );
+    write(
+        root,
+        config,
+        &format!("{sources}[sources.lit.evidence]\narticle='paper'\ncode='alg'\n"),
+    );
+    let result = anchor();
+    assert!(result.status.success(), "{}", output(&result));
+    let path = root.join("talk/slide-anchors.json");
+    let original = fs::read(&path).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let hashes = &data["a"]["sources"]["lit:result"][2];
+    assert_eq!(hashes["article:lemma"], "e206c3d0");
+    assert_eq!(hashes["code:step"], "7d386101");
+    for name in ["Method/pool/step.md", "Writing/cards/facts/lemma.md"] {
+        let before = fs::read_to_string(root.join(name)).unwrap();
+        write(root, name, &format!("{before}Change.\n"));
+        let result = anchor();
+        assert!(
+            output(&result).contains("stale literature source"),
+            "{}",
+            output(&result)
+        );
+        write(root, name, &before);
+    }
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn method_reading_versions_cover_the_selected_prerequisites_and_their_locators() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let config = "talk/slide-harness.toml";
+    write(
+        root,
+        config,
+        "plan='PLAN.md'\n[sources.alg]\nkind='method'\npath='../Method'\n",
+    );
+    write(
+        root,
+        "talk/PLAN.md",
+        "- **1. Test**\n  - **Slide ID**: `a`\n  - **Evidence**: `alg:intro--claim--cost`\n",
+    );
+    write(
+        root,
+        "Method/harness.toml",
+        "[reader]\nclaim_readings='claims.yaml'\n",
+    );
+    let map="---\nid: map\nkind: map\npassages:\n- id: intro\n  at: {section: '1.2', paragraph: 2}\n  reading: Example.\n  links: [{key: fig, role: figure, card: demo}, {key: other, role: figure, card: ignored}]\n---\n";
+    write(root, "Method/route/one/map/map.md", map);
+    let claims="intro:\n- {id: step, kind: observation, title: Choice, statement: Fact., reason: Figure., basis: [fig]}\n- {id: cost, kind: cost, title: Cost, statement: Small., reason: Single pass., model: RAM, requires: [step]}\n";
+    write(root, "Method/claims.yaml", claims);
+    let anchor = || cli(root, &["anchor", config, "--all"]);
+    let result = anchor();
+    assert!(result.status.success(), "{}", output(&result));
+    let path = root.join("talk/slide-anchors.json");
+    let original = fs::read(&path).unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let record = &data["a"]["sources"]["alg:intro--claim--cost"];
+    assert_eq!(record[2], "reading-claim");
+    assert_eq!(
+        record[3],
+        "f702d37854b639d2dc308ffdfc8b151a60b3bdf5a4a606a1fd6ed3c191c96f0c"
+    );
+    let check = || cli(root, &["check", config]).status.success();
+    write(
+        root,
+        "Method/route/one/map/map.md",
+        &map.replace("ignored", "unused"),
+    );
+    assert!(check());
+    write(
+        root,
+        "Method/route/one/map/map.md",
+        &map.replace("demo", "replaced"),
+    );
+    assert!(!check());
+    write(root, "Method/route/one/map/map.md", map);
+    write(
+        root,
+        "Method/claims.yaml",
+        &claims.replace("Fact.", "Changed."),
+    );
+    assert!(!check());
+    write(
+        root,
+        "Method/claims.yaml",
+        &claims.replace("[step]", "[missing]"),
+    );
+    assert!(!anchor().status.success());
+    assert_eq!(fs::read(path).unwrap(), original);
+}

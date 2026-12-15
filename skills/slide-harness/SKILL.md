@@ -1,6 +1,6 @@
 ---
 name: slide-harness
-description: Check and anchor slide inputs, export ordered Beamer source and map fragile frames to SyncTeX lines and PDF pages with the Rust fuzukue-cards CLI.
+description: Check slide sources, generate a private offline HTML preview, export ordered Beamer source and map fragile frames to SyncTeX lines and PDF pages with the Rust fuzukue-cards CLI.
 ---
 
 # Slide harness
@@ -24,5 +24,8 @@ Pass the workspace-relative configuration file itself in place of DECK for the o
 - `check TALK/slide-harness.toml` reads numbered frames, stable Slide IDs, symbol declarations and either a Structural reason or Evidence references. File references use the original locator, path spelling and SHA-256. Pass `--pdf TALK/talk.pdf` to verify the labelled Beamer frame order including overlays with `pdfinfo -dests`.
 - `anchor TALK/slide-harness.toml ID...` updates only reviewed frames. `--all` also drops removed frames unless they contain extra review data.
 - Add `--html` to both `check` and `anchor` to compare or deliberately refresh the static fragment, image, style and earlier target versions. Without that option, HTML versions are left untouched. Recheck downstream slides after changing a referenced target. Never overwrite or discard the original `reviews/html-comments/` folder.
-- Evidence may reference files, Writing cards, ordinary Method cards including code steps, and native Literature claims, records and searches. A source with an unresolved version stops the operation. Book proof closures, Method runs, pinned Book claims and external Literature links require separate verification. Do not replace such a source with a plain file hash to clear a diagnostic.
+- Run `preview TALK/slide-harness.toml --out TALK/review.html` after a successful HTML check. Choose a fresh filename outside the fragment directory. The private snapshot includes text, basic formatting, embedded declared images and source locators. It omits project styles, links, scripts, PLAN speaker notes and separate review comments. Check the original presentation for layout, hidden text and rendered math.
+- For Book evidence, set `kind = "book"`, `path` and `route` on the source. Inspect the selected proof, premises and borrowed versions. Resolve stale borrow declarations in the owning project before anchoring.
+- For Method, review step line ranges, the latest successful run record and its tracked files, and any pinned `book_basis` against the configured Book under `WORKSPACE/local`. Use `alias:passage--claim--id` for a mapped reading claim. Run Method checks for formula and reader validation. The slide checker reads records without executing commands.
+- Literature references can follow local records, searches and claims. For external dependencies, bind each namespace to a local source alias in the slide TOML. For example, `[sources.survey.evidence]` with `article = "paper"` resolves `article:lemma` through the configured Writing source `paper`. Method aliases work the same way. Never invoke arbitrary commands from imported manifests or replace a missing source with an unrelated hash.
 - Use a deck directory for the separate TeX export and SyncTeX map. A successful PLAN check cannot establish that an older PDF matches a new export.

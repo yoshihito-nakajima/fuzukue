@@ -18,6 +18,7 @@ use crate::{
 pub const USAGE: &str = "fuzukue-cards [--root WORKSPACE] slide check <deck>
 fuzukue-cards [--root WORKSPACE] slide check <slide-harness.toml> [--html] [--pdf FILE]
 fuzukue-cards [--root WORKSPACE] slide anchor <slide-harness.toml> (--all | ID...) [--html]
+fuzukue-cards [--root WORKSPACE] slide preview <slide-harness.toml> --out FILE.html
 fuzukue-cards [--root WORKSPACE] slide anchor <deck> (--all | ID...)
 fuzukue-cards [--root WORKSPACE] slide export <deck> --out FILE
 fuzukue-cards [--root WORKSPACE] slide map <deck> --tex FILE [--pdf FILE]";
@@ -179,19 +180,23 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
                 bail!("export requires --out FILE")
             };
             ensure!(flag == "--out", "export requires --out FILE");
-            let out =
-                workspace_paths::resolve(&state.workspace, &state.workspace, Path::new(output))?;
-            ensure!(!out.exists(), "output already exists: {}", out.display());
-            let parent = out.parent().context("output needs parent")?;
-            ensure!(parent.is_dir(), "output parent missing");
-            let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-            staged.write_all(tex.as_bytes())?;
-            staged.persist_noclobber(&out)?;
-            println!("{}", out.display());
+            write_export(&state.workspace, output, tex.as_bytes())?;
             Ok(true)
         }
         _ => bail!("{USAGE}"),
     }
+}
+
+fn write_export(workspace: &Path, output: &str, content: &[u8]) -> Result<()> {
+    let out = workspace_paths::resolve(workspace, workspace, Path::new(output))?;
+    ensure!(!out.exists(), "output already exists: {}", out.display());
+    let parent = out.parent().context("output needs parent")?;
+    ensure!(parent.is_dir(), "output parent missing");
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(content)?;
+    staged.persist_noclobber(&out)?;
+    println!("{}", out.display());
+    Ok(())
 }
 
 fn save_anchors(path: &Path, data: &[u8], original: &Option<Vec<u8>>) -> Result<()> {
