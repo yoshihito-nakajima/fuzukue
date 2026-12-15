@@ -206,14 +206,18 @@ enum Restart {
 impl Client {
     fn restart_protected(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         cx.windows().len() != 1 || window.has_active_dialog(cx)
-            || self.tab_busy || self.close_request.is_some() || self.list_error.is_some()
+            || self.pending_client_edits(window, cx)
+    }
+
+    pub(super) fn pending_client_edits(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.tab_busy || self.close_request.is_some() || self.list_error.is_some()
             || self.activating.is_some() || !self.pending_created_tabs.is_empty()
             || self.edit_reviews.values().any(|review| review.busy)
             || self.stream_error.is_some() || self.fetching || self.closing_tab.is_some()
             || self.tabs.iter().any(|tab| self.tab_has_draft(tab, cx))
             || self.drafts.values().any(|draft| {
                 draft.post.is_some() || draft.action_pending || draft.picking_attachments
-                    || !draft.attachments.pending.is_empty() || !draft.input.read(cx).value().is_empty()
+                    || draft.followup_edit.is_some() || !draft.attachments.pending.is_empty() || !draft.input.read(cx).value().is_empty()
                     || super::composing(&draft.input, window, cx)
             })
             || self.document_commands.values().any(|command| command.sending

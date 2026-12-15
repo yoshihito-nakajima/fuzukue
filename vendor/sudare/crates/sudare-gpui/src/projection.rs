@@ -1,4 +1,7 @@
 mod numbering;
+mod manuscript;
+pub(crate) use manuscript::manuscript;
+
 use crate::input::Composition;
 use numbering::{Numbers, environment};
 use sudare_core::CommandId;
@@ -13,6 +16,8 @@ pub(crate) enum TextStyle {
     Bold,
     Italic,
     Source,
+    Theorem,
+    Missing,
     Heading(HeadingLevel),
 }
 
@@ -21,9 +26,10 @@ pub(crate) enum Block {
     Inline,
     Start,
     End,
-    Whole,
+    Both,
 }
 
+#[derive(Clone)]
 pub(crate) struct Part {
     pub span: SourceRange,
     pub text: String,
@@ -31,10 +37,18 @@ pub(crate) struct Part {
     pub block: Block,
 }
 
+#[derive(Clone)]
 pub(crate) enum PartKind {
+    // A single hit target, regardless of the length of its displayed text.
+    Generated(TextStyle),
     Text(TextStyle),
     Replacement { value: String, style: TextStyle },
-    Math { spans: MathSpans, body: String },
+    Math {
+        spans: MathSpans,
+        body: String,
+        number: Option<String>,
+        align: Option<usize>,
+    },
 }
 
 pub(crate) fn contains(span: SourceRange, point: SourcePoint) -> bool {
@@ -191,7 +205,7 @@ impl Projector<'_> {
         } else {
             input.into_latex().into_owned()
         };
-        Some(PartKind::Math { spans, body })
+        Some(PartKind::Math { spans, body, number: None, align: None })
     }
 
     fn nodes(&mut self, nodes: &[Node], style: TextStyle, parent: Option<&str>) {
@@ -240,7 +254,7 @@ impl Projector<'_> {
                             span,
                             text: text.to_owned(),
                             kind,
-                            block: if display { Block::Whole } else { Block::Inline },
+                            block: if display { Block::Both } else { Block::Inline },
                         });
                     } else {
                         push_text(&mut self.parts, source, span, TextStyle::Source, display);
@@ -327,11 +341,56 @@ impl Projector<'_> {
     }
 }
 
+fn project_node(parts: &mut Vec<Part>, snapshot: &Snapshot, node: &Node, math_preview: bool, opened: bool) {
+    let source = snapshot.source();
+    match node.kind {
+        NodeKind::Heading(level) if !opened => {
+            let title = node.heading_title().unwrap_or(node.span);
+            push_text(parts, source, title, TextStyle::Heading(level), true);
+        }
+        NodeKind::Heading(_) => {
+            push_text(parts, source, node.span, TextStyle::Source, true);
+        }
+        NodeKind::Math(kind) => {
+            let display = matches!(kind, MathKind::DisplayDollar | MathKind::Brackets);
+            if math_preview && !opened
+                && let Some(spans) = node.math_spans()
+                && let Some(input) = snapshot.formula_input(node.span.start)
+            {
+                parts.push(Part {
+                    span: node.span,
+                    text: node.span.slice(source).unwrap().to_owned(),
+                    kind: PartKind::Math {
+                        spans,
+                        body: input.into_latex().into_owned(),
+                        number: None,
+                        align: None,
+                    },
+                    block: if display { Block::Both } else { Block::Inline },
+                });
+                return;
+            }
+            push_text(parts, source, node.span, TextStyle::Source, display);
+        }
+        NodeKind::Text | NodeKind::Trivia => {
+            push_text(parts, source, node.span, TextStyle::Prose, false);
+        }
+        _ => push_text(parts, source, node.span, TextStyle::Source, false),
+    }
+}
+
 // Keep host coordinates when the preview hides the preamble and document delimiters.
 pub(crate) fn clip(parts: &mut Vec<Part>, source: &str, visible: SourceRange) {
     parts.retain_mut(|part| {
         let start = part.span.start.max(visible.start);
         let end = part.span.end.min(visible.end);
+        // The topmost heading can start exactly at the editable title.
+        if part.span.end == visible.start && matches!(part.kind, PartKind::Generated(TextStyle::Heading(_)))
+            && part.block == Block::Start
+        {
+            part.span.start = visible.start;
+            return true;
+        }
         if start >= end {
             return false;
         }
@@ -422,7 +481,7 @@ fn push_text(
             }
         }
     }
-    parts.push(Part { span, text: text.to_owned(), kind: PartKind::Text(style), block: if block {Block::Whole} else {Block::Inline} });
+    parts.push(Part { span, text: text.to_owned(), kind: PartKind::Text(style), block: if block { Block::Both } else { Block::Inline } });
 }
 
 pub(crate) fn open_formula_body(
@@ -538,7 +597,7 @@ mod tests {
         let math: Vec<_> = parts
             .iter()
             .filter_map(|part| match &part.kind {
-                PartKind::Math { body, spans } => Some((body.as_str(), spans.whole)),
+                PartKind::Math { body, spans, .. } => Some((body.as_str(), spans.whole)),
                 _ => None,
             })
             .collect();
@@ -613,8 +672,8 @@ mod tests {
         let bodies: Vec<_> = parts
             .iter()
             .filter_map(|part| match &part.kind {
-                PartKind::Math { body, spans } => {
-                    assert_eq!(part.block, Block::Whole);
+                PartKind::Math { body, spans, .. } => {
+                    assert_eq!(part.block, Block::Both);
                     assert_eq!(spans.whole, part.span);
                     assert!(!body.contains(r"\label"));
                     Some(body.as_str())

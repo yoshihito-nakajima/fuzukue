@@ -50,6 +50,7 @@ pub enum AgentCall {
     Enqueue { job: JobId, target: String, test: crate::TestSpec },
     Queue { workspace: crate::WorkspaceId, target: String },
     GitResult { job: JobId },
+    IntegrationPreflight { workspace: crate::WorkspaceId, config: crate::IntegrationConfig },
     IntegrationStatus { job: JobId, after: u64 },
     PrepareConflictResolution { job: JobId, attachment_id: String },
     ReconcileConflictResolution { original: JobId, resolution: JobId, after: u64 },
@@ -263,6 +264,10 @@ pub(super) async fn serve(
             .call(move |core, actor| core.reconcile_conflict_resolution(actor, &original, &resolution, after))
             .await
             .map(Response::Integration),
+        AgentCall::IntegrationPreflight { workspace, config } => session
+            .call(move |core, actor| core.integration_preflight(actor, &workspace, &config))
+            .await
+            .map(Response::IntegrationPreflight),
         AgentCall::IntegrationStatus { job, after } => session
             .call(move |core, actor| core.integration_status(actor, &job, after))
             .await
@@ -531,7 +536,7 @@ mod writing_tests {
         let home = tempfile::tempdir()?;
         let session = CommandSession::new(crate::ToryoCore::open(home.path())?, "fixture".into());
         let build = PdfRevision::from_build(b"pdf", b"sync");
-        let both = WritingCapabilities { synctex_navigation: true, citations: true };
+        let both = WritingCapabilities { synctex_navigation: true, citations: true, ..Default::default() };
         for frame in [
             json!({"op":"locate_pdf","workspace":"w","relative_path":"a.pdf",
                 "page":0,"x":0.5,"y":0.25,"pdf_revision":build}),

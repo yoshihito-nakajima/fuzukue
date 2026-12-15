@@ -1,4 +1,4 @@
-use std::{cell::Cell, path::PathBuf, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 
 use crate::sizes::{CONTROL_HEIGHT, TARGET_GAP, touch_button};
 
@@ -25,7 +25,7 @@ use super::{
     unexpected, wire, Client, RightArea,
 };
 
-type FolderAnchor = Rc<Cell<Bounds<Pixels>>>;
+pub(super) type FolderAnchor = Rc<Cell<Bounds<Pixels>>>;
 
 // The initiating menu closes before the picker is drawn. Keep its visible
 // trigger as the anchor, below the title bar or beside the sidebar row.
@@ -36,63 +36,8 @@ fn title_anchor(anchor: FolderAnchor) -> impl FnOnce(Bounds<Pixels>, &mut Window
     }
 }
 
-struct ResidentSetting {
-    root: Option<PathBuf>,
-    enabled: bool,
-    saving: bool,
-    error: bool,
-}
-
-impl ResidentSetting {
-    fn open() -> Option<Self> {
-        use fuzukue_server_protocol::resident;
-
-        let root = resident::settings_profile();
-        let preview = cfg!(all(target_os = "linux", feature = "headless-shot"))
-            && std::env::var_os("FUZUKUE_SHOT_XVFB").is_some();
-        if root.is_none() && !preview {
-            return None;
-        }
-        let enabled = root.as_deref().map(resident::enabled).transpose();
-        Some(Self {
-            root,
-            saving: false,
-            error: enabled.is_err(),
-            enabled: enabled.ok().flatten().unwrap_or(false),
-        })
-    }
-
-    fn toggle(&mut self, cx: &mut Context<Self>) {
-        let enabled = !self.enabled;
-        #[cfg(any(windows, target_os = "macos"))]
-        if let Some(root) = self.root.clone() {
-            self.saving = true;
-            self.error = false;
-            cx.notify();
-            let update = cx.background_spawn(async move {
-                fuzukue_server_protocol::resident::set_enabled(&root, enabled)
-            });
-            cx.spawn(async move |view, cx| {
-                let result = update.await;
-                let _ = view.update(cx, |setting, cx| {
-                    setting.saving = false;
-                    setting.error = result.is_err();
-                    if let Err(error) = result {
-                        eprintln!("Could not change resident server setting: {error}");
-                    } else {
-                        setting.enabled = enabled;
-                    }
-                    cx.notify();
-                });
-            }).detach();
-            return;
-        }
-        if self.root.is_none() {
-            self.enabled = enabled;
-            cx.notify();
-        }
-    }
-}
+mod resident_setting;
+use resident_setting::ResidentSetting;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MenuGroup {
@@ -116,7 +61,7 @@ impl MenuGroup {
 impl Client {
     pub(super) fn title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
-        let anchor = FolderAnchor::default();
+        let anchor = self.main_menu_anchor.clone();
         let content = h_flex()
             .id("client-title-bar")
             .h_full()
@@ -253,6 +198,8 @@ impl Client {
             MenuGroup::Developer => return self.developer_menu(cx),
             MenuGroup::File => {
                 let mut items = self.file_actions(None, anchor, cx);
+                items.push(item("open-path", "fuzukue-client-open-path")
+                    .on_click(self.menu_action(None, cx, Client::pick_document_path)));
                 items.push(item("open-files-main", "fuzukue-client-files-open-main")
                     .on_click(self.menu_action(None, cx, |this, window, cx| {
                         this.open_files(super::files_tab::Pane::Main, window, cx);
@@ -366,20 +313,21 @@ impl Client {
                 .label(locale.text("fuzukue-client-new-memo"))
                 .disabled(!self.tabs_available())
                 .on_click(self.menu_action(popup, cx, |this, window, cx| { this.create_memo(window, cx); })),
-            touch_button("open-file")
-                .ghost()
-                .label(locale.text("fuzukue-client-open-file"))
-                .on_click(self.menu_action(popup, cx, |this, window, cx| { this.pick_document(window, cx); })),
         ];
         actions.extend(self.folder_actions(popup, anchor, cx));
         actions
     }
 
-    pub(super) fn folder_actions(&self, popup: Option<&WeakEntity<PopoverState>>, anchor: FolderAnchor, cx: &Context<Self>) -> [Button; 2] {
+    pub(super) fn folder_actions(&self, popup: Option<&WeakEntity<PopoverState>>, anchor: FolderAnchor, cx: &Context<Self>) -> [Button; 3] {
         let supported = self.tab_session.as_ref().is_some_and(|session| session.can_create_file(self.address));
         let label = self.locale.text("menu-new-file");
         let open_anchor = anchor.clone();
+        let file_anchor = anchor.clone();
         [
+            touch_button("open-file").ghost().label(self.locale.text("fuzukue-client-open-file"))
+                .on_click(self.menu_action(popup, cx, move |this, window, cx| {
+                    this.pick_folder(FolderAction::OpenFile, file_anchor.get(), window, cx);
+                })),
             touch_button("open-folder").ghost().label(self.locale.text("menu-open-folder"))
                 .on_click(self.menu_action(popup, cx, move |this, window, cx| {
                     this.pick_folder(FolderAction::Open, open_anchor.get(), window, cx);
@@ -449,7 +397,7 @@ impl Client {
         let address = self.address;
         let locale = self.locale;
         let sounds = self.sound_setting.clone();
-        let resident = ResidentSetting::open().map(|setting| cx.new(|_| setting));
+        let resident = ResidentSetting::open(self.locale, cx);
         let models = super::chat_settings::RoleModels::open(self, None, cx);
         let defaults = super::chat_settings::ChatDefaultsPanel::open(self, cx);
         let roots: Entity<Vec<String>> = cx.new(|_| Vec::new());
@@ -492,28 +440,7 @@ impl Client {
                                 .track_scroll(&scroll)
                                 .gap_3()
                                 .pr(Scrollbar::width() + TARGET_GAP)
-                                .children(resident.clone().map(|state| {
-                                    let setting = state.read(cx);
-                                    let label = if setting.enabled {
-                                        "fuzukue-client-resident-on"
-                                    } else {
-                                        "fuzukue-client-resident-off"
-                                    };
-                                    let saving = setting.saving;
-                                    let error = setting.error;
-                                    v_flex()
-                                        .child(h_flex().gap_2()
-                                            .child(locale.text("fuzukue-client-resident"))
-                                            .child(touch_button("resident-server")
-                                                .selected(setting.enabled)
-                                                .label(locale.text(label))
-                                                .disabled(saving)
-                                                .on_click(move |_, _, cx| state.update(cx, |setting, cx| setting.toggle(cx)))))
-                                        .when(error, |row| row.child(
-                                            div().text_sm().text_color(cx.theme().danger)
-                                                .child(locale.text("fuzukue-client-resident-save-failed"))
-                                        ))
-                                }))
+                                .children(resident.clone())
                                 .child(defaults.clone())
                                 .child(div().font_semibold().child(locale.text("fuzukue-client-model-defaults")))
                                 .child(models.clone())

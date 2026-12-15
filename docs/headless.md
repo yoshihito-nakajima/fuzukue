@@ -20,13 +20,15 @@
 
 `FUZUKUE_SHOT_DIRECTORY_REVIEW=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、Mac の作業先の承認カードを `mac-directory-review.png` に保存します。架空のパスと作業先 ID を使い、承認・却下の両方が表示されるまで待ちます。実際の実行許可は変更しません。
 
+`FUZUKUE_SHOT_FOLLOWUPS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、架空の会話で進行中の作業と承認待ちの作業を `desk-activity.png` に、ツール実行中の送信待ち一覧を `desk-followups.png` に保存します。先頭のメッセージを開いた編集欄は `desk-followup-edit.png`、狭い画面での受付の承認待ちは `desk-approval.png` で確認できます。未対応の接続先での送信抑止、編集をやめた後の表示、応答終了時の表示の消去も検査します。プロバイダーには接続しません。
+
 `FUZUKUE_SHOT_CONTEXT=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、架空の会話の使用率をタップし、手動圧縮のメニュー、処理中、失敗、圧縮後の使用率待ちを `context-menu.png`、`context-running.png`、`context-failed.png`、`context-awaiting.png` に保存します。選択前の送信抑止、履歴・TODO・下書きの保持、圧縮中と完了後の Dev の再起動保留理由も確認します。プロバイダーには接続しません。
 
 `FUZUKUE_SHOT_CHAT_FOLLOWUP=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client /tmp/fuzukue-chat` は、架空の発言をドラッグして Ctrl+C で一部をコピーし、ボタンで Markdown 全文をコピーします。日本語、行頭・行末の空白、改行、コードフェンスを含む内容を照合し、`chat-user-selection.png` と `chat-user-copy.png` に保存します。返信中は入力欄のボタンが 1 つだけ表示されます。文字や添付があれば送信、空欄や空白だけなら停止に切り替わります。添付のアップロード中や失敗時は送信が無効になります。空白だけの Ctrl+Enter、IME 変換中の Ctrl+Enter、送信の連打で返信が止まらず、重複も発生しないことを検査します。Ctrl+Enter とクリックで追記を 2 件送信し、入力を消してから現在の返信を停止します。送信待ちの順序と停止後に書いた下書きも照合します。入力中、空欄、配信後の画面は順に `chat-followups-queued.png`、`chat-followups-stop.png`、`chat-followups-delivered.png` です。受付の応答だけを模擬し、送信待ちには実際の会話ストアを使います。英語は `FUZUKUE_HARNESS_LANG=en` で確認します。実機では Mac の Cmd+C と Cmd+Enter、Windows の Ctrl+C と Ctrl+Enter、両方の IME 変換中の送信抑止も確認します。
 
 通常のシナリオでは、チャットの入力欄と履歴、読み取り専用文書に上下キーの押下とリピートを送ります。1 回ごとにウィンドウの行高とスクロール量を照合し、入力欄のフォーカス、改行・折り返し、選択、IME の変換中、末尾の追従と過去の履歴を追加した後の表示位置を検査します。チャットで上に 3 行移動する前後を `arrows-chat-before.png` と `arrows-chat-after.png` に、文書で下に 2 行移動する前後を `arrows-document-before.png` と `arrows-document-after.png` に保存します。
 
-`FUZUKUE_SHOT_DEV_UPDATE=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、ZnO 専用の更新通知、下書きがある状態での保留、切り戻しの表示を `dev-update-available.png`、`dev-update-deferred.png`、`dev-update-rollback.png` に保存します。通知を閉じた後の再接続で再表示しないことも確かめます。同じシナリオで、ZnO の HEAD 更新要求、ビルド、両端末の保留理由、メニューを閉じた通知、HNO3 切替後の ZnO の保留、失敗、HNO3 の表示を `dev-head-{request,build,wait,banner,promoted,error,host}.png` に保存します。テスト用メタデータを使用し、ダウンロード・交換は行いません。
+`FUZUKUE_SHOT_DEV_UPDATE=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、ZnO 専用の更新通知、下書きがある状態での保留、切り戻しの表示を `dev-update-available.png`、`dev-update-deferred.png`、`dev-update-rollback.png` に保存します。通知を閉じた後の再接続で再表示しないことも確かめます。同じシナリオで、ZnO の HEAD 更新要求、ビルド、両端末の保留理由、メニューを閉じた通知、HNO3 切替後の ZnO の保留、失敗、HNO3 の表示を `dev-head-{request,build,wait,banner,promoted,error,host}.png` に保存します。ZnO の接続待ちと、HNO3 での中継再起動待ち、再起動上限、端末確認の再試行中にローカル版へ切り替えられる状態は `dev-head-relay-{offline,wait,error,local}.png` に保存します。テスト用メタデータを使用し、ダウンロード・交換は行いません。
 
 `FUZUKUE_SHOT_CHAT_LINKS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、通常のチャット返信に Markdown リンクを表示します。絶対パスの `DELIVERY.md`、日本語と空白を含む PNG の `file:` URL、ワークスペース相対パスをクリックまたはタップし、右ペインのプレビューを `chat-link-delivery.png`、`chat-link-image.png`、`chat-link-relative.png` に保存します。存在しないファイルの案内は `chat-link-unavailable.png` で確認できます。
 
@@ -58,7 +60,11 @@ HTTP と HTTPS は隔離した PATH の `xdg-open` に渡った引数を検査�
 
 文書のソース切り替えと右資料ペインは `bash scripts/shot.sh --fuzukue-client-editor <出力先>` で確認できます。Toryo 上の架空の文書、PDF、画像を使い、上部ツールバー、ソース表示、資料ペインの文書別設定、タブを閉じて開き直したときの復元を検証します。クライアント側にコピーのないパスを `--document` で開き、保存時の競合、復旧通知、資料の再読み込みも確認します。
 
-同じシナリオでファイル一覧から `paper-editor.tex` を開き、SudaRe が `\input` と `\include` の両方の数式を表示することを確認します。右ペインに PDF を開いた原稿を `paper-editor-preview.png` に撮影します。別行立て数式の上でボタンを押した時点、ドラッグ中、ボタンを離した時点のすべてで組版を維持し、選択した数式を区切り記号ごとコピーできることを検査します（`paper-editor-selection.png`）。Shift による選択、長押し、ドラッグして始点に戻る操作、ファイルをまたぐ置換の拒否、本文の IME 入力、表題の編集と取り消しも確認します。
+原稿に外部の変更を加えた後、保存時の競合を `document-save-conflict.png`、差分を `document-save-compare.png`、下書きのコピーの保存先を `document-save-copy.png` に撮影します。コピーが手元の編集内容と一致し、再読み込みで外部の変更が反映されることも検査します。TeX の子ファイルの競合と差分は `paper-editor-child-conflict.png` に保存します。
+
+同じシナリオでファイル一覧から `paper-editor.tex` を開き、SudaRe が `\input` と `\include` の両方の数式を表示することを確認します。`paper-editor-numbering.png` では、節 1 と小節 1.1、ファイルをまたぐ前方参照、補題 1.1、式 (1) と (2)、未解決の参照 `??` を確認します。`align` の `\notag` を付けた行には番号が付きません。
+
+右ペインに PDF を開いた原稿を `paper-editor-preview.png` に撮影します。別行立て数式の上でボタンを押した時点、ドラッグ中、ボタンを離した時点のすべてで組版を維持し、選択した数式を区切り記号ごとコピーできることを検査します（`paper-editor-selection.png`）。Shift による選択、長押し、ドラッグして始点に戻る操作、ファイルをまたぐ置換の拒否、本文の IME 入力、表題の編集と取り消しも確認します。
 
 同じ原稿タブで数式をクリックし、その式だけを TeX で表示した画面を `paper-editor-inline-tex.png` に撮影します。式の一部を選択して書き換え、取り消しとやり直しを経て、本文に戻った画面が `paper-editor-retypeset.png` です。Ctrl+S で保存した後は `\input` 先の変更範囲と、主原稿および `\include` 先の内容・更新時刻が変わらないことを検査し、`paper-editor-saved.png` に撮影します。ツールバーから明示的に開いたソースには、主原稿のプリアンブルと読み込み命令がそのまま残ります。最後に、子ファイルの外部変更があるときに保存しても下書きと外部の内容が保たれ、編集を取り消すと外部変更が反映されることを確認します。
 
@@ -72,6 +78,8 @@ FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client-folder-actions <De
 ```
 
 Workbench の画像名は `folder-actions-*.png`、Dev の画像名は `dev-folder-*.png` です。メインメニュー（`menu`）からフォルダーをたどって「このフォルダーを開く」を選び（`open`）、サイドバーのメニュー（`sidebar`）から「新しいファイル…」を開きます。作成先だけを並べた最初の列（`root`）、ホバーで子と孫の列を表示した状態（`new`）、作成先のパスと名前入力（`name`）、同名エラー（`error`）、名前を直して開いたファイル（`created`）を確認できます。
+
+Dev では、同じシナリオでタイトルバーの「ファイル」から「ファイルを開く…」を選びます。登録済みのフォルダーとワークスペースの一覧を `dev-file-roots.png`、`Notes` → `Archive` とたどった状態を `dev-file-open.png`、さらに `Drafts` を展開した状態を `dev-file-deep.png`、`main.tex` を開いた画面を `dev-file-opened.png` に保存します。Ctrl+O から長い一覧の末尾に移動し、Esc で検索欄にフォーカスが戻ることと、検索画面からも同じメニューで文書を開けることを確認します。
 
 Dev では列の位置、既存ファイルの内容、ソースの編集と保存、タップと Esc、矢印キーと Enter でのワークスペース直下への作成も検査します。画像の編集不可の案内は `dev-folder-uneditable.png` に保存します。英語では `FUZUKUE_HARNESS_LANG=en` と別の出力先を指定します。Windows 実機では IME の変換確定、タッチでの階層移動、認証済みの別端末から作成したファイルの保存と再読み込みを確認してください。
 
@@ -310,19 +318,19 @@ scripts/shot.sh examples/lab tests/shots/workshop.json
 
 ## Mac 開発版の常駐設定
 
-[導入、停止、ランチャーの更新](dev-self-build.md#mac-開発版でウィンドウを閉じた後も仕事を続ける)の対象は `~/Applications/fuzukue Dev.app` です。Linux の設定画面の撮影手順は下の Windows と共通です。画像で確認できるのはスイッチの表示と切り替えです。
+`FUZUKUE_SHOT_SETTINGS_ONLY=1 FUZUKUE_HARNESS_LANG=ja scripts/shot.sh --fuzukue-client <出力先>` で「全体設定」を開き、両方オフ（`resident-server-settings.png`）、常駐だけオン（`resident-server-settings-on.png`）、ログイン時の起動もオン（`resident-login-on.png`）、停止の確認（`resident-stop-confirm.png`）を撮影し、停止をキャンセルします。表示用の状態だけを切り替え、実際のプロファイルやログイン項目は変更しません。
 
-`python3 -I -B scripts/test-dev-mac.py` と `python3 -I -B scripts/test-dev-resident.py` は一時ホームと模擬プロセスを使い、登録失敗時の復元、終了後の処理継続、再接続、重複起動、停止、更新、異常終了からの復旧を確認します。実際のログイン項目やウィンドウは操作しません。
+`python3 -I -B scripts/test-dev-resident.py` と `python3 -I -B scripts/test-dev-mac.py` は一時ホームで監督プロセスの動作と plist の作成・削除を検証します。実際のログイン項目やウィンドウは操作しません。
 
 Mac 実機ではテスト用の標準ユーザーで次を確認します。
 
 最初に常駐をオフにした状態で Finder から開きます。起動から 30 秒後にも履歴を開けること、`sh scripts/doctor-mac.sh` で `Toryo listening` と表示されること、`~/.fuzukue-dev/launcher.log` で接続拒否が増え続けていないことを確認します。⌘Q で終了し、両サーバーが停止したらもう一度開いて同じ確認を繰り返します。バンドル内のスクリプトを直接実行すると Finder 経由の起動と終了を検証できません。
 
-1. インストール直後は「全体設定」の「常駐する」がオフで、開発版のログイン項目がないことを確認します。オンにして設定を開き直し、登録がそのユーザーに限られていることを確認します。
+1. インストール直後は「全体設定」の「常駐する」がオフで、開発版のログイン項目がないことを確認します。「常駐する」と「ログイン時に起動」をオンにして設定を開き直し、登録がそのユーザーに限られていることを確認します。
 2. ログアウトして再ログインします。ウィンドウが開かず、アクティビティモニタで開発版の `fuzukue-server` と `toryo-server` が各 1 プロセスだけ動いていることを確認し、PID を記録します。
 3. Finder から開き、テスト用の仕事を開始して最後のウィンドウを閉じます。Dock から開き直し、同じ PID で仕事の進捗・結果が見えることを確認します。⌘Q でも繰り返し、連続して開いても画面とプロセスが重複しないことを確認します。
 4. 「新版で再起動」と「前の版に戻す」では、ウィンドウを閉じた後、作業完了を待って指定した版に一度だけ切り替わることを確認します。再起動を選ばずに閉じた場合は、画面が勝手に開かないことも確認します。
-5. 作業中にオフにして閉じ、仕事の完了後に両プロセスが終了すること、次のログインでは自動起動しないことを確認します。
+5. 作業中に両方をオフにして閉じ、仕事の完了後に両プロセスが終了すること、次のログインでは自動起動しないことを確認します。
 
 ## Windows の常駐設定
 
@@ -352,3 +360,7 @@ Windows 実機では、標準ユーザーでタスクの登録と解除、ログ
 更新後の接続までを確認してください。
 
 同じ `--fuzukue-client-editor` シナリオの最後で [Beamer 編集](beamer.md) も検証します。使い捨ての slides.tex で段落の移動と交換、項目の移動、既存の自由配置と変換した段落のドラッグ、取り消しとやり直し、ページ順変更、保存と再オープンを行います。出力は `beamer-slides.png`、`beamer-move.png`、`beamer-swap.png`、`beamer-positioned.png`、`beamer-reopened.png` です。Windows 実機ではスワイプと長押しドラッグの区別、ペン操作、IME の確定位置も確認します。
+
+### 原稿の保存競合
+
+`bash scripts/shot.sh tests/shots/fixtures/save-conflict tests/shots/save-conflict.json` は、ディスク上の原稿と異なる読み込み時点の本文をエディターに設定し、編集後に Ctrl+S で競合を起こす。TeX ソースと Markdown カードの差分を `source-save-conflict.png` と `card-save-conflict.png` で確認する。

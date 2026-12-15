@@ -3,6 +3,7 @@ mod chat_diagrams;
 mod chat_followup;
 mod chat_links;
 mod compaction;
+mod followups;
 mod document_rename;
 mod editor;
 mod files;
@@ -96,6 +97,8 @@ pub(super) fn run(
                     runner.verify_dev_update(cx).await
                 } else if std::env::var_os("FUZUKUE_SHOT_CLIENT_UPDATE").is_some() {
                     runner.verify_client_update(cx).await
+                } else if std::env::var_os("FUZUKUE_SHOT_FOLLOWUPS").is_some() {
+                    runner.verify_followups(cx).await
                 } else if std::env::var_os("FUZUKUE_SHOT_CONTEXT").is_some() {
                     runner.verify_compaction(cx).await
                 } else if std::env::var_os("FUZUKUE_SHOT_RECONNECT").is_some() {
@@ -229,7 +232,7 @@ impl Runner {
         self.capture(cx, "dev-update-rollback.png")?;
         self.click(cx, "dev-update-dismiss")?;
         // This fixture never connects to the Windows relay or opens a control directory.
-        use fuzukue_server_protocol::enrollment::dev::control::{Hold, Phase, Progress};
+        use fuzukue_server_protocol::enrollment::dev::control::{Detail, Hold, Phase, Progress};
         self.update(cx, |view, window, cx| {
             let peer = view.dev_hold(window, cx);
             assert_eq!(peer, Hold::Draft);
@@ -239,7 +242,7 @@ impl Runner {
                 sha256: "a0b1c2d3e4f5abcd".repeat(4),
                 size: 1234, promotion: 7, rollback: false,
             }, Progress {
-                phase: Phase::Idle, ticket: [7; 16], challenge: [8; 16], completed: None,
+                phase: Phase::Idle, detail: None, ticket: [7; 16], challenge: [8; 16], completed: None,
                 host: Hold::Offline, peer, work: true, commit: None, log: vec![], compiled: 0, errors: 0,
             }));
             cx.notify();
@@ -253,6 +256,17 @@ impl Runner {
         self.capture(cx, "dev-head-request.png")?;
         self.click(cx, "dev-head-request")?;
         ensure!(self.update(cx, |view, _, _| view.client_update.dev.requested())?);
+        let saved = self.update(cx, |view, _, cx| {
+            let snapshot = view.client_update.dev.snapshot.take();
+            assert!(!view.client_update.dev.can_request());
+            cx.notify();
+            snapshot
+        })?;
+        self.capture(cx, "dev-head-relay-offline.png")?;
+        self.update(cx, |view, _, cx| {
+            view.client_update.dev.snapshot = saved;
+            cx.notify();
+        })?;
         for (phase, file) in [
             (Phase::Services, "dev-head-build.png"),
             (Phase::Waiting, "dev-head-wait.png"),
@@ -310,6 +324,30 @@ impl Runner {
         self.assert_visible(cx, "dev-head-request", false)?;
         self.assert_visible(cx, "sync", true)?;
         self.capture(cx, "dev-head-host.png")?;
+        self.update(cx, |view, _, cx| {
+            let state = view.developer.as_mut().unwrap().progress.as_mut().unwrap();
+            state.detail = Some(Detail::RelayTimeout);
+            state.host = Hold::Offline;
+            state.peer = Hold::Offline;
+            state.log = vec![Phase::Checking, Phase::Services, Phase::Client, Phase::Verify, Phase::Waiting];
+            cx.notify();
+        })?;
+        self.capture(cx, "dev-head-relay-wait.png")?;
+        self.update(cx, |view, _, cx| {
+            let state = view.developer.as_mut().unwrap().progress.as_mut().unwrap();
+            state.phase = Phase::Failed;
+            state.detail = Some(Detail::RelayStopped);
+            state.log.push(Phase::Failed);
+            cx.notify();
+        })?;
+        self.capture(cx, "dev-head-relay-error.png")?;
+        self.update(cx, |view, _, cx| {
+            let state = view.developer.as_mut().unwrap().progress.as_mut().unwrap();
+            state.phase = Phase::Local;
+            state.detail = Some(Detail::IdentityRetry);
+            cx.notify();
+        })?;
+        self.capture(cx, "dev-head-relay-local.png")?;
         self.key(cx, "escape")?;
         ensure!(self.update(cx, |_, _, cx| input.read(cx).value() == "まだ送っていないメッセージ")?);
         self.update(cx, |view, window, cx| {
@@ -422,15 +460,10 @@ impl Runner {
         self.capture(cx, "search-shortcut.png")?;
         self.key(cx, "ctrl-k")?;
         self.key(cx, "ctrl-o")?;
-        ensure!(self.update(cx, |_, window, cx| {
-            use gpui_kit::component::WindowExt as _;
-            window.has_active_dialog(cx)
-        })?);
+        self.wait_visible(cx, "folder-root-0").await?;
         self.capture(cx, "open-file-shortcut.png")?;
-        self.update(cx, |_, window, cx| {
-            use gpui_kit::component::WindowExt as _;
-            window.close_dialog(cx);
-        })?;
+        self.key(cx, "escape")?;
+        self.assert_visible(cx, "folder-picker-0", false)?;
         self.click(cx, "title-add")?;
         cx.update_window(self.handle, |_, window, cx| {
             window.draw(cx).clear(cx);
@@ -512,7 +545,9 @@ impl Runner {
         self.click(cx, "save-server-connection")?;
         let saved = std::fs::read_to_string(connection_file)?;
         ensure!(saved.contains("Fixture server") && saved.contains(&address.to_string()));
-        self.key(cx, "ctrl-o")?;
+        self.click(cx, "title-main-menu")?;
+        self.click(cx, "menu-file")?;
+        self.click(cx, "open-path")?;
         self.wait_visible(cx, "document-toryo:fixture-toryo").await?;
         self.click(cx, "document-toryo:fixture-toryo")?;
         let directory = std::env::var("FUZUKUE_SHOT_DOCUMENT_ROOT")?;
@@ -571,13 +606,28 @@ impl Runner {
         self.wait_visible(cx, "default-permission-mode").await?;
         self.wait_visible(cx, "active-job-limit").await?;
         self.wait_visible(cx, "workspace-slots").await?;
-        self.wait_visible(cx, "global-model-front-model").await?;
         self.wait_visible(cx, "resident-server").await?;
         self.capture(cx, "resident-server-settings.png")?;
         self.click(cx, "resident-server")?;
         self.capture(cx, "resident-server-settings-on.png")?;
+        if std::env::var_os("FUZUKUE_SHOT_SETTINGS_ONLY").is_some() {
+            self.click(cx, "resident-login")?;
+            self.capture(cx, "resident-login-on.png")?;
+            self.click(cx, "resident-login")?;
+            self.click(cx, "resident-stop")?;
+            self.wait_visible(cx, "resident-stop-confirm").await?;
+            self.capture(cx, "resident-stop-confirm.png")?;
+            self.click(cx, "resident-stop-cancel")?;
+            self.wait_visible(cx, "resident-stop").await?;
+        }
         self.click(cx, "resident-server")?;
         self.capture(cx, "dogfood-chat-defaults.png")?;
+        // The Mac login and stop controls can push the model row below the fold.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Err(error) = self.scroll_settings_to(cx, &["global-model-front-model"]) {
+            ensure!(Instant::now() < deadline, error);
+            smol::Timer::after(Duration::from_millis(50)).await;
+        }
         let scroll_to_sounds = |cx: &mut AsyncApp| -> Result<()> { cx.update_window(self.handle, |_, window, cx| -> Result<()> {
             window.draw(cx).clear(cx);
             let position = window

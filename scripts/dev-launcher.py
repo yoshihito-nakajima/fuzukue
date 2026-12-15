@@ -63,7 +63,7 @@ def mac_bundle(launcher):
     # LaunchServices may send subsequent opens to the existing bundle
     # process. This entry must exit even when the supervisor stays resident.
     command = f"#!/bin/sh\nexec {shlex.quote(str(launcher))}"
-    legacy = (command + "\n").encode()
+    legacy = ((command + "\n").encode(), (command + " --finder\n").encode())
     script = (command + " --open\n").encode()
     plist = Path("Contents/Info.plist")
     executable = Path("Contents/MacOS/fuzukue-dev")
@@ -71,7 +71,7 @@ def mac_bundle(launcher):
     if app.is_symlink():
         occupied(app)
     if app.exists():
-        for relative, expected in ((plist, (info, previous_info)), (executable, (script, legacy))):
+        for relative, expected in ((plist, (info, previous_info)), (executable, (script, *legacy))):
             path = app / relative
             if (not path.is_file() or path.resolve() != app.parent.resolve() / app.name / relative
                     or path.read_bytes() not in expected):

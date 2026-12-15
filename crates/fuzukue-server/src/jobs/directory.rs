@@ -1,5 +1,5 @@
-//! Directory review precedes submission. Only a human answer may create
-//! reusable owner consent. Local AllowAll decisions travel with one job.
+//! Review the live permission mode before submission. Eligible offline Mac jobs
+//! carry a single-use Allow All decision instead of a reusable owner grant.
 use super::{text_field, worker_writable, Event, RemoteError, Server, Toryo, Turn, WorkerJob};
 use anyhow::Result;
 use fuzukue_server_protocol::{EnvironmentConnection, PermissionMode, PromptKind};
@@ -13,7 +13,7 @@ use toryo_core::{
 
 pub(super) enum Selection {
     Ready(String),
-    Automatic(Automatic, String),
+    Automatic(Automatic, (String, Option<String>)),
     Invalid(&'static str),
     Declined,
     Paused,
@@ -174,9 +174,10 @@ pub(super) async fn select_working_directory(
         ));
     }
     if !execution.approved {
-        let mut automatic = ordinary_submission && eligible(turn, route, &policy);
+        let scoped = ordinary_submission && eligible(turn, route, &policy);
+        let mut try_scoped = scoped;
         if workspace.state != WorkspaceState::Closed
-            && !(workspace.state == WorkspaceState::Open && automatic)
+            && !(workspace.state == WorkspaceState::Open && scoped)
         {
             return Ok(Selection::Invalid(
                 "Close this workspace before reviewing it",
@@ -206,16 +207,22 @@ pub(super) async fn select_working_directory(
                 return Ok(Selection::Declined);
             }
             let card = format!("directory-{mode:?}-{digest:x}-{generation}");
+            let automatic = current == PermissionMode::AllowAll && !scoped;
             if let Some(decision) = server.store.prompt_decision(turn, &card)? {
-                if !matches!(decision, Event::ApprovalDecided { approved: true, .. }) {
-                    return Ok(Selection::Declined);
+                // A disconnect can leave the decision saved before Toryo confirms
+                // the grant. Automatic decisions have no open worker prompt.
+                let (_, latest, current_card) = server.store.worker_permission(job, &card)?;
+                let valid = match decision {
+                    Event::AutoApproved { .. } if automatic => latest == generation,
+                    Event::ApprovalDecided { approved: true, .. } => current_card,
+                    _ => return Ok(Selection::Declined),
+                };
+                if valid {
+                    break (card, generation);
                 }
-                if !server.store.worker_permission(job, &card)?.2 {
-                    continue;
-                }
-                break (card, generation);
+                continue;
             }
-            if automatic && current == PermissionMode::AllowAll {
+            if try_scoped && current == PermissionMode::AllowAll {
                 let scope = DirectoryJobPolicy {
                     request: job.id.as_str().into(),
                     path: path.into(), root: folder.into(), policy: policy.clone(),
@@ -236,14 +243,15 @@ pub(super) async fn select_working_directory(
                             continue;
                         }
                         let decision = Automatic { scope, generation, audit_id: format!("auto-{card}") };
-                        return Ok(Selection::Automatic(decision, text_field(&version, "id")?.into()));
+                        let snapshot = (text_field(&version, "id")?.into(), version["base_commit"].as_str().map(str::to_owned));
+                        return Ok(Selection::Automatic(decision, snapshot));
                     }
                     Err(error) if error.is::<crate::bridge::MissingCapability>()
                         || error.downcast_ref::<RemoteError>().is_some_and(|e| {
                             e.0["WorkspaceApprovalRequired"] == id
                         }) => {
                         // Older Toryo or an explicit owner revocation.
-                        automatic = false;
+                        try_scoped = false;
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -255,19 +263,26 @@ pub(super) async fn select_working_directory(
                 server.notify_jobs();
                 return Ok(Selection::Paused);
             }
-            if prior.as_ref() != Some(&card) {
+            if automatic || prior.as_ref() != Some(&card) {
                 let mut events = Vec::new();
                 if let Some(old) = &prior {
                     events.push(Event::PromptClosed {
                         prompt_id: old.clone(),
                     });
                 }
-                events.push(Event::WorkerPrompt {
-                    job_id: job.id.clone(),
-                    prompt_id: card.clone(),
-                    kind: PromptKind::Approval,
-                    text: text.clone(),
-                    approval_choices: None,
+                events.push(if automatic {
+                    Event::AutoApproved {
+                        prompt_id: Some(card.clone()),
+                        text: text.clone(),
+                    }
+                } else {
+                    Event::WorkerPrompt {
+                        job_id: job.id.clone(),
+                        prompt_id: card.clone(),
+                        kind: PromptKind::Approval,
+                        text: text.clone(),
+                        approval_choices: None,
+                    }
                 });
                 if !server.store.checkpoint_worker_at_permission(
                     job,
@@ -277,8 +292,11 @@ pub(super) async fn select_working_directory(
                 )? {
                     continue;
                 }
-                prior = Some(card);
                 server.announce_changes();
+                if automatic {
+                    break (card, generation);
+                }
+                prior = Some(card);
             }
             tokio::select! {
                 _ = pause.changed() => return Ok(Selection::Paused),

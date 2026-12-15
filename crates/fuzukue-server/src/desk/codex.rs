@@ -980,6 +980,8 @@ async fn follow_loop(
     let mut tracking_uncertain = false;
     let mut tick = interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut tracking = approval.filter(|a| a.mcp_servers.is_some())
+        .map(|a| super::activity::Tracking::new(a.server, a.turn));
     let mut final_text = None;
     let mut preview = ReplyStream::default();
     let desk = approval.filter(|a| a.mcp_servers.is_some());
@@ -1079,6 +1081,11 @@ async fn follow_loop(
         if params["turnId"] == turn {
             if let Some(tasks) = &mut tasks {
                 tasks.observe(&frame)?;
+            }
+            if let (Some(tracking), Some(method @ ("item/started" | "item/completed"))) =
+                (&mut tracking, frame["method"].as_str())
+            {
+                tracking.observe(method, params);
             }
         }
         match frame["method"].as_str() {

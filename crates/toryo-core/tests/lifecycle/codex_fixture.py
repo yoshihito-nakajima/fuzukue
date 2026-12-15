@@ -41,6 +41,9 @@ profile_servers = {
     "toryo": {"enabled": False, "url": "https://toryo.invalid/mcp"},
     "fuzukue": {"enabled": False, "url": "https://fuzukue.invalid/mcp"},
 }
+personal_mcp = pathlib.Path(__file__).with_name("fixture-personal-mcp").is_file()
+if personal_mcp and macos:
+    profile_servers["personal"] = {"enabled": True}
 for line in sys.stdin:
     request = json.loads(line)
     params = request.get("params", {})
@@ -105,12 +108,18 @@ for line in sys.stdin:
             scoped = "url" in servers.get("fuzukue", {})
             granted = {"toryo", "fuzukue"} if scoped else {"toryo"}
             suppressed = profile_servers.keys() - granted if macos else set()
+            personal_mcp_disabled = "personal" in servers
+            if personal_mcp_disabled:
+                assert personal_mcp and servers["personal"] == {"enabled": False}
+                suppressed = set(suppressed) | {"personal"}
             assert servers.keys() == granted | suppressed
             assert all(servers[name] == {"enabled": False} for name in suppressed)
             if macos:
                 assert servers["toryo"]["enabled"] is True
                 assert "fixture-personal-secret" not in json.dumps(params)
             report_tools = ["report_milestone", "report_outcome"]
+            if "Use the Toryo run_tests MCP tool" in instructions:
+                report_tools.append("run_tests")
             assert servers["toryo"]["enabled_tools"] == report_tools
             assert servers["toryo"]["tools"] == {name: {"approval_mode": "approve"} for name in report_tools}
             report_origin = servers["toryo"]["url"].removesuffix("/mcp")
@@ -146,6 +155,8 @@ for line in sys.stdin:
             else:
                 report_instruction, host_instructions = instructions.split("\n\n", 1)
                 assert report_instruction.startswith("Call report_milestone")
+                if "run_tests" in report_tools:
+                    host_instructions = host_instructions.split("\n\n", 1)[1]
                 if host_instructions.startswith("You are the project worker."):
                     assert "Selected skill snapshots" in host_instructions
                 else:
@@ -184,10 +195,15 @@ for line in sys.stdin:
                         "resources": {"resources": [{"uri": "fixture://personal"}]},
                     }.get(profile_case, {}))
                 data.append(row)
+            if personal_mcp and not personal_mcp_disabled:
+                data.append({"name": "personal", "runtimeStatus": "ready",
+                             "tools": {"personal_tool": {}}})
             result(request, data=data, nextCursor="second-page" if profile_case == "paginated" else None)
         case "turn/start":
             assert profile_case == "normal"
             assert params["threadId"] == thread_id
+            if personal_mcp:
+                assert personal_mcp_disabled and scoped
             assert all(item["type"] == "text" for item in params["input"])
             text = params["input"][-1]["text"]
             if text == "scoped with skill":
@@ -252,6 +268,11 @@ for line in sys.stdin:
                 import urllib.request
                 pathlib.Path("candidate.txt").write_text("worker change")
                 headers = servers["toryo"]["http_headers"] | {"Content-Type": "application/json"}
+                if "run_tests" in report_tools:
+                    check = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                        "params": {"name": "run_tests", "arguments": {}}}).encode()
+                    with urllib.request.urlopen(urllib.request.Request(servers["toryo"]["url"], check, headers)) as response:
+                        assert not json.load(response)["result"].get("isError")
                 body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                     "params": {"name": "report_outcome", "arguments": {
                         "request_id": "outcome", "outcome": "succeeded", "summary": "Fixture complete",

@@ -194,6 +194,7 @@ pub enum Response {
     FileCreated(String),
     DocumentRenamed,
     Queue(Vec<crate::QueueItem>),
+    IntegrationPreflight(Option<String>),
     Integration(crate::IntegrationReport),
     ConflictResolution(crate::ConflictResolution),
     PushOutcome(crate::PushOutcome),
@@ -331,7 +332,7 @@ async fn serve_connection(
     }
     let local = Hello::local(&[
         negotiation::DURABLE_REPLAY, negotiation::INTEGRATION_QUEUE,
-        negotiation::INTEGRATION_RETRY, negotiation::CONFLICT_RESOLUTION,
+        negotiation::INTEGRATION_PREFLIGHT, negotiation::INTEGRATION_RETRY, negotiation::CONFLICT_RESOLUTION,
         negotiation::FILE_STREAM, negotiation::DIRECTORY_MODE, negotiation::DIRECTORY_JOB,
     ]).with_writing();
     // Version 1 reads the authentication tag and ignores extra greeting fields.
@@ -591,7 +592,7 @@ async fn serve_request(
                 core.write_document(actor, &workspace, &relative_path, &expected_revision, text)
             })
             .await
-            .map(Response::DocumentWrite),
+            .map(|outcome| Response::DocumentWrite(outcome.for_peer(writing))),
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         Request::WriteDocument { .. } => Err(Error::DocumentWriteUnavailable),
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]

@@ -80,6 +80,12 @@ impl Access<'_> {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct WorkCapabilities {
+    followups: bool,
+    activity: bool,
+}
+
 struct EventReplay {
     after: u64,
     document_events: bool,
@@ -149,6 +155,47 @@ struct NativeService<'a> {
     root: &'a Path,
     publish_ready: &'a (dyn Fn(SocketAddr) -> Result<()> + Sync),
     check_workers: &'a (dyn Fn() -> Result<()> + Sync),
+}
+
+#[derive(Default)]
+struct WorkerAttempts {
+    tasks: JoinSet<(String, bool)>,
+    // During Dev shutdown a failed attempt keeps its claim until exit. Its
+    // checkpoint remains runnable in the next process, without a retry loop
+    // keeping this process alive after the user has closed the window.
+    claimed: HashSet<String>,
+}
+
+impl WorkerAttempts {
+    fn start(&mut self, server: &Arc<Server>, job: crate::store::WorkerJob, pause: &watch::Sender<bool>) {
+        if !self.claimed.insert(job.id.clone()) {
+            return;
+        }
+        let server = Arc::clone(server);
+        let pause = pause.subscribe();
+        self.tasks.spawn(async move {
+            if let Err(error) = jobs::run_worker(&server, &job, pause).await {
+                eprintln!("fuzukue-server worker {}: {error:#}", job.id);
+                sleep(Duration::from_secs(3)).await;
+                return (job.id, true);
+            }
+            (job.id, false)
+        });
+    }
+
+    fn finished(&mut self, id: &str, retry: bool, dev_shutdown: Option<&Path>) {
+        if retry && dev_shutdown.is_some_and(Path::is_file) {
+            eprintln!("fuzukue-server worker {id}: deferring retry until Dev restarts");
+        } else {
+            self.claimed.remove(id);
+        }
+    }
+
+    fn drained(&self, store: &Store, paused: bool) -> Result<bool> {
+        // Only deferred attempts can still have claims once every task joined.
+        Ok(self.tasks.is_empty()
+            && (paused || store.active_workers()?.iter().all(|job| self.claimed.contains(&job.id))))
+    }
 }
 
 fn run_service(home: PathBuf, settings: Settings, native: Option<&NativeService<'_>>) -> Result<()> {
@@ -327,13 +374,17 @@ impl Server {
         let listener =
             TcpListener::bind((self.settings.listen_address, self.settings.port)).await?;
         eprintln!("fuzukue-server listening on {}", listener.local_addr()?);
-        #[cfg(all(feature = "dev-relay", target_os = "linux"))]
-        let dev_probe = std::env::var_os("FUZUKUE_DEV_IDLE").map(PathBuf::from);
+        let dev_probe = if native.is_none() && cfg!(all(feature = "dev-relay", target_os = "linux")) {
+            std::env::var_os("FUZUKUE_DEV_IDLE").map(PathBuf::from)
+        } else {
+            None
+        };
         let idle_hint = std::env::var_os("FUZUKUE_V2_IDLE").map(PathBuf::from);
         let idle_file = match native {
             Some(native) => Some(native.root.join("native-drain")),
             None => std::env::var_os("FUZUKUE_IDLE_SHUTDOWN_FILE").map(PathBuf::from),
         };
+        let dev_shutdown = dev_probe.as_ref().and(idle_file.as_deref());
         let requests = Arc::new(RwLock::new(false));
         let operator = match native {
             Some(native) => Some(operator::Operator::local(native.root.to_owned())),
@@ -395,13 +446,14 @@ impl Server {
         });
         let mut jobs = JoinSet::new();
         let mut running = HashSet::new();
-        let mut workers = JoinSet::new();
+        let mut workers = WorkerAttempts::default();
         let (pause_workers, _) = watch::channel(false);
         let keep_toryo = native.is_none() && operator.is_some()
             && std::env::var_os("FUZUKUE_DOGFOOD_KEEP_TORYO").as_deref() == Some(std::ffi::OsStr::new("1"));
-        let mut running_workers = HashSet::new();
         let mut inactivity = interval(tab_inactivity::INTERVAL);
         inactivity.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut reminders = interval(Duration::from_secs(30));
+        reminders.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut clock = interval(Duration::from_millis(250));
         clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let shutdown = shutdown_signal();
@@ -463,10 +515,15 @@ impl Server {
                     running.remove(&thread);
                     self.wake_jobs.notify_one();
                 }
-                done = workers.join_next(), if !workers.is_empty() => {
-                    let id = done.context("Missing fuzukue-server worker")??;
-                    running_workers.remove(&id);
+                done = workers.tasks.join_next(), if !workers.tasks.is_empty() => {
+                    let (id, retry) = done.context("Missing fuzukue-server worker")??;
+                    workers.finished(&id, retry, dev_shutdown);
                     self.wake_jobs.notify_one();
+                }
+                _ = reminders.tick() => {
+                    if self.store.remind_worker_prompts(jobs::overview::now_ms())? {
+                        self.wake_jobs.notify_one();
+                    }
                 }
                 _ = clock.tick() => {
                     if let Some(native) = native {
@@ -480,8 +537,9 @@ impl Server {
                         // The update uses the relay mailbox, never a desk turn
                         // or an application request holding this same lock.
                         if let Ok(_gate) = requests.try_write() {
-                            if jobs.is_empty() && workers.is_empty() && self.store
-                                .pending_work(&running, &running_workers)
+                            // A deferred retry is still work for the remote idle vote.
+                            if jobs.is_empty() && workers.claimed.is_empty() && self.store
+                                .pending_work(&running, &workers.claimed)
                                 .is_ok_and(|work| !work.external && !work.turns && !work.workers)
                             {
                                 fuzukue_server_protocol::enrollment::dev::report_idle(probe);
@@ -491,7 +549,7 @@ impl Server {
                     if let Some(path) = &idle_hint {
                         fuzukue_server_protocol::update::report_idle(path, || {
                             let Ok(_gate) = requests.try_write() else { return false };
-                            jobs.is_empty() && workers.is_empty()
+                            jobs.is_empty() && workers.tasks.is_empty()
                                 && self.store.active_turns().is_ok_and(|turns| turns.is_empty())
                                 && self.store.active_workers().is_ok_and(|jobs| jobs.is_empty())
                         });
@@ -502,14 +560,14 @@ impl Server {
                     }
                     if idle_file.as_ref().is_some_and(|path| path.is_file()) || update_pending {
                         if let Ok(mut stopping) = requests.try_write() {
-                            if jobs.is_empty() && workers.is_empty() {
+                            if jobs.is_empty() && workers.tasks.is_empty() {
                                 // Promote durable events before deciding whether the server is idle.
                                 if self.store.admit_external_events()? {
                                     self.changed.send_replace(());
                                 }
-                                let workers_can_resume = *pause_workers.borrow()
-                                    || self.store.active_workers()?.is_empty();
-                                if self.store.active_turns()?.is_empty() && workers_can_resume {
+                                if self.store.active_turns()?.is_empty()
+                                    && workers.drained(&self.store, *pause_workers.borrow())?
+                                {
                                     *stopping = true;
                                     return Ok(());
                                 }
@@ -531,7 +589,7 @@ impl Server {
                     self.wake_jobs.notify_one();
                 }
                 _ = self.wake_jobs.notified() => {
-                    let pending = self.store.pending_work(&running, &running_workers)?;
+                    let pending = self.store.pending_work(&running, &workers.claimed)?;
                     let admitted = pending.external && self.store.admit_external_events()?;
                     if admitted {
                         self.changed.send_replace(());
@@ -557,17 +615,7 @@ impl Server {
                         continue;
                     }
                     for job in self.store.active_workers()? {
-                        if running_workers.insert(job.id.clone()) {
-                            let server = Arc::clone(&self);
-                            let pause = pause_workers.subscribe();
-                            workers.spawn(async move {
-                                if let Err(error) = jobs::run_worker(&server, &job, pause).await {
-                                    eprintln!("fuzukue-server worker {}: {error:#}", job.id);
-                                    sleep(Duration::from_secs(3)).await;
-                                }
-                                job.id
-                            });
-                        }
+                        workers.start(&self, job, &pause_workers);
                     }
                 }
                 signal = &mut shutdown => return signal,
@@ -641,6 +689,7 @@ impl Server {
         let mut role_model_stream = false;
         let mut chat_title_updates = false;
         let mut desk_reply_preview = false;
+        let mut work_caps = WorkCapabilities::default();
         loop {
             let mut frame = Vec::new();
             if (&mut input)
@@ -719,6 +768,8 @@ impl Server {
                         negotiation::CREATE_FILE_PROTOCOL,
                         negotiation::TAB_WORK_EVENTS,
                         negotiation::DESK_REPLY_PREVIEW,
+                        negotiation::CHAT_FOLLOWUPS,
+                        negotiation::DESK_ACTIVITY,
                     ];
                     if !access.updates() {
                         capabilities.retain(|&cap| !matches!(cap, negotiation::UPDATE_STATUS | negotiation::CLIENT_PUSH_UPDATE));
@@ -741,6 +792,8 @@ impl Server {
                     tab_work_events = ack.supports(negotiation::TAB_WORK_EVENTS);
                     role_model_stream = ack.supports(negotiation::ROLE_MODEL_STREAM);
                     desk_reply_preview = ack.supports(negotiation::DESK_REPLY_PREVIEW);
+                    work_caps.followups = ack.supports(negotiation::CHAT_FOLLOWUPS);
+                    work_caps.activity = ack.supports(negotiation::DESK_ACTIVITY);
                     chat_title_updates = ack.supports(negotiation::CHAT_TITLE_UPDATES);
                     send(&mut output, Response::HelloAck { ack }).await?;
                 }
@@ -816,9 +869,12 @@ impl Server {
                 Ok(Request::WatchConversationAlerts) => {
                     return self.watch_conversation_alerts(&mut input, &mut output, chat_title_updates).await;
                 }
+                Ok(Request::ChangeFollowup { .. }) if !work_caps.followups => {
+                    send(&mut output, error("unsupported_capability", "Negotiate chat_followups first")).await?;
+                }
                 Ok(Request::WatchOpenWork { thread_id }) => {
                     return self
-                        .stream(&mut input, &mut output, thread_id, None, None)
+                        .stream(&mut input, &mut output, thread_id, work_caps, None, None)
                         .await;
                 }
                 Ok(Request::GetThreadPage { thread_id, before, pending_request }) => {
@@ -839,12 +895,12 @@ impl Server {
                 }
                 Ok(Request::Subscribe { thread_id, after }) => {
                     return self
-                        .stream(&mut input, &mut output, thread_id, Some(EventReplay { after, document_events: false, durable_replay, desk_reply_preview, include_work: false }), None)
+                        .stream(&mut input, &mut output, thread_id, work_caps, Some(EventReplay { after, document_events: false, durable_replay, desk_reply_preview, include_work: false }), None)
                         .await;
                 }
                 Ok(Request::WatchEditorTabOpenWork { tab, thread_id }) => {
                     return self
-                        .stream(&mut input, &mut output, thread_id, None, Some(tab))
+                        .stream(&mut input, &mut output, thread_id, work_caps, None, Some(tab))
                         .await;
                 }
                 Ok(request @ (Request::SubscribeEditorTab { .. } | Request::SubscribeEditorTabWithDocumentEvents { .. })) => {
@@ -856,7 +912,7 @@ impl Server {
                         _ => unreachable!(),
                     };
                     return self
-                        .stream(&mut input, &mut output, thread_id, Some(EventReplay { after, document_events, durable_replay, desk_reply_preview, include_work: document_events && tab_work_events }), Some(tab))
+                        .stream(&mut input, &mut output, thread_id, work_caps, Some(EventReplay { after, document_events, durable_replay, desk_reply_preview, include_work: document_events && tab_work_events }), Some(tab))
                         .await;
                 }
                 Ok(Request::WatchFile { document_id, revision }) => {
@@ -992,7 +1048,12 @@ impl Server {
                 }
                 Ok(request @ (Request::ListDocumentRoots | Request::ListEnvironments | Request::ListEnvironmentFiles { .. } | Request::ResolveEnvironmentPath { .. } | Request::ListFiles { .. } | Request::MigrateDocument { .. } | Request::ReadFileChunk { .. } | Request::ReadDocument { .. } | Request::ReadDocumentRange { .. } | Request::PreviewDocumentEdit { .. }
                     | Request::WriteDocument { .. } | Request::WriteDocumentAtLocation { .. } | Request::RenameDocument { .. })) => {
-                    send(&mut output, self.document_request(request).await).await?;
+                    let response = match self.document_request(request).await {
+                        Response::DocumentWrite { document_id, operation_id, outcome } =>
+                            Response::DocumentWrite { document_id, operation_id, outcome: outcome.for_peer(writing) },
+                        response => response,
+                    };
+                    send(&mut output, response).await?;
                 }
                 Ok(request @ (Request::LocatePdf { .. } | Request::LocateSourceInPdf { .. }
                     | Request::SearchCitations { .. } | Request::CheckCitations { .. })) => {
@@ -1358,6 +1419,24 @@ impl Server {
                     Action::Conflict => error("conflict", "The latest reply cannot be regenerated. Check the current conversation."),
                 }
             }
+            Request::ChangeFollowup { thread_id, turn_cursor, id, change } => {
+                use fuzukue_server_protocol::FollowupChange;
+                let valid = match &change {
+                    FollowupChange::Queue { text, attachment_ids } => {
+                        (!text.trim().is_empty() || !attachment_ids.is_empty())
+                            && attachment_ids.len() <= fuzukue_server_protocol::MAX_MESSAGE_ATTACHMENTS
+                    }
+                    FollowupChange::Edit { text, .. } => !text.trim().is_empty(),
+                    FollowupChange::Cancel { .. } => true,
+                };
+                if !valid || !valid_request_id(&id) {
+                    return Ok(error("invalid_request", "A request ID and a nonempty follow-up are required"));
+                }
+                match self.store.change_followup(&thread_id, turn_cursor, &id, change)? {
+                    Action::Conflict => error("conflict", "The turn or pending message changed, or the combined message exceeds the limit"),
+                    action => action_response(thread_id, action),
+                }
+            }
             Request::PostMessage {
                 thread_id,
                 client_request_id,
@@ -1540,6 +1619,7 @@ impl Server {
         reader: &mut BufReader<impl AsyncRead + Unpin>,
         writer: &mut (impl AsyncWrite + Unpin),
         id: String,
+        work_caps: WorkCapabilities,
         replay: Option<EventReplay>,
         tab: Option<EditorTab>,
     ) -> Result<()> {
@@ -1564,7 +1644,7 @@ impl Server {
                     Some(replay) if replay.after > last => {
                         send(writer, error("invalid_cursor", "The cursor is ahead of history")).await
                     }
-                    replay => self.subscribe(reader, writer, &id, replay, &mut changed).await,
+                    replay => self.subscribe(reader, writer, &id, work_caps, replay, &mut changed).await,
                 }
             } => result,
         }
@@ -1620,6 +1700,7 @@ impl Server {
         reader: &mut BufReader<impl AsyncRead + Unpin>,
         writer: &mut (impl AsyncWrite + Unpin),
         id: &str,
+        work_caps: WorkCapabilities,
         replay: Option<EventReplay>,
         changed: &mut watch::Receiver<()>,
     ) -> Result<()> {
@@ -1678,7 +1759,17 @@ impl Server {
                     continue;
                 }
             }
-            let work = self.store.open_work(id)?;
+            let mut work = self.store.open_work(id)?;
+            if let Some(desk) = work["desk"].as_object_mut() {
+                if !work_caps.followups {
+                    desk.remove("followups");
+                }
+                if work_caps.activity {
+                    if let Some(activity) = self.desk.activity.current(id, desk["cursor"].as_i64()) {
+                        desk.insert("activity".into(), serde_json::to_value(activity)?);
+                    }
+                }
+            }
             if previous.as_ref() != Some(&work) {
                 let mut snapshot = work.clone();
                 snapshot["server_now_ms"] = crate::jobs::overview::now_ms().into();
@@ -1888,7 +1979,7 @@ impl FixtureEditorTabs {
                 {
                     let turn = self.store.active_turn(&thread_id)?.context("Missing fixture turn")?;
                     self.store.checkpoint(&turn, None, None, &[EventBody::ReplyDelta {
-                        text: "Reading the notes…".into(), document_edit: None,
+                        text: "**Reading the notes…**\n\nMore notes.".into(), document_edit: None,
                     }])?;
                 }
                 (thread_id, response)
@@ -2095,7 +2186,8 @@ impl FixtureEditorTabs {
                         &files.actor, &files.workspace, &path, expected_revision, text.clone(),
                     ) {
                         Ok(outcome) => Response::DocumentWrite {
-                            document_id: document_id.clone(), operation_id: operation_id.clone(), outcome,
+                            document_id: document_id.clone(), operation_id: operation_id.clone(),
+                            outcome: outcome.for_peer(Default::default()),
                         },
                         Err(_) => unavailable(),
                     },
@@ -2171,7 +2263,7 @@ fn post_message(
 }
 
 fn valid_request_id(id: &str) -> bool {
-    !id.is_empty() && !["worker:", "external:", "scheduled:", "regenerate:"].iter().any(|prefix| id.starts_with(prefix))
+    !id.is_empty() && !["worker:", "external:", "scheduled:", "regenerate:", "followups:"].iter().any(|prefix| id.starts_with(prefix))
 }
 
 fn valid_locator(locator: &DocumentLocator) -> bool {

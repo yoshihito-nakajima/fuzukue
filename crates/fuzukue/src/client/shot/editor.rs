@@ -92,7 +92,7 @@ impl Runner {
         self.click(cx, "toggle-document-reference")?;
         let pdf = dir.join("reference.pdf");
         self.click(cx, "pick-document-reference")?;
-        self.pick_editor_file(cx, &dir, "reference.pdf").await?;
+        self.pick_editor_reference(cx, &dir, "reference.pdf").await?;
         self.wait_for_pdf(cx).await?;
         self.capture(cx, "stage2-rendered-with-pdf.png")?;
 
@@ -165,8 +165,7 @@ impl Runner {
         })
         .await?;
 
-        self.key(cx, "ctrl-o")?;
-        self.pick_editor_file(cx, &dir, "methods.md").await?;
+        self.open_editor_file(cx, "methods.md").await?;
         self.wait(cx, "second document", |view| view.active_tab == Some(1))
             .await?;
         self.wait_editor(cx, "second document content", |viewer, _| {
@@ -200,7 +199,7 @@ impl Runner {
 
         self.click(cx, "toggle-document-reference")?;
         self.click(cx, "pick-document-reference")?;
-        self.pick_editor_file(cx, &dir, "reference.md").await?;
+        self.pick_editor_reference(cx, &dir, "reference.md").await?;
         self.wait_editor(cx, "Markdown reference", |viewer, cx| {
             viewer.shot_document_reference_ready(cx)
         })
@@ -257,7 +256,29 @@ impl Runner {
                 && viewer.shot_notice_contains("fuzukue-client-document-save-conflict")
         })
         .await?;
+        self.wait_document_button(cx, "document-compare").await?;
         self.capture(cx, "document-save-conflict.png")?;
+        self.click(cx, "document-compare")?;
+        self.wait_document_button(cx, "document-conflict-diff").await?;
+        self.capture(cx, "document-save-compare.png")?;
+        self.click(cx, "document-copy")?;
+        self.wait_editor(cx, "local copy receipt", |viewer, cx| {
+            viewer.has_unsaved_changes(cx) && viewer.shot_notice_mentions("draft-introduction-")
+        }).await?;
+        let copies = dirs::download_dir().filter(|dir| dir.is_dir()).or_else(dirs::home_dir)
+            .context("Missing isolated copy directory")?;
+        let copy = fs::read_dir(copies)?.flatten()
+            .find(|file| file.file_name().to_string_lossy().starts_with("draft-introduction-"))
+            .context("Missing local draft copy")?;
+        ensure!(fs::read_to_string(copy.path())? == format!("{saved}\nLocal draft."));
+        self.capture(cx, "document-save-copy.png")?;
+        self.click(cx, "document-reload")?;
+        self.wait_editor(cx, "reload the external revision", |viewer, cx| {
+            !viewer.has_unsaved_changes(cx) && viewer.shot_working_source(cx) == external
+        }).await?;
+        ensure!(!self.editor_element(cx, "document-compare")?);
+        self.key(cx, "ctrl-end")?;
+        self.paste_editor(cx, "\nDiscard me.")?;
         ensure!(
             fs::read_to_string(introduction)? == external,
             "Source save overwrote an external edit"
@@ -325,12 +346,11 @@ impl Runner {
         ensure!(fs::read_to_string(introduction)?.ends_with("Recovery draft."));
 
         self.click(cx, "pick-document-reference")?;
-        self.pick_editor_file(cx, &dir, "reference.png").await?;
+        self.pick_editor_reference(cx, &dir, "reference.png").await?;
         self.wait_document_button(cx, "document-image").await?;
         self.capture(cx, "document-image-reference.png")?;
 
-        self.key(cx, "ctrl-o")?;
-        self.pick_editor_file(cx, &dir, "average.rs").await?;
+        self.open_editor_file(cx, "average.rs").await?;
         self.wait(cx, "source-only document", |view| view.active_tab == Some(2))
             .await?;
         self.wait_document_button(cx, "document-source-editor").await?;
@@ -346,14 +366,12 @@ impl Runner {
 
         self.verify_paper_editor(&dir, cx).await?;
 
-        self.key(cx, "ctrl-o")?;
-        self.pick_editor_file(cx, &dir, "reference.png").await?;
+        self.open_editor_file(cx, "reference.png").await?;
         self.wait(cx, "image tab", |view| view.active_tab == Some(4))
             .await?;
         self.wait_document_button(cx, "document-image").await?;
         self.capture(cx, "document-image-tab.png")?;
-        self.key(cx, "ctrl-o")?;
-        self.pick_editor_file(cx, &dir, "reference.pdf").await?;
+        self.open_editor_file(cx, "reference.pdf").await?;
         self.wait(cx, "PDF tab", |view| view.active_tab == Some(5))
             .await?;
         self.wait_editor(cx, "PDF tab rendered", |viewer, cx| {
@@ -367,8 +385,7 @@ impl Runner {
         let long = "# 調査記録\n\n".to_owned() + &"資料を読み、草稿と照らし合わせる。\n".repeat(4000);
         let path = dir.join("long.md");
         fs::write(&path, &long)?;
-        self.key(cx, "ctrl-o")?;
-        self.pick_editor_file(cx, &dir, "long.md").await?;
+        self.open_editor_file(cx, "long.md").await?;
         self.wait_editor(cx, "read-only manuscript", |viewer, cx| {
             viewer.shot_view_text_matches(&long, cx) && !viewer.is_editable_text()
                 && viewer.command_context(cx).is_none()
@@ -397,8 +414,7 @@ impl Runner {
             window.resize(gpui_kit::size(px(1180.), px(1040.)));
             old
         })?;
-        self.key(cx, "ctrl-o")?;
-        self.pick_editor_file(cx, dir, "slides.tex").await?;
+        self.open_editor_file(cx, "slides.tex").await?;
         self.wait(cx, "slides", |v| v.active_tab == Some(6)).await?;
         self.wait_document_button(cx, "beamer-free").await?;
         let viewer = self
@@ -588,8 +604,7 @@ impl Runner {
         self.close_sidebar_tab(cx, 6).await?;
         self.wait(cx, "closed slides", |v| !v.tab_busy && v.tabs.len() == 6)
             .await?;
-        self.key(cx, "ctrl-o")?;
-        self.pick_editor_file(cx, dir, "slides.tex").await?;
+        self.open_editor_file(cx, "slides.tex").await?;
         self.wait_editor(cx, "saved slides", |v, cx| v.shot_working_source(cx) == saved)
             .await?;
         self.wait_tex_fragment(cx, "Pinned").await?;
@@ -605,8 +620,7 @@ impl Runner {
             window.resize(gpui_kit::size(gpui_kit::px(1140.), gpui_kit::px(880.)));
             previous
         })?;
-        self.key(cx, "ctrl-o")?;
-        self.pick_editor_file(cx, dir, "paper-editor.tex").await?;
+        self.open_editor_file(cx, "paper-editor.tex").await?;
         self.wait(cx, "TeX document", |view| view.active_tab == Some(3))
             .await?;
         self.wait_document_button(cx, "toggle-document-source").await?;
@@ -614,12 +628,15 @@ impl Runner {
             !self.editor_element(cx, "document-source-editor")?,
             "TeX opened in source mode"
         );
-        let before = format!("\\[\n{PAPER_FORMULA}\n\\]");
+        let before = format!("\\begin{{equation}}\n{PAPER_FORMULA}\n\\label{{eq:lengths}}\\end{{equation}}");
         self.wait_tex_fragment(cx, &before).await?;
         self.wait_tex_fragment(cx, r"\(\len{u+v}\)").await?;
+        self.wait_tex_fragment(cx, r"\eqref{eq:lengths}").await?;
+        self.wait_tex_fragment(cx, r"\ref{sec:example}").await?;
+        self.capture(cx, "paper-editor-numbering.png")?;
         self.click(cx, "toggle-document-reference")?;
         self.click(cx, "pick-document-reference")?;
-        self.pick_editor_file(cx, dir, "reference.pdf").await?;
+        self.pick_editor_reference(cx, dir, "reference.pdf").await?;
         self.wait_for_pdf(cx).await?;
         self.wait_tex_fragment(cx, EXAMPLE_FORMULA).await?;
         self.capture(cx, "paper-editor-preview.png")?;
@@ -999,6 +1016,10 @@ impl Runner {
             "A stale draft overwrote the external child's changes"
         );
         self.wait_tex_fragment(cx, &edited).await?;
+        self.wait_document_button(cx, "document-compare").await?;
+        self.click(cx, "document-compare")?;
+        self.wait_document_button(cx, "document-conflict-diff").await?;
+        self.capture(cx, "paper-editor-child-conflict.png")?;
         self.key(cx, "ctrl-z")?;
         self.wait_tex_fragment(cx, r"\[t=42\]").await?;
         ensure!(
@@ -1042,7 +1063,16 @@ impl Runner {
         self.click(cx, "document-toryo:fixture-toryo")
     }
 
-    async fn pick_editor_file(&self, cx: &mut AsyncApp, dir: &Path, name: &str) -> Result<()> {
+    async fn open_editor_file(&self, cx: &mut AsyncApp, name: &str) -> Result<()> {
+        self.key(cx, "ctrl-o")?;
+        self.wait_document_button(cx, "folder-root-0").await?;
+        self.click(cx, "folder-root-0")?;
+        let id = format!("folder-row-1-{name}");
+        self.wait_document_button(cx, &id).await?;
+        self.click(cx, &id)
+    }
+
+    async fn pick_editor_reference(&self, cx: &mut AsyncApp, dir: &Path, name: &str) -> Result<()> {
         self.select_fixture_toryo(cx).await?;
         // Wait for a row near the top before scrolling to the requested entry.
         let introduction = format!("document-entry:{}", dir.join("introduction.md").display());

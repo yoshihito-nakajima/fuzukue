@@ -10,6 +10,8 @@ use fuzukue_server_protocol::{
 };
 
 mod attachments;
+pub(crate) use attachments::AttachmentRemoval;
+mod followups;
 pub(crate) mod compaction;
 use compaction::desk_busy;
 mod history_pages;
@@ -1121,9 +1123,18 @@ impl Store {
                 EventBody::PromptClosed { prompt_id } => Some(prompt_id),
                 _ => None,
             });
+            // A provider checkpoint may predate a queue edit. Keep the queue from
+            // the row until the transaction that consumes it, never from Turn.
+            let batch = if finished {
+                followups::load(tx, &turn.thread_id, turn.cursor)?.items
+            } else {
+                Vec::new()
+            };
             let work = work.map(serde_json::to_string).transpose()?;
             let changed = tx.execute(
-                "UPDATE turns SET work = ?3,
+                "UPDATE turns SET work = CASE
+                    WHEN ?5 OR json_type(work, '$.chat_followups') IS NULL THEN ?3
+                    ELSE json_set(coalesce(?3, '{}'), '$.chat_followups', json_extract(work, '$.chat_followups')) END,
                     pending = coalesce(?4, CASE WHEN ?5 OR pending = ?6 THEN NULL ELSE pending END),
                     finished = ?5
                  WHERE thread_id = ?1 AND cursor = ?2 AND finished = 0
@@ -1141,7 +1152,9 @@ impl Store {
             }
             // The terminal event and the next turn commit together, so no
             // competing post, compaction, or restart can overtake this queue.
-            if finished {
+            if !batch.is_empty() {
+                followups::deliver(tx, turn, batch)?;
+            } else if finished {
                 promote_followup(tx, &turn.thread_id)?;
             }
             Ok(claim_title && tx.execute(
@@ -1270,7 +1283,8 @@ impl Store {
 }
 
 const SELECT_TURN: &str =
-    "SELECT turns.thread_id, turns.cursor, text, work, cancel_cursor IS NOT NULL, request_id,
+    "SELECT turns.thread_id, turns.cursor, text, json_remove(work, '$.chat_followups'),
+            cancel_cursor IS NOT NULL, request_id,
             COALESCE(json_extract(body, '$.attachments'), '[]'), turns.permission_mode
      FROM turns JOIN events USING (thread_id, cursor)";
 

@@ -18,6 +18,11 @@ pub(crate) struct Todo {
     pub draft_job_ids: Vec<String>,
 }
 
+pub(crate) struct TodoWithReports {
+    pub todo: Todo,
+    pub reports: Vec<(String, String)>,
+}
+
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE thread_todos (
@@ -337,7 +342,8 @@ impl Store {
             Ok(job)
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let desk = conn.prepare_cached(
-            "SELECT cursor, started_at_ms, request_id, cancel_cursor IS NOT NULL
+            "SELECT cursor, started_at_ms, request_id, cancel_cursor IS NOT NULL,
+                    json_extract(work, '$.chat_followups.items')
              FROM turns WHERE thread_id = ?1 AND finished = 0"
         )?.query_row([thread], |row| {
             let cursor = row.get::<_, i64>(0)?;
@@ -352,6 +358,12 @@ impl Store {
             }) {
                 desk["request_id"] = request.into();
                 desk["tasks"] = serde_json::to_value(&entry.tasks).expect("typed desk tasks");
+            }
+            desk["followups"] = serde_json::json!([]);
+            if let Some(items) = row.get::<_, Option<String>>(4)? {
+                desk["followups"] = serde_json::from_str(&items).map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(err))
+                })?;
             }
             Ok(desk)
         }).optional()?;
@@ -444,6 +456,34 @@ impl Store {
     pub(crate) fn todo_list_for_ids(
         &self, thread: &str, include_done: bool, ids: Option<&[i64]>,
     ) -> Result<Vec<Todo>> {
+        self.read(|conn| Self::list_todos(conn, thread, include_done, ids))
+    }
+
+    // Read the links and the displayed evidence together. Use the same order and
+    // closing rule as refresh_worker_evidence, including done items still active.
+    pub(crate) fn open_todos_with_reports(&self, thread: &str) -> Result<Vec<TodoWithReports>> {
+        self.read(|conn| {
+            let mut links = conn.prepare(
+                "SELECT link.job_id, link.evidence FROM todo_worker_jobs link
+                 JOIN thread_todos todo ON todo.id = link.todo_id
+                 WHERE link.todo_id = ?1 AND link.eligible AND (link.closes OR todo.state != 'done')
+                 ORDER BY link.rowid",
+            )?;
+            let mut items = Vec::new();
+            for todo in Self::list_todos(conn, thread, false, None)? {
+                let reports = if todo.evidence.is_some() {
+                    links.query_map([todo.id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                } else {
+                    Vec::new()
+                };
+                items.push(TodoWithReports { todo, reports });
+            }
+            Ok(items)
+        })
+    }
+
+    fn list_todos(conn: &rusqlite::Connection, thread: &str, include_done: bool, ids: Option<&[i64]>) -> Result<Vec<Todo>> {
         // Use primary-key lookups for targeted requests, even with a long history.
         let filter = if ids.is_some() {
             "todo.id IN (SELECT value FROM json_each(?3))"
@@ -451,7 +491,6 @@ impl Store {
             "?3 IS NULL"
         };
         let ids = ids.map(serde_json::to_string).transpose()?;
-        let conn = self.0.lock().unwrap();
         let mut stmt = conn.prepare(&format!("SELECT todo.id,todo.text,
             CASE WHEN {ACTIVE_JOB} THEN 'doing' ELSE todo.state END,
             todo.evidence,todo.spec,todo.waiting FROM thread_todos todo

@@ -1,4 +1,4 @@
-//! Local lifecycle controls shared by launchers, clients and servers.
+//! Local lifecycle controls for managed Windows sessions and Mac Dev.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -76,7 +76,7 @@ fn create_marker(root: &Path, name: &str) -> io::Result<()> {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn remove_marker(root: &Path, name: &str) -> io::Result<()> {
     match fs::remove_file(root.join(name)) {
         Ok(()) => Ok(()),
@@ -104,37 +104,11 @@ pub fn server_lease(home: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
-#[cfg(target_os = "macos")]
+/// Login is a separate opt-in managed by the installed Mac Dev launcher.
+#[cfg(any(target_os = "macos", all(test, not(windows))))]
 pub fn set_enabled(root: &Path, value: bool) -> io::Result<()> {
-    if settings_profile().as_deref() != Some(root) {
-        return Err(io::Error::other("invalid Mac Dev resident profile"));
-    }
-    mac_dev_setting(root, value)
-}
-
-#[cfg(any(target_os = "macos", all(test, unix)))]
-fn mac_dev_setting(root: &Path, value: bool) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    // Only the pinned Dev launcher knows how to register its login agent.
-    let launcher = root.join("fuzukue-dev");
-    let meta = fs::symlink_metadata(&launcher)?;
-    let profile = fs::symlink_metadata(root)?;
-    if !profile.is_dir()
-        || profile.mode() & 0o022 != 0
-        || !meta.is_file()
-        || meta.nlink() != 1
-        || meta.mode() & 0o022 != 0
-        || meta.uid() != profile.uid()
-    {
-        return Err(io::Error::other("unsafe Mac Dev launcher"));
-    }
-    let output = std::process::Command::new(launcher)
-        .args(["--resident", if value { "on" } else { "off" }])
-        .output()?;
-    if !output.status.success() || enabled(root)? != value {
-        return Err(io::Error::other("could not change Mac Dev login startup"));
-    }
-    Ok(())
+    let _guard = settings_lock(root)?;
+    save_setting(root, value)
 }
 
 #[cfg(windows)]
@@ -200,7 +174,7 @@ if ($env:FUZUKUE_TASK_ENABLE -eq '1') {
     result
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", test))]
 fn settings_lock(root: &Path) -> io::Result<File> {
     let lock = OpenOptions::new()
         .create(true)
@@ -212,7 +186,7 @@ fn settings_lock(root: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn save_setting(root: &Path, value: bool) -> io::Result<()> {
     if value {
         create_marker(root, ENABLED)
@@ -224,6 +198,22 @@ fn save_setting(root: &Path, value: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn mac_residency_only_changes_the_selected_profile() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let profile = root.path().join("Dev & テスト");
+        fs::create_dir(&profile)?;
+        set_enabled(&profile, true)?;
+        assert!(enabled(&profile)?);
+        assert!(!enabled(root.path())?);
+        assert_eq!(fs::read_dir(&profile)?.count(), 2); // marker and lock
+        set_enabled(&profile, false)?;
+        assert!(!enabled(&profile)?);
+        assert!(set_enabled(&profile.join("missing"), true).is_err());
+        Ok(())
+    }
 
     #[test]
     fn mac_dev_requires_matching_supervised_profile() -> io::Result<()> {
@@ -237,42 +227,6 @@ mod tests {
         assert!(!mac_dev_profile(&home, &root, &state, &home));
         assert!(!mac_dev_profile(&home, &root, &home, &control));
         assert!(!mac_dev_profile(&home, &home, &state, &control));
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn mac_launcher_handles_setting_changes_and_failures() -> io::Result<()> {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        let temp = tempfile::tempdir()?;
-        let root = temp.path().join("space & 日本語");
-        fs::create_dir(&root)?;
-        let launcher = root.join("fuzukue-dev");
-        fs::write(
-            &launcher,
-            r#"#!/bin/sh
-set -eu
-cd "${0%/*}"
-[ "$1" = --resident ] && [ "$#" = 2 ] && [ ! -e fail ] || exit 1
-case "$2" in
-    on) : > resident-server ;;
-    off) rm -f resident-server ;;
-    *) exit 1 ;;
-esac
-"#,
-        )?;
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700))?;
-        mac_dev_setting(&root, true)?;
-        fs::write(root.join("fail"), b"")?;
-        assert!(mac_dev_setting(&root, false).is_err());
-        assert!(enabled(&root)?);
-        fs::remove_file(root.join("fail"))?;
-        mac_dev_setting(&root, false)?;
-        assert!(!enabled(&root)?);
-        fs::rename(&launcher, root.join("other"))?;
-        symlink("other", &launcher)?;
-        assert!(mac_dev_setting(&root, true).is_err());
-        assert!(!enabled(&root)?);
         Ok(())
     }
 

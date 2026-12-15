@@ -647,9 +647,9 @@ async fn execute_turn(
         let listed: Vec<_> = listed.iter()
             .filter(|server| !is_suppressed_mcp(server, &disabled_mcp))
             .collect();
-        // An empty map merges with the profile in native Codex. Retry once on
-        // Windows with explicit per-thread disables, before delivering any input.
-        if cfg!(windows) && disabled_mcp.is_empty() {
+        // An empty map merges with the profile in native Codex. Retry once
+        // with explicit per-thread disables, before delivering any input.
+        if disabled_mcp.is_empty() {
             let disabled: serde_json::Map<_, _> = listed.iter().filter_map(|server| {
                 let name = server["name"].as_str()?;
                 let granted = mcp.iter().any(|(allowed, ..)| *allowed == name);

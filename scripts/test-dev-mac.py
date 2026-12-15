@@ -241,7 +241,7 @@ class MacDev(unittest.TestCase):
 
         attempted = []
 
-        def session(candidate):
+        def session(candidate, *, background=False):
             attempted.append(candidate)
             supervisor.verify(candidate)
 
@@ -289,7 +289,7 @@ class MacDev(unittest.TestCase):
     def resident(self):
         root = Path.home() / ".fuzukue-dev"
         root.mkdir(mode=0o700)
-        mac = dev["MacResident"](root)
+        mac = dev["MacLogin"](root)
         mac.launcher.write_text("#!/bin/sh\nexit 1\n")
         mac.launcher.chmod(0o700)
         return mac
@@ -327,30 +327,30 @@ class MacDev(unittest.TestCase):
             with patch.dict(os.environ, HOME=str(home)):
                 mac = self.resident()
                 agents = home / "Library/LaunchAgents"
-                self.assertFalse(mac.enabled.exists())
-                mac.configure(False)
+                self.assertFalse((mac.root / "resident-server").exists())
+                mac.configure(False, combined=True)
                 self.assertFalse(agents.exists())
-                mac.configure(True)
-                mac.configure(True)
+                mac.configure(True, combined=True)
+                mac.configure(True, combined=True)
                 plist, = agents.glob("*.plist")
                 item = plistlib.loads(plist.read_bytes())
-                self.assertEqual(item["ProgramArguments"], [str(mac.launcher), "--background"])
+                self.assertEqual(item["ProgramArguments"], [str(mac.launcher), "--login"])
                 self.assertEqual(plist.stem, item["Label"])
                 self.assertEqual(plist.stat().st_mode & 0o777, 0o600)
                 labels.add(item["Label"])
-                mac.configure(False)
+                mac.configure(False, combined=True)
                 self.assertFalse(plist.exists())
-                self.assertFalse(mac.enabled.exists())
+                self.assertFalse((mac.root / "resident-server").exists())
                 plist.write_text("unrelated")
                 with self.assertRaises(RuntimeError):
-                    mac.configure(True)
+                    mac.configure(True, combined=True)
                 self.assertEqual(plist.read_text(), "unrelated")
                 plist.unlink()
                 plist.symlink_to(mac.launcher)
                 with self.assertRaises(RuntimeError):
-                    mac.configure(True)
+                    mac.configure(True, combined=True)
                 self.assertTrue(plist.is_symlink())
-                self.assertFalse(mac.enabled.exists())
+                self.assertFalse((mac.root / "resident-server").exists())
         self.assertEqual(len(labels), 2)
 
     def test_login_registration_rolls_back_failures_in_both_directions(self):
@@ -358,14 +358,14 @@ class MacDev(unittest.TestCase):
         mac = self.resident()
         agents = self.home / "Library/LaunchAgents"
         with patch.object(os, "link", side_effect=PermissionError), self.assertRaises(PermissionError):
-            mac.configure(True)
+            mac.configure(True, combined=True)
         self.assertFalse(list(agents.glob("*.plist")))
-        self.assertFalse(mac.enabled.exists())
+        self.assertFalse((mac.root / "resident-server").exists())
         with patch.object(Path, "touch", side_effect=PermissionError), self.assertRaises(PermissionError):
-            mac.configure(True)
+            mac.configure(True, combined=True)
         self.assertFalse(list(agents.glob("*.plist")))
-        self.assertFalse(mac.enabled.exists())
-        mac.configure(True)
+        self.assertFalse((mac.root / "resident-server").exists())
+        mac.configure(True, combined=True)
         plist, = agents.glob("*.plist")
         unlink = Path.unlink
 
@@ -375,9 +375,101 @@ class MacDev(unittest.TestCase):
             unlink(path)
 
         with patch.object(Path, "unlink", fail_agent), self.assertRaises(PermissionError):
-            mac.configure(False)
-        self.assertTrue(mac.enabled.exists())
+            mac.configure(False, combined=True)
+        self.assertTrue((mac.root / "resident-server").exists())
         self.assertTrue(plist.exists())
+
+    def test_bundle_only_upgrades_the_previous_exact_finder_entry(self):
+        bundle = runpy.run_path(str(scripts / "dev-launcher.py"))["mac_bundle"]
+        launcher = self.home / "Dev & テスト" / "fuzukue-dev"
+        app = bundle(launcher)
+        executable = app / "Contents/MacOS/fuzukue-dev"
+        old = f"#!/bin/sh\nexec {shlex.quote(str(launcher))}"
+        executable.write_text(old + " --finder\n")
+        bundle(launcher)
+        self.assertEqual(executable.read_text(), old + " --open\n")
+        self.assertTrue(os.access(executable, os.X_OK))
+        executable.write_text("custom")
+        with self.assertRaises(RuntimeError):
+            bundle(launcher)
+        self.assertEqual(executable.read_text(), "custom")
+
+    def test_legacy_login_moves_only_the_expected_profile_registration(self):
+        self.prepare_plist_fixture()
+        login = self.resident()
+        marker = login.root / "resident-server"
+        marker.touch()
+        login.migrate()
+        self.assertFalse(login.path.exists())
+        login.legacy.parent.mkdir(parents=True)
+        login.legacy.write_bytes(b"other")
+        with self.assertRaises(RuntimeError):
+            login.migrate()
+        self.assertEqual(login.legacy.read_bytes(), b"other")
+        login.legacy.write_bytes(login.old_content)
+        with patch.object(os, "link", side_effect=PermissionError), self.assertRaises(PermissionError):
+            login.migrate()
+        self.assertEqual(login.legacy.read_bytes(), login.old_content)
+        self.assertFalse(login.path.exists())
+        login.migrate()
+        login.migrate()
+        self.assertFalse(login.legacy.exists())
+        self.assertTrue(login.enabled())
+        login.configure(False)
+        self.assertTrue(marker.exists())
+
+    def test_login_is_independent_private_and_removable_without_launchctl(self):
+        self.prepare_plist_fixture()
+        root = self.home / "Dev & テスト"
+        root.mkdir()
+        login = dev["MacLogin"](root)
+        login.launcher.write_text("#!/bin/sh\n")
+        login.launcher.chmod(0o700)
+        marker = root / "resident-server"
+        with patch.object(sp, "Popen", side_effect=AssertionError("no launchctl")):
+            self.assertFalse(login.enabled())
+            login.configure(False)
+            marker.touch()
+            self.assertFalse(login.path.parent.exists())
+            marker.unlink()
+            login.configure(True)
+            login.configure(True)
+            self.assertFalse(marker.exists())
+            self.assertTrue(login.enabled())
+            self.assertEqual(login.path.parent, self.home / "Library/LaunchAgents")
+            self.assertEqual(login.path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(plistlib.loads(login.path.read_bytes()), {
+                "Label": login.path.stem, "RunAtLoad": True,
+                "ProgramArguments": [str(login.launcher), "--login"],
+            })
+            self.assertNotEqual(dev["MacLogin"](self.home).path, login.path)
+            marker.touch()
+            login.configure(False)
+            login.configure(False)
+            self.assertFalse(login.path.exists())
+            self.assertTrue(marker.is_file())
+
+    def test_login_rejects_a_foreign_item_and_does_not_leave_partial_files(self):
+        login = dev["MacLogin"](self.home)
+        login.launcher.touch(mode=0o700)
+        with patch.object(os, "link", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                login.configure(True)
+        self.assertEqual(list(login.path.parent.iterdir()), [])
+        login.path.write_bytes(b"unrelated")
+        for state in (True, False):
+            with self.assertRaises(RuntimeError):
+                login.configure(state)
+            self.assertEqual(login.path.read_bytes(), b"unrelated")
+        login.path.unlink()
+        other = self.home / "other.plist"
+        other.write_bytes(login.content)
+        login.path.symlink_to(other)
+        for state in (True, False):
+            with self.assertRaises(RuntimeError):
+                login.configure(state)
+        self.assertTrue(login.path.is_symlink())
+        self.assertEqual(other.read_bytes(), login.content)
 
     def test_cli_selection_and_desktop_config(self):
         for name in ["codex", "node", "claude"]:

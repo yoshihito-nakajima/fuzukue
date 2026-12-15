@@ -8,11 +8,14 @@ pub const CURRENT: u32 = 3;
 pub const CLIENT_PUSH_UPDATE: &str = "client_push_update";
 pub const MANAGED_UPDATE: &str = "managed_update";
 pub const DURABLE_REPLAY: &str = "durable_replay";
+pub const INTEGRATION_PREFLIGHT: &str = "integration_preflight";
 pub const INTEGRATION_RETRY: &str = "integration_retry";
 pub const INTEGRATION_QUEUE: &str = "integration_queue";
 pub const CONFLICT_RESOLUTION: &str = "conflict_resolution";
 pub const SYNCTEX_NAVIGATION: &str = "synctex_navigation";
 pub const CITATIONS: &str = "citations";
+/// Include the exact bytes that failed the write precondition in a conflict receipt.
+pub const DOCUMENT_CONFLICT_SNAPSHOT: &str = "document_conflict_snapshot";
 pub const DOCUMENT_EVENTS: &str = "document_events";
 pub const UPDATE_STATUS: &str = "update_status";
 pub const CONVERSATION_MODEL_CHOICES: &str = "conversation_model_choices";
@@ -25,6 +28,9 @@ pub const REGENERATE_REPLY: &str = "regenerate_reply";
 pub const CHAT_TITLE_UPDATES: &str = "chat_title_updates";
 pub const CONVERSATION_ALERTS: &str = "conversation_alerts";
 pub const THREAD_HISTORY_PAGES: &str = "thread_history_pages";
+/// Optional live fields on OpenWork.desk, independent of replayed history.
+pub const DESK_ACTIVITY: &str = "desk_activity";
+pub const CHAT_FOLLOWUPS: &str = "chat_followups";
 pub const DESK_REPLY_PREVIEW: &str = "desk_reply_preview";
 /// SubscribeEditorTabWithDocumentEvents also carries OpenWork snapshots.
 /// Snapshots have no event cursor and are never replayed as history.
@@ -60,23 +66,26 @@ pub const INCOMPATIBLE_VERSION: &str = "incompatible_version";
 pub const UPDATE_REQUIRED: &str =
     "Protocol versions are incompatible. Update or roll back through a compatible intermediate release.";
 
-/// The writing features negotiated on one connection. Legacy connections get neither.
+/// The writing features negotiated on one connection. Legacy connections get none.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WritingCapabilities {
     pub synctex_navigation: bool,
     pub citations: bool,
+    pub conflict_snapshot: bool,
 }
 
 impl WritingCapabilities {
     pub const IMPLEMENTED: Self = Self {
         synctex_navigation: crate::synctex_navigation::IMPLEMENTED,
         citations: crate::citations::IMPLEMENTED,
+        conflict_snapshot: true,
     };
 
     pub fn supports(self, capability: &str) -> bool {
         match capability {
             SYNCTEX_NAVIGATION => self.synctex_navigation,
             CITATIONS => self.citations,
+            DOCUMENT_CONFLICT_SNAPSHOT => self.conflict_snapshot,
             _ => false,
         }
     }
@@ -113,7 +122,7 @@ impl Hello {
 
     /// Offer each implemented writing feature on a document connection.
     pub fn with_writing(mut self) -> Self {
-        for capability in [SYNCTEX_NAVIGATION, CITATIONS] {
+        for capability in [SYNCTEX_NAVIGATION, CITATIONS, DOCUMENT_CONFLICT_SNAPSHOT] {
             if WritingCapabilities::IMPLEMENTED.supports(capability)
                 && !self
                     .capabilities
@@ -143,7 +152,7 @@ impl Hello {
                 .iter()
                 .filter(|cap| {
                     version > LEGACY
-                        && (version >= 3 || !matches!(cap.as_str(), SYNCTEX_NAVIGATION | CITATIONS))
+                        && (version >= 3 || !matches!(cap.as_str(), SYNCTEX_NAVIGATION | CITATIONS | DOCUMENT_CONFLICT_SNAPSHOT))
                         && peer.capabilities.contains(cap)
                 })
                 .cloned()
@@ -161,6 +170,7 @@ impl HelloAck {
         WritingCapabilities {
             synctex_navigation: self.supports(SYNCTEX_NAVIGATION),
             citations: self.supports(CITATIONS),
+            conflict_snapshot: self.supports(DOCUMENT_CONFLICT_SNAPSHOT),
         }
     }
 

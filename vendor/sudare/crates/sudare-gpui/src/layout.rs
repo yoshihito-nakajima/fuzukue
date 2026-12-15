@@ -233,6 +233,8 @@ pub(crate) struct DocumentLayout {
 }
 
 struct Row {
+    tag: Option<(Pixels, ShapedLine)>,
+    alignment: Option<Pixels>,
     start: usize,
     end: usize,
     top: Pixels,
@@ -270,6 +272,8 @@ impl Content {
 impl Row {
     fn new(at: usize) -> Self {
         Self {
+            tag: None,
+            alignment: None,
             start: at,
             end: at,
             top: px(0.),
@@ -283,6 +287,12 @@ impl Row {
 
     fn height(&self) -> Pixels {
         self.ascent + self.descent + px(ROW_GAP)
+    }
+
+    fn center(&mut self, width: Pixels, left: Pixels, right: Pixels) {
+        let limit = self.tag.as_ref().map_or(width, |(x, _)| *x - px(12.));
+        let start = ((width - left - right) / 2.).min(limit - left - right);
+        self.x = start.max(px(0.)) + left - self.alignment.unwrap_or(left);
     }
 
     fn point_at(&self, x: Pixels, extend: bool) -> SourcePoint {
@@ -385,8 +395,16 @@ impl DocumentLayout {
         };
         let mut fonts = GlyphFonts::default();
         for part in parts {
+            if matches!(part.kind, PartKind::Generated(_)) && part.text.is_empty() {
+                match part.block {
+                    Block::End => flow.block_end = true,
+                    Block::Start => flow.break_block(part.span.end),
+                    _ => {}
+                }
+                continue;
+            }
             let hidden = matches!(&part.kind, PartKind::Replacement { value, .. } if value.is_empty());
-            if matches!(part.block, Block::Start | Block::Whole)
+            if matches!(part.block, Block::Start | Block::Both)
                 || flow.block_end && !hidden && !part.text.starts_with(['\r', '\n'])
             {
                 flow.break_block(part.span.start);
@@ -400,35 +418,66 @@ impl DocumentLayout {
                     }
                     flow.push(part.span, shaped);
                 }
-                PartKind::Math { spans, body } => {
-                    if let Some(formula) = Formula::with_width(
-                        body,
-                        BODY_SIZE,
-                        theme.formula_ink,
-                        part.block == Block::Whole,
-                        wrap.then_some(width),
-                        window,
-                        &mut fonts,
-                    ) {
-                        flow.push(part.span, Content::Math { formula, spans: *spans });
-                        if part.block == Block::Whole {
-                            let remaining = width - flow.row().width;
-                            flow.row().x = remaining.max(px(0.)) / 2.;
+                PartKind::Generated(style) => {
+                    let mut content = shape(&part.text, *style, theme, window);
+                    if let Content::Text { atomic, .. } = &mut content {
+                        *atomic = true;
+                    }
+                    flow.push(part.span, content);
+                }
+                PartKind::Math { spans, body, number, align } => {
+                    let display = part.block == Block::Both;
+                    if let Some(formula) =
+                        Formula::with_width(body, BODY_SIZE, theme.formula_ink, display, wrap.then_some(width), window, &mut fonts)
+                    {
+                        flow.push(
+                            part.span,
+                            Content::Math {
+                                formula,
+                                spans: *spans,
+                            },
+                        );
+                        if display {
+                            let row = flow.row();
+                            if let Some(at) = align {
+                                row.alignment = Formula::new(
+                                    &body[..*at], BODY_SIZE, theme.formula_ink, true, window, &mut fonts,
+                                ).map(|f| f.size.width);
+                            }
+                            if let Some(n) = number
+                                && let Content::Text { line, .. } =
+                                    shape(&format!("({n})"), TextStyle::Prose, theme, window)
+                            {
+                                row.tag = Some((width - line.width, line));
+                            }
+                            row.center(width, row.width / 2., row.width / 2.);
                         }
                     } else {
                         flow.text(part.span.start, &part.text, TextStyle::Source, window);
                     }
                 }
             }
-            flow.block_end = matches!(part.block, Block::End | Block::Whole) || hidden && flow.block_end;
+            flow.block_end = matches!(part.block, Block::End | Block::Both) || hidden && flow.block_end;
         }
 
+        // Align the first outer & in each consecutive group of display rows.
+        for group in flow.rows.split_mut(|row| row.alignment.is_none()) {
+            let left = group.iter().map(|r| r.alignment.unwrap()).fold(px(0.), Pixels::max);
+            let right = group.iter().map(|r| r.width - r.alignment.unwrap()).fold(px(0.), Pixels::max);
+            for row in group {
+                row.center(width, left, right);
+            }
+        }
         let mut height = px(0.);
         let mut content_width = width;
         for row in &mut flow.rows {
             row.top = height;
             height += row.height();
             content_width = content_width.max(row.x + row.width + px(2.));
+            if let Some((x, tag)) = &mut row.tag {
+                *x = (*x).max(row.x + row.width + px(12.));
+                content_width = content_width.max(*x + tag.width);
+            }
         }
         Self {
             board: None,
@@ -477,6 +526,12 @@ impl DocumentLayout {
         let row = self.rows.get(self.row_at(position))?;
         if position.y < row.top || position.y > row.top + row.height() {
             return None;
+        }
+        if let Some((x, tag)) = &row.tag
+            && *x <= position.x && position.x <= *x + tag.width
+            && let Some(Fragment { content: Content::Math { spans, .. }, .. }) = row.fragments.first()
+        {
+            return Some((spans.inside(Side::End), spans.whole));
         }
         let fragment = row.fragments.iter().find(|fragment| {
             let (width, _, _) = fragment.content.metrics();
@@ -553,6 +608,12 @@ impl DocumentLayout {
                 continue;
             }
             let baseline = y + row.ascent;
+            if let Some((x, tag)) = &row.tag {
+                let _ = tag.paint(
+                    point(origin.x + *x, baseline - tag.ascent),
+                    tag.ascent + tag.descent, TextAlign::Left, None, window, cx,
+                );
+            }
             for fragment in &row.fragments {
                 let x = origin.x + row.x + fragment.x;
                 let (width, ascent, descent) = fragment.content.metrics();
@@ -722,6 +783,10 @@ fn shape(text: &str, style: TextStyle, theme: Theme, window: &Window) -> Content
             face.style = gpui_kit::FontStyle::Italic;
             (BODY_SIZE, theme.text)
         }
+        TextStyle::Theorem | TextStyle::Missing => {
+            face.weight = gpui_kit::FontWeight::BOLD;
+            (BODY_SIZE, if style == TextStyle::Missing { theme.source_text } else { theme.heading })
+        }
         TextStyle::Source => {
             face = font("monospace");
             (16., theme.source_text)
@@ -729,6 +794,7 @@ fn shape(text: &str, style: TextStyle, theme: Theme, window: &Window) -> Content
         TextStyle::Heading(level) => {
             face.weight = gpui_kit::FontWeight::BOLD;
             let size = match level {
+                HeadingLevel::Chapter => 36.,
                 HeadingLevel::Section => 32.,
                 HeadingLevel::Subsection => 24.,
                 HeadingLevel::Subsubsection => 21.,
