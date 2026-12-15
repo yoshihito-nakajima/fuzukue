@@ -254,7 +254,8 @@ async fn desk_reply(server: &Server, turn: &mut Turn) -> Result<Option<String>> 
     input["environments"] = json!(server.settings.desk_environment_names().await);
     input["workspaces"] = json!(workspaces);
     input["default_workspace"] = json!(workspace.name());
-    let (options, fast) = server.worker_model_options(&turn.thread_id)?;
+    let image = turn.attachments.iter().any(|file| file.media_type.starts_with("image/"));
+    let (options, fast) = server.worker_model_options(&turn.thread_id, image)?;
     if options.as_object().is_some_and(|roles| !roles.is_empty()) {
         input["automatic_worker_models"] = options;
     }

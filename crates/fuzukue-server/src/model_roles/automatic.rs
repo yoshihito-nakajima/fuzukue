@@ -1,14 +1,16 @@
 use super::{
-    decide, speed, workload, AutoModelDecision, AutoModelReason, Candidate, ConversationBackend,
+    speed, workload, AutoModelDecision, AutoModelReason, Candidate, ConversationBackend,
     ConversationModelSelection, ModelRequest, ModelRole,
 };
 use anyhow::{ensure, Context, Result};
+use std::cmp::Reverse;
 
 // Filter the desk's choices and the dispatcher's choices in the same place.
 // Never apply this filter to the manual model picker or to its cached catalog.
-pub(super) enum AutomaticCatalog {
-    Astra(Candidate),
-    Other(ConversationBackend, Vec<Candidate>),
+pub(super) struct AutomaticCatalog {
+    backend: ConversationBackend,
+    models: Vec<Candidate>,
+    astra: bool,
 }
 
 fn gpt_family(model: &str) -> Option<((u32, u32), &str)> {
@@ -29,57 +31,62 @@ fn allowed_efforts(role: ModelRole) -> &'static [&'static str] {
     }
 }
 
+fn recognized_codex(model: &str) -> bool {
+    model == "gpt-reserve"
+        || gpt_family(model).is_some_and(|(_, family)| {
+            matches!(family.split('-').next(), Some("astra" | "sol" | "terra" | "luna" | "mini"))
+        })
+}
+
 impl AutomaticCatalog {
     pub(super) fn new(backend: ConversationBackend, role: ModelRole, mut models: Vec<Candidate>) -> Result<Self> {
         models.retain(|c| c.option.backend == backend);
-        if backend != ConversationBackend::Codex {
-            return Ok(Self::Other(backend, models));
+        // Recognize the catalog before removing legacy entries. A partial list must
+        // never turn a restricted Codex catalog into a generic one.
+        let astra = backend == ConversationBackend::Codex
+            && models.iter().any(|c| recognized_codex(&c.option.model));
+        models.retain(|c| !c.older);
+        if astra {
+            let allowed = allowed_efforts(role);
+            models.retain_mut(|c| {
+                c.option.efforts.retain(|level| allowed.contains(&level.as_str()));
+                matches!(gpt_family(&c.option.model), Some((version, "astra")) if version >= MIN_ASTRA_VERSION)
+            });
+            ensure!(
+                !models.is_empty(),
+                "No current Astra (GPT-6.3-Astra or newer) in the Codex model list. Refresh the list or choose a fixed model."
+            );
+            ensure!(
+                models.iter().any(|c| !c.option.efforts.is_empty()),
+                "No current Astra supports the reasoning effort required for the {} role.",
+                role.as_str()
+            );
+            models.sort_by_cached_key(|c| Reverse(gpt_family(&c.option.model).map(|(version, _)| version)));
         }
-        // Select the generation before checking Fast, images or desk suggestions.
-        // A missing capability must never silently select an older generation.
-        let mut recognized = false;
-        let mut newest = None;
-        for (i, candidate) in models.iter().enumerate() {
-            let name = &candidate.option.model;
-            if name == "gpt-reserve" {
-                recognized = true;
-            }
-            let Some((version, family)) = gpt_family(name) else {
-                continue;
-            };
-            let base = family.split_once('-').map_or(family, |(base, _)| base);
-            recognized |= matches!(base, "astra" | "sol" | "terra" | "luna" | "mini");
-            if family == "astra"
-                && version >= MIN_ASTRA_VERSION
-                && !candidate.older
-                && newest.is_none_or(|(best, _)| version > best)
-            {
-                newest = Some((version, i));
-            }
-        }
-        if !recognized {
-            return Ok(Self::Other(backend, models));
-        }
-        let (_, index) = newest.context(
-            "No current Astra (GPT-6.3-Astra or newer) in the Codex model list. Refresh the list or choose a fixed model.",
-        )?;
-        let mut astra = models.swap_remove(index);
-        let allowed = allowed_efforts(role);
-        astra.option.efforts.retain(|level| allowed.contains(&level.as_str()));
-        ensure!(
-            !astra.option.efforts.is_empty(),
-            "{} offers no supported reasoning effort for the {} role. Check the Codex model list or choose a fixed model.",
-            astra.option.model,
-            role.as_str()
-        );
-        Ok(Self::Astra(astra))
+        Ok(Self { backend, models, astra })
     }
 
-    pub(super) fn candidates(&self) -> &[Candidate] {
-        match self {
-            Self::Astra(model) => std::slice::from_ref(model),
-            Self::Other(_, models) => models,
+    // Generic providers can omit effort levels or modality metadata. Respect
+    // explicit exclusions while retaining their existing provider defaults.
+    fn missing(&self, c: &Candidate, fast: bool, image: bool) -> Option<&'static str> {
+        if self.astra && c.option.efforts.is_empty() {
+            Some("role reasoning effort")
+        } else if fast && !c.option.supports_fast {
+            Some("Fast")
+        } else if image && c.images == Some(false) {
+            Some("image input")
+        } else {
+            None
         }
+    }
+
+    // Only the newest eligible Astra is a desk option. Generic catalogs also
+    // allow the desk to delegate to a specific eligible model.
+    pub(super) fn candidates(&self, fast: bool, image: bool) -> impl Iterator<Item = &Candidate> {
+        self.models
+            .iter()
+            .filter(move |c| self.missing(c, fast, image).is_none())
+            .take(if self.astra { 1 } else { usize::MAX })
     }
 
     pub(super) fn choose(
@@ -90,75 +97,79 @@ impl AutomaticCatalog {
         request: ModelRequest<'_>,
     ) -> Result<AutoModelDecision> {
         let task = workload(role, text);
-        let model = match self {
-            Self::Astra(model) => model,
-            Self::Other(backend, models) => {
-                let (fast, fast_reason) = speed(setting, request, models);
-                let mut decision = decide(*backend, task, models, request.requested, request.image, fast)?;
-                decision.fast_reason = fast_reason;
-                return Ok(decision);
-            }
-        };
-        let option = &model.option;
-        ensure!(
-            !request.image || model.images != Some(false),
-            "{} cannot accept images",
-            option.model
-        );
-        let (fast, fast_reason) = speed(
-            setting,
-            ModelRequest {
-                requested: None,
-                ..request
-            },
-            self.candidates(),
-        );
-        ensure!(
-            !fast || option.supports_fast,
-            "{} does not support Fast. Turn off Fast or choose a fixed model.",
-            option.model
-        );
-
-        // The model, reasoning effort and Fast suggestions are independent.
-        // A stale model name can still carry a useful, compatible effort.
-        let suggested = request
-            .suggested_effort
-            .or_else(|| request.requested.and_then(|(_, level)| level));
-        let compatible = suggested.filter(|level| option.efforts.iter().any(|v| v == level));
-        let deep = compatible.is_none() && task != AutoModelReason::Quick && needs_deep_reasoning(text);
-        let reason = if (request.requested.is_some() || compatible.is_some())
-            && request.requested.is_none_or(|(name, _)| name == option.model)
-            && suggested == compatible
-        {
-            AutoModelReason::Delegated
-        } else if deep {
-            AutoModelReason::Complex
-        } else {
-            task
-        };
-        let desired = match (deep, task) {
-            (true, _) => "ultra",
-            (_, AutoModelReason::Complex) => "high",
-            (_, AutoModelReason::Quick) => "low",
+        let desired = match task {
+            AutoModelReason::Complex => "high",
+            AutoModelReason::Quick => "low",
             _ => "medium",
         };
-        let rank = |level: &str| EFFORTS.iter().position(|&v| v == level).expect("validated effort");
-        let effort = compatible
-            .or_else(|| {
-                let target = rank(desired);
-                option
-                    .efforts
-                    .iter()
-                    .min_by_key(|level| rank(level).abs_diff(target))
-                    .map(String::as_str)
+        let delegated = |c: &Candidate| {
+            request.requested.is_some_and(|(name, effort)| {
+                name == c.option.model && effort.is_none_or(|e| c.option.efforts.iter().any(|v| v == e))
             })
-            .context("No supported reasoning effort for the selected Astra")?;
+        };
+        // For custom catalogs and Claude preserve task fit and catalog order
+        // as the tie-breaker. No generation ordering is known for these IDs.
+        let rank = |c: &&Candidate| {
+            Reverse((
+                delegated(c),
+                c.option.model != "default",
+                !request.image || c.images == Some(true),
+                c.kind == task,
+                c.option.efforts.iter().any(|e| e == desired),
+                c.kind == AutoModelReason::Standard,
+            ))
+        };
+        let preferred = if self.astra {
+            self.models.first()
+        } else {
+            self.models.iter().min_by_key(rank)
+        };
+        let missing = preferred.and_then(|c| self.missing(c, setting.fast, request.image));
+        let model = if missing.is_none() {
+            preferred
+        } else {
+            let mut eligible = self.candidates(setting.fast, request.image);
+            if self.astra { eligible.next() } else { eligible.min_by_key(rank) }
+        }
+        .with_context(|| {
+            let requirements = match (setting.fast, request.image) {
+                (true, true) => " with Fast and image input",
+                (true, false) => " with Fast",
+                (false, true) => " with image input",
+                (false, false) => "",
+            };
+            format!(
+                "No compatible non-legacy {} model for the {} role{requirements}. Check the model list or choose a fixed model.",
+                self.backend.as_str(),
+                role.as_str()
+            )
+        })?;
+
+        let option = &model.option;
+        let (fast, fast_reason) = speed(setting, request, option.supports_fast);
+        let (effort, mut reason) = if self.astra {
+            astra_effort(model, task, desired, text, request)?
+        } else if delegated(model) {
+            let level = request.requested.and_then(|(_, level)| level);
+            (level.map(str::to_owned), AutoModelReason::Delegated)
+        } else {
+            (option.efforts.iter().find(|e| e.as_str() == desired).cloned(), task)
+        };
+        if let Some(requirement) = missing {
+            // Only bounded, server-defined values belong in this diagnostic.
+            eprintln!(
+                "Automatic {} {} fallback: preferred model lacks {requirement}",
+                self.backend.as_str(),
+                role.as_str()
+            );
+            reason = AutoModelReason::Fallback;
+        }
         Ok(AutoModelDecision {
             selection: ConversationModelSelection {
                 backend: Some(option.backend),
                 model: option.model.clone(),
                 automatic: false,
-                effort: Some(effort.to_owned()),
+                effort,
                 fast,
                 auto_fast: false,
             },
@@ -166,6 +177,46 @@ impl AutomaticCatalog {
             fast_reason,
         })
     }
+}
+
+fn astra_effort(
+    model: &Candidate,
+    task: AutoModelReason,
+    desired: &str,
+    text: &str,
+    request: ModelRequest<'_>,
+) -> Result<(Option<String>, AutoModelReason)> {
+    let option = &model.option;
+    // The model, reasoning effort and Fast suggestions are independent.
+    // A stale model name can still carry a useful, compatible effort.
+    let suggested = request
+        .suggested_effort
+        .or_else(|| request.requested.and_then(|(_, level)| level));
+    let compatible = suggested.filter(|level| option.efforts.iter().any(|v| v == level));
+    let deep = compatible.is_none() && task != AutoModelReason::Quick && needs_deep_reasoning(text);
+    let reason = if (request.requested.is_some() || compatible.is_some())
+        && request.requested.is_none_or(|(name, _)| name == option.model)
+        && suggested == compatible
+    {
+        AutoModelReason::Delegated
+    } else if deep {
+        AutoModelReason::Complex
+    } else {
+        task
+    };
+    let desired = if deep { "ultra" } else { desired };
+    let rank = |level: &str| EFFORTS.iter().position(|&v| v == level).expect("validated effort");
+    let effort = compatible
+        .or_else(|| {
+            let target = rank(desired);
+            option
+                .efforts
+                .iter()
+                .min_by_key(|level| rank(level).abs_diff(target))
+                .map(String::as_str)
+        })
+        .context("No supported reasoning effort for the selected Astra")?;
+    Ok((Some(effort.to_owned()), reason))
 }
 
 // Do not spend Ultra on every Heavy job, routine change or long document.

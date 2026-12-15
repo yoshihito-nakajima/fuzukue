@@ -231,65 +231,6 @@ impl Candidate {
     }
 }
 
-// Capability-based routing for Claude and custom catalogs.
-fn decide(
-    backend: ConversationBackend,
-    reason: AutoModelReason,
-    models: &[Candidate],
-    requested: Option<(&str, Option<&str>)>,
-    image: bool,
-    fast: bool,
-) -> Result<AutoModelDecision> {
-    use AutoModelReason::*;
-    let candidates = models.iter().filter(|c| {
-        c.option.backend == backend && (!fast || c.option.supports_fast) && (!image || c.images != Some(false))
-    });
-    let selection = |model: &str, effort: Option<&str>, reason| AutoModelDecision {
-        selection: ConversationModelSelection {
-            auto_fast: false,
-            fast,
-            automatic: false,
-            backend: Some(backend),
-            model: model.to_owned(),
-            effort: effort.map(str::to_owned),
-        },
-        reason,
-        fast_reason: None,
-    };
-    if let Some((model, effort)) = requested {
-        if candidates
-            .clone()
-            .any(|c| c.option.model == model && effort.is_none_or(|e| c.option.efforts.iter().any(|v| v == e)))
-        {
-            return Ok(selection(model, effort, Delegated));
-        }
-    }
-    let desired = match reason {
-        Quick => "low",
-        Complex => "high",
-        _ => "medium",
-    };
-    // Resolve ties in catalog order without interpreting a provider's default
-    // flag as a preference. Prefer explicit capabilities to opaque aliases.
-    let chosen = candidates.rev().max_by_key(|c| (
-        c.option.model != "default",
-        !image || c.images == Some(true),
-        !c.older,
-        c.kind == reason,
-        c.option.efforts.iter().any(|e| e == desired),
-        c.kind == Standard,
-    )).ok_or_else(|| anyhow::anyhow!(
-        "No compatible {}{} models available for automatic selection. Check the model list or choose a model.",
-        backend.as_str(), if fast { " Fast" } else { "" }))?;
-    let effort = chosen
-        .option
-        .efforts
-        .iter()
-        .find(|e| e.as_str() == desired)
-        .map(String::as_str);
-    Ok(selection(&chosen.option.model, effort, reason))
-}
-
 /// User text stays separate from generated instructions, tool output and documents.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ModelRequest<'a> {
@@ -444,7 +385,7 @@ fn speed_hint(text: &str) -> Option<AutoFastReason> {
 fn speed(
     setting: &ConversationModelSelection,
     request: ModelRequest<'_>,
-    catalog: &[Candidate],
+    supports_fast: bool,
 ) -> (bool, Option<AutoFastReason>) {
     use AutoFastReason::*;
     if !setting.automatic || !setting.auto_fast || setting.backend != Some(ConversationBackend::Codex) {
@@ -461,21 +402,18 @@ fn speed(
             None => (false, Standard),
         },
     };
-    if priority
-        && !catalog.iter().any(|c| {
-            Some(c.option.backend) == setting.backend
-                && c.option.supports_fast
-                && (!request.image || c.images != Some(false))
-                && (reason == Urgent || request.requested.is_none_or(|(name, _)| c.option.model == name))
-        })
-    {
+    if priority && !supports_fast {
         return (false, Some(Unsupported));
     }
     (priority, Some(reason))
 }
 
 impl Server {
-    pub(crate) fn worker_model_options(&self, thread: &str) -> Result<(serde_json::Value, serde_json::Value)> {
+    pub(crate) fn worker_model_options(
+        &self,
+        thread: &str,
+        image: bool,
+    ) -> Result<(serde_json::Value, serde_json::Value)> {
         let mut options = serde_json::Map::new();
         let mut fast = serde_json::Map::new();
         for role in [ModelRole::Light, ModelRole::Heavy, ModelRole::Bulk] {
@@ -489,11 +427,8 @@ impl Server {
                 };
                 let mut candidates = serde_json::Map::new();
                 let mut eligible = Vec::new();
-                for entry in catalog.candidates() {
+                for entry in catalog.candidates(choice.fast, image) {
                     let model = &entry.option;
-                    if choice.fast && !model.supports_fast {
-                        continue;
-                    }
                     if choice.auto_fast && model.supports_fast {
                         eligible.push(model.model.clone());
                     }
@@ -584,7 +519,9 @@ mod tests {
         ];
         for role in ModelRole::ALL {
             let catalog = AutomaticCatalog::new(ConversationBackend::Codex, role, models.clone())?;
-            let [only] = catalog.candidates() else { panic!("unexpected options for {role:?}") };
+            let mut options = catalog.candidates(false, false);
+            let only = options.next().expect("one current Astra");
+            assert!(options.next().is_none());
             assert_eq!(only.option.model, "gpt-6.3-astra");
             let efforts: &[&str] = match role {
                 ModelRole::Light | ModelRole::Bulk => &["low", "medium", "high"],
@@ -645,24 +582,128 @@ mod tests {
     }
 
     #[test]
-    fn capability_limits_never_downgrade_astra() -> Result<()> {
-        use ConversationBackend::Codex;
+    fn astra_only_switches_for_hard_requirements_and_prompts_match() -> Result<()> {
         let role = ModelRole::Heavy;
-        let mut newest = candidate("gpt-6.10-astra", "Most capable");
+        let mut newest = candidate("gpt-7-astra", "Most capable");
         newest.images = Some(false);
-        let mut old = current_astra();
-        old.option.model = "gpt-6.9-astra".into();
-        let catalog = AutomaticCatalog::new(Codex, role, vec![old, newest])?;
-        let urgent = ModelRequest { user: "至急", ..Default::default() };
-        let setting = automatic_codex();
-        let decision = catalog.choose(&setting, role, urgent.user, urgent)?;
-        assert_eq!(decision.selection.model, "gpt-6.10-astra");
-        assert!(!decision.selection.fast);
-        assert_eq!(decision.fast_reason, Some(AutoFastReason::Unsupported));
-        let image = ModelRequest { image: true, ..urgent };
-        assert!(catalog.choose(&setting, role, image.user, image).is_err());
-        let fast = ConversationModelSelection { auto_fast: false, fast: true, ..setting };
-        assert!(catalog.choose(&fast, role, urgent.user, urgent).is_err());
+        let mut visual = candidate("gpt-6.10-astra", "");
+        visual.images = Some(true);
+        let mut priority = current_astra();
+        priority.option.model = "gpt-6.9-astra".into();
+        priority.images = Some(false);
+        let mut both = current_astra();
+        both.images = Some(true);
+        let catalog = AutomaticCatalog::new(
+            ConversationBackend::Codex,
+            role,
+            vec![priority, both, candidate("gpt-8-astra", "Deprecated"), newest, visual],
+        )?;
+        for (fast, image, expected, expected_fast) in [
+            (false, false, "gpt-7-astra", false),
+            (false, true, "gpt-6.10-astra", false),
+            (true, false, "gpt-6.9-astra", true),
+            (true, true, "gpt-6.3-astra", true),
+        ] {
+            let setting = ConversationModelSelection { fast, auto_fast: !fast, ..automatic_codex() };
+            let options: Vec<_> = catalog.candidates(fast, image).map(|c| c.option.model.as_str()).collect();
+            assert_eq!(options, [expected]);
+            for user in ["review", "ASAP"] {
+                let request = ModelRequest {
+                    user,
+                    image,
+                    requested: Some(("gpt-6.3-astra", Some("ultra"))),
+                    suggested_fast: Some(true),
+                    ..Default::default()
+                };
+                let pick = catalog.choose(&setting, role, user, request)?;
+                assert_eq!(pick.selection.model, expected);
+                assert_eq!(pick.selection.fast, expected_fast);
+                assert_eq!(pick.fast_reason, (!fast).then_some(AutoFastReason::Unsupported));
+                assert_eq!(pick.reason, if fast || image { AutoModelReason::Fallback } else { AutoModelReason::Complex });
+                let effort = if fast { "ultra" } else { "high" };
+                assert_eq!(pick.selection.effort.as_deref(), Some(effort));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn astra_filters_efforts_per_generation_and_records_the_actual_fallback() -> Result<()> {
+        let role = ModelRole::Heavy;
+        let mut newest = candidate("gpt-7.1-astra", "");
+        newest.option.efforts = vec!["low".into(), "persistent".into()];
+        let mut eligible = candidate("gpt-7-astra", "");
+        eligible.option.efforts = vec!["medium".into(), "xhigh".into()];
+        let models = vec![current_astra(), newest, eligible];
+        let light = AutomaticCatalog::new(ConversationBackend::Codex, ModelRole::Light, models.clone())?;
+        let first = light.candidates(false, false).next().unwrap();
+        assert_eq!(first.option.model, "gpt-7.1-astra");
+        assert_eq!(first.option.efforts, ["low"]);
+
+        let catalog = AutomaticCatalog::new(ConversationBackend::Codex, role, models)?;
+        let pick = catalog.choose(&automatic_codex(), role, "review", ModelRequest::default())?;
+        assert_eq!(pick.selection.model, "gpt-7-astra");
+        assert_eq!(pick.selection.effort.as_deref(), Some("xhigh"));
+        assert_eq!(pick.reason, AutoModelReason::Fallback);
+        let home = tempfile::tempdir()?;
+        let store = crate::store::Store::open(&home.path().join("routing.db"))?;
+        let id = store.create("fixture")?.id;
+        store.save_auto_model(&id, role, &pick)?;
+        assert_eq!(store.last_auto_models(&id)?[&role], pick);
+        Ok(())
+    }
+
+    #[test]
+    fn astra_requires_all_capabilities_on_one_allowed_model() -> Result<()> {
+        use ConversationBackend::{Claude, Codex};
+        let role = ModelRole::Front;
+        let mut text = current_astra();
+        text.images = Some(false);
+        let mut other = current_astra();
+        other.option.backend = Claude;
+        let mut models = vec![text, other, candidate("gpt-7-astra", "")];
+        for name in ["gpt-6.2-astra", "gpt-8-sol", "gpt-9-astra-mini", "default"] {
+            let mut excluded = current_astra();
+            excluded.option.model = name.into();
+            models.push(excluded);
+        }
+        let catalog = AutomaticCatalog::new(Codex, role, models)?;
+        assert!(catalog.candidates(true, true).next().is_none());
+        let fast = ConversationModelSelection { auto_fast: false, fast: true, ..automatic_codex() };
+        let request = ModelRequest {
+            user: "private request",
+            requested: Some(("private model", None)),
+            image: true,
+            ..Default::default()
+        };
+        let error = catalog.choose(&fast, role, request.user, request).unwrap_err().to_string();
+        assert!(error.contains("Fast") && error.contains("image") && error.contains("front"));
+        assert!(!error.contains("private") && error.len() < 200);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fixed_model_bypasses_automatic_selection_and_recording() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let server = crate::service::test_fixture(home.path())?;
+        let id = server.store.create("fixture")?.id;
+        let role = ModelRole::Heavy;
+        let fixed = ConversationModelSelection {
+            automatic: false,
+            auto_fast: false,
+            ..automatic_codex()
+        };
+        server.store.set_role_model(Some(&id), role, Some(&fixed))?;
+        let request = ModelRequest {
+            user: "urgent",
+            suggested_fast: Some(true),
+            requested: Some(("gpt-7-astra", Some("high"))),
+            image: true,
+            ..Default::default()
+        };
+        assert_eq!(server.select_model(Some(&id), role, "review", request).await?, fixed);
+        assert!(server.store.last_auto_models(&id)?.is_empty());
         Ok(())
     }
 
@@ -733,22 +774,21 @@ mod tests {
             (ModelRole::Heavy, "extend this", "a", "high"),
             (ModelRole::Bulk, "edit titles", "b", "low"),
         ] {
-            let result = decide(
-                ConversationBackend::Codex,
-                workload(role, text),
-                &models,
-                None,
-                false,
-                false,
-            )?;
+            let catalog = AutomaticCatalog::new(ConversationBackend::Codex, role, models.to_vec())?;
+            let result = catalog.choose(&automatic_codex(), role, text, ModelRequest::default())?;
             assert_eq!(result.selection.model, name);
             assert_eq!(result.selection.effort.as_deref(), Some(effort));
             assert!(!result.selection.automatic);
         }
-        let pick = |request| decide(ConversationBackend::Codex, Quick, &models, request, false, false);
+        let role = ModelRole::Light;
+        let catalog = AutomaticCatalog::new(ConversationBackend::Codex, role, models.to_vec())?;
+        let pick = |requested| {
+            catalog.choose(&automatic_codex(), role, "translate", ModelRequest { requested, ..Default::default() })
+        };
         assert_eq!(pick(Some(("a", Some("medium"))))?.reason, Delegated);
         assert_eq!(pick(Some(("a", Some("unknown"))))?, pick(None)?);
         assert_eq!(pick(Some(("unavailable", None)))?, pick(None)?);
+        assert_eq!(pick(Some(("d", None)))?, pick(None)?);
         Ok(())
     }
 
@@ -763,41 +803,83 @@ mod tests {
         visual.option.efforts.clear();
         let mut other = candidate("c", "everyday");
         other.option.backend = Claude;
-        let models = [text, visual, other];
-        assert!(decide(Codex, Standard, &[], None, false, false).is_err());
-        assert!(decide(Codex, Quick, &models[2..], None, false, false).is_err());
-        assert!(decide(Codex, Standard, &models[..1], None, true, false).is_err());
-        let image = decide(Codex, Standard, &models, Some(("a", None)), true, false)?;
+        let role = ModelRole::Front;
+        let pick = |models, requested, image| {
+            let catalog = AutomaticCatalog::new(Codex, role, models)?;
+            let request = ModelRequest { requested, image, ..Default::default() };
+            catalog.choose(&automatic_codex(), role, "", request)
+        };
+        assert!(pick(vec![], None, false).is_err());
+        assert!(pick(vec![other.clone()], None, false).is_err());
+        assert!(pick(vec![text.clone(), candidate("old", "legacy")], None, true).is_err());
+        let models = vec![text, visual, other];
+        let image = pick(models.clone(), Some(("a", None)), true)?;
         assert_eq!(image.selection.model, "b");
         assert_eq!(image.selection.effort, None);
-        assert_eq!(image.reason, Standard);
-        let text = decide(Codex, Standard, &models, Some(("c", None)), false, false)?;
+        assert_eq!(image.reason, Fallback);
+        let text = pick(models, Some(("c", None)), false)?;
         assert_eq!(text.selection.model, "a");
         assert_eq!(text.reason, Standard);
         Ok(())
     }
 
     #[test]
-    fn fast_limits_all_roles_and_worker_suggestions_without_changing_effort() -> Result<()> {
+    fn generic_routing_switches_only_for_required_fast() -> Result<()> {
         use ConversationBackend::Codex;
         let plain = candidate("quick", "fast, affordable");
         let mut eligible = candidate("eligible", "everyday");
         eligible.option.supports_fast = true;
-        let models = [plain, eligible];
+        let mut old = candidate("old", "legacy fast");
+        old.option.supports_fast = true;
+        let auto = automatic_codex();
+        let forced = ConversationModelSelection { fast: true, auto_fast: false, ..auto.clone() };
         for role in ModelRole::ALL {
-            let reason = workload(role, "translate");
-            let picked = decide(Codex, reason, &models, Some(("quick", None)), false, true)?;
+            let catalog = AutomaticCatalog::new(Codex, role, vec![plain.clone(), old.clone(), eligible.clone()])?;
+            let options: Vec<_> = catalog.candidates(true, false).map(|c| c.option.model.as_str()).collect();
+            assert_eq!(options, ["eligible"]);
+            let request = ModelRequest {
+                requested: Some(("quick", None)),
+                user: "urgent",
+                ..Default::default()
+            };
+            let picked = catalog.choose(&forced, role, "translate", request)?;
             assert!(picked.selection.fast);
             assert_eq!(picked.selection.model, "eligible");
-            assert_eq!(picked.reason, reason);
-            let regular = decide(Codex, reason, &models, Some(("quick", None)), false, false)?;
+            assert_eq!(picked.reason, AutoModelReason::Fallback);
+            let regular = catalog.choose(&auto, role, "translate", request)?;
             assert!(!regular.selection.fast);
             assert_eq!(regular.selection.model, "quick");
-            let delegated = decide(Codex, reason, &models, Some(("eligible", Some("high"))), false, true)?;
+            assert_eq!(regular.fast_reason, Some(AutoFastReason::Unsupported));
+            let request = ModelRequest { requested: Some(("eligible", Some("high"))), ..request };
+            let delegated = catalog.choose(&forced, role, "translate", request)?;
             assert_eq!(delegated.reason, AutoModelReason::Delegated);
             assert_eq!(delegated.selection.effort.as_deref(), Some("high"));
             assert!(delegated.selection.fast);
-            assert!(decide(Codex, reason, &models[..1], None, false, true).is_err());
+            let unavailable = AutomaticCatalog::new(Codex, role, vec![plain.clone(), old.clone()])?;
+            assert!(unavailable.choose(&forced, role, "translate", request).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn optional_fast_uses_the_selected_generic_model() -> Result<()> {
+        let role = ModelRole::Front;
+        let mut eligible = candidate("eligible", "everyday");
+        eligible.option.supports_fast = true;
+        eligible.images = Some(false);
+        let models = vec![eligible, candidate("plain", "most capable")];
+        let catalog = AutomaticCatalog::new(ConversationBackend::Codex, role, models)?;
+        for (text, image, model, reason) in [
+            ("review", false, "plain", AutoFastReason::Unsupported),
+            ("urgent review", false, "plain", AutoFastReason::Unsupported),
+            ("urgent", true, "plain", AutoFastReason::Unsupported),
+            ("urgent", false, "eligible", AutoFastReason::Urgent),
+        ] {
+            let req = ModelRequest { user: text, suggested_fast: Some(true), image, ..Default::default() };
+            let pick = catalog.choose(&automatic_codex(), role, text, req)?;
+            assert_eq!(pick.selection.model, model);
+            assert_eq!(pick.selection.fast, model == "eligible");
+            assert_eq!(pick.fast_reason, Some(reason));
         }
         Ok(())
     }
@@ -840,24 +922,13 @@ mod tests {
     #[test]
     fn automatic_fast_respects_manual_settings_and_ignores_background_text() {
         use AutoFastReason::*;
-        let mut eligible = candidate("eligible", "everyday");
-        eligible.option.supports_fast = true;
-        eligible.images = Some(false);
-        let models = [eligible, candidate("plain", "most capable")];
-        let auto = ConversationModelSelection {
-            auto_fast: true,
-            fast: false,
-            automatic: true,
-            backend: Some(ConversationBackend::Codex),
-            model: "plain".into(),
-            effort: None,
-        };
+        let auto = automatic_codex();
         let proposal = ModelRequest {
             user: "Review",
             suggested_fast: Some(true),
             ..Default::default()
         };
-        let choose = |req| speed(&auto, req, &models);
+        let choose = |req| speed(&auto, req, true);
         assert_eq!(choose(proposal), (true, Some(Delegated)));
         assert_eq!(
             choose(ModelRequest {
@@ -882,22 +953,7 @@ mod tests {
             }),
             (true, Some(Urgent))
         );
-        assert_eq!(
-            choose(ModelRequest {
-                image: true,
-                user: "至急",
-                ..proposal
-            }),
-            (false, Some(Unsupported))
-        );
-        assert_eq!(
-            choose(ModelRequest {
-                requested: Some(("plain", None)),
-                ..proposal
-            }),
-            (false, Some(Unsupported))
-        );
-        assert_eq!(speed(&auto, proposal, &models[1..]), (false, Some(Unsupported)));
+        assert_eq!(speed(&auto, proposal, false), (false, Some(Unsupported)));
         for fast in [false, true] {
             for automatic in [false, true] {
                 let manual = ConversationModelSelection {
@@ -910,7 +966,7 @@ mod tests {
                     suggested_fast: Some(!fast),
                     ..proposal
                 };
-                assert_eq!(speed(&manual, opposite, &models), (fast, None));
+                assert_eq!(speed(&manual, opposite, true), (fast, None));
             }
         }
         let prior = serde_json::json!({"selection":{"backend":"codex","model":"plain"},"reason":"quick"});
