@@ -3,6 +3,8 @@ mod evidence;
 mod passage;
 mod reading;
 mod view;
+#[cfg(all(test, unix))]
+mod smoke;
 
 use std::{collections::HashSet, future::Future, net::SocketAddr, time::Duration};
 

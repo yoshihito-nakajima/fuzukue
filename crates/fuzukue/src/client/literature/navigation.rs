@@ -21,7 +21,7 @@ pub(super) struct Sidecar<T> {
 }
 
 impl<T: serde::de::DeserializeOwned> Sidecar<T> {
-    fn parse(text: &str, id: &str, generation: &str) -> Result<T> {
+    pub(super) fn parse(text: &str, id: &str, generation: &str) -> Result<T> {
         let sidecar: Self = serde_json::from_str(text)?;
         ensure!(
             sidecar.id == id && sidecar.generation == generation,
