@@ -46,7 +46,11 @@ later:
 
 fn course() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+    write_course(tmp.path());
+    tmp
+}
+
+fn write_course(root: &Path) {
     put(root, "harness.toml", "[reader]\n");
     put(
         root,
@@ -86,7 +90,66 @@ sections:
         "code/toy.txt",
         "Excluded.\nx = 1\ny = x + x\nExcluded.\n",
     );
-    tmp
+}
+
+#[test]
+fn trace_accepts_workspace_siblings_and_rejects_stale_or_escaping_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("project");
+    let root = workspace.join("Method");
+    write_course(&root);
+    let trace = ["textbook", "--trace", "compute"];
+    let source = |base: &str| {
+        put(
+            &root,
+            "src/source.md",
+            &format!("---\nid: source\nkind: source\ncode_root: {base}\n---\n"),
+        );
+    };
+    let pin = format!("{:x}", Sha256::digest(b"alpha\nbeta"));
+    let step = |name: &str| {
+        put(
+            &root,
+            "pool/test/compute.md",
+            &format!(
+                "---\nid: compute\nkind: step\nrequires: [theorem, first]\ncode: {{src: source, file: {name}, lines: [2, 3], fp: '{}'}}\n---\n## 説明\nFind compute.\n",
+                &pin[..8]
+            ),
+        );
+    };
+    let code = "skip\nalpha\nbeta\nskip\n";
+    put(&workspace, "v2/toy.txt", code);
+    put(tmp.path(), "outside/toy.txt", code);
+    source("../v2");
+    step("toy.txt");
+    method(&root, &trace, false);
+    put(&workspace, "fuzukue.toml", "");
+    let output = method(&root, &trace, true);
+    assert!(output.contains("2  alpha\n   3  beta") && !output.contains("skip"));
+    put(&workspace, "v2/toy.txt", "skip\nalpha\nchanged\n");
+    method(&root, &trace, false);
+    put(&workspace, "v2/toy.txt", code);
+    source("../../outside");
+    method(&root, &trace, false);
+    source(".");
+    step("../../outside/toy.txt");
+    method(&root, &trace, false);
+    step("../v2/toy.txt");
+    method(&root, &trace, true);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("v2", workspace.join("linked")).unwrap();
+        step("../linked/toy.txt");
+        method(&root, &trace, false);
+        std::os::unix::fs::symlink("toy.txt", workspace.join("v2/link.txt")).unwrap();
+        source("../v2");
+        step("link.txt");
+        method(&root, &trace, false);
+    }
+    source("../absent");
+    step("toy.txt");
+    let blind = method(&root, &["textbook", "--blind", "compute"], true);
+    assert!(blind.contains("Find compute.") && !blind.contains("alpha"));
 }
 
 #[test]

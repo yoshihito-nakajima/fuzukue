@@ -255,6 +255,39 @@ fn direct_deck_fingerprints_match_exported_maps_and_detect_changes() {
     );
     invoke(&root, &native, "", false);
     assert_eq!(fs::read(&manifest).unwrap(), before);
+    put(&root, "fuzukue.toml", "");
+    put(
+        &root,
+        "survey/pool/figure.md",
+        "---\nid: figure\nkind: figure\nimage: ../illustrations/test.png\n---\n",
+    );
+    put(&root, "illustrations/test.png", "synthetic asset");
+    put(&root, "survey/src/code.md", "---\nid: code\nkind: source\ncode_root: local\n---\n");
+    put(&root, "survey/local/toy.txt", "local");
+    put(&root, "survey/pool/run.md", "---\nid: run\nkind: run\nsrc: code\nfiles: [toy.txt, ../../illustrations/plot.txt]\n---\n");
+    put(&root, "illustrations/plot.txt", "plot data");
+    let scoped = args(&[
+        "--native-fingerprints",
+        "--method-input",
+        "survey=../illustrations",
+    ]);
+    invoke(&root, &native, "", false);
+    run(&scoped);
+    assert_eq!(run(&scoped)["written_files"], 0);
+    for value in [
+        "survey=..",
+        "paper=../illustrations",
+        "wrong=../illustrations",
+        "survey=../../outside",
+        "survey=../paper",
+    ] {
+        invoke(
+            &root,
+            &args(&["--native-fingerprints", "--method-input", value]),
+            "",
+            false,
+        );
+    }
     fs::remove_file(root.join("survey/pool/figure.md")).unwrap();
     for flags in [
         &["--native-fingerprints", "--watch"][..],

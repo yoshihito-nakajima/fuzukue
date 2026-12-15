@@ -60,7 +60,7 @@ fn run(args: &[OsString]) -> Result<i32> {
                 println!("{}", help.replace(&format!("fuzukue-cards [--root WORKSPACE] {group} "),
                     &format!("secretaire research-harness {group} [--root WORKSPACE] ")));
             }
-            "literature" => println!("search QUERY [--limit N]\ndiagram CLAIM...\nexport [--method NS=PATH] [--writing NS=PATH] [--native-fingerprints | --fingerprints NS=PATH] [--watch]"),
+            "literature" => println!("search QUERY [--limit N]\ndiagram CLAIM...\nexport [--method NS=PATH] [--writing NS=PATH] [--native-fingerprints [--method-input NS=DIR] | --fingerprints NS=PATH] [--watch]"),
             _ => {}
         }
         return Ok(if args.is_empty() { 2 } else { 0 });
@@ -77,10 +77,10 @@ fn run(args: &[OsString]) -> Result<i32> {
         let ok = match group {
             "book" => fuzukue_cards::book_harness::run(path, &args)?,
             "slide" => fuzukue_cards::slide_harness::run(path, &args)?,
-            _ => fuzukue_cards::literature::cli::run_with_resolver(path, root.is_some(), &args, Some(|kind, path| {
+            _ => fuzukue_cards::literature::cli::run_with_resolver(path, root.is_some(), &args, Some(|kind, path, inputs| {
                 use fuzukue_cards::literature::index::CorpusKind;
                 match kind {
-                    CorpusKind::Method => method::local_fingerprints(path),
+                    CorpusKind::Method => method::local_fingerprints(path, inputs),
                     CorpusKind::Writing => writing::fingerprints(path),
                 }
             }))?,

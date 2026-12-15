@@ -57,7 +57,13 @@ pub struct Refresh {
 }
 
 /// Resolve fingerprints in process for a trusted, explicitly selected deck.
-pub type FingerprintResolver = fn(CorpusKind, &Path) -> Result<BTreeMap<String, String>>;
+pub type FingerprintResolver = fn(CorpusKind, &Path, &[String]) -> Result<BTreeMap<String, String>>;
+
+#[derive(Clone, Copy)]
+pub(super) struct NativeInputs<'a> {
+    pub resolve: FingerprintResolver,
+    pub roots: &'a BTreeMap<String, Vec<String>>,
+}
 
 pub struct Exporter {
     root: PathBuf,
@@ -100,7 +106,7 @@ impl Exporter {
 
     pub(super) fn refresh_with_resolver(
         &mut self,
-        resolver: Option<FingerprintResolver>,
+        resolver: Option<NativeInputs<'_>>,
     ) -> Result<Refresh> {
         if resolver.is_some() {
             // Native hashes also depend on code, figures and run results outside

@@ -389,23 +389,25 @@ fn exercise(
         let source = root
             .card(code["src"].as_str().context("missing code source")?)
             .context("unknown source")?;
+        let workspace = check::passages::local_workspace(root);
         let base = paths::local(
-            &root.path,
+            workspace,
             &root.path,
             source
                 .get("code_root")
                 .as_str()
                 .context("missing code root")?,
         )?;
+        ensure!(base.is_dir(), "missing code directory");
         let name = code["file"].as_str().context("missing file")?;
-        let file = paths::local(&root.path, &base, name)?;
+        let file = paths::local(workspace, &base, name)?;
         ensure!(
             file.is_file() && file.metadata()?.len() <= 16 * 1024 * 1024,
             "missing or oversized code file"
         );
         let lines = check::code_lines(root, step)?.map_err(anyhow::Error::msg)?;
         ensure!(
-            file == lines.path && lines.lines.len() <= 4096,
+            file.canonicalize()? == lines.path.canonicalize()? && lines.lines.len() <= 4096,
             "invalid or oversized line range"
         );
         ensure!(

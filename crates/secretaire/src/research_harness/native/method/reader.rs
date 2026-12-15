@@ -40,15 +40,39 @@ pub(super) fn load_local(path: &Path) -> Result<Root> {
 
 // The index needs only fingerprint inputs. Do not load books, reader settings
 // or writing decks merely because a Method corpus references them.
-pub(in crate::research_harness::native) fn local_fingerprints(path: &Path) -> Result<BTreeMap<String, String>> {
+pub(in crate::research_harness::native) fn local_fingerprints(
+    path: &Path, inputs: &[String],
+) -> Result<BTreeMap<String, String>> {
     let root = load_local(path)?;
     let local = |name: &str| paths::local(&root.path, &root.path, name);
+    let workspace = if inputs.is_empty() { root.path.as_path() } else {
+        check::passages::local_workspace(&root)
+    };
+    let mut allowed = vec![root.path.clone()];
+    for name in inputs {
+        let directory = paths::local(workspace, &root.path, name)?;
+        ensure!(directory.is_dir() && !root.path.starts_with(&directory),
+            "expected a specific Method input directory");
+        allowed.push(directory);
+    }
+    let names = inputs.iter().map(String::as_str).collect::<Vec<_>>();
+    let figures = figures::FigureRoots::new(&root, &names)?;
     for (id, card) in &root.cards {
         let code = card.get("code");
         let check_file = |source: Option<&str>, file: &str| -> Result<()> {
             if let Some(dir) = source.and_then(|name| root.card(name))
                 .and_then(|source| source.get("code_root").as_str()).filter(|s| !s.is_empty()) {
-                paths::local(&root.path, &local(dir)?, file)?;
+                let directory = paths::local(workspace, &root.path, dir)?;
+                let target = paths::local(workspace, &directory, file)?;
+                // A saved run can live in the deck and cite a second,
+                // explicitly selected code directory in the same workspace.
+                ensure!(allowed.iter().any(|d| directory.starts_with(d))
+                    && allowed.iter().any(|d| target.starts_with(d)),
+                    "code file outside selected Method inputs");
+                if !target.starts_with(&root.path) {
+                    ensure!(target.is_file() && target.metadata()?.len() <= 16 * 1024 * 1024,
+                        "missing or oversized Method input");
+                }
             }
             Ok(())
         };
@@ -64,7 +88,11 @@ pub(in crate::research_harness::native) fn local_fingerprints(path: &Path) -> Re
                 check_file(code["src"].as_str(), file)?;
             },
             "figure" => if let Some(name) = card.get("image").as_str() {
-                local(name)?;
+                let target = figures.resolve(name)?;
+                if !target.starts_with(&root.path) {
+                    ensure!(target.is_file() && target.metadata()?.len() <= 32 * 1024 * 1024,
+                        "missing or oversized figure");
+                }
             },
             _ => {}
         }

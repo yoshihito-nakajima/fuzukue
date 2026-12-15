@@ -42,11 +42,12 @@ fn split(value: &str) -> Option<(&str, &str)> {
 pub(super) fn native_hashes(
     base: &Path,
     options: &Options,
-    resolve: FingerprintResolver,
+    inputs: NativeInputs<'_>,
 ) -> Result<BTreeMap<String, String>> {
     let mut hashes = BTreeMap::new();
     for (kind, ns, path) in &options.corpora {
-        for (id, hash) in resolve(*kind, &base.join(path))? {
+        let roots = inputs.roots.get(ns).map(Vec::as_slice).unwrap_or_default();
+        for (id, hash) in (inputs.resolve)(*kind, &base.join(path), roots)? {
             ensure!(
                 token(&id) && token(&hash),
                 "invalid native fingerprint in {ns}"

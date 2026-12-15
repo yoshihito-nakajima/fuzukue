@@ -76,6 +76,7 @@ fn literature_export(
     let mut options = Options::default();
     let mut watch = false;
     let mut native = false;
+    let mut roots = std::collections::BTreeMap::<String, Vec<String>>::new();
     let mut flags = args.iter();
     while let Some(flag) = flags.next() {
         if flag == "--native-fingerprints" {
@@ -103,20 +104,42 @@ fn literature_export(
             "--method" => options.corpora.push((CorpusKind::Method, namespace, path)),
             "--writing" => options.corpora.push((CorpusKind::Writing, namespace, path)),
             "--fingerprints" => options.fingerprints.push((namespace, path)),
+            "--method-input" => {
+                let dirs = roots.entry(namespace).or_default();
+                anyhow::ensure!(
+                    dirs.len() < 32 && !dirs.contains(&path),
+                    "too many or duplicate Method inputs"
+                );
+                dirs.push(path);
+            }
             _ => bail!("unknown literature export option {flag}"),
         }
     }
     if watch && !root_selected {
         bail!("literature export --watch requires an explicit --root");
     }
+    for ns in roots.keys() {
+        anyhow::ensure!(
+            native
+                && options
+                    .corpora
+                    .iter()
+                    .any(|(kind, name, _)| *kind == CorpusKind::Method && name == ns),
+            "--method-input needs --native-fingerprints and a selected Method namespace"
+        );
+    }
     let resolver = if native {
         anyhow::ensure!(
             root_selected && !watch,
             "--native-fingerprints needs an explicit --root and a single export"
         );
-        Some(resolver.ok_or_else(|| {
+        let resolve = resolver.ok_or_else(|| {
             anyhow::anyhow!("use secretaire research-harness for --native-fingerprints")
-        })?)
+        })?;
+        Some(super::index::NativeInputs {
+            resolve,
+            roots: &roots,
+        })
     } else {
         None
     };
