@@ -176,7 +176,9 @@ mod tests {
     #[test]
     fn chat_followup_active_send_retry_and_turn_scoped_stop() {
         let mut chat = start();
-        assert!(chat.thinking_since().is_some() && chat.accepts_input());
+        let started = chat.thinking_since().expect("active turn");
+        assert_eq!(started.0, 7);
+        assert!(chat.accepts_input());
         chat.apply(Event {
             cursor: 8,
             body: EventBody::ReplyDelta {
@@ -184,7 +186,9 @@ mod tests {
                 document_edit: None,
             },
         });
-        assert!(chat.thinking_since().is_none() && chat.accepts_input());
+        // A partial reply keeps the same turn active until TurnFinished.
+        assert_eq!(chat.thinking_since(), Some(started));
+        assert!(chat.accepts_input());
         let post = Post::prepare(None, MARKDOWN.into(), vec!["a".into()]);
         assert!(matches!(post.request("notes"), Request::PostMessage {
             thread_id, text, queue_if_busy: true, ..
@@ -210,6 +214,7 @@ mod tests {
                 outcome: "cancelled".into(),
             },
         });
+        assert!(chat.thinking_since().is_none());
         assert!(chat.accepts_input() && chat.stop_request("notes").is_none());
         assert!(
             matches!(stop, Some(Request::Cancel { thread_id, expected_cursor: Some(7) }) if thread_id == "notes")
