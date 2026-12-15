@@ -11,13 +11,15 @@ mod method;
 mod writing;
 
 pub(super) const USAGE: &str = "Usage: secretaire research-harness <command>\n\
+    \x20 export-worker-skills <new-dir> [--launcher ABSOLUTE_PATH]\n\
+    \x20 guide <family> [references/NAME.md]\n\
     \x20 export-skills <new-dir>\n\
     \x20 cards <workspace> <deck>\n\
-    \x20 book [--root WORKSPACE] <structure|excerpt|course-structure|save|set-owner|sync>\n\
-    \x20 literature [--root DIR] <status|check|compare --json|ledger|import|screen|record|queue|show|search-diff|review-input|record-review|impact|closure|fingerprints|export>\n\
-    \x20 slide [--root WORKSPACE] <check|anchor|export|map>\n\
-    \x20 method [--root DIR] <init|check|status|anchor|set-status|run|html|reader|list|show|search|new|excerpt|rounds|closure|impact|graph|fingerprints>\n\
-    \x20 writing [--root DIR] <init|check|build|watch|fingerprints|render|read|anchor|load|html|exemplar|status|graph|impact|terms|new|inspect|preview-edit|save-edit|save-comments>\n\
+    \x20 book [--root WORKSPACE] <structure|excerpt|course-structure|save|set-owner|sync|plan-lesson|preflight|compare-readers|split-reader|check-truth-tables>\n\
+    \x20 literature [--root DIR] <status|check|compare --json|ledger|import|screen|record|queue|show|search|diagram|search-diff|review-input|record-review|impact|closure|fingerprints|export>\n\
+    \x20 slide [--root WORKSPACE] <check|anchor|export|map|preview>\n\
+    \x20 method [--root DIR] <init|check|status|anchor|set-status|run|html|reader|textbook|list|show|search|new|excerpt|rounds|closure|impact|graph|fingerprints>\n\
+    \x20 writing [--root DIR] <init|check|build|hook|watch|fingerprints|render|read|anchor|load|html|exemplar|status|graph|impact|terms|new|inspect|preview-edit|save-edit|save-comments>\n\
     \x20 comment-layer PAGE [--lang TAG] [--out FILE]";
 
 pub(super) fn dispatch(args: &[OsString]) -> i32 {
@@ -48,7 +50,19 @@ fn run(args: &[OsString]) -> Result<i32> {
         }
     }
     if matches!(args, ["--help" | "-h"]) || args.is_empty() && group != "comment-layer" {
-        println!("{USAGE}");
+        // Keep the full catalog available via the top-level --help.
+        let prefix = format!("  {group} ");
+        let line = USAGE.lines().find(|line| line.starts_with(&prefix)).unwrap_or(USAGE);
+        println!("Usage: secretaire research-harness {}", line.trim_start());
+        match group {
+            "book" | "slide" => {
+                let help = if group == "book" { fuzukue_cards::book_harness::USAGE } else { fuzukue_cards::slide_harness::USAGE };
+                println!("{}", help.replace(&format!("fuzukue-cards [--root WORKSPACE] {group} "),
+                    &format!("secretaire research-harness {group} [--root WORKSPACE] ")));
+            }
+            "literature" => println!("search QUERY [--limit N]\ndiagram CLAIM...\nexport [--method NS=PATH] [--writing NS=PATH] [--native-fingerprints | --fingerprints NS=PATH] [--watch]"),
+            _ => {}
+        }
         return Ok(if args.is_empty() { 2 } else { 0 });
     }
 
@@ -63,7 +77,13 @@ fn run(args: &[OsString]) -> Result<i32> {
         let ok = match group {
             "book" => fuzukue_cards::book_harness::run(path, &args)?,
             "slide" => fuzukue_cards::slide_harness::run(path, &args)?,
-            _ => fuzukue_cards::literature::cli::run(path, root.is_some(), &args)?,
+            _ => fuzukue_cards::literature::cli::run_with_resolver(path, root.is_some(), &args, Some(|kind, path| {
+                use fuzukue_cards::literature::index::CorpusKind;
+                match kind {
+                    CorpusKind::Method => method::local_fingerprints(path),
+                    CorpusKind::Writing => writing::fingerprints(path),
+                }
+            }))?,
         };
         return Ok(i32::from(!ok));
     }

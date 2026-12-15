@@ -4,12 +4,12 @@ The released `secretaire` binary embeds the card templates, method scaffolds and
 
 | Entry point | Commands |
 |---|---|
-| `secretaire research-harness method [--root DIR]` | `init`, `check`, `status`, `anchor`, `set-status`, `run`, `html`, `reader`, `list`, `show`, `search`, `new`, `excerpt`, `rounds`, `closure`, `impact`, `graph`, `fingerprints` |
-| `secretaire research-harness writing [--root DIR]` | `init DIR`, `check`, `build`, `watch --no-pdf`, `fingerprints`, `render`, `read`, `anchor`, `load`, `html`, `exemplar`, `status`, `graph`, `impact`, `terms`, `new`, `inspect`, `preview-edit`, `save-edit`, `save-comments` |
+| `secretaire research-harness method [--root DIR]` | `init`, `check`, `status`, `anchor`, `set-status`, `run`, `html`, `reader`, `textbook`, `list`, `show`, `search`, `new`, `excerpt`, `rounds`, `closure`, `impact`, `graph`, `fingerprints` |
+| `secretaire research-harness writing [--root DIR]` | `init DIR`, `check`, `build`, `watch --no-pdf`, `hook --no-pdf`, `fingerprints`, `render`, `read`, `anchor`, `load`, `html`, `exemplar`, `status`, `graph`, `impact`, `terms`, `new`, `inspect`, `preview-edit`, `save-edit`, `save-comments` |
 | `secretaire research-harness comment-layer PAGE` | `--lang TAG`, `--out FILE` |
-| `fuzukue-cards --root WORKSPACE book` | `structure`, `excerpt`, `course-structure`, `set-owner`, `save`, `sync` |
-| `fuzukue-cards --root DIR literature` | `status`, `check`, `compare --json`, `ledger`, `import`, `screen`, `record`, `queue`, `show`, `search-diff`, `review-input`, `record-review`, `fingerprints`, `closure`, `impact`, `export` |
-| `fuzukue-cards --root WORKSPACE slide` | `check`, `anchor`, `export`, `map` |
+| `fuzukue-cards --root WORKSPACE book` | `structure`, `excerpt`, `course-structure`, `set-owner`, `save`, `sync`, `plan-lesson`, `preflight`, `compare-readers`, `split-reader`, `check-truth-tables` |
+| `fuzukue-cards --root DIR literature` | `status`, `check`, `compare --json`, `ledger`, `import`, `screen`, `record`, `queue`, `show`, `search`, `diagram`, `search-diff`, `review-input`, `record-review`, `fingerprints`, `closure`, `impact`, `export` |
+| `fuzukue-cards --root WORKSPACE slide` | `check`, `anchor`, `export`, `map`, `preview` |
 
 These commands run without Python. Method `run` executes the command recorded in the run card. Method `html` uses Pandoc for MathML and displays the TeX source when Pandoc is unavailable. Writing `build` runs an external PDF builder when one is configured and PDFs are enabled. The method and writing references describe the arguments and file formats. [Method reference](../skills/method-harness/references/harness.md), [writing reference](../skills/writing-harness/references/cards.md)
 
@@ -21,7 +21,23 @@ The standalone Book CLI exports ordered structure, course outlines and excerpts 
 
 The Slide CLI checks revisions, writes Beamer source and maps exported frames to one-based SyncTeX query lines. Only `map --pdf` needs an external `synctex` executable. [Slide reference](slide-harness.md)
 
+## Worker setup
+
+Run `secretaire research-harness export-worker-skills NEW_DIR` on the worker host. It creates five single-file skills for the current OS. The default executable is the one running the export. For versioned deployments, add `--launcher /absolute/path` to use a trusted launcher that already supplies the `research-harness` argument. Keep the launcher available to the worker. Review the generated files and install only the desired skill directories under the server’s `skills/`. Check for project overrides first. Export to a fresh directory when upgrading.
+
+On Mac Dev, install a reviewed copy of [the launcher](../scripts/dev-research-harness.sh) as `~/.fuzukue-dev/research-harness` with mode 0700. Leave existing custom launchers untouched. The launcher checks the current version and SHA-256 in the local Dev manifest on each invocation. It ignores pending builds.
+
+```sh
+cli="$HOME/.fuzukue-dev/research-harness"
+"$cli" export-worker-skills ./worker-skills --launcher "$cli"
+"$cli" guide method
+```
+
+The concise instructions keep larger guides out of the initial worker snapshot. Use `secretaire research-harness guide method` or `secretaire research-harness guide writing references/cards.md` on demand. Only embedded Markdown is available. The detailed skill examples use the full binary command. The [Literature skill](../skills/literature-harness/SKILL.md) describes single-pass trusted deck binding with `--native-fingerprints` and offline search.
+
 ## Native Writing refresh
+
+For explicit events, run `secretaire research-harness writing --root DIR hook --no-pdf` with a JSON object on stdin, at most 256 KiB. Provide `paths` or a tool event with `tool_input.file_path`, `notebook_path` or `edits[].file_path`. An optional `cwd` resolves relative event paths. All events in one invocation share a single deck lock and build. This synchronous operation never starts a daemon or PDF builder. Use a trusted local deck with ordinary files and in-deck inputs and outputs. Keep shared `html_index` builds manual. The hook rejects configuration events and protects edited or untracked outputs. Builds now stamp the output SHA-256 and optional section limit in addition to the source hash. Review older output before a first manual rebuild.
 
 Run `secretaire research-harness writing --root DIR watch --no-pdf` on a trusted local deck. The foreground watcher coalesces changes to card and build inputs, waits for a stable source hash and skips unchanged cycles. It stops if the harness configuration changes and never invokes the PDF builder. Stop it with Ctrl+C. After a rejected edit, correct the input and the next stable revision will be retried. Use `fingerprints` for a local JSON map of statement and proof hashes when exporting linked literature.
 

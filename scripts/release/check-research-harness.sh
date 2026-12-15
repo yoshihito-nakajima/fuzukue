@@ -10,8 +10,14 @@ mkdir -p -- "$stage/method/route/smoke" "$stage/book/cards" "$stage/slides/cards
 # installed command with a PATH that cannot supply an interpreter.
 export PATH=
 "$exe" research-harness export-skills "$stage/skills"
+"$exe" research-harness export-worker-skills "$stage/workers"
 for family in book literature method slide writing; do
+    [[ $("$exe" research-harness "$family" --help) == *" $family "* ]]
+    worker="$stage/workers/$family-harness/SKILL.md"
+    [[ -s "$worker" && $(<"$worker") == *"guide $family"* ]]
+    "$exe" research-harness guide "$family" > "$stage/$family-guide.md"
     skill="$stage/skills/$family-harness"
+    [[ $(<"$stage/$family-guide.md") == "$(<"$skill/SKILL.md")" ]]
     [[ -s "$skill/SKILL.md" && $(<"$skill/secretaire-path.txt") -ef "$exe" ]]
 done
 [[ -s "$stage/skills/writing-harness/assets/native-reader.html" ]]
@@ -31,6 +37,11 @@ printf '%s\n' 'title: Release smoke' 'sections: []' > "$stage/method/route/smoke
 "$exe" research-harness writing --root "$stage/writing" fingerprints
 "$exe" research-harness writing --root "$stage/writing" check --json
 "$exe" research-harness writing --root "$stage/writing" build --no-pdf
+(
+    cd "$stage"
+    notice=$(printf '%s' '{"paths":["writing/structure.yaml"]}' | "$exe" research-harness writing --root writing hook --no-pdf)
+    [[ -z "$notice" ]]
+)
 [[ -s "$stage/writing/paper/cards.tex" && -s "$stage/writing/html/index.html" ]]
 [[ $(<"$stage/writing/html/read.html") == *'<!-- comment-layer -->'* ]]
 printf '%s\n' '<body>A synthetic reading page.</body>' > "$stage/page.html"
@@ -62,5 +73,8 @@ printf 'name = "Smoke corpus"\n' > "$stage/corpus/harness.toml"
     "$exe" research-harness literature --root corpus compare --json
     "$exe" research-harness literature --root corpus ledger --json
     "$exe" research-harness literature --root corpus export
+    "$exe" research-harness literature --root corpus search example --limit 1
+    "$exe" research-harness literature --root corpus diagram example
+    "$exe" research-harness literature --root corpus export --method test=method --writing paper=writing --native-fingerprints
     [[ -s corpus.fuzukue-literature.json ]]
 )

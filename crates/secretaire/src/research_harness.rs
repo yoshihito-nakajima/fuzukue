@@ -57,6 +57,9 @@ const ASSETS: &[(&str, &[u8])] = assets![
     "writing-harness/references/review-loop.md",
 ];
 
+const FAMILIES: &[&str] = &["book", "literature", "method", "slide", "writing"];
+mod worker;
+
 pub(crate) fn stage(dir: &Path) -> Result<()> {
     for (name, bytes) in ASSETS {
         let destination = dir.join(name);
@@ -65,8 +68,8 @@ pub(crate) fn stage(dir: &Path) -> Result<()> {
     }
     let executable = std::env::current_exe()?;
     let executable = executable.to_str().context("Server executable path is not UTF-8")?;
-    for skill in ["book-harness", "literature-harness", "method-harness", "slide-harness", "writing-harness"] {
-        fs::write(dir.join(skill).join("secretaire-path.txt"), executable)?;
+    for family in FAMILIES {
+        fs::write(dir.join(format!("{family}-harness")).join("secretaire-path.txt"), executable)?;
     }
     Ok(())
 }
@@ -144,6 +147,13 @@ pub(crate) fn cli(args: impl Iterator<Item = OsString>) -> Result<()> {
     let usage = native::USAGE;
     match args.as_slice() {
         [flag] if flag == OsStr::new("--help") => println!("{usage}"),
+        [command, family, rest @ ..] if command == OsStr::new("guide") && rest.len() <= 1 => {
+            worker::guide(family, rest.first().map(OsString::as_os_str))?;
+        }
+        [command, dir] if command == OsStr::new("export-worker-skills") => worker::export(Path::new(dir), None)?,
+        [command, dir, flag, launcher] if command == OsStr::new("export-worker-skills") && flag == OsStr::new("--launcher") => {
+            worker::export(Path::new(dir), Some(Path::new(launcher)))?;
+        }
         [command, dir] if command == OsStr::new("export-skills") => {
             let dir = Path::new(dir);
             fs::create_dir(dir).with_context(|| format!("create {}", dir.display()))?;
