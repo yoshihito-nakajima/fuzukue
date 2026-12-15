@@ -59,7 +59,8 @@ def documents(project, field):
             "jump": field(region, "jump"),
         } for region in map(fields, sequence(data.get("regions")))]
         parent = field(data, "region_of")
-        rank = 0 if kind == "overview" or did == "overview" else 1 if parent else 2
+        overview = data.get("overview")
+        rank = 0 if overview is True or (overview is None and (kind == "overview" or did == "overview")) else 1 if parent else 2
         buckets[rank].append((did, field(data, "title", "label") or did, {
             "nodes": nodes, "edges": edges, "regions": regions, "region_of": parent,
         }))
@@ -79,6 +80,7 @@ def documents(project, field):
 class Tags:
     def __init__(self, project, field, raw):
         self.field = field
+        self.subject = fields(getattr(project, "schema", {})).get("subject")
         self.facets = []
         self.rules = []
         facets = {key: dict(fields(value)) for key, value in fields(raw).items()}
@@ -121,8 +123,20 @@ class Tags:
                 self.source_items.setdefault(sid, set()).update(ids(item.get("id")))
 
     def linked(self, data, source):
-        return (set(ids(data.get("item"), "item")) | set(ids(data.get("items"), "item"))
-                | set(ids(data.get("item_id"), "item")) | self.source_items.get(source, set()))
+        linked = (set(ids(data.get("item"), "item")) | set(ids(data.get("items"), "item"))
+                  | set(ids(data.get("item_id"), "item")))
+        subject_present = False
+        if isinstance(self.subject, str) and self.subject:
+            for container in ("about", "scope"):
+                value = data.get(container)
+                if isinstance(value, Mapping) and self.subject in value:
+                    subject_present = True
+                    linked.update(ids(value[self.subject]))
+        if not linked and not subject_present:
+            source_items = self.source_items.get(source, set())
+            if len(source_items) == 1:
+                linked.update(source_items)
+        return linked
 
     def tags(self, data, source="", related=()):
         item_ids = self.linked(data, source)

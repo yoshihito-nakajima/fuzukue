@@ -15,7 +15,7 @@ class Project:
     def __init__(self, root):
         data = json.loads((root / "catalogue.toml").read_text(encoding="utf-8").split("\n", 1)[1][2:])
         self.cfg = {"project": {"title": "灯台図書館"}, "internal_token": "omit-this-field"}
-        self.schema = {}
+        self.schema = data.get("schema", {})
         self.sources = {sid: Card(root / item["path"], item, "source") for sid, item in data["sources"].items()}
         self.claims = {cid: Card(root / item["path"], item, "claim") for cid, item in data["claims"].items()}
         record_file = root / "pool/records/reading.yaml"

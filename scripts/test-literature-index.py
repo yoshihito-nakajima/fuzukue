@@ -193,6 +193,61 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(entries["missing-source"]["tags"], [[0, 3]])
         self.assertEqual(json.loads((shards / "0/0.json").read_bytes())["groups"]["supports"][0]["id"], "survey")
 
+    def test_subject_tags_do_not_spread_across_a_shared_source(self):
+        fixture(self.root)
+        config = self.root / "catalogue.toml"
+        data = json.loads(config.read_text(encoding="utf-8").split("\n", 1)[1][2:])
+        data["schema"] = {"subject": "branch"}
+        data["items"].extend([
+            {"id": "east", "src": "log"},
+            {"id": "west", "src": "log"},
+            {"id": "untagged", "src": "log"},
+        ])
+        data["claims"]["reader"].pop("supports")
+        data["claims"]["reader"].pop("against")
+        data["claims"]["reader"].pop("null")
+        data["claims"]["reader"]["scope"] = {"branch": "east"}
+        data["claims"]["reader"]["supports"] = ["survey"]
+        data["claims"]["reader"]["against"] = ["counter"]
+        data["claims"]["waiting"].pop("tags")
+        data["claims"]["waiting"]["scope"] = {"branch": ["untagged"]}
+        config.write_text("# fixture\n# " + json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tags = self.root / "pool/tags.yaml"
+        facets = json.loads(tags.read_text(encoding="utf-8"))
+        facets["medium"]["values"].update({"east": "東", "west": "西"})
+        facets["medium"]["items"].update({"east": "east", "west": "west"})
+        tags.write_text(json.dumps(facets, ensure_ascii=False), encoding="utf-8")
+        path = self.root / "pool/records/reading.yaml"
+        records = json.loads(path.read_text(encoding="utf-8"))
+        records[0]["about"] = {"branch": ["east"], "note": "東の調査"}
+        records[1].pop("item")
+        records[1]["about"] = {"branch": "west", "note": "西の調査"}
+        records.append({"id": "untagged-branch", "src": "log", "about": {"branch": "untagged"}})
+        records.append({"id": "no-branch", "src": "log", "about": "所属未記録"})
+        path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+        index, _ = self.run_ok()
+        entries = {entry["id"]: entry for entry in index["entries"]}
+        self.assertEqual(entries["survey"]["tags"], [[0, 3]])
+        self.assertEqual(entries["counter"]["tags"], [[0, 4]])
+        self.assertEqual(entries["reader"]["tags"], [[0, 3], [0, 4]])
+        self.assertEqual(entries["waiting"]["tags"], [[0, 5]])
+        self.assertEqual(entries["untagged-branch"]["tags"], [[0, 5]])
+        self.assertEqual(entries["no-branch"]["tags"], [[0, 5]])
+
+    def test_overview_flag_orders_arbitrary_map_ids(self):
+        fixture(self.root)
+        path = self.root / "diagram/maps.yaml"
+        maps = json.loads(path.read_text(encoding="utf-8"))
+        maps["topic"]["overview"] = False
+        maps["wide-view"] = maps.pop("overview")
+        maps["wide-view"]["overview"] = True
+        maps["another-view"] = {"overview": True}
+        maps["overview"] = {"overview": False}
+        path.write_text(json.dumps(maps, ensure_ascii=False), encoding="utf-8")
+        index, _ = self.run_ok()
+        self.assertEqual([entry["id"] for entry in index["maps"]],
+                         ["wide-view", "another-view", "loans", "topic", "overview"])
+
     def test_privacy_and_malicious_references(self):
         fixture(self.root)
         data, shards = self.run_ok()
