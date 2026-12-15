@@ -215,7 +215,7 @@ async fn desk_reply(server: &Server, turn: &mut Turn) -> Result<Option<String>> 
     prompt_context::compact(&mut input);
     input["request_source"] = json!(turn.source());
     input["permission_mode"] = json!(turn.permission_mode);
-    input["environments"] = json!(server.settings.available_environments().await.iter().map(|root| &root.name).collect::<Vec<_>>());
+    input["environments"] = json!(server.settings.desk_environment_names().await);
     input["workspaces"] = json!(workspaces);
     input["default_workspace"] = json!(workspace.name());
     server
