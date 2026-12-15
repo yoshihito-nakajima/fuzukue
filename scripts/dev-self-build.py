@@ -757,7 +757,10 @@ class Developer:
                        *(["--features", "fuzukue-server/dev-relay"] if self.windows else [])], cwd=src, env=env)
         for name in SERVICES:
             shutil.copy2(src / "dev-target/release" / name, dest / name)
-        shutil.rmtree(src / "dev-target")
+        # Native builds share this export's target so Cargo can reuse compatible
+        # dependencies. The entire export is discarded at the end of build().
+        if self.windows:
+            shutil.rmtree(src / "dev-target")
         self.status("client", sha)
         if self.windows:
             src = native

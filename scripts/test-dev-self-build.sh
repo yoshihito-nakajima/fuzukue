@@ -272,7 +272,9 @@ if Path(sys.argv[0]).name == 'codesign':
     sys.exit(0)
 assert '--locked' in sys.argv and '--release' in sys.argv
 target = Path(sys.argv[sys.argv.index('--target-dir')+1]) / 'release'
-target.mkdir(parents=True)
+shared = 'fuzukue-client' in sys.argv and not sys.argv[0].endswith('.exe')
+assert (target / 'fuzukue-server').exists() == shared
+target.mkdir(parents=True, exist_ok=shared)
 for idx, arg in enumerate(sys.argv):
     if arg == '--bin':
         name = sys.argv[idx+1]
@@ -706,7 +708,9 @@ elif os.environ['FAKE_OS'] == 'windows':
 with (Path.home() / 'builds').open('a') as log:
     print(sha, file=log)
 target = Path(sys.argv[sys.argv.index('--target-dir')+1]) / 'release'
-target.mkdir(parents=True)
+shared = 'fuzukue-client' in sys.argv and not windows
+assert (target / 'fuzukue-server').exists() == shared
+target.mkdir(parents=True, exist_ok=shared)
 for i, arg in enumerate(sys.argv):
     if arg == '--bin':
         name = sys.argv[i+1]
