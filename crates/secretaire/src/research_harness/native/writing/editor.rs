@@ -49,6 +49,7 @@ pub(super) fn run(command: &str, root: Option<&Path>, args: &Args<'_>) -> Result
         .with_context(|| format!("parse {}", config.display()))?;
     let harness = Harness {
         workspace: root.clone(),
+        hook_outputs: None,
         root,
         cfg,
     };
@@ -287,7 +288,7 @@ fn header(text: &str) -> Result<&str> {
     bail!("EDIT-INPUT: YAML front matter needs a closing --- line")
 }
 
-fn editor_root(root: Option<&Path>) -> Result<PathBuf> {
+pub(super) fn editor_root(root: Option<&Path>) -> Result<PathBuf> {
     let cwd = std::env::current_dir()?.canonicalize()?;
     let root = match root {
         Some(root) if !root.as_os_str().is_empty() => {
@@ -318,7 +319,7 @@ fn editor_root(root: Option<&Path>) -> Result<PathBuf> {
     Ok(root)
 }
 
-fn configured_path(harness: &Harness, key: &str, default: &str) -> Result<PathBuf> {
+pub(super) fn configured_path(harness: &Harness, key: &str, default: &str) -> Result<PathBuf> {
     let setting = harness.setting(key, default);
     scoped(
         &harness.root,
@@ -414,7 +415,7 @@ fn checked(path: &Path) -> Result<Option<Metadata>> {
     Ok(Some(metadata))
 }
 
-fn card_paths(directory: &Path) -> Result<Vec<PathBuf>> {
+pub(super) fn card_paths(directory: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for subdirectory in
         fs::read_dir(directory).with_context(|| format!("read {}", directory.display()))?

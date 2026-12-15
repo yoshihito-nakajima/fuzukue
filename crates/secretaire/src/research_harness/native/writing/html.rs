@@ -119,7 +119,7 @@ pub(super) fn reader(
         }
     }
     let output = harness.path("html_out", "html").join("read.html");
-    harness.publish(&output, "read", &page, source)
+    harness.publish(&output, "read", &page, source, None)
 }
 
 pub(super) fn viewer(
@@ -268,7 +268,7 @@ pub(super) fn viewer(
         .replace("%SUMMARY%", &summary)
         .replace("%WARN%", &warnings);
     let path = harness.path("html_out", "html").join("index.html");
-    harness.publish(&path, "html", &page, source)?;
+    harness.publish(&path, "html", &page, source, None)?;
     if let Some(index) = harness.cfg.get("html_index") {
         write_index(harness, &path, index)?;
     }

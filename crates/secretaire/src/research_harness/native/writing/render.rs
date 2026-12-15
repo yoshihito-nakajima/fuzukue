@@ -87,7 +87,7 @@ pub(super) fn render(
     }
     text.push_str("\\end{document}\n");
     let stamp = format!("tex:{}", path.file_name().unwrap_or_default().to_string_lossy());
-    harness.publish(&path, &stamp, &text, source)
+    harness.publish(&path, &stamp, &text, source, sections)
 }
 
 fn preamble(harness: &Harness, title: &str) -> Result<String> {

@@ -1,5 +1,6 @@
 """Compare the shipped writing commands with the legacy CLI on synthetic books."""
 
+import hashlib
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import tomllib
 
 import yaml
 
@@ -139,6 +141,18 @@ section = 'Statement'
             for path in (root / "paper/.build-stamps").glob("*.json"):
                 record = json.loads(path.read_text(encoding="utf-8"))
                 self.assertRegex(record.pop("time"), r"^\d\d\d\d-\d\d-\d\dT\d\d:\d\d:\d\d$")
+                if root == self.copies[1] and not record["output"].startswith("pdf:"):
+                    key = record["output"]
+                    if "sections" in record:
+                        self.assertIn(key, ("tex:first.tex", "tex:excerpt.tex"))
+                        self.assertEqual(record.pop("sections"), 1)
+                    config = tomllib.loads((root / "harness.toml").read_text(encoding="utf-8"))
+                    if key.startswith("tex:"):
+                        relative = Path(config.get("paper_dir", "paper")) / key.removeprefix("tex:")
+                    else:
+                        relative = Path(config.get("html_out", "html")) / {"html": "index.html", "read": "read.html"}[key]
+                    artifact = (root / relative).read_bytes()
+                    self.assertEqual(record.pop("digest"), hashlib.sha256(artifact).hexdigest())
                 records[path.name] = record
             return records
 
@@ -246,8 +260,10 @@ pdf_command = './mock-latex "{tex}" "{harness}"'
         for root in self.copies:
             self.assertFalse((root / "paper").exists())
             (root / "cards/prop/broken.md").unlink()
-        self.write("harness.toml", '[build]\npdf_command = ["latexmk", "{tex}"]\n')
-        self.compare("build", expected_status=1, stderr=("Install TeX Live", "Install TeX Live"),
+        # macOS may find an installed TeX distribution even with an empty PATH.
+        self.write("harness.toml", '[build]\npdf_command = ["./missing/latexmk", "{tex}"]\n')
+        install = "Install MacTeX" if sys.platform == "darwin" else "Install TeX Live"
+        self.compare("build", expected_status=1, stderr=(install, install),
                      env={**os.environ, "PATH": ""})
 
     def test_anchor_is_atomic_on_missing_evidence_and_keeps_body(self):

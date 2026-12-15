@@ -18,6 +18,14 @@ Build a fuzukue manuscript deck through `check_cards` and `build_paper`. For the
 
 Keep private samples, code outputs and review notes in the workspace with the author's access controls.
 
+For one batch of edits on a trusted local deck, pipe a JSON event to `secretaire research-harness writing --root DIR hook --no-pdf`. Example when run from the deck directory.
+
+```sh
+printf '%s\n' '{"paths":["structure.yaml","cards/def/sample.md"]}' | secretaire research-harness writing --root . hook --no-pdf
+```
+
+Paths are relative to the caller or the event's `cwd`. Only the explicit deck can be rebuilt. A repeated event for current outputs does no writing. Review any changed configuration, edited output, shared HTML index or older unstamped output before a manual build. Never schedule a background process without a request.
+
 For a trusted local deck, use an explicit `--root DIR` and `watch --no-pdf` for foreground TeX and HTML refresh. It waits for stable edits, does not run a PDF builder and exits on harness configuration changes. Check the changed settings before restarting. Stop it with Ctrl+C. Keep PDF builds explicit.
 
 `fingerprints` returns a JSON mapping of fact card IDs to statement and proof digests. Save it to a new local file and supply it explicitly to the Literature export when checking authored anchors. Refresh this file after editing the cited facts.

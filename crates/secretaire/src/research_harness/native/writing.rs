@@ -22,6 +22,7 @@ mod build;
 mod check;
 mod editor;
 mod html;
+mod hook;
 mod load;
 mod paper;
 mod render;
@@ -40,6 +41,7 @@ struct Harness {
     root: PathBuf,
     workspace: PathBuf,
     cfg: toml::Table,
+    hook_outputs: Option<hook::Outputs>,
 }
 
 impl Harness {
@@ -58,7 +60,7 @@ impl Harness {
                 .or_else(|| root.ancestors().find(|path| path.join(".git").exists()))
                 .unwrap_or(&root).to_path_buf(),
         };
-        Ok(Self { root, workspace, cfg })
+        Ok(Self { root, workspace, cfg, hook_outputs: None })
     }
 
     fn path(&self, key: &str, default: &str) -> PathBuf {
@@ -80,15 +82,19 @@ impl Harness {
             .unwrap_or(default)
     }
 
-    fn publish(&self, path: &Path, output: &str, text: &str, source: &str) -> Result<()> {
-        fs::create_dir_all(path.parent().context("output has no parent directory")?)?;
-        fs::write(path, text).with_context(|| format!("write {}", path.display()))?;
-        self.write_stamp(output, source, None)?;
+    fn publish(&self, path: &Path, output: &str, text: &str, source: &str, sections: Option<i64>) -> Result<()> {
+        if let Some(outputs) = &self.hook_outputs {
+            hook::publish(self, outputs, path, text, source)?;
+        } else {
+            fs::create_dir_all(path.parent().context("output has no parent directory")?)?;
+            fs::write(path, text).with_context(|| format!("write {}", path.display()))?;
+        }
+        self.write_stamp(output, source, None, Some(hash(text)), sections)?;
         println!("-> {}", self.relative(path)?);
         Ok(())
     }
 
-    fn write_stamp(&self, output: &str, source: &str, ok: Option<bool>) -> Result<()> {
+    fn write_stamp(&self, output: &str, source: &str, ok: Option<bool>, digest: Option<String>, sections: Option<i64>) -> Result<()> {
         #[derive(Serialize)]
         struct Stamp<'a> {
             output: &'a str,
@@ -96,13 +102,17 @@ impl Harness {
             time: String,
             #[serde(skip_serializing_if = "Option::is_none")]
             ok: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            digest: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            sections: Option<i64>,
         }
         let directory = self.path("paper_dir", "paper").join(".build-stamps");
         fs::create_dir_all(&directory)?;
         let path = directory.join(format!("{}.json", hash(output)));
         let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
         let time = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-        serde_json::to_writer(&mut temporary, &Stamp { output, source, time, ok })?;
+        serde_json::to_writer(&mut temporary, &Stamp { output, source, time, ok, digest, sections })?;
         temporary.persist(&path).with_context(|| format!("write {}", path.display()))?;
         Ok(())
     }
@@ -184,6 +194,19 @@ impl Harness {
         }
         Ok(format!("{:x}", digest.finalize())[..16].to_owned())
     }
+}
+
+pub(super) fn fingerprints(path: &Path) -> Result<BTreeMap<String, String>> {
+    ensure!(editor::scoped(path, Path::new("harness.toml"))?.is_file(), "missing writing harness.toml");
+    let h = Harness::load(Some(path))?;
+    let directory = editor::configured_path(&h, "cards_dir", "cards")?;
+    ensure!(directory == h.root.join("cards"), "literature export requires the cards directory");
+    let (cards, errors) = h.parse_cards(editor::card_paths(&directory)?, read)?;
+    ensure!(errors.is_empty(), "cannot fingerprint unreadable or ambiguous cards");
+    Ok(cards.into_iter().filter(|c| c.is_fact()).map(|c| {
+        let value = c.fingerprint();
+        (c.id, value)
+    }).collect())
 }
 
 fn locale(language: &str) -> &'static toml::Table {
@@ -312,7 +335,7 @@ pub(super) fn spec(command: &str) -> Option<Spec> {
         "check" => Spec::new("[--json]", 0, 0, &[], &["--json"]),
         "render" => Spec::new("[--sections N] [--out NAME]", 0, 0, &["--sections", "--out"], &[]),
         "build" => Spec::new("[--no-pdf]", 0, 0, &[], &["--no-pdf"]),
-        "watch" => Spec::new("--no-pdf", 0, 0, &[], &["--no-pdf"]),
+        "watch" | "hook" => Spec::new("--no-pdf", 0, 0, &[], &["--no-pdf"]),
         "anchor" => Spec::new("ID [--revision SHA256]", 1, 1, &["--revision"], &[]),
         "load" => Spec::new("[--json]", 0, 0, &[], &["--json"]),
         "exemplar" => Spec::new("[FILES...] [-n N] [--min COUNT]", 0, usize::MAX, &["-n", "--min"], &[]),
@@ -337,6 +360,11 @@ pub(super) fn run(command: &str, root: Option<&Path>, args: &Args<'_>) -> Result
         eprintln!("Usage: secretaire research-harness writing new KIND ID [--title TITLE] [--requires IDS] [--explains IDS]");
         eprintln!("Invalid card kind {:?}. Choose: corollary, definition, explanation, lemma, proposition, remark, theorem.", args.pos[0]);
         return Ok(2);
+    }
+    if command == "hook" {
+        ensure!(root.is_some() && args.flags.contains("--no-pdf"),
+            "use an explicit --root and hook --no-pdf for a trusted writing project");
+        return hook::run(root);
     }
     let h = Harness::load(root)?;
     if command == "watch" {
