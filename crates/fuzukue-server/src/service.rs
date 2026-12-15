@@ -583,8 +583,12 @@ impl Server {
         self.changed.subscribe()
     }
 
-    pub(crate) fn announce_changes(&self) {
+    pub(crate) fn announce_work(&self) {
         self.changed.send_replace(());
+    }
+
+    pub(crate) fn announce_changes(&self) {
+        self.announce_work();
         self.notify_jobs();
     }
 
@@ -1648,6 +1652,7 @@ impl Server {
                                 code: "cursor_expired".into(), thread, cursor,
                             }).await?;
                             after = cursor;
+                            previous = None;
                             break;
                         }
                         after = event.cursor;

@@ -561,3 +561,15 @@ literature-evidence-open-entry = Open literature entry
 literature-evidence-fingerprint = Fingerprint only
 literature-evidence-search = Search record
 literature-evidence-open-route = Open reading route
+
+turn-tasks-desk = Reply
+turn-tasks-worker = Delegated task
+turn-tasks-approval = Waiting for approval
+turn-tasks-running = In progress
+turn-tasks-pending = Pending
+turn-tasks-completed = Completed
+turn-tasks-command = Run commands
+turn-tasks-edit = Edit files
+turn-tasks-search = Search the web
+turn-tasks-paused = Paused
+turn-tasks-stopping = Stopping

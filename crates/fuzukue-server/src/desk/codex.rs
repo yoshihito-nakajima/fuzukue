@@ -17,6 +17,7 @@ use tokio::{
 use toryo_core::{CodexApproval, CodexTransport};
 
 mod steering;
+mod turn_tasks;
 use steering::Steering;
 
 #[cfg(all(test, unix))]
@@ -832,6 +833,7 @@ async fn follow(
     let mut draft = String::new();
     let mut draft_id = None;
     let mut preview = String::new();
+    let mut tasks = approval.filter(|a| a.mcp_servers.is_some()).map(turn_tasks::Progress::new);
     loop {
         let frame = tokio::select! {
             frame = events.recv() => frame.context("Codex stopped delivering desk turn events")?,
@@ -852,6 +854,11 @@ async fn follow(
             continue;
         }
         usage.measure_event(&frame, turn);
+        if params["turnId"] == turn {
+            if let Some(tasks) = &mut tasks {
+                tasks.observe(&frame)?;
+            }
+        }
         match frame["method"].as_str() {
             Some("item/completed") if params["item"]["type"] == "userMessage" => {
                 if let Some(steering) = &mut steering {
@@ -996,11 +1003,23 @@ async fn dispatch(
                 }
                 if let Some(method) = frame["method"].as_str() {
                     let native = native_request(method) && frame.get("id").is_some();
-                    if native || matches!(method, "error" | "model/rerouted" | "turn/started" | "thread/compacted" | "turn/completed" | "item/agentMessage/delta" | "item/completed" | "thread/tokenUsage/updated") {
+                    let forwarded = if native {
+                        Some(frame.clone())
+                    } else if frame.get("id").is_none() {
+                        if matches!(method, "error" | "model/rerouted" | "thread/compacted"
+                            | "item/agentMessage/delta" | "thread/tokenUsage/updated") {
+                            Some(frame.clone())
+                        } else {
+                            turn_tasks::public_frame(method, &frame["params"])
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(frame) = forwarded {
                         if let Some(thread) = frame["params"]["threadId"].as_str().map(str::to_owned) {
                             if let Some(stream) = streams.get(&thread) {
-                                // A desk may be persisting deltas or waiting on an approval.
-                                if stream.send(frame.clone()).is_ok() {
+                                // A desk may be waiting on an approval.
+                                if stream.send(frame).is_ok() {
                                     continue;
                                 }
                                 streams.remove(&thread);
@@ -1013,7 +1032,13 @@ async fn dispatch(
                         }})).await?;
                     }
                 } else if let Some((method, reply)) = frame["id"].as_u64().and_then(|id| pending.remove(&id)) {
-                    let value = frame.get("result").cloned().ok_or_else(|| Rejected(method, frame["error"]["code"].as_i64()));
+                    let value = frame.get("result").map(|result| {
+                        if method == "turn/start" {
+                            json!({"turn":turn_tasks::turn_identity(&result["turn"])})
+                        } else {
+                            result.clone()
+                        }
+                    }).ok_or_else(|| Rejected(method, frame["error"]["code"].as_i64()));
                     let _ = reply.send(value);
                 }
             }

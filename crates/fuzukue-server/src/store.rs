@@ -25,10 +25,15 @@ pub(crate) mod todos;
 
 mod model_roles;
 mod steering;
+mod turn_tasks;
 
 const SCHEMA_VERSION: u32 = 26;
 
-pub struct Store(Mutex<Connection>, tokio::sync::broadcast::Sender<String>);
+pub struct Store(
+    Mutex<Connection>,
+    tokio::sync::broadcast::Sender<String>,
+    Mutex<std::collections::HashMap<String, turn_tasks::ActiveTasks>>,
+);
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct PendingWork {
@@ -398,7 +403,7 @@ impl Store {
         )?;
         compaction::init(&tx)?;
         tx.commit()?;
-        Ok(Self(Mutex::new(conn), tokio::sync::broadcast::channel(64).0))
+        Ok(Self(Mutex::new(conn), tokio::sync::broadcast::channel(64).0, Mutex::default()))
     }
 
     pub(crate) fn running_work_aliases(&self) -> Result<Vec<(String, String, String)>> {

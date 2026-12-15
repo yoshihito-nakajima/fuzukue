@@ -561,3 +561,15 @@ literature-evidence-open-entry = 文献項目を開く
 literature-evidence-fingerprint = 指紋のみ
 literature-evidence-search = 検索記録
 literature-evidence-open-route = 読書ルートを開く
+
+turn-tasks-desk = 返信
+turn-tasks-worker = 依頼した作業
+turn-tasks-approval = 承認待ち
+turn-tasks-running = 作業中
+turn-tasks-pending = 未着手
+turn-tasks-completed = 完了
+turn-tasks-command = コマンドを実行
+turn-tasks-edit = ファイルを編集
+turn-tasks-search = ウェブを検索
+turn-tasks-paused = 一時停止中
+turn-tasks-stopping = 停止中

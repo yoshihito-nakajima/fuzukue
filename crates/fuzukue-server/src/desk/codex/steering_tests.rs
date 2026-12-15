@@ -36,6 +36,25 @@ for line in sys.stdin:
     elif method == "turn/start":
         assert params["threadId"] == thread
         emit(id=request, result={"turn": {"id": turn, "status": "inProgress"}})
+        if mode == "success":
+            emit(method="turn/plan/updated", params=dict(scope, explanation="PRIVATE-PROMPT", plan=[
+                {"step": "Check the examples", "status": "inProgress", "extra": "PRIVATE-ANALYSIS"},
+                {"step": "Update the examples", "status": "inProgress"},
+                {"step": "Review the result", "status": "pending"},
+                {"step": "/private/example", "status": "pending"},
+            ]))
+            emit(method="turn/plan/updated", params=dict(scope, turnId="stale", plan=[
+                {"step": "STALE-TURN", "status": "completed"}]))
+            emit(method="turn/plan/updated", params=dict(scope, threadId="other", plan=[
+                {"step": "OTHER-CHAT", "status": "completed"}]))
+            emit(method="item/started", params=dict(scope, item={
+                "id": "cmd", "type": "commandExecution", "command": "PRIVATE-COMMAND"}))
+            emit(method="item/started", params=dict(scope, item={
+                "id": "edit", "type": "fileChange", "changes": [{"path": "PRIVATE-PATH"}]}))
+            emit(method="item/completed", params=dict(scope, item={
+                "id": "cmd", "type": "commandExecution", "aggregatedOutput": "PRIVATE-OUTPUT"}))
+            emit(method="item/completed", params=dict(scope, item={
+                "id": "reason", "type": "reasoning", "summary": ["PRIVATE-REASONING"]}))
         emit(method="item/agentMessage/delta", params=dict(scope, itemId="draft", delta="Working"))
         if mode == "approval":
             emit(id="approval", method="item/commandExecution/requestApproval",
@@ -218,6 +237,20 @@ async fn steering_delivers_before_completion_and_deduplicates() -> Result<()> {
     let task = f.start();
     f.wait_for(|event| matches!(event, EventBody::ReplyPreview { .. }))
         .await?;
+    let snapshot = f.server.store.open_work(&f.id)?;
+    let desk = &snapshot["desk"];
+    assert_eq!(desk["request_id"], "original");
+    assert_eq!(desk["tasks"], json!({
+        "plan": [
+            {"step": "Check the examples", "status": "inProgress"},
+            {"step": "Update the examples", "status": "inProgress"},
+            {"step": "Review the result", "status": "pending"},
+        ],
+        "activities": [["edit", 1]],
+    }));
+    assert!(!task.is_finished());
+    assert!(!snapshot.to_string().contains("PRIVATE"));
+    assert!(!serde_json::to_string(&f.events()?)?.contains("Check the examples"));
     let text = "  訂正\nKeep this exact.  ";
     assert_eq!(f.post("correction", text)?, Admission::Queued);
     f.wait_for(|event| {
@@ -251,6 +284,7 @@ async fn steering_delivers_before_completion_and_deduplicates() -> Result<()> {
         Some("Using use the new draft")
     );
     f.finish("completed")?;
+    assert!(f.server.store.open_work(&f.id)?["desk"].is_null());
     assert!(!f.server.store.get(&f.id)?.unwrap().active);
     let reopened = Store::open(&f.home.path().join("conversations.sqlite3"))?;
     assert_eq!(
