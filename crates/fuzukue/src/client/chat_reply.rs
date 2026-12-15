@@ -6,7 +6,7 @@ use fuzukue_rich_document::chat::{reply_parts, ReplyPart};
 use gpui_kit::{
     component::{
         button::ButtonVariants as _,
-        text::TextView,
+        text::{SelectionFormat, TextView},
     },
     prelude::*,
     AnyElement, ClipboardItem, Context, Window,
@@ -35,6 +35,7 @@ pub(super) fn render(
                 ReplyPart::Markdown(text) => {
                     let client = cx.weak_entity();
                     let view = TextView::markdown(key, text.to_owned())
+                        .selection_format(SelectionFormat::Source)
                         .w_full()
                         .min_w_0()
                         .on_link_click(move |url, event, window, cx| {

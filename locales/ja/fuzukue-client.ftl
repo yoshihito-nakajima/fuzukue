@@ -598,3 +598,9 @@ fuzukue-client-followup-pending = 送信待ち · 今の応答が終わったら
 fuzukue-client-followup-cancel = 取り消す
 fuzukue-client-followup-editing = 送信待ちのメッセージを編集
 fuzukue-client-followup-changed = 送信済みか、別の端末で変更されたため、編集を保存できません。
+
+fuzukue-client-review-approvals = まとめて承認
+fuzukue-client-review-retries = まとめて取り込みを再試行
+fuzukue-client-approve-selected = 選択した作業を承認
+fuzukue-client-retry-selected = 選択した取り込みを再試行
+fuzukue-client-batch-stale = 対象が変わったため開き直す

@@ -22,6 +22,7 @@ mod appearance;
 mod client_push;
 mod developer;
 mod attachments;
+mod bulk_approval;
 mod chat_message;
 mod chat_reply;
 #[path = "../image_render.rs"]
@@ -83,7 +84,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         h_flex,
         input::TextareaState,
-        menu::{DropdownMenu as _, PopupMenuItem},
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
         v_flex, ActiveTheme as _, IconName, WindowExt as _,
     },
     div,
@@ -246,6 +247,7 @@ struct Client {
     history_page_task: Option<Task<()>>,
     watch: Option<Task<()>>,
     work_watch: Option<Task<()>>,
+    batch_review: Option<bulk_approval::Review>,
     open_work: serde_json::Value,
     followups: Option<Vec<fuzukue_server_protocol::ChatFollowup>>,
     work_clock: Option<working_status::ServerClock>,
@@ -345,6 +347,7 @@ impl Client {
             watch: None,
             work_watch: None,
             open_work: serde_json::Value::Null,
+            batch_review: None,
             followups: None,
             work_clock: None,
             work_groups: Default::default(),
@@ -1538,10 +1541,16 @@ impl Client {
                     ComposerAction::Stop => "chat-stop-reply",
                     ComposerAction::Sending => "chat-sending",
                     ComposerAction::Answer { .. } => "chat-answer",
-                    ComposerAction::Send { .. } if stop.is_some() => "chat-queue-message",
                     ComposerAction::Send { .. } => "chat-send",
                 });
                 let thread = id.clone();
+                // A normal post can steer the current turn. The explicit menu
+                // option waits for the next turn and allows edits until delivery.
+                let queue = self.followup_cursor()
+                    .filter(|_| enabled && matches!(action, ComposerAction::Send { .. }));
+                let queue_label = self.locale.text("chat-queue-message");
+                let queue_thread = id.clone();
+                let client = cx.weak_entity();
                 v_flex()
                     .id("chat-composer")
                     .w_full()
@@ -1573,6 +1582,7 @@ impl Client {
                         )
                     })
                     .children(chat_message::queue(&self.open_work, self.locale, muted))
+                    .children(self.bulk_approval(id, cx))
                     .children(self.followup_panel(id, cx))
                     .when(!files.is_empty(), |composer| composer.child(self.pending_files(id, cx)))
                     .children(turn_tasks::render(current_tasks, self.locale, muted))
@@ -1659,7 +1669,19 @@ impl Client {
                                                 this.action(thread.clone(), request.clone(), None, window, cx);
                                             }
                                         }
-                                    })),
+                                    }))
+                                    .context_menu(move |menu, _, _| {
+                                        let Some(cursor) = queue else { return menu };
+                                        let client = client.clone();
+                                        let thread = queue_thread.clone();
+                                        menu.item(PopupMenuItem::new(queue_label).on_click(move |_, window, cx| {
+                                            let _ = client.update(cx, |this, cx| {
+                                                if this.selected.as_ref() == Some(&thread) {
+                                                    this.submit_message(Some(cursor), window, cx);
+                                                }
+                                            });
+                                        }))
+                                    }),
                             ),
                     )
             }))

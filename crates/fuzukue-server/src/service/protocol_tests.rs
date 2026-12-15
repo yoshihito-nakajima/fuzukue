@@ -684,6 +684,11 @@ async fn conversation_alerts_follow_live_completion_and_approvals_across_threads
     }])?;
     assert_eq!(reply(&mut io).await?["type"], "conversation_alert");
 
+    server.checkpoint(&first_turn, None, None, &[EventBody::WorkerStatus {
+        job_id: "other".into(), workspace: "workspace".into(), status: "completed".into(),
+        title: None, model: None,
+    }])?;
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(100), reply(&mut io)).await.is_err());
     let before_progress = server.store.conversation_event_tail()?;
     server.checkpoint(&first_turn, None, None, &[
         EventBody::Progress { text: "Still waiting".into(), worker_report: None },

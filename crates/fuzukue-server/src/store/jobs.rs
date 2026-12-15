@@ -222,6 +222,8 @@ fn active_job_count(conn: &Connection, thread: &str) -> Result<u32> {
 
 // A cancellation request does not release its slot until the job terminates.
 const JOB_STATE: &str = "CASE
+    WHEN job.outcome = 'failed' AND json_extract(job.remote, '$.reported_outcome') = 'succeeded'
+         AND json_extract(job.remote, '$.integration.status') = 'integrated' THEN 'completed'
     WHEN job.outcome IS NOT NULL THEN job.outcome
     WHEN draft.job_id IS NOT NULL AND draft.start_origin IS NULL THEN 'draft'
     WHEN job.cancelled THEN 'cancelling'
@@ -479,47 +481,135 @@ impl Store {
     pub(crate) fn queue_integration(
         &self, thread: &str, job: &str, expected: Option<u64>, test: Option<&crate::settings::ProjectTest>,
     ) -> Result<Action> {
-        self.write(|tx| {
-            let Some((remote, outcome)) = tx.query_row(
-                "SELECT remote, outcome FROM worker_jobs WHERE thread_id = ?1 AND id = ?2",
-                params![thread, job],
-                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
-            ).optional()? else {
-                return Ok(Action::Missing);
-            };
-            let mut remote: Value = match (remote, outcome.as_deref()) {
-                (Some(encoded), Some(_)) => serde_json::from_str(&encoded)?,
-                (None, Some("completed")) if expected.is_none() => {
-                    let Some(legacy) = legacy_result(tx, thread, job)? else { return Ok(Action::Conflict) };
-                    legacy
-                }
-                _ => return Ok(Action::Conflict),
-            };
-            let integration = &mut remote["integration"];
-            let Some(cursor) = integration["after"].as_u64() else { return Ok(Action::Conflict) };
-            if expected.is_some_and(|expected| cursor != expected) {
+        self.write(|tx| Self::queue_integration_in(tx, thread, job, expected, test, None))
+    }
+
+    pub(crate) fn queue_integration_batch(&self, thread: &str, jobs: &[(String, u64)]) -> Result<Action> {
+        self.write_batch(|tx| {
+            if jobs.is_empty() {
                 return Ok(Action::Conflict);
             }
-            if cursor == 0 && matches!(integration["status"].as_str(), Some("not_started" | "stopped")) {
-                ensure!(super::permission_mode(tx, thread)? != fuzukue_server_protocol::PermissionMode::Plan,
-                    "Starting integration requires a writable permission mode");
-                if let Some(test) = test {
-                    ensure!(integration["config"]["test"].is_null(), "This job already has a configured test");
-                    integration["start_test"] = serde_json::to_value(test)?;
+            let mut cursor = None;
+            let mut seen = std::collections::HashSet::new();
+            for (id, after) in jobs {
+                if !seen.insert(id) {
+                    return Ok(Action::Conflict);
                 }
-            } else if integration["status"] != "stopped" || test.is_some() {
-                return Ok(Action::Conflict);
+                let Some(integrated) = tx.query_row(
+                    "SELECT json_extract(remote, '$.integration.status') IS 'integrated'
+                     FROM worker_jobs WHERE thread_id = ?1 AND id = ?2",
+                    params![thread, id], |row| row.get::<_, bool>(0),
+                ).optional()? else { return Ok(Action::Missing) };
+                if integrated {
+                    continue;
+                }
+                // One durable cursor identifies this selection across restarts.
+                // Each job still uses its own stopped_at on Toryo.
+                let batch = match cursor {
+                    Some(cursor) => cursor,
+                    None => append(tx, thread, &EventBody::Progress {
+                        text: "Toryo integration retries queued.".into(), worker_report: None,
+                    })?,
+                };
+                cursor = Some(batch);
+                let result = Self::queue_integration_in(tx, thread, id, Some(*after), None, Some(batch))?;
+                if !matches!(result, Action::Accepted(_)) {
+                    return Ok(result);
+                }
             }
-            integration["status"] = "pending".into();
-            integration["reason"] = Value::Null;
-            let cursor = append(tx, thread, &EventBody::Progress {
-                text: "Toryo integration retry queued.".into(), worker_report: None,
-            })?;
-            remote["integration_retry"] = true.into();
-            remote["integration_retry_cursor"] = cursor.into();
-            tx.execute("UPDATE worker_jobs SET remote = ?2 WHERE id = ?1", params![job, remote.to_string()])?;
-            Ok(Action::Accepted(cursor.try_into()?))
+            Ok(Action::Accepted(super::last_cursor(tx, thread)?.try_into()?))
         })
+    }
+
+    fn queue_integration_in(
+        tx: &Transaction<'_>, thread: &str, job: &str, expected: Option<u64>,
+        test: Option<&crate::settings::ProjectTest>, batch: Option<i64>,
+    ) -> Result<Action> {
+        let Some((remote, outcome)) = tx.query_row(
+            "SELECT remote, outcome FROM worker_jobs WHERE thread_id = ?1 AND id = ?2",
+            params![thread, job],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
+        ).optional()? else {
+            return Ok(Action::Missing);
+        };
+        let mut remote: Value = match (remote, outcome.as_deref()) {
+            (Some(encoded), Some(_)) => serde_json::from_str(&encoded)?,
+            (None, Some("completed")) if expected.is_none() => {
+                let Some(legacy) = legacy_result(tx, thread, job)? else { return Ok(Action::Conflict) };
+                legacy
+            }
+            _ => return Ok(Action::Conflict),
+        };
+        // The model may resume a previously authorized integration, but a
+        // stream of automatic results must not restart the same retry forever.
+        // A new test, a user turn, live steering or a UI retry is independent.
+        if let Some(previous) = remote["integration_retry_cursor"].as_i64()
+            .filter(|_| expected.is_none() && test.is_none())
+        {
+            let automatic: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM turns WHERE thread_id = ?1 AND NOT finished
+                    AND request_id LIKE 'worker:%') AND NOT EXISTS (
+                    SELECT 1 FROM events WHERE thread_id = ?1 AND cursor > ?2
+                    AND json_extract(body, '$.type') = 'user_message'
+                    AND coalesce(json_extract(body, '$.steering.confirmed'), 1))",
+                params![thread, previous], |row| row.get(0),
+            )?;
+            if automatic {
+                return Ok(Action::Conflict);
+            }
+        }
+        let integration = &mut remote["integration"];
+        if batch.is_some() && integration["status"] != "stopped" {
+            return Ok(Action::Conflict);
+        }
+        let Some(cursor) = integration["after"].as_u64() else { return Ok(Action::Conflict) };
+        if expected.is_some_and(|expected| cursor != expected) {
+            return Ok(Action::Conflict);
+        }
+        if cursor == 0 && matches!(integration["status"].as_str(), Some("not_started" | "stopped")) {
+            ensure!(super::permission_mode(tx, thread)? != fuzukue_server_protocol::PermissionMode::Plan,
+                "Starting integration requires a writable permission mode");
+            if let Some(test) = test {
+                ensure!(integration["config"]["test"].is_null(), "This job already has a configured test");
+                integration["start_test"] = serde_json::to_value(test)?;
+            }
+        } else if integration["status"] != "stopped" || test.is_some() {
+            return Ok(Action::Conflict);
+        }
+        integration["status"] = "pending".into();
+        integration["reason"] = Value::Null;
+        let cursor = match batch {
+            Some(cursor) => cursor,
+            None => append(tx, thread, &EventBody::Progress {
+                text: "Toryo integration retry queued.".into(), worker_report: None,
+            })?,
+        };
+        remote["integration_retry"] = true.into();
+        remote["integration_retry_cursor"] = cursor.into();
+        remote["integration_batch"] = batch.is_some().into();
+        remote.as_object_mut().context("Invalid worker checkpoint")?.remove("batch_completed_todo_ids");
+        if batch.is_some() {
+            // The user already selected these stopped results. Keep the original
+            // handoff available to job_status and replace only unsent notices.
+            tx.execute(
+                "UPDATE external_events SET delivered = 1 WHERE thread_id = ?1 AND worker AND delivered = 0
+                 AND event_key = ?2",
+                params![thread, format!("\0worker:preflight-{job}")],
+            )?;
+            let closed: Option<String> = tx.query_row(
+                "UPDATE external_events SET delivered = 1 WHERE thread_id = ?1 AND worker AND delivered = 0
+                 AND event_key = ?2 AND json_extract(text, '$.status') IN ('failed', 'integration_stopped')
+                 AND json_extract(text, '$.worker_outcome') = 'succeeded'
+                 AND json_extract(text, '$.followups') IS NULL
+                 RETURNING json_extract(text, '$.completed_todo_ids')",
+                params![thread, format!("\0worker:{job}")], |row| row.get(0),
+            ).optional()?.flatten();
+            if let Some(ids) = closed {
+                remote["batch_completed_todo_ids"] = serde_json::from_str(&ids)?;
+            }
+        }
+        tx.execute("UPDATE worker_jobs SET remote = ?2 WHERE id = ?1", params![job, remote.to_string()])?;
+        Ok(Action::Accepted(cursor.try_into()?))
     }
 
     /// Pin the recovered workspace and test before sending the first enqueue.
@@ -553,7 +643,11 @@ impl Store {
                 job_id: job.id.clone(), event: event.clone(),
             });
             append(tx, &job.thread_id, &EventBody::Progress { text: reason.into(), worker_report })?;
-            if resolve_conflict && queue_conflict_resolution(tx, job, &[])? {
+            let resolving = resolve_conflict && queue_conflict_resolution(tx, job, &[])?;
+            if checkpoint["integration_batch"] == true {
+                return notify_integration_batch(tx, &job.thread_id, retry_cursor);
+            }
+            if resolving {
                 return Ok(());
             }
             notify(
@@ -906,6 +1000,7 @@ impl Store {
                      THEN json_object('host', json_extract(remote, '$.host'),
                          'job', json_extract(remote, '$.job'),
                          'workspace', json_extract(remote, '$.input.workspace'),
+                         'model', json_extract(remote, '$.input.model'),
                          'reported_outcome', json_extract(remote, '$.reported_outcome'),
                          'integration', json_remove(json_extract(remote, '$.integration'),
                              '$.report', '$.outcome', '$.legacy_failure'))
@@ -1018,6 +1113,48 @@ impl Store {
             Ok(true)
         })
     }
+}
+
+// Every retry saves its own progress immediately. Only the last member can
+// create a desk turn, including after a restart or a replay of a receipt.
+fn notify_integration_batch(tx: &Transaction<'_>, thread: &str, cursor: i64) -> Result<()> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT job.id, job.remote,
+                (SELECT id FROM worker_jobs WHERE resolves_job = job.id AND outcome IS NULL)
+         FROM worker_jobs job WHERE job.thread_id = ?1
+         AND json_extract(job.remote, '$.integration_retry_cursor') = ?2 ORDER BY job.rowid",
+    )?;
+    let mut rows = stmt.query(params![thread, cursor])?;
+    let mut reports = Vec::new();
+    while let Some(row) = rows.next()? {
+        let saved: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        if saved["integration_retry"] == true {
+            return Ok(());
+        }
+        let integration = &saved["integration"];
+        let status = integration["status"].as_str().context("Missing integration status")?;
+        let mut report = json!({
+            "type":"worker_event", "job_id":row.get::<_, String>(0)?,
+            "status":format!("integration_{status}"), "text":integration["reason"],
+            "integration":integration_summary(integration), "worker_outcome":saved["reported_outcome"],
+        });
+        if let Some(ids) = saved.get("batch_completed_todo_ids") {
+            report["completed_todo_ids"] = ids.clone();
+        }
+        if let Some(resolution) = row.get::<_, Option<String>>(2)? {
+            report["resolution_job"] = resolution.into();
+        }
+        reports.push(report);
+    }
+    let mut items = reports.into_iter();
+    let mut notice = items.next().context("Missing integration batch")?;
+    notice["also_completed"] = Value::Array(items.collect());
+    tx.execute(
+        "INSERT INTO external_events(thread_id, event_key, text, worker) VALUES (?1, ?2, ?3, 1)
+         ON CONFLICT(thread_id, event_key) DO NOTHING",
+        params![thread, format!("\0worker:integration-batch-{cursor}"), notice.to_string()],
+    )?;
+    Ok(())
 }
 
 // Older servers discarded the checkpoint for successful jobs that never
@@ -1236,18 +1373,29 @@ fn prompt_kind_text(kind: &PromptKind) -> &'static str {
     }
 }
 
-// Only merge successful completions already waiting behind a busy desk. Keep
-// every event and handoff separately addressable, and never wait to fill a batch.
+// Group adjacent reports of the same kind already waiting behind a busy desk.
+// Keep prompts, incomplete deliveries, failed implementations and explicit
+// batches separate. Never wait to fill a group.
 pub(super) fn admit_notices(tx: &Transaction<'_>, thread: &str, id: i64, text: &str) -> Result<()> {
-    fn eligible(event: &Value) -> bool {
-        event["type"] == "worker_event" && event["status"] == "completed"
-            && matches!(event["worker_outcome"].as_str(), Some("succeeded" | "no_change"))
-            && event["prompt_id"].is_null() && event["followups"].is_null()
+    fn group(event: &Value) -> Option<&str> {
+        if event["type"] != "worker_event" || !event["prompt_id"].is_null()
+            || !event["followups"].is_null() || !event["also_completed"].is_null()
+        {
+            return None;
+        }
+        let status = event["status"].as_str()?;
+        match status {
+            "completed" if matches!(event["worker_outcome"].as_str(), Some("succeeded" | "no_change")) => Some(status),
+            "failed" if event["worker_outcome"] == "succeeded"
+                && event["integration"]["status"] == "stopped" => Some(status),
+            "integration_integrated" | "integration_stopped" | "integration_preflight" => Some(status),
+            _ => None,
+        }
     }
     let cursor = append(tx, thread, &serde_json::from_str::<EventBody>(text)?)?;
     let mut first: Value = serde_json::from_str(text)?;
     let mut extra = Vec::new();
-    if eligible(&first) {
+    if let Some(kind) = group(&first) {
         let mut budget = (32 * 1024usize).saturating_sub(text.len());
         let mut stmt = tx.prepare_cached(
             "SELECT id, worker, text FROM external_events WHERE thread_id = ?1
@@ -1259,7 +1407,7 @@ pub(super) fn admit_notices(tx: &Transaction<'_>, thread: &str, id: i64, text: &
             let raw: String = row.get(2)?;
             if raw.len() > budget { break; }
             let event: Value = serde_json::from_str(&raw)?;
-            if !eligible(&event) { break; }
+            if group(&event) != Some(kind) { break; }
             budget -= raw.len();
             extra.push((row.get::<_, i64>(0)?, event));
         }
@@ -1320,6 +1468,14 @@ fn notify(
             event["integration"] = integration_view(&encoded)?;
             if worker_outcome == Some("succeeded") && event["integration"]["after"].is_u64() {
                 event["implementation"] = json!("implemented");
+                // A tested implementation can still be waiting for its checkout.
+                // Give it the integration notice instead of a worker error banner.
+                if status == "failed" && event["integration"]["status"] == "stopped"
+                    && job.resolves_job.is_none() && event["followups"].is_null()
+                {
+                    event["status"] = json!("integration_stopped");
+                    event["worker_completion"] = Value::Bool(true);
+                }
             }
         }
     }
@@ -1555,6 +1711,133 @@ mod tests {
         assert_eq!(work["jobs"], json!([]));
         assert_eq!(work["todos"][0]["id"], todo);
         assert_eq!(completion_notification(&db, &thread, &resolution.id)?["status"], "completed");
+        Ok(())
+    }
+
+    #[test]
+    fn batch_approvals_validate_every_card_before_waking_workers() -> Result<()> {
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let thread = db.create("Approvals")?.id;
+        db.admit(&thread, "start", "Work")?;
+        let mut worker_ids = Vec::new();
+        let ids = ["one".to_owned(), "two".to_owned()];
+        for id in &ids {
+            let (job_id, _) = db.delegate(&thread, "project", &json!({"instruction":id}), 2)?;
+            let job = db.active_workers()?.into_iter().find(|job| job.id == job_id).unwrap();
+            db.checkpoint_worker(&job, None, &[EventBody::WorkerPrompt {
+                prompt_id: id.clone(), job_id: job_id.clone(), kind: PromptKind::Approval,
+                text: "Run".into(), approval_choices: (id == "two").then_some(vec![false]),
+            }])?;
+            worker_ids.push(job_id);
+        }
+        let mut controls = db.subscribe_worker_controls();
+        let cursor = db.last_cursor(&thread)?;
+        assert_eq!(db.approve_batch(&thread, &ids, true)?, Action::Conflict);
+        assert_eq!(db.approve_batch(&thread, &["one".into(), "stale".into()], false)?, Action::Conflict);
+        assert_eq!(db.approve_batch(&thread, &["one".into(), "one".into()], false)?, Action::Conflict);
+        assert_eq!(db.last_cursor(&thread)?, cursor);
+        assert!(controls.try_recv().is_err());
+        assert!(db.worker_status(&thread, None)?.iter().all(|job| job.prompts.len() == 1));
+        db.remind_worker_prompts(i64::MAX)?;
+        assert!(matches!(db.approve_batch(&thread, &ids, false)?, Action::Accepted(_)));
+        assert!(db.worker_status(&thread, None)?.iter().all(|job| job.prompts.is_empty()));
+        worker_ids.sort();
+        assert_eq!(vec![controls.try_recv()?, controls.try_recv()?], worker_ids);
+        assert!(controls.try_recv().is_err());
+        db.checkpoint(&db.active_turn(&thread)?.unwrap(), None, None,
+            &[EventBody::TurnFinished { outcome: "completed".into() }])?;
+        assert!(!db.admit_external_events()?);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_retries_are_atomic_and_share_one_notice_across_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let db = Store::open(&path)?;
+        let thread = db.create("Deliveries")?.id;
+        db.admit(&thread, "start", "Work")?;
+        let mut selected = Vec::new();
+        for after in [3, 5] {
+            let todo = db.todo_add(&thread, &format!("Work {after}"))?;
+            let spec = json!({"instruction":format!("Work {after}"), "closes":[todo]});
+            let (id, _) = db.delegate(&thread, "project", &spec, 2)?;
+            let job = db.active_workers()?.pop().unwrap();
+            let saved = json!({"host":"host","job":format!("agent-{after}"),"reported_outcome":"succeeded",
+                "integration":{"status":"stopped","reason":"Dirty checkout","after":after,"tests":"passed"}});
+            db.checkpoint_worker(&job, Some(&saved.to_string()), &[])?;
+            db.finish_worker(&job, "failed", "Dirty checkout", None, None, None)?;
+            assert_eq!(completion_notification(&db, &thread, &id)?["status"], "integration_stopped");
+            selected.push((id, after));
+        }
+        let finish = [EventBody::TurnFinished { outcome: "completed".into() }];
+        db.checkpoint(&db.active_turn(&thread)?.unwrap(), None, None, &finish)?;
+        let cursor = db.last_cursor(&thread)?;
+        let mut stale = selected.clone();
+        stale[1].1 -= 1;
+        assert_eq!(db.queue_integration_batch(&thread, &stale)?, Action::Conflict);
+        assert_eq!(db.last_cursor(&thread)?, cursor);
+        assert!(db.active_workers()?.is_empty());
+        assert!(matches!(db.queue_integration_batch(&thread, &selected)?, Action::Accepted(_)));
+        assert_eq!(db.queue_integration_batch(&thread, &selected)?, Action::Conflict);
+        assert!(!db.admit_external_events()?);
+        drop(db);
+
+        for n in 0..2 {
+            let db = Store::open(&path)?;
+            let job = db.active_workers()?.into_iter().find(|j| j.id == selected[n].0).unwrap();
+            let mut saved: Value = serde_json::from_str(job.remote.as_deref().unwrap())?;
+            assert_eq!(saved["integration"]["after"], selected[n].1);
+            saved["integration_retry"] = false.into();
+            saved["integration"] = json!({"status":"integrated","after":selected[n].1+2,"reason":"Promoted"});
+            db.finish_integration_retry(&job, &saved, None, false)?;
+            db.finish_integration_retry(&job, &saved, None, false)?;
+            assert_eq!(db.admit_external_events()?, n == 1);
+        }
+        let db = Store::open(&path)?;
+        let turn = db.active_turn(&thread)?.unwrap();
+        let notice: Value = serde_json::from_str(&turn.text)?;
+        assert_eq!(notice["job_id"], selected[0].0);
+        assert_eq!(notice["status"], "integration_integrated");
+        assert_eq!(notice["also_completed"][0]["job_id"], selected[1].0);
+        assert_eq!(notice["also_completed"][0]["integration"]["status"], "integrated");
+        let done = db.todo_list(&thread, true)?;
+        assert_eq!(notice["completed_todo_ids"], json!([done[0].id]));
+        assert_eq!(notice["also_completed"][0]["completed_todo_ids"], json!([done[1].id]));
+        assert!(db.worker_status(&thread, None)?.iter().all(|job| job.status == "completed"));
+        assert_eq!(db.get(&thread)?.unwrap().events.iter()
+            .filter(|event| matches!(event.body, EventBody::WorkerEvent { .. })).count(), 1);
+        assert!(db.active_workers()?.is_empty());
+        let cursor = db.last_cursor(&thread)?;
+        assert!(matches!(db.queue_integration_batch(&thread, &selected)?, Action::Accepted(_)));
+        assert_eq!(db.last_cursor(&thread)?, cursor);
+        db.checkpoint(&turn, None, None, &finish)?;
+        assert!(!db.admit_external_events()?);
+        Ok(())
+    }
+
+    #[test]
+    fn retry_notification_does_not_start_another_attempt_without_a_user_action() -> Result<()> {
+        let db = Store::open(std::path::Path::new(":memory:"))?;
+        let thread = db.create("Check")?.id;
+        db.admit(&thread, "request", "Complete the project")?;
+        let (id, _) = db.delegate(&thread, "project", &json!({"instruction":"Save"}), 1)?;
+        let job = db.active_workers()?.pop().unwrap();
+        let saved = json!({"reported_outcome":"succeeded","integration":{"status":"stopped","after":4}});
+        db.checkpoint_worker(&job, Some(&saved.to_string()), &[])?;
+        db.finish_worker(&job, "failed", "Dirty checkout", None, None, None)?;
+        assert!(matches!(db.queue_integration_batch(&thread, &[(id.clone(), 4)])?, Action::Accepted(_)));
+        let job = db.active_workers()?.pop().unwrap();
+        let mut saved: Value = serde_json::from_str(job.remote.as_deref().unwrap())?;
+        saved["integration_retry"] = false.into();
+        saved["integration"] = json!({"status":"stopped","reason":"Dirty checkout","after":6});
+        db.finish_integration_retry(&job, &saved, None, false)?;
+        db.checkpoint(&db.active_turn(&thread)?.unwrap(), None, None,
+            &[EventBody::TurnFinished { outcome: "completed".into() }])?;
+        assert!(db.admit_external_events()?);
+        assert_eq!(db.queue_integration_retry(&thread, &id, None)?, Action::Conflict);
+        assert!(db.active_workers()?.is_empty());
+        assert!(matches!(db.queue_integration_retry(&thread, &id, Some(6))?, Action::Accepted(_)));
         Ok(())
     }
 

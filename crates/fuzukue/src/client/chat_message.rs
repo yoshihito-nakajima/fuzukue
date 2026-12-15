@@ -1,23 +1,12 @@
 use fuzukue_i18n::{FluentArgs, Locale};
 use gpui_kit::{
     base::SelectableText,
-    component::{
-        button::ButtonVariants as _, h_flex, notification::Notification, v_flex, Icon,
-        WindowExt as _,
-    },
+    component::{h_flex, menu::{ContextMenuExt as _, PopupMenuItem}, v_flex},
     div,
     prelude::*,
     AnyElement, ClipboardItem, Hsla,
 };
 use serde_json::Value;
-
-use crate::sizes::touch_button;
-
-struct CopiedMarkdown;
-
-fn markdown_clipboard(source: &str) -> ClipboardItem {
-    ClipboardItem::new_string(source.to_owned())
-}
 
 pub(super) fn source(
     index: usize,
@@ -26,38 +15,20 @@ pub(super) fn source(
     text: String,
     locale: Locale,
 ) -> impl IntoElement {
-    let label = locale.text("chat-copy-markdown");
     // Row indices are recycled when paging or switching tabs. Keep the
     // selection tied to the actual event and outside the file controls.
     let run = SelectableText::verbatim(format!("source-{thread}-{cursor}"), text.clone())
         .document_order(cursor);
-    v_flex()
+    div()
+        .id(format!("conversation-user-{index}"))
         .min_w_0()
-        .gap_1()
-        .child(
-            div()
-                .id(format!("conversation-user-{index}"))
-                .min_w_0()
-                .cursor_text()
-                .child(run),
-        )
-        .child(
-            h_flex().justify_end().child(
-                touch_button(format!("copy-user-{index}"))
-                    .icon(Icon::default().data(include_bytes!("../../assets/icons/copy.svg")))
-                    .label(label)
-                    .accessibility_label(label)
-                    .ghost()
-                    .on_click(move |_, window, cx| {
-                        cx.write_to_clipboard(markdown_clipboard(&text));
-                        window.push_notification(
-                            Notification::success(locale.text("chat-markdown-copied"))
-                                .id::<CopiedMarkdown>(),
-                            cx,
-                        );
-                    }),
-            ),
-        )
+        .cursor_text()
+        .child(run)
+        .context_menu(move |menu, _, _| {
+            let text = text.clone();
+            menu.item(PopupMenuItem::new(locale.text("chat-copy-message"))
+                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))))
+        })
 }
 
 fn count(locale: Locale, key: &str, n: usize) -> String {
@@ -103,7 +74,7 @@ mod tests {
     use super::*;
     use crate::{ComposerAction, Event, EventBody, Post, Request, Transcript};
     use gpui_kit::{
-        base::TextSelection, point, px, AppContext as _, Context, MouseButton, MouseDownEvent,
+        base::TextSelection, point, px, Context, MouseButton, MouseDownEvent,
         MouseMoveEvent, MouseUpEvent, PlatformInput, Render, Window, WindowOptions,
     };
 
@@ -238,10 +209,7 @@ mod tests {
     #[test]
     fn chat_followup_user_selection_and_copy_keep_exact_markdown() {
         let chat = start();
-        assert_eq!(
-            markdown_clipboard(&chat.lines[0].text).text().as_deref(),
-            Some(MARKDOWN)
-        );
+        assert_eq!(chat.lines[0].text, MARKDOWN);
         crate::test_app::headless()
             .with_assets(gpui_kit::assets::Assets)
             .run(|cx| {

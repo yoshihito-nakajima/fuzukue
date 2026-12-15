@@ -54,38 +54,32 @@ impl Runner {
                 cx.read_from_clipboard().and_then(|item| item.text())
             })
         };
-        let selected = cx.update_window(self.handle, |_, window, cx| -> Result<String> {
-            window.draw(cx).clear(cx);
-            let bounds = window
-                .shot_element_bounds("conversation-user-0")
-                .context("Missing user source")?;
-            let y = bounds.top() + px(8.);
-            mouse_drag(
-                window,
-                cx,
-                point(bounds.left() + px(1.), y),
-                point(bounds.right() - px(1.), y),
-                |_, _| Ok(()),
-            )?;
-            window.draw(cx).clear(cx);
-            Ok(TextSelection::selected_text(window, cx))
-        })??;
-        ensure!(
-            selected.trim_end_matches('\n') == "  **観測**  ",
-            "Unexpected selection {selected:?}"
-        );
-        self.key(cx, "ctrl-c")?;
-        ensure!(
-            clipboard(cx)?.as_deref() == Some(selected.as_str()),
-            "Native Copy changed the range"
-        );
-        self.capture(cx, "chat-user-selection.png")?;
-        self.click(cx, "copy-user-0")?;
-        ensure!(
-            clipboard(cx)?.as_deref() == Some(SOURCE),
-            "Markdown copy changed the source"
-        );
-        self.capture(cx, "chat-user-copy.png")?;
+        for (element, expected, capture) in [
+            ("conversation-user-0", "  **観測**  ", "chat-user-selection.png"),
+            ("conversation-reply-1", "**Reading the notes…**", "chat-reply-selection.png"),
+        ] {
+            self.wait_visible(cx, element).await?;
+            cx.update_window(self.handle, |_, window, cx| -> Result<()> {
+                window.draw(cx).clear(cx);
+                let bounds = window.shot_element_bounds(element).context("Missing chat message")?;
+                let y = bounds.top() + px(8.);
+                mouse_drag(
+                    window,
+                    cx,
+                    point(bounds.left() + px(1.), y),
+                    point(bounds.right() - px(1.), y),
+                    |_, _| Ok(()),
+                )?;
+                window.draw(cx).clear(cx);
+                ensure!(TextSelection::has_selection(window, cx), "No selection in {element}");
+                Ok(())
+            })??;
+            self.key(cx, "ctrl-c")?;
+            let actual = clipboard(cx)?.context("Missing clipboard text")?;
+            ensure!(actual.trim_end_matches('\n') == expected, "Unexpected Copy in {element}: {actual:?}");
+            self.capture(cx, capture)?;
+        }
+        self.assert_visible(cx, "copy-user-0", false)?;
 
         type_text(cx, "下書き")?;
         assert_button(cx, false)?;

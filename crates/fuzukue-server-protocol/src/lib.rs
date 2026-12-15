@@ -397,6 +397,8 @@ pub enum Request {
     ForwardGitHubIssue { thread_id: String, issue_id: u64 },
     ListGitHubInbox { thread_id: String },
     ForwardGitHubComment { thread_id: String, comment_id: u64 },
+    ApproveBatch { thread_id: String, prompt_ids: Vec<String>, approved: bool },
+    RetryIntegrationBatch { thread_id: String, jobs: Vec<(String, u64)> },
     RetryIntegration { thread_id: String, job_id: String, stopped_at: u64 },
     RunningWorkChallenge,
     RunningWorkStatus { query: RunningWorkQuery, proof: Vec<u8> },

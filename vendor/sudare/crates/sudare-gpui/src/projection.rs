@@ -102,6 +102,7 @@ pub(crate) fn project(
         parts,
         math_preview,
         open: &open,
+        skip: 0,
     };
     projection.nodes(snapshot.nodes(), TextStyle::Prose, None);
     projection.parts
@@ -113,6 +114,7 @@ struct Projector<'s> {
     parts: Vec<Part>,
     math_preview: bool,
     open: &'s dyn Fn(SourceRange) -> bool,
+    skip: usize,
 }
 
 impl Projector<'_> {
@@ -210,7 +212,6 @@ impl Projector<'_> {
 
     fn nodes(&mut self, nodes: &[Node], style: TextStyle, parent: Option<&str>) {
         let source = self.snapshot.source();
-        let mut skip = 0;
         for node in nodes {
             let span = node.span;
             let text = span.slice(source).unwrap();
@@ -309,7 +310,7 @@ impl Projector<'_> {
                 }
                 NodeKind::Trivia if text.starts_with('%') => self.replace(span, "", style),
                 NodeKind::Text | NodeKind::Trivia => {
-                    let mut start = skip.max(span.start);
+                    let mut start = self.skip.max(span.start);
                     for (i, _) in text.match_indices('~') {
                         let at = span.start + i;
                         if at > start {
@@ -332,50 +333,12 @@ impl Projector<'_> {
                         _ => '\u{300}',
                     };
                     let base = source.as_bytes()[span.end] as char;
-                    skip = span.end + 1;
-                    self.replace(SourceRange::new(span.start, skip), &format!("{base}{mark}"), style);
+                    self.skip = span.end + 1;
+                    self.replace(SourceRange::new(span.start, self.skip), &format!("{base}{mark}"), style);
                 }
                 _ => self.text(span, TextStyle::Source),
             }
         }
-    }
-}
-
-fn project_node(parts: &mut Vec<Part>, snapshot: &Snapshot, node: &Node, math_preview: bool, opened: bool) {
-    let source = snapshot.source();
-    match node.kind {
-        NodeKind::Heading(level) if !opened => {
-            let title = node.heading_title().unwrap_or(node.span);
-            push_text(parts, source, title, TextStyle::Heading(level), true);
-        }
-        NodeKind::Heading(_) => {
-            push_text(parts, source, node.span, TextStyle::Source, true);
-        }
-        NodeKind::Math(kind) => {
-            let display = matches!(kind, MathKind::DisplayDollar | MathKind::Brackets);
-            if math_preview && !opened
-                && let Some(spans) = node.math_spans()
-                && let Some(input) = snapshot.formula_input(node.span.start)
-            {
-                parts.push(Part {
-                    span: node.span,
-                    text: node.span.slice(source).unwrap().to_owned(),
-                    kind: PartKind::Math {
-                        spans,
-                        body: input.into_latex().into_owned(),
-                        number: None,
-                        align: None,
-                    },
-                    block: if display { Block::Both } else { Block::Inline },
-                });
-                return;
-            }
-            push_text(parts, source, node.span, TextStyle::Source, display);
-        }
-        NodeKind::Text | NodeKind::Trivia => {
-            push_text(parts, source, node.span, TextStyle::Prose, false);
-        }
-        _ => push_text(parts, source, node.span, TextStyle::Source, false),
     }
 }
 

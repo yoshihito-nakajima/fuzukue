@@ -83,6 +83,7 @@ impl Access<'_> {
 #[derive(Default, Clone, Copy)]
 struct WorkCapabilities {
     followups: bool,
+    batch: bool,
     activity: bool,
 }
 
@@ -768,6 +769,7 @@ impl Server {
                         negotiation::CREATE_FILE_PROTOCOL,
                         negotiation::TAB_WORK_EVENTS,
                         negotiation::DESK_REPLY_PREVIEW,
+                        negotiation::BATCH_WORK_ACTIONS,
                         negotiation::CHAT_FOLLOWUPS,
                         negotiation::DESK_ACTIVITY,
                     ];
@@ -792,6 +794,7 @@ impl Server {
                     tab_work_events = ack.supports(negotiation::TAB_WORK_EVENTS);
                     role_model_stream = ack.supports(negotiation::ROLE_MODEL_STREAM);
                     desk_reply_preview = ack.supports(negotiation::DESK_REPLY_PREVIEW);
+                    work_caps.batch = ack.supports(negotiation::BATCH_WORK_ACTIONS);
                     work_caps.followups = ack.supports(negotiation::CHAT_FOLLOWUPS);
                     work_caps.activity = ack.supports(negotiation::DESK_ACTIVITY);
                     chat_title_updates = ack.supports(negotiation::CHAT_TITLE_UPDATES);
@@ -868,6 +871,9 @@ impl Server {
                 }
                 Ok(Request::WatchConversationAlerts) => {
                     return self.watch_conversation_alerts(&mut input, &mut output, chat_title_updates).await;
+                }
+                Ok(Request::ApproveBatch { .. } | Request::RetryIntegrationBatch { .. }) if !work_caps.batch => {
+                    send(&mut output, error("unsupported_capability", "Negotiate batch_work_actions first")).await?;
                 }
                 Ok(Request::ChangeFollowup { .. }) if !work_caps.followups => {
                     send(&mut output, error("unsupported_capability", "Negotiate chat_followups first")).await?;
@@ -1511,6 +1517,16 @@ impl Server {
                 let action = self.store.answer(&thread_id, &prompt_id, &text)?;
                 action_response(thread_id, action)
             }
+            Request::ApproveBatch { thread_id, prompt_ids, approved } => {
+                let action = self.store.approve_batch(&thread_id, &prompt_ids, approved)?;
+                self.announce_changes();
+                action_response(thread_id, action)
+            }
+            Request::RetryIntegrationBatch { thread_id, jobs } => {
+                let action = self.store.queue_integration_batch(&thread_id, &jobs)?;
+                self.announce_changes();
+                action_response(thread_id, action)
+            }
             Request::RetryIntegration { thread_id, job_id, stopped_at } => {
                 let action = self.store.queue_integration_retry(&thread_id, &job_id, Some(stopped_at))?;
                 if matches!(action, Action::Conflict) {
@@ -1673,12 +1689,26 @@ impl Server {
         let mut changed = self.subscribe_changes();
         let mut titles = None;
         let mut previous = self.store.conversation_event_tail()?;
+        let mut sounded = std::collections::HashMap::<(String, bool), std::time::Instant>::new();
         send(output, Response::ConversationAlertsReady).await?;
         loop {
             changed.borrow_and_update();
             let current = self.store.conversation_event_tail()?;
-            if current > previous && self.store.has_conversation_alert(previous, current)? {
-                send(output, Response::ConversationAlert).await?;
+            if current > previous {
+                // Ring immediately for the first item. Other threads or a new
+                // approval after a completion must remain independently audible.
+                let now = std::time::Instant::now();
+                sounded.retain(|_, at| now.duration_since(*at) < std::time::Duration::from_millis(1500));
+                let mut ring = false;
+                for key in self.store.conversation_alerts(previous, current)? {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = sounded.entry(key) {
+                        entry.insert(now);
+                        ring = true;
+                    }
+                }
+                if ring {
+                    send(output, Response::ConversationAlert).await?;
+                }
             }
             previous = current;
             if chat_title_updates {
@@ -1760,6 +1790,9 @@ impl Server {
                 }
             }
             let mut work = self.store.open_work(id)?;
+            if work_caps.batch {
+                work["batch_work_actions"] = true.into();
+            }
             if let Some(desk) = work["desk"].as_object_mut() {
                 if !work_caps.followups {
                     desk.remove("followups");

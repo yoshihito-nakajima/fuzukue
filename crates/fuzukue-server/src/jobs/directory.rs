@@ -61,14 +61,32 @@ impl Automatic {
     }
 }
 
+// Another job can already be opening the same directory. Repeat only
+// revalidation of the path or its one-job snapshot, never submission.
+async fn retry_busy<T, F: std::future::Future<Output = Result<T>>>(mut read: impl FnMut() -> F) -> Result<T> {
+    for delay in [50, 150, 400, 800] {
+        match read().await {
+            Err(error) if workspace_busy(&error) => {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            result => return result,
+        }
+    }
+    read().await
+}
+
+fn workspace_busy(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<RemoteError>().is_some_and(|e| e.kind() == "WorkspaceBusy")
+}
+
 pub(super) async fn open(route: &Toryo, call: &Value) -> Result<String> {
-    let workspace = match route.agent(call.clone(), "workspace_info").await {
+    let workspace = match retry_busy(|| route.agent(call.clone(), "workspace_info")).await {
         Err(error) if error.is::<crate::bridge::MissingCapability>() => {
             // Older hosts reject unknown fields. Negotiation failed before
             // the first frame was sent, so the old request is safe to send.
             let mut legacy = call.clone();
             legacy.as_object_mut().unwrap().remove("mode");
-            route.agent(legacy, "workspace_info").await?
+            retry_busy(|| route.agent(legacy.clone(), "workspace_info")).await?
         }
         result => result?,
     };
@@ -114,7 +132,7 @@ pub(super) async fn select_working_directory(
     let selected = if for_job {
         let mut scoped = call.clone();
         scoped["for_job"] = json!(true);
-        match route.agent(scoped, "workspace_info").await {
+        match retry_busy(|| route.agent(scoped.clone(), "workspace_info")).await {
             Err(error) if error.is::<crate::bridge::MissingCapability>() => open(route, &call).await,
             result => result.and_then(|workspace| Ok(text_field(&workspace, "id")?.to_owned())),
         }
@@ -207,7 +225,12 @@ pub(super) async fn select_working_directory(
                 return Ok(Selection::Declined);
             }
             let card = format!("directory-{mode:?}-{digest:x}-{generation}");
-            let automatic = current == PermissionMode::AllowAll && !scoped;
+            // Seatbelt's local Allow All decision is scoped to one job. A
+            // disqualified job or revoked grant must not silently become a
+            // permanent approval for this folder.
+            let local_seatbelt = policy.runner == "macos-seatbelt"
+                && matches!(route.connection, Some(EnvironmentConnection::ThisPc { .. }));
+            let automatic = current == PermissionMode::AllowAll && !local_seatbelt;
             if let Some(decision) = server.store.prompt_decision(turn, &card)? {
                 // A disconnect can leave the decision saved before Toryo confirms
                 // the grant. Automatic decisions have no open worker prompt.
@@ -229,9 +252,9 @@ pub(super) async fn select_working_directory(
                 };
                 // Toryo verifies the owner, both paths and the exact live
                 // policy under its snapshot lock. This saves no grant.
-                match route.agent(json!({
+                match retry_busy(|| route.agent(json!({
                     "op":"observe_directory_job", "directory":scope,
-                }), "version").await {
+                }), "version")).await {
                     Ok(version) => {
                         if version["ws"] != id {
                             return Ok(Selection::Invalid("Unexpected directory snapshot"));
@@ -315,9 +338,21 @@ pub(super) async fn select_working_directory(
             return Ok(Selection::Paused);
         }
         // Toryo rechecks the pinned directory, exact reviewed policy and owner.
-        route.command(json!({
+        if let Err(error) = route.command(json!({
             "op":"approve_weak_isolation", "request":request, "workspace":id, "reviewed":policy,
-        }), "workspace").await?;
+        }), "workspace").await {
+            if !workspace_busy(&error) {
+                return Err(error);
+            }
+            // A concurrent approval can win and open the workspace first.
+            // Accept that grant only if the exact reviewed policy is live.
+            let live: WorkspaceExecution = serde_json::from_value(route.command(json!({
+                "op":"workspace_execution", "workspace":id, "mode":mode,
+            }), "workspace_execution").await?)?;
+            if !live.approved || live.policy != policy {
+                return Err(error);
+            }
+        }
     }
     // Re-resolve the original path, including symlinks, before taking the snapshot.
     let opened = open(route, &call).await?;
@@ -374,6 +409,26 @@ fn review_text(folder: &str, policy: &ExecutionPolicy) -> String {
         "Toryo の実行許可 · {folder:?}\n{access}（{:?}） · {network}\n{limits}\nこの作業先・ユーザー・ホストと同じ実行方針に限り次回以降も有効（{} / {} / {} v{}）。\n{revoke} {}",
         policy.mode, policy.host, policy.backend, policy.runner, policy.revision, policy.workspace.0,
     )
+}
+
+#[tokio::test]
+async fn concurrent_directory_open_retries_only_workspace_busy() -> Result<()> {
+    let mut attempts = 0;
+    let result = retry_busy(|| {
+        attempts += 1;
+        std::future::ready(match attempts {
+            1 => Err(RemoteError(json!("WorkspaceBusy")).into()),
+            _ => Ok("open"),
+        })
+    }).await?;
+    assert_eq!((result, attempts), ("open", 2));
+    let result = retry_busy(|| {
+        attempts += 1;
+        std::future::ready(Err::<(), _>(RemoteError(json!("Forbidden")).into()))
+    }).await;
+    assert!(result.is_err());
+    assert_eq!(attempts, 3);
+    Ok(())
 }
 
 #[cfg(test)]

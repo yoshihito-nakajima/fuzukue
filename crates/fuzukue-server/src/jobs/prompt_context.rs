@@ -9,7 +9,11 @@ const INLINE_SPEC_BYTES: usize = 1024;
 pub(super) fn add_open_todos(input: &mut Value, store: &Store, thread: &str) -> Result<()> {
     let mut todos = Vec::new();
     let mut job_reports = Map::new();
-    for item in store.open_todos_with_reports(thread)? {
+    let Some(items) = store.open_todos_with_reports(thread)? else {
+        input["open_todos"] = store.prompt_todos(thread)?;
+        return Ok(());
+    };
+    for item in items {
         let mut row = serde_json::to_value(&item.todo)?;
         // Manual notes, imported history and frozen completions may differ from
         // the current links. Never infer job IDs from free-form report text.
@@ -32,7 +36,10 @@ pub(super) fn add_open_todos(input: &mut Value, store: &Store, thread: &str) -> 
     }
     input["open_todos"] = Value::Array(todos);
     if !job_reports.is_empty() {
-        omit_notification_body(&input["worker_event"], &mut job_reports);
+        let notice = &input["worker_event"];
+        for event in std::iter::once(notice).chain(notice["also_completed"].as_array().into_iter().flatten()) {
+            omit_notification_body(event, &mut job_reports);
+        }
         input["job_reports"] = Value::Object(job_reports);
     }
     Ok(())
@@ -389,7 +396,8 @@ mod tests {
         let full = list(json!({}))?;
         assert_eq!(full, serde_json::to_value(db.todo_list(&thread, false)?)?);
         let mut before = json!({"open_todos":full});
-        let mut after = json!({"open_todos":db.prompt_todos(&thread)?});
+        let mut after = json!({});
+        add_open_todos(&mut after, db, &thread)?;
         compact_lossless(&mut before);
         compact(&mut after);
         let old_bytes = before.to_string().len();

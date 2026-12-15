@@ -96,6 +96,7 @@ impl Connection {
             negotiation::CREATE_FILE_PROTOCOL,
             negotiation::TAB_WORK_EVENTS,
             negotiation::DESK_REPLY_PREVIEW,
+            negotiation::BATCH_WORK_ACTIONS,
             negotiation::CHAT_FOLLOWUPS,
             negotiation::DESK_ACTIVITY,
             negotiation::CLIENT_PUSH_UPDATE,
@@ -159,6 +160,11 @@ impl Connection {
     }
 
     fn append_request(&mut self, buffer: &mut Vec<u8>, request: &Request) -> Result<()> {
+        if matches!(request, Request::ApproveBatch { .. } | Request::RetryIntegrationBatch { .. })
+            && self.supports(negotiation::BATCH_WORK_ACTIONS) != Some(true)
+        {
+            anyhow::bail!("Server update required for batch work actions");
+        }
         if matches!(request, Request::ChangeFollowup { .. })
             && self.supports(negotiation::CHAT_FOLLOWUPS) != Some(true)
         {

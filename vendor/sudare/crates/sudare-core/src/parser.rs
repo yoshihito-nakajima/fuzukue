@@ -1165,7 +1165,7 @@ pub(crate) fn command_spec(name: &str, math: bool) -> Option<CommandSpec> {
         "\\numberwithin" | "\\newaliascnt" if !math =>
             (Command(Declaration), &[Required, Required]),
         "\\newtheorem" if !math =>
-            (Command(Declaration), &[Required, Optional, Required, Optional]),
+            (Command(Declaration), &[Star, Required, Optional, Required, Optional]),
         "\\ref" | "\\autoref" | "\\eqref" | "\\cref" if !math =>
             (Command(Reference), &[Required]),
         "\\cite" | "\\bibitem" if !math => (Command(Reference), &[Optional, Required]),

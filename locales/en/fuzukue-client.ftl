@@ -598,3 +598,9 @@ fuzukue-client-followup-pending = Pending · Sent together in order after this t
 fuzukue-client-followup-cancel = Cancel
 fuzukue-client-followup-editing = Edit pending message
 fuzukue-client-followup-changed = This message was delivered or changed elsewhere. Your edit could not be saved.
+
+fuzukue-client-review-approvals = Review approvals
+fuzukue-client-review-retries = Review integration retries
+fuzukue-client-approve-selected = Approve selected
+fuzukue-client-retry-selected = Retry selected integrations
+fuzukue-client-batch-stale = Items changed, reopen to review

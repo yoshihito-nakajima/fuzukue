@@ -132,8 +132,9 @@ pub(super) fn check_continuation(tx: &Transaction<'_>, turn: &super::Turn, spec:
     if linked.is_empty() {
         return Ok(());
     }
-    ensure!(matches!(event["status"].as_str(), Some("completed" | "failed" | "interrupted"))
-        && event["prompt_id"].is_null(), "This notification cannot start TODO work");
+    let completed = matches!(event["status"].as_str(), Some("completed" | "failed" | "interrupted"))
+        || event["worker_completion"] == true;
+    ensure!(completed && event["prompt_id"].is_null(), "This notification cannot start TODO work");
     let mut duplicate = tx.prepare_cached(
         "SELECT EXISTS (SELECT 1 FROM todo_worker_jobs WHERE job_id = ?1 AND todo_id = ?2)"
     )?;
@@ -274,16 +275,14 @@ impl Store {
                         WHERE draft.job_id IS NOT NULL AND draft.start_origin IS NULL AND type = 'integer'
                     )),
                     job.outcome IS NULL,
-                    coalesce(json_extract(job.remote, '$.input.model'), (
+                    coalesce(json_extract(job.remote, '$.input.model'), json_extract(job.remote, '$.model'), (
                         SELECT json_extract(event.body, '$.model')
                         FROM events event
-                        WHERE job.outcome IS NULL
-                          AND event.thread_id = job.thread_id AND event.cursor >= job.origin
+                        WHERE event.thread_id = job.thread_id AND event.cursor >= job.origin
                           AND json_extract(event.body, '$.type') = 'worker_status'
                           AND json_extract(event.body, '$.job_id') = job.id
-                          AND json_extract(event.body, '$.status') IN ('draft', 'queued')
                           AND json_extract(event.body, '$.model') IS NOT NULL
-                        ORDER BY event.cursor LIMIT 1
+                        ORDER BY event.cursor DESC LIMIT 1
                     ), json_extract(job.spec, '$.model')),
                     json_extract(job.remote, '$.overview.plan'),
                     json_extract(job.remote, '$.overview.active[#-1][1]'),
@@ -461,8 +460,17 @@ impl Store {
 
     // Read the links and the displayed evidence together. Use the same order and
     // closing rule as refresh_worker_evidence, including done items still active.
-    pub(crate) fn open_todos_with_reports(&self, thread: &str) -> Result<Vec<TodoWithReports>> {
+    pub(crate) fn open_todos_with_reports(&self, thread: &str) -> Result<Option<Vec<TodoWithReports>>> {
         self.read(|conn| {
+            // Small shared reports fit inline. Avoid loading long histories or
+            // looking up each draft when the prompt only needs an index.
+            let inline = conn.prepare_cached(&format!("{VISIBLE_TODOS}
+                SELECT coalesce(sum(length(CAST(todo.evidence AS BLOB))), 0) BETWEEN 1 AND 8192
+                FROM visible_todos visible JOIN thread_todos todo ON todo.id = visible.id"))?
+                .query_row([thread], |row| row.get::<_, bool>(0))?;
+            if !inline {
+                return Ok(None);
+            }
             let mut links = conn.prepare(
                 "SELECT link.job_id, link.evidence FROM todo_worker_jobs link
                  JOIN thread_todos todo ON todo.id = link.todo_id
@@ -479,7 +487,7 @@ impl Store {
                 };
                 items.push(TodoWithReports { todo, reports });
             }
-            Ok(items)
+            Ok(Some(items))
         })
     }
 

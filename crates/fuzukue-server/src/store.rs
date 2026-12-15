@@ -737,6 +737,21 @@ impl Store {
         })
     }
 
+    // A stale selection is an ordinary conflict, not a database error. Commit
+    // only if every item passed the same checks as its single-action request.
+    fn write_batch(&self, f: impl FnOnce(&Transaction<'_>) -> Result<Action>) -> Result<Action> {
+        self.access("write", |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let action = f(&tx)?;
+            if matches!(action, Action::Accepted(_)) {
+                tx.commit()?;
+            } else {
+                tx.rollback()?;
+            }
+            Ok(action)
+        })
+    }
+
     #[cfg(test)]
     pub fn create(&self, title: &str) -> Result<Thread> {
         self.create_with_permission(title, PermissionMode::default())
@@ -861,22 +876,26 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn has_conversation_alert(&self, after: i64, through: i64) -> Result<bool> {
+        Ok(!self.conversation_alerts(after, through)?.is_empty())
+    }
+
+    pub(crate) fn conversation_alerts(&self, after: i64, through: i64) -> Result<Vec<(String, bool)>> {
         self.read(|conn| {
-            Ok(conn.query_row(
-                "SELECT EXISTS (
-                     SELECT 1 FROM events WHERE rowid > ?1 AND rowid <= ?2
+            let mut statement = conn.prepare(
+                "SELECT DISTINCT thread_id, json_extract(body, '$.type') IN ('approval', 'worker_prompt')
+                     FROM events WHERE rowid > ?1 AND rowid <= ?2
                      AND (json_extract(body, '$.type') = 'approval'
                          OR (json_extract(body, '$.type') = 'turn_finished'
                              AND json_extract(body, '$.outcome') = 'completed')
                          OR (json_extract(body, '$.type') = 'worker_status'
                              AND json_extract(body, '$.status') = 'completed')
                          OR (json_extract(body, '$.type') = 'worker_prompt'
-                             AND json_extract(body, '$.kind') = 'approval'))
-                 )",
-                params![after, through],
-                |row| row.get(0),
-            )?)
+                             AND json_extract(body, '$.kind') = 'approval'))",
+            )?;
+            let rows = statement.query_map(params![after, through], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 
@@ -1186,36 +1205,78 @@ impl Store {
         })
     }
 
+    pub(crate) fn approve_batch(&self, thread: &str, prompt_ids: &[String], approved: bool) -> Result<Action> {
+        let mut workers = std::collections::BTreeSet::new();
+        let action = self.write_batch(|tx| {
+            let mut last = Action::Conflict;
+            let mut seen = std::collections::HashSet::new();
+            for prompt_id in prompt_ids {
+                if !seen.insert(prompt_id) {
+                    return Ok(Action::Conflict);
+                }
+                let mut wake = None;
+                let event = EventBody::ApprovalDecided { prompt_id: prompt_id.clone(), approved };
+                last = Self::decide_in(tx, thread, prompt_id, &PromptKind::Approval, &event, &mut wake)?;
+                if !matches!(last, Action::Accepted(_)) {
+                    return Ok(last);
+                }
+                if let Some(job) = wake {
+                    // An approval answered in this group no longer needs its
+                    // own desk turn or a reminder queued before the answer.
+                    tx.execute(
+                        "UPDATE external_events SET delivered = 1 WHERE thread_id = ?1 AND worker
+                         AND delivered = 0 AND event_key IN (?2, ?3)
+                         AND json_extract(text, '$.prompt_id') = ?4",
+                        params![thread, format!("\0worker:{prompt_id}"), format!("\0worker:reminder:{prompt_id}"), prompt_id],
+                    )?;
+                    workers.insert(job);
+                }
+            }
+            Ok(last)
+        })?;
+        if matches!(action, Action::Accepted(_)) {
+            for job in workers {
+                let _ = self.3.send(job);
+            }
+        }
+        Ok(action)
+    }
+
     fn decide(&self, id: &str, prompt_id: &str, kind: PromptKind, event: EventBody) -> Result<Action> {
         let mut wake = None;
-        let action = self.write(|tx| {
-            if title(tx, id)?.is_none() {
-                return Ok(Action::Missing);
-            }
-            if matches!(event, EventBody::WorkerAnswered { .. }) {
-                return jobs::decide(tx, id, prompt_id, &kind, &event, &mut wake);
-            }
-            let Some((turn, Some(pending), None)) = active(tx, id)? else {
-                return jobs::decide(tx, id, prompt_id, &kind, &event, &mut wake);
-            };
-            if pending != prompt_id {
-                return jobs::decide(tx, id, prompt_id, &kind, &event, &mut wake);
-            }
-            if prompt_kind(tx, id, turn, prompt_id)? != kind {
-                return Ok(Action::Conflict);
-            }
-            let cursor = append(tx, id, &event)?;
-            tx.execute(
-                "UPDATE turns SET pending = NULL WHERE thread_id = ?1 AND cursor = ?2",
-                params![id, turn],
-            )?;
-            Ok(Action::Accepted(cursor as u64))
-        })?;
+        let action = self.write(|tx| Self::decide_in(tx, id, prompt_id, &kind, &event, &mut wake))?;
         // Notify only after the worker can read the committed answer.
         if let Some(job) = wake {
             let _ = self.3.send(job);
         }
         Ok(action)
+    }
+
+    fn decide_in(
+        tx: &Transaction<'_>, id: &str, prompt_id: &str, kind: &PromptKind, event: &EventBody,
+        wake: &mut Option<String>,
+    ) -> Result<Action> {
+        if title(tx, id)?.is_none() {
+            return Ok(Action::Missing);
+        }
+        if matches!(event, EventBody::WorkerAnswered { .. }) {
+            return jobs::decide(tx, id, prompt_id, kind, event, wake);
+        }
+        let Some((turn, Some(pending), None)) = active(tx, id)? else {
+            return jobs::decide(tx, id, prompt_id, kind, event, wake);
+        };
+        if pending != prompt_id {
+            return jobs::decide(tx, id, prompt_id, kind, event, wake);
+        }
+        if prompt_kind(tx, id, turn, prompt_id)? != *kind {
+            return Ok(Action::Conflict);
+        }
+        let cursor = append(tx, id, event)?;
+        tx.execute(
+            "UPDATE turns SET pending = NULL WHERE thread_id = ?1 AND cursor = ?2",
+            params![id, turn],
+        )?;
+        Ok(Action::Accepted(cursor as u64))
     }
 
     pub fn prompt_decision(&self, turn: &Turn, prompt_id: &str) -> Result<Option<EventBody>> {
@@ -1661,7 +1722,7 @@ mod tests {
         db.insert_attachment(&file)?;
         assert_eq!(post()?, Admission::Queued);
         assert_eq!(db.admit_message(&id, "next", "", &[], true)?, Admission::Conflict);
-        assert!(db.remove_attachment(&id, &file.id)?.is_none());
+        assert!(matches!(db.remove_attachment(&id, &file.id)?, AttachmentRemoval::Queued));
         let turn = db.active_turn(&id)?.unwrap();
         db.checkpoint(&turn, None, Some("approval"), &[EventBody::Approval {
             prompt_id: "approval".into(), text: "Proceed?".into(),

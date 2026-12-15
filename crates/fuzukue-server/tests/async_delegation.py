@@ -355,8 +355,13 @@ timeout = 10000
         start()
         events = snapshot()["events"]
         notifications = [e for e in events if e["type"] == "worker_event"]
-        assert [(e["job_id"], e["status"]) for e in notifications] == [(beta, "cancelled"), (alpha, "completed")]
-        event = next(e for e in notifications if e["job_id"] == alpha)
+        # The synthetic bridge lacks integration_preflight. Each job warns once,
+        # in either order, and neither warning is replayed on restart.
+        preflight = [e for e in notifications if e["status"] == "integration_preflight"]
+        assert sorted(e["job_id"] for e in preflight) == sorted([alpha, beta]), notifications
+        results = [e for e in notifications if e["status"] != "integration_preflight"]
+        assert [(e["job_id"], e["status"]) for e in results] == [(beta, "cancelled"), (alpha, "completed")], results
+        event = results[-1]
         assert "WAIT_ALPHA_COMPLETE" in event["text"]
         assert sum(e.get("text") == f"Worker {alpha} · follow-up 2 · delivered" for e in events) == 1
         assert any(e["type"] == "reply_delta" for e in events[event["cursor"]:])

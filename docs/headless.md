@@ -20,11 +20,11 @@
 
 `FUZUKUE_SHOT_DIRECTORY_REVIEW=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、Mac の作業先の承認カードを `mac-directory-review.png` に保存します。架空のパスと作業先 ID を使い、承認・却下の両方が表示されるまで待ちます。実際の実行許可は変更しません。
 
-`FUZUKUE_SHOT_FOLLOWUPS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、架空の会話で進行中の作業と承認待ちの作業を `desk-activity.png` に、ツール実行中の送信待ち一覧を `desk-followups.png` に保存します。先頭のメッセージを開いた編集欄は `desk-followup-edit.png`、狭い画面での受付の承認待ちは `desk-approval.png` で確認できます。未対応の接続先での送信抑止、編集をやめた後の表示、応答終了時の表示の消去も検査します。プロバイダーには接続しません。
+`FUZUKUE_SHOT_FOLLOWUPS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、架空の会話で進行中の作業と承認待ちの作業を `desk-activity.png` に、ツール実行中の送信待ち一覧を `desk-followups.png` に保存します。先頭のメッセージを開いた編集欄は `desk-followup-edit.png`、狭い画面での受付の承認待ちは `desk-approval.png` で確認できます。狭い画面で、追送後の複数項目の維持（`desk-steering-narrow.png`）、完了時と停止時の消去（`desk-complete-narrow.png`、`desk-stopping-narrow.png`）も確認します。承認と取り込み再試行の対象選択は `desk-batch-approval.png` と `desk-batch-integration.png` に保存します。プロバイダーには接続しません。
 
 `FUZUKUE_SHOT_CONTEXT=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、架空の会話の使用率をタップし、手動圧縮のメニュー、処理中、失敗、圧縮後の使用率待ちを `context-menu.png`、`context-running.png`、`context-failed.png`、`context-awaiting.png` に保存します。選択前の送信抑止、履歴・TODO・下書きの保持、圧縮中と完了後の Dev の再起動保留理由も確認します。プロバイダーには接続しません。
 
-`FUZUKUE_SHOT_CHAT_FOLLOWUP=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client /tmp/fuzukue-chat` は、架空の発言をドラッグして Ctrl+C で一部をコピーし、ボタンで Markdown 全文をコピーします。日本語、行頭・行末の空白、改行、コードフェンスを含む内容を照合し、`chat-user-selection.png` と `chat-user-copy.png` に保存します。返信中は入力欄のボタンが 1 つだけ表示されます。文字や添付があれば送信、空欄や空白だけなら停止に切り替わります。添付のアップロード中や失敗時は送信が無効になります。空白だけの Ctrl+Enter、IME 変換中の Ctrl+Enter、送信の連打で返信が止まらず、重複も発生しないことを検査します。Ctrl+Enter とクリックで追記を 2 件送信し、入力を消してから現在の返信を停止します。送信待ちの順序と停止後に書いた下書きも照合します。入力中、空欄、配信後の画面は順に `chat-followups-queued.png`、`chat-followups-stop.png`、`chat-followups-delivered.png` です。受付の応答だけを模擬し、送信待ちには実際の会話ストアを使います。英語は `FUZUKUE_HARNESS_LANG=en` で確認します。実機では Mac の Cmd+C と Cmd+Enter、Windows の Ctrl+C と Ctrl+Enter、両方の IME 変換中の送信抑止も確認します。
+`FUZUKUE_SHOT_CHAT_FOLLOWUP=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client /tmp/fuzukue-chat` は、架空のユーザー発言と AI の返信の一部をドラッグして Ctrl+C でコピーします。ユーザー発言では日本語と前後の空白を含む原文、返信では選択した太字の Markdown 記法を照合し、`chat-user-selection.png` と `chat-reply-selection.png` に保存します。ユーザー発言の全文は右クリックメニューからコピーできます。返信中は入力欄のボタンが 1 つだけ表示されます。文字や添付があれば送信、空欄や空白だけなら停止に切り替わります。対応する接続先では、送信ボタンを右クリックし「返答のあとに送信」を選ぶと、編集や取り消しのできる送信待ち一覧に追加できます。添付のアップロード中や失敗時は送信が無効になります。空白だけの Ctrl+Enter、IME 変換中の Ctrl+Enter、送信の連打で返信が止まらず、重複も発生しないことを検査します。Ctrl+Enter とクリックで追記を 2 件送信し、入力を消してから現在の返信を停止します。送信待ちの順序と停止後に書いた下書きも照合します。入力中、空欄、配信後の画面は順に `chat-followups-queued.png`、`chat-followups-stop.png`、`chat-followups-delivered.png` です。受付の応答だけを模擬し、送信待ちには実際の会話ストアを使います。英語は `FUZUKUE_HARNESS_LANG=en` で確認します。実機では Mac の Cmd+C と Cmd+Enter、Windows の Ctrl+C と Ctrl+Enter、両方の IME 変換中の送信抑止も確認します。
 
 通常のシナリオでは、チャットの入力欄と履歴、読み取り専用文書に上下キーの押下とリピートを送ります。1 回ごとにウィンドウの行高とスクロール量を照合し、入力欄のフォーカス、改行・折り返し、選択、IME の変換中、末尾の追従と過去の履歴を追加した後の表示位置を検査します。チャットで上に 3 行移動する前後を `arrows-chat-before.png` と `arrows-chat-after.png` に、文書で下に 2 行移動する前後を `arrows-document-before.png` と `arrows-document-after.png` に保存します。
 
@@ -326,7 +326,7 @@ Mac 実機ではテスト用の標準ユーザーで次を確認します。
 
 最初に常駐をオフにした状態で Finder から開きます。起動から 30 秒後にも履歴を開けること、`sh scripts/doctor-mac.sh` で `Toryo listening` と表示されること、`~/.fuzukue-dev/launcher.log` で接続拒否が増え続けていないことを確認します。⌘Q で終了し、両サーバーが停止したらもう一度開いて同じ確認を繰り返します。バンドル内のスクリプトを直接実行すると Finder 経由の起動と終了を検証できません。
 
-1. インストール直後は「全体設定」の「常駐する」がオフで、開発版のログイン項目がないことを確認します。「常駐する」と「ログイン時に起動」をオンにして設定を開き直し、登録がそのユーザーに限られていることを確認します。
+1. インストール直後は「全体設定」の「常駐する」がオフで、開発版のログイン項目がないことを確認します。「常駐する」と「ログイン時に Dev を起動する」をオンにして設定を開き直し、登録がそのユーザーに限られていることを確認します。
 2. ログアウトして再ログインします。ウィンドウが開かず、アクティビティモニタで開発版の `fuzukue-server` と `toryo-server` が各 1 プロセスだけ動いていることを確認し、PID を記録します。
 3. Finder から開き、テスト用の仕事を開始して最後のウィンドウを閉じます。Dock から開き直し、同じ PID で仕事の進捗・結果が見えることを確認します。⌘Q でも繰り返し、連続して開いても画面とプロセスが重複しないことを確認します。
 4. 「新版で再起動」と「前の版に戻す」では、ウィンドウを閉じた後、作業完了を待って指定した版に一度だけ切り替わることを確認します。再起動を選ばずに閉じた場合は、画面が勝手に開かないことも確認します。
