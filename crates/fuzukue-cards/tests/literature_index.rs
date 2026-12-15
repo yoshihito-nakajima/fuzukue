@@ -134,6 +134,46 @@ fn point_resolves_section_claims_and_refreshes_on_section_edits() {
     );
 }
 
+#[test]
+fn source_depth_search_counts_and_evidence_order_refresh() {
+    let (_temp, base, _) = synthetic();
+    let root = base.join("Lantern");
+    put(&root, "src/ledger.md", "---\nid: ledger\ntitle: Ledger\ntype: database\n---\n");
+    put(&root, "src/bibliography.md", "---\nid: bibliography\ntitle: Bibliography\n---\n");
+    put(&root, "src/covered.md", "---\nid: covered\ntitle: Covered\ncoverage: 2020-2025\n---\n");
+    put(&root, "search/screening.txt", " {\"id\":1,\"decisions\":[]} \n\n {\"id\":2} \n {\"id\":3,\"decisions\":null} \n");
+    put(&root, "pool/points.yaml", "observation: {claims: {main: reader}, sections: [summary], records: [survey]}\n");
+    let mut exporter = Exporter::new(&root, Options::default()).unwrap();
+    assert!(exporter.refresh().unwrap().published);
+    let (index, shards) = payload(&base);
+    for (id, expected) in [("ledger", "records"), ("bibliography", "bib"), ("covered", "records")] {
+        assert_eq!(detail(&index, &shards, "source", id)["source_info"]["depth"], expected);
+    }
+    assert_eq!(detail(&index, &shards, "record", "survey")["record"]["source_info"]["depth"], "records");
+    assert_eq!(detail(&index, &shards, "claim", "reader")["searches"][0]["hits"], "3");
+    assert_eq!(detail(&index, &shards, "claim", "reader")["searches"][0]["screened"], "2");
+    let incoming = link_ids(&evidence(&index, &shards, "lit:reader").1, "incoming");
+    assert!(incoming.iter().position(|id| id == "lit:summary").unwrap()
+        < incoming.iter().position(|id| id == "lit:observation").unwrap());
+    assert_eq!(link_ids(&evidence(&index, &shards, "lit:observation").1, "links"),
+        ["lit:summary", "lit:survey", "lit:reader"]);
+
+    put(&root, "src/ledger.md", "---\nid: ledger\ntitle: Ledger\ntype: list\ndepth: primary\n---\n");
+    put(&root, "search/screening.txt", " {\"id\":1} \n");
+    assert!(exporter.refresh().unwrap().published);
+    let (updated, shards) = payload(&base);
+    assert_ne!(index["generation"], updated["generation"]);
+    assert_eq!(detail(&updated, &shards, "record", "survey")["record"]["source_info"]["depth"], "primary");
+    assert_eq!(detail(&updated, &shards, "claim", "reader")["searches"][0]["hits"], "1");
+
+    put(&root, "search/screening.yaml", "date: '2025-03-10'\nhits: 12\nscreened: 8\n");
+    assert!(exporter.refresh().unwrap().published);
+    let (without_ids, shards) = payload(&base);
+    let search = &detail(&without_ids, &shards, "claim", "reader")["searches"][0];
+    assert_eq!(search["hits"], "12");
+    assert_eq!(search["screened"], "8");
+}
+
 fn synthetic() -> (TempDir, PathBuf, Options) {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
@@ -163,7 +203,7 @@ fn synthetic() -> (TempDir, PathBuf, Options) {
         "---\nid: waiting\nkind: gap\ntags: {medium: catalogue}\n---\n## 予約資料不足\n",
     );
     put(&base, "Lantern/search/screening.yaml", "date: '2025-03-10'\nhits: 12\nscreened: 8\nquery: Do not export this query\nids_file: search/screening.txt\n");
-    put(&base, "Lantern/search/screening.txt", "ledger\n");
+    put(&base, "Lantern/search/screening.txt", "{\"id\":1,\"decisions\":[]}\n{\"id\":2,\"decisions\":[]}\n{\"id\":3,\"decisions\":[]}\n{\"id\":4,\"decisions\":[]}\n{\"id\":5,\"decisions\":[]}\n{\"id\":6,\"decisions\":[]}\n{\"id\":7,\"decisions\":[]}\n{\"id\":8,\"decisions\":[]}\n{\"id\":9}\n{\"id\":10}\n{\"id\":11}\n{\"id\":12}\n");
     put(
         &base,
         "Lantern/pool/items.yaml",

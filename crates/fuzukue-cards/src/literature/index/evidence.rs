@@ -256,6 +256,7 @@ struct Node {
 
 struct Graph {
     nodes: BTreeMap<String, Node>,
+    order: Vec<String>,
     edges: usize,
 }
 
@@ -294,6 +295,7 @@ impl Graph {
                 token(hash).then_some((k.as_str()?.to_owned(), hash.to_owned()))
             })
             .collect();
+        self.order.push(key.clone());
         self.nodes.insert(
             key,
             Node {
@@ -309,7 +311,8 @@ impl Graph {
     fn connect(&mut self, namespace: &str, harness: &Harness, imports: &Imports) {
         let mut edges = Vec::new();
         let mut changed = BTreeSet::new();
-        for (id, node) in &self.nodes {
+        for id in &self.order {
+            let node = &self.nodes[id];
             let owner = id.split_once(':').unwrap().0;
             let mut seen = BTreeSet::new();
             for target in node.targets.iter().filter(|id| seen.insert(*id)) {
@@ -442,6 +445,7 @@ pub(super) fn graph(
     let anchors = read_mapping(input, "pool/anchors.yaml")?;
     let mut graph = Graph {
         nodes: BTreeMap::new(),
+        order: Vec::new(),
         edges: 0,
     };
     for (ordinal, entry) in entries.iter().enumerate() {
