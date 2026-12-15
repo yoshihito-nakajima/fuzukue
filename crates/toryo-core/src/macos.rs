@@ -376,7 +376,7 @@ fn run_in_sandbox(
         ));
     }
     if let Some(cache) = offline_cache {
-        match crate::offline_cargo::configure(cache, &work, &scratch) {
+        match crate::offline_cargo::configure(cache, &work, &scratch, &context.command.argv) {
             Ok(Some(home)) => {
                 env.push(("CARGO_HOME", home.into_os_string()));
                 env.push(("CARGO_NET_OFFLINE", "true".into()));

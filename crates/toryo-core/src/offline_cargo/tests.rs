@@ -16,6 +16,10 @@ version = "1.0.0"
 source = "git+https://example.invalid/git-fixture?rev=0123456789012345678901234567890123456789#0123456789012345678901234567890123456789"
 "#;
 
+fn configure_root(cache: &Path, work: &Path, scratch: &Path) -> io::Result<Option<PathBuf>> {
+    configure(cache, work, scratch, &["cargo".into(), "test".into()])
+}
+
 struct Fixture {
     _temp: tempfile::TempDir,
     root: PathBuf,
@@ -41,6 +45,146 @@ impl Fixture {
         fs::write(work.join("Cargo.lock"), LOCK).unwrap();
         work
     }
+
+    fn workspaces(&self) -> (PathBuf, PathBuf) {
+        let work = self.work("work");
+        fs::write(
+            work.join("Cargo.toml"),
+            "[workspace]\nmembers = ['member']\nexclude = ['client', 'standalone']\n",
+        ).unwrap();
+        for package in ["member", "client/member", "standalone"] {
+            fs::create_dir_all(work.join(package)).unwrap();
+            fs::write(
+                work.join(package).join("Cargo.toml"),
+                "[package]\nname = 'sample'\nversion = '0.1.0'\n",
+            ).unwrap();
+        }
+        fs::write(work.join("client/Cargo.toml"), "[workspace]\nmembers = ['member']\n").unwrap();
+        let client_lock = LOCK.replace("git-fixture", "client-fixture");
+        let vendor = self.cache.join("offline-cargo")
+            .join(format!("{:x}", Sha256::digest(&client_lock)))
+            .join("vendor");
+        for dir in ["client", "standalone", "member"] {
+            // The stale member lock must not override its workspace.
+            fs::write(work.join(dir).join("Cargo.lock"), &client_lock).unwrap();
+        }
+        fs::create_dir_all(&self.vendor).unwrap();
+        fs::create_dir_all(&vendor).unwrap();
+        (work, vendor)
+    }
+
+    fn config(&self, work: &Path, args: &[&str]) -> io::Result<Option<String>> {
+        let scratch = tempfile::tempdir_in(&self.root)?;
+        let argv = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let home = configure(&self.cache, work, scratch.path(), &argv);
+        if !matches!(home, Ok(Some(_))) {
+            assert!(!scratch.path().join(".cargo").exists());
+        }
+        home?.map(|home| fs::read_to_string(home.join("config.toml"))).transpose()
+    }
+}
+
+#[test]
+fn offline_cargo_selects_one_workspace_for_direct_and_env_commands() {
+    let fixture = Fixture::new();
+    let (work, client_vendor) = fixture.workspaces();
+    let check = |args: &[&str], vendor: &Path, source: &str, other: &str| {
+        let config = fixture.config(&work, args).unwrap().unwrap();
+        let table: Table = config.parse().unwrap();
+        assert_eq!(table["source"]["vendored-sources"]["directory"].as_str(), vendor.to_str());
+        assert!(config.contains(source));
+        assert!(!config.contains(other));
+    };
+    for args in [
+        &["cargo", "test"][..],
+        &["cargo", "build", "--manifest-path=Cargo.toml"],
+        &["cargo", "test", "--manifest-path", "./member/Cargo.toml"],
+        &["cargo", "test", "--", "--manifest-path=client/Cargo.toml"],
+        &["/bin/sh", "-c", "cargo test"],
+    ] {
+        check(args, &fixture.vendor, "git-fixture", "client-fixture");
+    }
+    for args in [
+        &["cargo", "test", "--locked", "--manifest-path", "client/Cargo.toml"][..],
+        &["cargo", "build", "--manifest-path=client/member/Cargo.toml"],
+        &["cargo", "test", "--manifest-path=standalone/Cargo.toml"],
+        &[
+            "/usr/bin/env", "PATH=/tools/bin:/usr/bin", "RUSTC=/tools/bin/rustc",
+            "/tools/bin/cargo", "test", "--offline", "--manifest-path=./client/Cargo.toml",
+            "--", "--manifest-path=Cargo.toml",
+        ],
+        &["/usr/bin/env", "PATH=/tools/bin", "cargo", "build", "--manifest-path", "client/Cargo.toml"],
+    ] {
+        check(args, &client_vendor, "client-fixture", "git-fixture");
+    }
+}
+
+#[test]
+fn offline_cargo_missing_nested_seed_or_lock_never_uses_outer_seed() {
+    let fixture = Fixture::new();
+    let (work, vendor) = fixture.workspaces();
+    let args = &["cargo", "test", "--manifest-path=client/member/Cargo.toml"];
+    fs::remove_dir(&vendor).unwrap();
+    assert!(fixture.config(&work, args).unwrap().is_none());
+    fs::create_dir(&vendor).unwrap();
+    fs::remove_dir(&fixture.vendor).unwrap();
+    assert!(fixture.config(&work, &["cargo", "test"]).unwrap().is_none());
+    fs::remove_file(work.join("Cargo.lock")).unwrap();
+    assert!(fixture.config(&work, args).unwrap().unwrap().contains("client-fixture"));
+    fs::create_dir(&fixture.vendor).unwrap();
+    fs::write(work.join("Cargo.lock"), LOCK).unwrap();
+    fs::remove_file(work.join("client/Cargo.lock")).unwrap();
+    assert!(fixture.config(&work, args).unwrap().is_none());
+}
+
+#[test]
+fn offline_cargo_rejects_ambiguous_or_unsafe_manifest_arguments() {
+    let fixture = Fixture::new();
+    let (work, _) = fixture.workspaces();
+    for args in [
+        &["cargo", "test", "--manifest-path"][..],
+        &["cargo", "test", "--manifest-path="],
+        &["cargo", "test", "--manifest-path", "Cargo.toml", "--manifest-path=client/Cargo.toml"],
+        &["cargo", "build", "--manifest-path", "/client/Cargo.toml"],
+        &["cargo", "build", "--manifest-path=member/../client/Cargo.toml"],
+        &["cargo", "test", "--manifest-path=client/Cargo.lock"],
+        &["cargo", "test", "--manifest-path=missing/Cargo.toml"],
+        &["cargo", "-Cclient", "test"],
+        &["cargo", "test", "--lockfile-path=client/Cargo.lock"],
+        &["/usr/bin/env", "-i", "cargo", "test", "--manifest-path=client/Cargo.toml"],
+        &["/usr/bin/env", "CARGO_HOME=/elsewhere", "cargo", "test"],
+    ] {
+        assert!(fixture.config(&work, args).is_err(), "{args:?}");
+    }
+    let args = &["cargo", "build", "--manifest-path=member/Cargo.toml"];
+    for content in ["[invalid", "[package]\nworkspace = '../../outside'"] {
+        fs::write(work.join("member/Cargo.toml"), content).unwrap();
+        assert!(fixture.config(&work, args).is_err());
+    }
+}
+
+#[test]
+fn offline_cargo_rejects_links_along_manifest_lock_and_bundle_paths() {
+    let fixture = Fixture::new();
+    let (work, vendor) = fixture.workspaces();
+    let args = &["cargo", "test", "--manifest-path=client/member/Cargo.toml"];
+    for path in [
+        work.join("client/member/Cargo.toml"),
+        work.join("client/member"),
+        work.join("client/Cargo.toml"),
+        work.join("client/Cargo.lock"),
+        vendor.parent().unwrap().to_owned(),
+    ] {
+        let saved = fixture.root.join("saved");
+        fs::rename(&path, &saved).unwrap();
+        symlink(&saved, &path).unwrap();
+        assert!(fixture.config(&work, args).is_err(), "{path:?}");
+        fs::remove_file(&path).unwrap();
+        fs::rename(saved, path).unwrap();
+    }
+    fs::remove_file(work.join("Cargo.toml")).unwrap();
+    symlink("client/Cargo.toml", work.join("Cargo.toml")).unwrap();
+    assert!(fixture.config(&work, &["cargo", "test"]).is_err());
 }
 
 #[test]
@@ -59,7 +203,7 @@ fn offline_cargo_concurrent_jobs_get_private_config_for_the_same_sources() {
         let scratch = work.join("scratch");
         fs::create_dir(&scratch).unwrap();
         barrier.wait();
-        let home = configure(&fixture.cache, &work, &scratch).unwrap().unwrap();
+        let home = configure_root(&fixture.cache, &work, &scratch).unwrap().unwrap();
         assert_eq!(home, scratch.join(".cargo"));
         assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
         let config: Table = fs::read_to_string(home.join("config.toml")).unwrap().parse().unwrap();
@@ -91,14 +235,14 @@ fn offline_cargo_missing_bundle_or_lock_uses_the_existing_launch_fallback() {
     let work = fixture.work("work");
     let scratch = fixture.root.join("scratch");
     fs::create_dir(&scratch).unwrap();
-    assert!(configure(&fixture.cache, &work, &scratch).unwrap().is_none());
+    assert!(configure_root(&fixture.cache, &work, &scratch).unwrap().is_none());
     fs::create_dir_all(fixture.vendor.parent().unwrap()).unwrap();
-    assert!(configure(&fixture.cache, &work, &scratch).unwrap().is_none());
+    assert!(configure_root(&fixture.cache, &work, &scratch).unwrap().is_none());
     fs::create_dir(&fixture.vendor).unwrap();
     fs::write(work.join("Cargo.lock"), format!("{LOCK}\n# modified")).unwrap();
-    assert!(configure(&fixture.cache, &work, &scratch).unwrap().is_none());
+    assert!(configure_root(&fixture.cache, &work, &scratch).unwrap().is_none());
     fs::remove_file(work.join("Cargo.lock")).unwrap();
-    assert!(configure(&fixture.cache, &work, &scratch).unwrap().is_none());
+    assert!(configure_root(&fixture.cache, &work, &scratch).unwrap().is_none());
     assert!(!scratch.join(".cargo").exists());
 }
 
@@ -112,14 +256,14 @@ fn offline_cargo_rejects_cache_links_and_keeps_projects_separate() {
     let other = crate::build_cache::worker_root(
         &fixture.root.join("state"), &fixture.root.join("other-repo"),
     );
-    assert!(configure(&other, &work, &scratch).unwrap().is_none());
+    assert!(configure_root(&other, &work, &scratch).unwrap().is_none());
     fs::create_dir(&other).unwrap();
     symlink(fixture.cache.join("offline-cargo"), other.join("offline-cargo")).unwrap();
-    assert_eq!(configure(&other, &work, &scratch).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(configure_root(&other, &work, &scratch).unwrap_err().kind(), io::ErrorKind::InvalidData);
 
     fs::remove_dir(&fixture.vendor).unwrap();
     symlink(&scratch, &fixture.vendor).unwrap();
-    assert_eq!(configure(&fixture.cache, &work, &scratch).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(configure_root(&fixture.cache, &work, &scratch).unwrap_err().kind(), io::ErrorKind::InvalidData);
     assert!(!scratch.join(".cargo").exists());
 }
 

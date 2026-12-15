@@ -3,23 +3,32 @@ use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
+mod manifest;
+
 /// Use an operator-prepared Cargo vendor directory for this exact lockfile.
 /// Only the generated config goes in the test home. Seatbelt keeps the
 /// management cache outside the test's writable roots.
-pub(crate) fn configure(cache: &Path, work: &Path, scratch: &Path) -> io::Result<Option<PathBuf>> {
+pub(crate) fn configure(
+    cache: &Path,
+    work: &Path,
+    scratch: &Path,
+    argv: &[String],
+) -> io::Result<Option<PathBuf>> {
+    let lock_path = manifest::lock_path(work, argv)?;
     let seeds = cache.join("offline-cargo");
     if !real_directory(&seeds)? {
         return Ok(None);
     }
-    let Some(mut lock) = crate::git::open_regular(work, Path::new("Cargo.lock"))
+    let Some(mut lock) = crate::git::open_regular(work, &lock_path)
         .map_err(io::Error::other)?
     else {
         return Ok(None);
     };
     let (_, digest) = crate::git::hash_file(&mut lock)?;
     let digest = sha2::digest::Output::<sha2::Sha256>::from(digest);
-    let vendor = seeds.join(format!("{digest:x}")).join("vendor");
-    if !real_directory(&vendor)? {
+    let bundle = seeds.join(format!("{digest:x}"));
+    let vendor = bundle.join("vendor");
+    if !real_directory(&bundle)? || !real_directory(&vendor)? {
         return Ok(None);
     }
 
