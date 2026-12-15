@@ -74,18 +74,20 @@ displays license and terms information as text.
 
 ## Manuscript and method evidence
 
-Place the optional corpora beside the literature project in the authorized
-workspace. For example, place `Lantern`, `Manuscript` and `Method` in the
-same directory. Supply the namespace-to-directory bindings and any fingerprint
-files explicitly. Paths in these options are relative to the literature
-project's parent directory.
+Supply the namespace-to-directory bindings and any fingerprint files
+explicitly. Paths in these options are relative to the literature project's
+parent directory in the authorized workspace. Corpus roots can be siblings
+of the project or nested below its parent, such as `Books/Demo/Manuscript`.
+Roots must be distinct and non-overlapping, outside the literature project,
+and reachable without hidden components, traversal or symlinks. The exporter
+scans only the declared roots and their supported card layouts.
 
 ```sh
 /usr/bin/python3 -I -B scripts/export-literature-index.py \
   --trusted-lit "$TRUSTED_LIT_PY" --project-root "$CORPUS_DIRECTORY" \
-  --literature-namespace lit --writing writing=Manuscript --method method=Method \
+  --literature-namespace lit --writing writing=Books/Demo/Manuscript --method method=Method \
   --fingerprints method=Method/fingerprints.json \
-  --fingerprints writing=Manuscript/fingerprints.json
+  --fingerprints writing=Books/Demo/Manuscript/fingerprints.json
 ```
 
 Each fingerprint file is optional. Supply previously prepared JSON such as
@@ -104,12 +106,15 @@ runs with the operator's file permissions.
 - Method reads `pool/**/*.md`, `src/*.md` and
   `route/*/{card,map,finding}/*.md`. Set `id` and optionally `title`.
   Dependencies come from `requires`, `evidence`, `realizes`, `shows` and
-  `produced_by`. A bare method ID refers to the card's own namespace.
+  `produced_by` and `references`. These fields accept IDs and `{card: id}`
+  relations. A bare method ID refers to the card's own namespace.
   Use `anchors` keyed by the referenced ID. Qualify IDs for cross-corpus links.
 - Literature uses claim and record `ext`, local dependencies, source and record
   relationships, project sections and points, and the authored items in route
   sections. Route section IDs appear as `lit:route.section`. Local literature
-  anchors come from the adapter's citer-to-target mapping.
+  anchors come from the adapter's citer-to-target mapping, with route sections
+  keyed as `route/section`. Referenced search records use the adapter's local
+  fingerprint API and appear by ID, with no query body in the index.
 
 Cards support JSON objects between the Markdown front matter delimiters.
 YAML requires a trusted adapter that exposes PyYAML. The exporter rejects duplicate
@@ -128,7 +133,10 @@ known consumers as a review candidate, including through cycles. A match
 confirms fingerprint equality. Review status still comes from the literature
 adapter. The exporter does not rewrite anchors, resolve offsets into manuscript
 prose, or infer links from names. The optional v1 evidence catalogue has up to
-20,000 summaries. Each node loads one generation-bound 512 KiB evidence file.
+20,000 summaries within the same 4 MiB manifest. A local entry node may omit a
+title that duplicates the catalogue title. The client uses the entry ordinal
+after checking the node kind and ID. V1 nodes with explicit titles still open.
+Each node loads one generation-bound 512 KiB evidence file.
 
 Select review candidates for unread claims, stale reviews, findings or changed
 dependencies. The panel shows the selected TODO text and the destination

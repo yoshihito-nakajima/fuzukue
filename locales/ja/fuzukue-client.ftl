@@ -558,4 +558,5 @@ literature-evidence-no-matches = 一致する項目がありません
 literature-evidence-open-entry = 文献項目を開く
 
 literature-evidence-fingerprint = 指紋のみ
+literature-evidence-search = 検索記録
 literature-evidence-open-route = 読書ルートを開く

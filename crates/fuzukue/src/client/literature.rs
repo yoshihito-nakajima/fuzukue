@@ -195,7 +195,7 @@ fn valid_id(id: &str) -> bool {
 impl Manifest {
     fn parse(text: &str) -> Result<Self> {
         ensure!(text.len() <= MAX_DOCUMENT_VIEW_BYTES, "Index exceeds size limit");
-        let index: Self = serde_json::from_str(text)?;
+        let mut index: Self = serde_json::from_str(text)?;
         ensure!(
             index.format == "fuzukue-literature" && index.version == 1,
             "Unsupported literature index"
@@ -229,7 +229,7 @@ impl Manifest {
                 "Invalid literature entry"
             );
         }
-        evidence::validate(&index)?;
+        evidence::resolve_titles(&mut index)?;
         Ok(index)
     }
 }

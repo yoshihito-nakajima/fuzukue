@@ -193,7 +193,7 @@ impl Literature {
             .label(format!(
                 "{} · {} · {}",
                 self.locale.text(node.kind.key()),
-                node.title,
+                node.title(),
                 node.id
             ))
             .selected(self.evidence.selected == Some(ordinal))
@@ -231,7 +231,7 @@ impl Literature {
         let text = format!(
             "{} · {} · {}",
             self.locale.text(reason_key),
-            node.title,
+            node.title(),
             node.id
         );
         let item = candidate(&self.file, node, reason, text.clone());
@@ -380,7 +380,7 @@ impl Literature {
             .gap_2();
         if let Some(node) = self.evidence.selected.and_then(|i| index.evidence.get(i)) {
             panel = panel
-                .child(div().text_xl().child(node.title.clone()))
+                .child(div().text_xl().child(node.title().to_owned()))
                 .child(div().child(node.id.clone()));
             if let Some(route) = &node.route {
                 panel = panel.child(self.field("literature-evidence-section", route, cx));
@@ -477,7 +477,7 @@ impl Literature {
         );
         let matches = index.evidence.iter().enumerate().filter(|(_, node)| {
             matches_query(
-                &normalize(&format!("{} {}", node.id, node.title)),
+                &normalize(&format!("{} {}", node.id, node.title())),
                 &self.query,
             )
         });

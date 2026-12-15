@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 #[derive(Deserialize)]
 pub(super) struct Node {
     pub id: String,
-    pub title: String,
+    title: Option<String>,
     pub kind: KindLabel,
     pub entry: Option<usize>,
     pub path: Option<String>,
@@ -13,6 +13,12 @@ pub(super) struct Node {
     pub review: Option<Reason>,
     #[serde(default)]
     pub impacted: bool,
+}
+
+impl Node {
+    pub fn title(&self) -> &str {
+        self.title.as_deref().expect("validated evidence title")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -24,6 +30,7 @@ pub(super) enum KindLabel {
     Point,
     Claim,
     Record,
+    Search,
     Source,
     Ambiguous,
     Fingerprint,
@@ -38,6 +45,7 @@ impl KindLabel {
             Self::Point => "literature-evidence-point",
             Self::Claim => "literature-claims",
             Self::Record => "literature-records",
+            Self::Search => "literature-evidence-search",
             Self::Source => "literature-sources",
             Self::Ambiguous => "literature-evidence-ambiguous",
             Self::Fingerprint => "literature-evidence-fingerprint",
@@ -112,7 +120,7 @@ impl Status {
     }
 }
 
-pub(super) fn validate(index: &Manifest) -> Result<()> {
+pub(super) fn resolve_titles(index: &mut Manifest) -> Result<()> {
     ensure!(
         index.evidence.len() <= ENTRY_LIMIT,
         "Too many evidence nodes"
@@ -125,11 +133,12 @@ pub(super) fn validate(index: &Manifest) -> Result<()> {
         "Unordered evidence index"
     );
     let mut entries = HashSet::new();
-    for node in &index.evidence {
-        ensure!(
-            node.id.split_once(':').is_some() && valid_id(&node.id) && node.title.len() <= 512,
-            "Invalid evidence node"
-        );
+    for node in &mut index.evidence {
+        let (namespace, id) = node
+            .id
+            .split_once(':')
+            .filter(|_| valid_id(&node.id))
+            .ok_or_else(|| anyhow::anyhow!("Invalid evidence node"))?;
         if let Some(ordinal) = node.entry {
             let kind = match node.kind {
                 KindLabel::Claim => Kind::Claim,
@@ -137,19 +146,46 @@ pub(super) fn validate(index: &Manifest) -> Result<()> {
                 KindLabel::Source => Kind::Source,
                 _ => anyhow::bail!("Invalid evidence entry kind"),
             };
-            ensure!(
-                entries.insert(ordinal)
-                    && index
-                        .entries
-                        .get(ordinal)
-                        .is_some_and(|entry| entry.kind == kind
-                            && node
-                                .id
-                                .split_once(':')
-                                .is_some_and(|(_, id)| id == entry.id)),
-                "Invalid evidence entry"
-            );
+            let entry = index
+                .entries
+                .get(ordinal)
+                .filter(|entry| entry.kind == kind && id == entry.id)
+                .ok_or_else(|| anyhow::anyhow!("Invalid evidence entry"))?;
+            ensure!(entries.insert(ordinal), "Duplicate evidence entry");
+            if node.title.is_none() {
+                ensure!(
+                    namespace.len() <= 48
+                        && namespace
+                            .as_bytes()
+                            .first()
+                            .is_some_and(u8::is_ascii_alphabetic)
+                        && namespace
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                        && id.len() <= 200
+                        && !id
+                            .chars()
+                            .any(|c| c.is_whitespace() || matches!(c, ':' | '/' | '\\'))
+                        && node.path.is_none()
+                        && node.route.is_none()
+                        && !entry.title.is_empty()
+                        && entry.title.len() <= 512
+                        && !entry.title.chars().any(|c| c < ' ')
+                        && (entry.title == entry.id
+                            || !entry.title.split_whitespace().any(|part| {
+                                part.starts_with(['/', '~', '\\'])
+                                    || part.contains(":\\")
+                                    || part.contains(":/")
+                            })),
+                    "Invalid compact evidence entry"
+                );
+                node.title = Some(entry.title.clone());
+            }
         }
+        ensure!(
+            node.title.as_ref().is_some_and(|title| title.len() <= 512),
+            "Invalid evidence title"
+        );
     }
     Ok(())
 }
@@ -166,15 +202,18 @@ impl Location {
         if !relative(path) || !path.ends_with(".md") {
             return None;
         }
-        let (root, path_in_root) = path.split_once('/')?;
-        if root == self.project {
+        let (first, path_after_first) = path.split_once('/')?;
+        if first.eq_ignore_ascii_case(&self.project) {
             return None;
         }
-        let parts: Vec<_> = path_in_root.split('/').collect();
+        let parts: Vec<_> = path_after_first.split('/').collect();
         let supported = match (kind, parts.as_slice()) {
-            (KindLabel::Writing, ["cards", _, _]) => true,
-            (KindLabel::Method, ["src", _] | ["route", _, "card" | "map" | "finding", _]) => true,
-            (KindLabel::Method, ["pool", _, ..]) => true,
+            (KindLabel::Writing, [.., "cards", _, _]) => true,
+            (
+                KindLabel::Method,
+                [.., "src", _] | [.., "route", _, "card" | "map" | "finding", _],
+            ) => true,
+            (KindLabel::Method, [dirs @ .., _]) => dirs.contains(&"pool"),
             _ => false,
         };
         supported.then(|| self.at(path))
@@ -207,6 +246,59 @@ pub(super) fn candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn literature_compact_titles_match_v1_and_require_matching_entries() {
+        let title = "巡回図書館の利用";
+        let mut data = json!({
+            "format": "fuzukue-literature", "version": 1,
+            "generation": "a".repeat(32), "title": "Lantern",
+            "entries": [
+                {"id": "reader", "kind": "claim", "title": title, "class": "gap"},
+                {"id": "reader", "kind": "record", "title": "記録"},
+                {"id": "other", "kind": "claim", "title": "別の主張", "class": "gap"},
+            ],
+            "evidence": [{"id": "lit:reader", "kind": "claim", "entry": 0, "review": "unread"}]
+        });
+        let compact = Manifest::parse(&data.to_string()).unwrap();
+        data["evidence"][0]["title"] = json!(title);
+        let full = Manifest::parse(&data.to_string()).unwrap();
+        let file = DocumentFile {
+            id: "index".into(),
+            locator: DocumentLocator {
+                toryo_id: "local".into(),
+                root_id: "root".into(),
+                relative_path: "Lantern.fuzukue-literature.json".into(),
+            },
+        };
+        let todo = |node: &Node| candidate(&file, node, "unread", node.title().to_owned());
+        let compact = todo(&compact.evidence[0]);
+        let full = todo(&full.evidence[0]);
+        assert_eq!((compact.key, compact.text), (full.key, full.text));
+
+        data["evidence"][0]["title"] = json!("Authored legacy title");
+        let old = Manifest::parse(&data.to_string()).unwrap();
+        assert_eq!(old.evidence[0].title(), "Authored legacy title");
+
+        let parse_node = |node| {
+            let mut data = data.clone();
+            data["evidence"][0] = node;
+            Manifest::parse(&data.to_string())
+        };
+        for node in [
+            json!({"id": "lit:reader", "kind": "claim"}),
+            json!({"id": ":reader", "kind": "claim", "entry": 0}),
+            json!({"id": "lit:reader", "kind": "claim", "entry": 9}),
+            json!({"id": "lit:reader", "kind": "claim", "entry": 1}),
+            json!({"id": "lit:reader", "kind": "claim", "entry": 2}),
+            json!({"id": "lit:reader", "kind": "search", "entry": 0}),
+            json!({"id": "lit:reader", "kind": "claim", "entry": 0, "route": "main"}),
+        ] {
+            assert!(parse_node(node.clone()).is_err(), "{node}");
+        }
+        assert!(parse_node(json!({"id": "lit:query", "kind": "search", "title": "query"})).is_ok());
+    }
 
     #[test]
     fn literature_imported_locations_stay_in_the_workspace_and_card_layout() {
@@ -217,12 +309,15 @@ mod tests {
         })
         .unwrap();
         let card = location
-            .imported("Manuscript/cards/book/chapter.md", KindLabel::Writing)
+            .imported(
+                "Books/Demo/Manuscript/cards/book/chapter.md",
+                KindLabel::Writing,
+            )
             .unwrap();
         assert_eq!(card.root_id, "workspace");
         assert_eq!(
             card.relative_path,
-            "research/Manuscript/cards/book/chapter.md"
+            "research/Books/Demo/Manuscript/cards/book/chapter.md"
         );
         for path in [
             "../Manuscript/cards/book/chapter.md",
@@ -230,6 +325,10 @@ mod tests {
             "/Manuscript/cards/book/chapter.md",
             "Manuscript/cards/book/chapter.html",
             "Lantern/cards/book/chapter.md",
+            "Lantern/Books/Manuscript/cards/book/chapter.md",
+            "Books/.hidden/Manuscript/cards/book/chapter.md",
+            "Books/Manuscript/cards/book/deep/chapter.md",
+            "cards/book/chapter.md",
             "Manuscript/src/chapter.md",
         ] {
             assert!(
@@ -241,7 +340,19 @@ mod tests {
             .imported("Method/route/test/finding/f.md", KindLabel::Method)
             .is_some());
         assert!(location
-            .imported("Method/route/test/output/f.md", KindLabel::Method)
+            .imported(
+                "Books/Demo/Method/route/test/finding/f.md",
+                KindLabel::Method
+            )
+            .is_some());
+        assert!(location
+            .imported(
+                "Books/Demo/Method/route/test/output/f.md",
+                KindLabel::Method
+            )
+            .is_none());
+        assert!(location
+            .imported("Books/Demo/Method/src/deep/f.md", KindLabel::Method)
             .is_none());
     }
 

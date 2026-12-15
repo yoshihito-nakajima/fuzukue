@@ -451,7 +451,9 @@ def export(root, trusted, imports=(), fingerprints=(), namespace="lit"):
                 }, DETAIL_LIMIT)
                 navigation_fields[kind].append({"id": did, "title": title})
         if imports or fingerprints or callable(getattr(project, "deps", None)):
-            nodes, links = evidence.graph(project, namespace, entries, routes, imported, prints, navigation.ids)
+            nodes, links = evidence.graph(
+                project, namespace, entries, routes, imported, prints, navigation.ids, keyed(project.searches)
+            )
             for ordinal, node in enumerate(nodes):
                 write_json(detail_folder / f"evidence-{ordinal}.json", {
                     "id": node["id"], "generation": generation, **links[node["id"]],

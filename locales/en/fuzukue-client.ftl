@@ -558,4 +558,5 @@ literature-evidence-no-matches = No matching evidence entries
 literature-evidence-open-entry = Open literature entry
 
 literature-evidence-fingerprint = Fingerprint only
+literature-evidence-search = Search record
 literature-evidence-open-route = Open reading route

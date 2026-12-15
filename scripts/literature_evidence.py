@@ -90,16 +90,31 @@ def inputs(base, project, specs, fingerprint_specs, parser, relative):
         prints[ns] = data
 
     seen = set()
-    roots = {project}
+    roots = []
+    def directory_id(path):
+        info = path.stat()
+        return info.st_dev, info.st_ino
+
+    # Directory identities also detect overlap on case-insensitive filesystems.
+    root_ids = {directory_id(project)}
+    ancestor_ids = set()
     for kind, spec in specs:
         ns, _, value = spec.partition("=")
-        if not NAMESPACE.fullmatch(ns) or ns in seen or "/" in value:
-            raise ValueError("Choose one sibling corpus per namespace")
+        if not NAMESPACE.fullmatch(ns) or ns in seen:
+            raise ValueError("Choose one corpus directory per namespace")
         seen.add(ns)
         root = scoped(value)
-        if root in roots or not root.is_dir():
-            raise ValueError("Choose distinct sibling corpus directories")
-        roots.add(root)
+        if not root.is_dir():
+            raise ValueError("Choose a corpus directory")
+        root_id = directory_id(root)
+        ancestors = {directory_id(parent) for parent in root.parents if base in parent.parents}
+        if root_id in root_ids or root_id in ancestor_ids or ancestors & root_ids:
+            raise ValueError("Choose non-overlapping corpus directories")
+        root_ids.add(root_id)
+        ancestor_ids.update(ancestors)
+        roots.append((ns, kind, root))
+
+    for ns, kind, root in roots:
         paths = []
         visited = 0
         for scope in (("cards",) if kind == "writing" else ("pool", "src", "route")):
@@ -114,6 +129,7 @@ def inputs(base, project, specs, fingerprint_specs, parser, relative):
                 if folder.resolve() != folder:
                     dirs.clear()
                     continue
+                dirs[:] = [name for name in dirs if relative(name)]
                 depth = len(folder.relative_to(root).parts)
                 if scope != "pool" and depth >= {"cards": 2, "src": 1, "route": 3}[scope]:
                     dirs.clear()
@@ -130,7 +146,7 @@ def inputs(base, project, specs, fingerprint_specs, parser, relative):
             if token(fm.get("id")):
                 fm = {key: fm[key] for key in (
                     "id", "title", "label", "evidence", "evidence_anchors", "anchors",
-                    "requires", "realizes", "shows", "produced_by",
+                    "requires", "realizes", "shows", "produced_by", "references",
                 ) if key in fm}
                 metadata_bytes += len(json.dumps(fm, default=str).encode())
                 if metadata_bytes > 16 * 1024 * 1024:
@@ -157,7 +173,7 @@ def guard_fingerprint(project_type, prints):
     project_type.fingerprint = local_or_supplied
 
 
-def graph(project, namespace, entries, routes, imports, prints, ids):
+def graph(project, namespace, entries, routes, imports, prints, ids, searches):
     if not NAMESPACE.fullmatch(namespace) or any(row[0] == namespace for row in imports):
         raise ValueError("The literature namespace must be distinct")
     buckets = defaultdict(list)
@@ -232,13 +248,28 @@ def graph(project, namespace, entries, routes, imports, prints, ids):
             if not token(key):
                 continue
             add(namespace, f"{route}.{key}", section["title"] or key, "section",
-                list(deps(section["claims"], namespace)), route=route)
+                list(deps(section["claims"], namespace)), project_anchors.get(f"{route}/{key}"),
+                route=route)
 
     for ns, kind, path, fm in imports:
-        keys = ("evidence",) if kind == "writing" else ("requires", "evidence", "realizes", "shows", "produced_by")
-        refs = [ref for field in keys for ref in deps(fm.get(field), None if kind == "writing" else ns)]
+        if kind == "writing":
+            refs = list(deps(fm.get("evidence")))
+        else:
+            refs = [ref for field in ("requires", "evidence", "realizes", "shows", "produced_by", "references")
+                    for ref in deps(fm.get(field), ns, "card")]
         anchors = fm.get("evidence_anchors" if kind == "writing" else "anchors")
         add(ns, fm["id"], fm.get("title", fm.get("label")), kind, refs, anchors, path=path)
+
+    # Only project search IDs actually targeted by a graph edge become nodes.
+    referenced_searches = set()
+    for bucket in buckets.values():
+        if len(bucket) == 1:
+            for target in bucket[0][1]:
+                ns, _, key = target.partition(":")
+                if ns == namespace and key in searches:
+                    referenced_searches.add(key)
+    for key in sorted(referenced_searches):
+        add(namespace, key, key, "search", [])
 
     for ns, values in prints.items():
         for key in values:
@@ -253,6 +284,8 @@ def graph(project, namespace, entries, routes, imports, prints, ids):
         ns, key = ref.split(":", 1)
         node = bucket[0][0] if len(bucket) == 1 else {"title": ref, "kind": "ambiguous"}
         nodes[ref] = {"id": ref, **node}
+        if "entry" in node and node["title"] == entries[node["entry"]]["title"]:
+            del nodes[ref]["title"]
         details[ref] = {"links": [], "incoming": []}
         if len(bucket) == 1:
             actual = prints.get(ns, {}).get(key)

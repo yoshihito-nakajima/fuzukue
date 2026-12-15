@@ -131,7 +131,8 @@ def evidence_fixture(root):
     })
     card("Method/route/loan/finding/estimate.md", {
         "id": "estimate", "title": "Loan estimate", "evidence": ["lit:survey"],
-        "requires": ["writing:chapter", "duplicate", "unverified", "listed"],
+        "requires": [{"card": "writing:chapter"}, "duplicate", "unverified"],
+        "references": {"card": "listed"},
         "anchors": {"lit:survey": "v1", "unverified": "old", "listed": "old"},
     })
     card("Method/src/duplicate.md", {"id": "duplicate"})
@@ -209,6 +210,88 @@ def review_state(project):
         self.assertNotIn("Synthetic manuscript body sentinel", json.dumps(data))
         self.assertNotIn(str(self.root.parent), json.dumps(data))
         self.assertNotIn("method:escape", nodes)
+
+    def test_route_anchors_and_referenced_search_records(self):
+        fixture(self.root)
+        with self.trusted.open("a", encoding="utf-8") as adapter:
+            adapter.write("""
+_init = Project.__init__
+def init(self, root):
+    _init(self, root)
+    self.anchors = {
+        'main/z': {'reader': 'v1', 'lit:waiting': 'v1', 'other:waiting': 'irrelevant'},
+        'main.z': {'reader': 'wrong-key'},
+        'reader': {'search-cards': 'v1'},
+    }
+    self.searches['search-cards']['query'] = 'Synthetic query body sentinel'
+    self.searches['unused-search'] = {}
+Project.__init__ = init
+
+def deps(self, key):
+    return ['search-cards', 'missing-search'] if key == 'reader' else []
+Project.deps = deps
+
+def fingerprint(self, key):
+    if key not in {'reader', 'waiting', 'search-cards'}:
+        raise KeyError(key)
+    version = self.root / 'version.toml'
+    return version.read_text().strip() if key != 'reader' and version.exists() else 'v1'
+Project.fingerprint = fingerprint
+""")
+        def check(status):
+            index, shards = self.run_ok()
+            nodes = {node["id"]: (i, node) for i, node in enumerate(index["evidence"])}
+
+            def links(key, direction="links"):
+                return json.loads((shards / f"evidence-{nodes[key][0]}.json").read_bytes())[direction]
+
+            self.assertEqual(links("lit:main.z"), [
+                {"id": "lit:reader", "status": "current"},
+                {"id": "lit:waiting", "status": status},
+            ])
+            self.assertEqual(nodes["lit:main.z"][1].get("impacted", False), status == "changed")
+            self.assertEqual(nodes["lit:search-cards"][1]["kind"], "search")
+            self.assertEqual(links("lit:search-cards", "incoming"), [{"id": "lit:reader", "status": status}])
+            self.assertIn({"id": "lit:missing-search", "status": "missing"}, links("lit:reader"))
+            self.assertNotIn("lit:missing-search", nodes)
+            self.assertNotIn("lit:unused-search", nodes)
+            self.assertNotIn("Synthetic query body sentinel", json.dumps(index))
+
+        check("current")
+        (self.root / "version.toml").write_text("v2", encoding="utf-8")
+        check("changed")
+
+    def test_nested_evidence_roots_are_explicit_and_disjoint(self):
+        fixture(self.root)
+        evidence_fixture(self.root)
+        base = self.root.parent
+        nested = base / "Books/Demo"
+        nested.mkdir(parents=True)
+        for name in ("Manuscript", "Method"):
+            (base / name).rename(nested / name)
+        method = nested / "Method"
+        (method / "src/inside.md").symlink_to(self.root / "src/log.md")
+        (method / "src/deep").mkdir()
+        (method / "src/deep/bad.md").write_text('---\n{"id":"bad-layout"}\n---\n', encoding="utf-8")
+        (method / "pool/.hidden").mkdir()
+        (method / "pool/.hidden/card.md").write_text('---\n{"id":"hidden"}\n---\n', encoding="utf-8")
+        unapproved = nested / "Unapproved/src"
+        unapproved.mkdir(parents=True)
+        (unapproved / "card.md").write_text('---\n{"id":"unapproved"}\n---\n', encoding="utf-8")
+        (base / ".hidden").mkdir()
+        (base / "linked").symlink_to(nested, target_is_directory=True)
+        result = run_export(self.root, self.trusted, "--writing", "writing=Books/Demo/Manuscript",
+                            "--method", "method=Books/Demo/Method")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        nodes = {node["id"]: node for node in payload(self.root)[0]["evidence"]}
+        self.assertEqual(nodes["writing:chapter"]["path"], "Books/Demo/Manuscript/cards/book/chapter.md")
+        self.assertEqual(nodes["method:estimate"]["path"], "Books/Demo/Method/route/loan/finding/estimate.md")
+        self.assertTrue({"method:inside", "method:bad-layout", "method:hidden", "method:unapproved"}.isdisjoint(nodes))
+        for path in (".", ".hidden", "Books/../Lantern", "Lantern/src", "linked/Method", "Books", "Books/Demo/Method"):
+            with self.subTest(path=path):
+                result = run_export(self.root, self.trusted, "--method", "method=Books/Demo/Method",
+                                    "--writing", f"writing={path}")
+                self.assertNotEqual(result.returncode, 0)
 
     def test_evidence_import_rejects_path_escape_and_processes(self):
         fixture(self.root)
@@ -455,16 +538,33 @@ def review_state(project):
 
     def test_ten_thousand_structured_records_fit_manifest(self):
         fixture(self.root, claims=False, extra_records=9997)
+        with self.trusted.open("a", encoding="utf-8") as adapter:
+            adapter.write("\nProject.deps = lambda self, key: []\n")
         path = self.root / "pool/records/reading.yaml"
         records = json.loads(path.read_text(encoding="utf-8"))
         for record in records:
-            record["conditions"] = {"weather": "雨", "count": 0, "active": False}
+            record["about"] = {
+                "調査名": f"移動図書館利用記録 {record['id']}",
+                "対象": "巡回地区の児童と保護者、窓口で登録した一般利用者",
+                "指標": "月別の貸出件数と予約受付から受け取りまでの日数",
+            }
+            record["conditions"] = {"天候": "雨", "除外": 0}
         path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
         index, shards = self.run_ok()
         self.assertEqual(len(index["entries"]), 10002)
+        local_nodes = [node for node in index["evidence"] if "entry" in node]
+        self.assertEqual(len(local_nodes), 10002)
+        self.assertEqual(len({entry["title"] for entry in index["entries"]}), 10002)
+        self.assertTrue(all("title" not in node for node in local_nodes))
         self.assertLessEqual(len(self.root.with_name(self.root.name + ".fuzukue-literature.json").read_bytes()),
                              4 * 1024 * 1024)
         self.assertLessEqual(max(p.stat().st_size for p in shards.rglob("*.json")), 512 * 1024)
+        ordinal, node = next((i, node) for i, node in enumerate(index["evidence"]) if node["id"] == "lit:entry-0000")
+        detail = json.loads((shards / f"evidence-{ordinal}.json").read_bytes())
+        self.assertEqual(detail["links"], [{"id": "lit:log", "status": "unanchored"}])
+        for node in local_nodes:
+            node["title"] = index["entries"][node["entry"]]["title"]
+        self.assertGreater(len(json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode()), 4 * 1024 * 1024)
 
 
 if __name__ == "__main__":
