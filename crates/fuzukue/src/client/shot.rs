@@ -1396,7 +1396,8 @@ impl Runner {
         self.scroll_settings_to(cx, &["global-model-front-model"])?;
         self.capture(cx, "fuzukue-client-global-models.png")?;
         self.scroll_settings_to(cx, &["global-model-heavy-model"])?;
-        self.click(cx, "global-model-heavy-fast")?;
+        self.verify_fixed_fast(cx, None, "heavy").await?;
+        self.choose_model_option(cx, "global-model-heavy-fast", 1).await?;
         self.wait_role_model(cx, None, "heavy", "fixture-model", None, false, FastMode::On).await?;
         self.click(cx, "global-model-heavy-model")?;
         self.wait_visible(cx, "global-model-heavy-model-option-2").await?;
@@ -1419,6 +1420,8 @@ impl Runner {
         self.click(cx, "chat-settings")?;
         self.wait_visible(cx, "chat-model-front-model").await?;
         self.assert_visible(cx, "chat-model-front-reset", false)?;
+        self.verify_fixed_fast(cx, Some(&delegated), "front").await?;
+        self.reset_chat_front_model(cx).await?;
         self.click(cx, "chat-model-front-model")?;
         self.wait_visible(cx, "chat-model-front-model-option-2").await?;
         self.capture(cx, "chat-model-automatic-menu.png")?;
@@ -1460,17 +1463,7 @@ impl Runner {
         self.capture(cx, "dogfood-chat-model.png")?;
         ensure!(matches!(wire::command(address, &Request::GetConversationModel { thread_id: review.clone() }).await?,
             Response::ConversationModel { model: None, .. }));
-        self.click(cx, "chat-model-front-reset")?;
-        let until = Instant::now() + Duration::from_secs(12);
-        loop {
-            let visible = cx.update_window(self.handle, |_, window, cx| {
-                window.draw(cx).clear(cx);
-                window.shot_element_bounds("chat-model-front-reset").is_some()
-            })?;
-            if !visible { break; }
-            ensure!(Instant::now() < until, "The inherited role still shows override controls");
-            smol::Timer::after(Duration::from_millis(15)).await;
-        }
+        self.reset_chat_front_model(cx).await?;
         self.click(cx, "chat-settings")?;
         ensure!(matches!(wire::command(address, &Request::SetConversationModel {
             thread_id: delegated.clone(), model: Some("fixture-consult".into()),
@@ -1720,6 +1713,47 @@ impl Runner {
             }
             Ok(())
         })?
+    }
+
+    async fn verify_fixed_fast(&self, cx: &mut AsyncApp, thread: Option<&str>, role: &str) -> Result<()> {
+        let scope = if thread.is_some() { "chat" } else { "global" };
+        let field = format!("{scope}-model-{role}-fast");
+        let address = self.update(cx, |view, _, _| view.address)?;
+        let request = Request::GetRoleModelSettings { thread_id: thread.map(str::to_owned), discover: false };
+        let settings = || async {
+            match wire::command(address, &request).await? {
+                Response::RoleModelSettings { defaults, overrides, .. } => Ok((defaults, overrides)),
+                response => Err(unexpected(response)),
+            }
+        };
+        let before = settings().await?;
+        self.assert_role_fast(cx, scope, role)?;
+        self.click(cx, &field)?;
+        let automatic = format!("{field}-option-2");
+        self.wait_visible(cx, &automatic).await?;
+        self.capture(cx, &format!("{scope}-model-fixed-fast-menu.png"))?;
+        self.click(cx, &automatic)?;
+        // A disabled item neither dismisses the popup nor pins an inherited setting.
+        ensure!(settings().await? == before, "{field} accepted automatic speed for a fixed model");
+        self.assert_visible(cx, &automatic, true)?;
+        self.click(cx, &format!("{field}-option-1"))?;
+        self.wait_role_model(cx, thread, role, "fixture-model", None, false, FastMode::On).await?;
+        self.choose_model_option(cx, &field, 0).await?;
+        self.wait_role_model(cx, thread, role, "fixture-model", None, false, FastMode::Off).await
+    }
+
+    async fn reset_chat_front_model(&self, cx: &mut AsyncApp) -> Result<()> {
+        self.click(cx, "chat-model-front-reset")?;
+        let until = Instant::now() + Duration::from_secs(12);
+        loop {
+            let visible = cx.update_window(self.handle, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.shot_element_bounds("chat-model-front-reset").is_some()
+            })?;
+            if !visible { return Ok(()); }
+            ensure!(Instant::now() < until, "The inherited role still shows override controls");
+            smol::Timer::after(Duration::from_millis(15)).await;
+        }
     }
 
     async fn choose_model_option(&self, cx: &mut AsyncApp, field: &str, index: usize) -> Result<()> {
