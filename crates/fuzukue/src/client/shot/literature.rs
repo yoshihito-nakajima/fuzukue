@@ -61,6 +61,36 @@ impl Runner {
         self.wait_visible(cx, "literature-row-4").await?;
         self.click(cx, "literature-refresh")?;
         self.wait_visible(cx, "literature-row-4").await?;
+        self.click(cx, "literature-navigation")?;
+        self.wait_visible(cx, "literature-graph").await?;
+        self.capture(cx, "literature-map.png")?;
+        self.click(cx, "literature-graph-node-1")?;
+        self.click(cx, "literature-map-filter")?;
+        self.wait_visible(cx, "literature-row-4").await?;
+        self.assert_visible(cx, "literature-row-6", false)?;
+        self.click(cx, "literature-map-region-0")?;
+        self.wait_visible(cx, "literature-clear-map").await?;
+        self.click(cx, "literature-clear-map")?;
+        self.click(cx, "literature-tags")?;
+        self.click(cx, "literature-tag-0-0")?;
+        self.wait_visible(cx, "literature-row-6").await?;
+        self.assert_visible(cx, "literature-row-4", false)?;
+        self.click(cx, "literature-tag-0-0")?;
+        self.click(cx, "literature-tags")?;
+        self.click(cx, "literature-route-0")?;
+        self.wait_visible(cx, "literature-read-section-0").await?;
+        self.click(cx, "literature-read-section-0")?;
+        self.click(cx, "literature-read-sections")?;
+        self.wait_visible(cx, "literature-reading-tab").await?;
+        self.capture(cx, "literature-reading.png")?;
+        self.click(cx, "literature-reading-close")?;
+        self.click(cx, "literature-gaps")?;
+        self.click(cx, "literature-row-1")?;
+        self.wait_visible(cx, "literature-claim-body").await?;
+        self.select_literature_fixture_range(cx)?;
+        self.scroll_area_to(cx, "literature-detail", &["literature-read-selection"])?;
+        self.click(cx, "literature-read-selection")?;
+        self.wait_visible(cx, "literature-reading-tab").await?;
         Ok(())
     }
 

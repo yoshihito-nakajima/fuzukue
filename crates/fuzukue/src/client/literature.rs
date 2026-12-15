@@ -1,4 +1,6 @@
+mod navigation;
 mod passage;
+mod reading;
 mod view;
 
 use std::{collections::HashSet, future::Future, net::SocketAddr, time::Duration};
@@ -10,6 +12,7 @@ use fuzukue_server_protocol::{
 use serde::Deserialize;
 
 use super::document_content::DocumentFile;
+pub(super) use reading::Reading;
 pub(super) use view::Literature;
 
 const SUFFIX: &str = ".fuzukue-literature.json";
@@ -163,6 +166,8 @@ struct Entry {
     review: Option<Review>,
     #[serde(default)]
     search: String,
+    #[serde(default)]
+    tags: Vec<[usize; 2]>,
 }
 
 #[derive(Deserialize)]
@@ -172,10 +177,21 @@ struct Manifest {
     generation: String,
     title: String,
     entries: Vec<Entry>,
+    #[serde(default)]
+    maps: Vec<navigation::Descriptor>,
+    #[serde(default)]
+    routes: Vec<navigation::Descriptor>,
+    #[serde(default)]
+    facets: Vec<navigation::Facet>,
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
 }
 
 impl Manifest {
     fn parse(text: &str) -> Result<Self> {
+        ensure!(text.len() <= MAX_DOCUMENT_VIEW_BYTES, "Index exceeds size limit");
         let index: Self = serde_json::from_str(text)?;
         ensure!(
             index.format == "fuzukue-literature" && index.version == 1,
@@ -186,12 +202,22 @@ impl Manifest {
             "Invalid generation"
         );
         ensure!(index.entries.len() <= ENTRY_LIMIT, "Too many entries");
+        ensure!(
+            index.entries.len() + index.maps.len() + index.routes.len() <= ENTRY_LIMIT,
+            "Too many literature summaries"
+        );
+        for descriptors in [&index.maps, &index.routes] {
+            let mut seen = HashSet::new();
+            for d in descriptors {
+                ensure!(valid_id(&d.id) && seen.insert(&d.id), "Invalid navigation ID");
+            }
+        }
         let mut seen = HashSet::new();
         for entry in &index.entries {
             ensure!(
-                !entry.id.is_empty()
-                    && entry.id.len() <= 256
-                    && !entry.id.chars().any(char::is_control)
+                valid_id(&entry.id)
+                    && entry.tags.iter().all(|&[f, v]| index.facets.get(f)
+                        .is_some_and(|facet| v < facet.values.len()))
                     && entry.title.len() <= 2048
                     && entry.search.len() <= 3072
                     && (entry.kind == Kind::Claim) == entry.class.is_some()

@@ -226,7 +226,7 @@ def summary_search(*parts):
     return utf8_prefix(" ".join(words), 192)
 
 
-def index_entries(lit, project, root):
+def index_entries(lit, project, root, tags):
     records = keyed(project.records)
     record_files = mapping(project.record_file)
     searches = keyed(project.searches)
@@ -284,20 +284,25 @@ def index_entries(lit, project, root):
             *(item["id"] for group in groups.values() for item in group),
             *(item.get("source", "") for group in groups.values() for item in group))
         yield {"id": cid, "kind": "claim", "title": title, "class": classification,
-               "review": review, "search": keywords}, {
+               "review": review, "search": keywords,
+               "tags": tags.tags(fm, related=[
+                   mapping(records.get(item["id"])) for group in groups.values() for item in group
+               ])}, {
             "id": cid, "card": path, "body": body,
             "conditions": conditions, "groups": groups, "searches": search_details,
         }
     for sid, info in sorted(sources.items()):
         yield {"id": sid, "kind": "source", "title": utf8_prefix(info["title"], 512),
-               "search": summary_search(field(mapping(project.sources[sid].fm), "tags", "keywords", "author"))}, {
+               "search": summary_search(field(mapping(project.sources[sid].fm), "tags", "keywords", "author")),
+               "tags": tags.tags(mapping(project.sources[sid].fm), source=sid)}, {
             "id": sid, "source_info": info,
         }
     for rid, record in sorted(records.items()):
         rid = identifier(rid)
         info = record_info(root, rid, mapping(record), sources, record_files)
         yield {"id": rid, "kind": "record", "title": utf8_prefix(info["about"], 512) or rid,
-               "search": summary_search(*(info[key] for key in ("source", "loc", "direction", "conditions")))}, {
+               "search": summary_search(*(info[key] for key in ("source", "loc", "direction", "conditions"))),
+               "tags": tags.tags(mapping(record), source=info["source"])}, {
             "id": rid, "record": info,
         }
 
@@ -311,6 +316,10 @@ def snapshot(root):
         ("searches", ("*.yaml", "*.yml", "*.md")),
         ("search", ("*.yaml", "*.yml")), ("pool", ("*.yaml", "*.yml")),
         ("coverage", ("*.yaml", "*.yml", "*.md")),
+        ("route", ("*.yaml", "*.yml", "*.md")), ("diagram", ("*.yaml", "*.yml", "*.md")),
+        ("diagrams", ("*.yaml", "*.yml", "*.md")), ("maps", ("*.yaml", "*.yml", "*.md")),
+        ("map", ("*.yaml", "*.yml", "*.md")), ("items", ("*.yaml", "*.yml", "*.md")),
+        ("item", ("*.yaml", "*.yml", "*.md")),
     ):
         parent = root / folder
         if parent.resolve() == parent:
@@ -370,8 +379,16 @@ def export(root, trusted):
             raise ExportError("The manifest destination is occupied")
 
     before = snapshot(root)
+    adapter_digest = hashlib.sha256(trusted.read_bytes()).digest()
     lit = load_trusted(trusted)
     project = lit.Project(root)
+    navigation = load_trusted(Path(__file__).with_name("literature_navigation.py"))
+    raw_tags = getattr(project, "tags", None)
+    if raw_tags is None and (path := local_path(root, "pool/tags.yaml", {".yaml"})):
+        parser = getattr(getattr(lit, "yaml", None), "safe_load", None)
+        raw_tags = (parser or json.loads)((root / path).read_text(encoding="utf-8"))
+    tags = navigation.Tags(project, field, raw_tags)
+    maps, routes = navigation.documents(project, field)
     generation = uuid4().hex
     staging = Path(tempfile.mkdtemp(prefix=".literature-", dir=root.parent))
     published = root.with_name(f"{root.name}.literature-{generation}")
@@ -379,8 +396,8 @@ def export(root, trusted):
         detail_folder = staging / "details"
         detail_folder.mkdir(mode=0o700)
         entries = []
-        for index, (summary, detail) in enumerate(index_entries(lit, project, root)):
-            if index >= ENTRY_LIMIT:
+        for index, (summary, detail) in enumerate(index_entries(lit, project, root, tags)):
+            if index + len(maps) + len(routes) >= ENTRY_LIMIT:
                 raise ExportError("The catalogue exceeds the entry limit")
             if len(summary["title"].encode()) > 2048 or len(summary["search"].encode()) > 3072:
                 raise ExportError("A search title or summary exceeds the client byte limit")
@@ -389,13 +406,25 @@ def export(root, trusted):
                 bucket.mkdir(mode=0o700)
             detail["kind"] = summary["kind"]
             write_json(bucket / f"{index}.json", detail, DETAIL_LIMIT)
+            if not summary["tags"]:
+                del summary["tags"]
             entries.append(summary)
+        navigation_fields = {"facets": tags.facets}
+        for kind, documents in (("maps", maps), ("routes", routes)):
+            if len(documents) > ENTRY_LIMIT:
+                raise ExportError("Too many navigation documents")
+            navigation_fields[kind] = []
+            for index, (did, title, document) in enumerate(documents):
+                write_json(detail_folder / f"{kind}-{index}.json", {
+                    "id": did, "generation": generation, **document,
+                }, DETAIL_LIMIT)
+                navigation_fields[kind].append({"id": did, "title": title})
         write_json(staging / "manifest.json", {
             "format": "fuzukue-literature", "version": 1, "generation": generation,
             "title": field(mapping(mapping(project.cfg).get("project")), "title") or root.name,
-            "entries": entries,
+            "entries": entries, **navigation_fields,
         }, CATALOG_LIMIT)
-        if snapshot(root) != before:
+        if snapshot(root) != before or hashlib.sha256(trusted.read_bytes()).digest() != adapter_digest:
             raise ExportError("Authoritative files changed during export; retry")
         detail_folder.rename(published)
         try:

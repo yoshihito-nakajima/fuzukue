@@ -25,6 +25,20 @@ compare its four evidence groups. The open buttons use the right-hand pane to
 display the card, the record's YAML file or a supported local original. Location text is shown with
 its record so you can locate the passage in the original.
 
+Open **Maps and routes** for the coordinate graph, region links, and authored
+reading routes. Node selection narrows the displayed links. **Filter by linked
+entries** intersects explicit claim and record links with the search and review
+filters. **Tag filters** lets you choose one value per facet. Facets combine
+with each other and with the other filters. Tag assignments use item and source
+IDs and explicit claim relationships.
+
+Add selected route sections, an entry, or a text selection to the **Reading** tab. Route
+claims follow the authored order and respect the active search, map, tag, class,
+and review filters. The reading tab retains the index generation, citations,
+source locations, and evidence groups for each addition. Closing it discards
+the session. **Export text** asks for a local destination and creates a new
+file only.
+
 After changing authoritative Markdown, YAML or TOML, run the same export
 command and press **Refresh** in the literature tab. The exporter checks the
 authoritative text inputs before replacing the manifest. The output lives beside
@@ -41,6 +55,11 @@ within each entry kind and project. A selection reads one detail file, bounded
 at 512 KiB, from `<directory>.literature-<generation>/<ordinal / 100>/<ordinal>.json`.
 Ordinals are zero-based within a generation. Refresh loads the new generation.
 An oversized manifest or detail aborts export before switching generations.
+Optional v1 fields list map and route summaries and facet labels. Each map and
+route loads from its own 512 KiB `maps-<ordinal>.json` or
+`routes-<ordinal>.json` in the same generation directory. The sidecar repeats its
+document ID and generation. The exporter omits source-only diagrams and keeps
+route section order when composing a selection. V1 indexes without these fields still open.
 
 The detail includes claim Markdown, its four independent evidence groups
 (supporting, opposing, null and context), source metadata and search history.
@@ -65,4 +84,5 @@ CARGO_NET_OFFLINE=true FUZUKUE_SHOT_LITERATURE=1 FUZUKUE_HARNESS_LANG=ja \
 
 The Linux scenario uses the fictional Lantern Library, compares evidence and
 opens an original. Its PNGs are `literature-compare.png`, `literature-original.png`
-and `literature-gaps.png`. Use `FUZUKUE_HARNESS_LANG=en` for the English labels.
+and `literature-gaps.png`. Map and reading views add `literature-map.png` and
+`literature-reading.png`. Use `FUZUKUE_HARNESS_LANG=en` for the English labels.

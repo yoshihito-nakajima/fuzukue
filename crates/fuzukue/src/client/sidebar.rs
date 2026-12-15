@@ -583,6 +583,27 @@ impl Client {
                     self.tabs.iter().enumerate().filter(move |(_, tab)| tab.pinned == pinned)
                 }).map(|(index, tab)| self.sidebar_tab(index, tab, cx)),
             )
+            .children(self.reading_tab.as_ref().map(|_| {
+                let active = self.reading_active && !self.files_panes.main_active && !self.sidebar_search.visible;
+                let theme = cx.theme();
+                let foreground = if active { theme.sidebar_accent_foreground } else { theme.sidebar_foreground };
+                h_flex().w_full().gap(crate::sizes::TARGET_GAP).pr(TOUCH_TARGET / 2.)
+                    .when(active, |row| row.bg(theme.sidebar_accent))
+                    .child(sidebar_tab_button("literature-reading-sidebar", foreground, cx)
+                        .justify_start()
+                        .label(self.locale.text("literature-reading"))
+                        .on_click(cx.listener(|this, _, window, cx| this.show_reading(window, cx))))
+                    .child(touch_button("literature-reading-close").ghost().icon(icon(CLOSE))
+                        .accessibility_label(self.locale.text("fuzukue-client-close"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.reading_tab = None;
+                            this.reading_active = false;
+                            if let Some(index) = this.active_tab {
+                                this.focus_tab(index, window, cx);
+                            }
+                            cx.notify();
+                        })))
+            }))
             .child(self.files_sidebar_tab(cx))
     }
 
@@ -632,7 +653,7 @@ impl Client {
             || label.clone(),
             |document| document.locator.relative_path.clone(),
         );
-        let active = !self.sidebar_search.visible && !self.files_panes.main_active && self.active_tab == Some(index);
+        let active = !self.reading_active && !self.sidebar_search.visible && !self.files_panes.main_active && self.active_tab == Some(index);
         let theme = cx.theme();
         let foreground = if active { theme.sidebar_accent_foreground } else { theme.sidebar_foreground };
         let selected = theme.sidebar_accent;

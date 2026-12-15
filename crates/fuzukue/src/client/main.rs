@@ -196,6 +196,8 @@ struct Client {
     selected: Option<String>,
     tabs: Vec<Tab>,
     active_tab: Option<usize>,
+    reading_tab: Option<Entity<literature::Reading>>,
+    reading_active: bool,
     files_panes: files_tab::FilesPanes,
     selected_opening: Option<EditorTab>,
     tab_busy: bool,
@@ -306,6 +308,8 @@ impl Client {
             selected: None,
             tabs: Vec::new(),
             active_tab: None,
+            reading_tab: None,
+            reading_active: false,
             files_panes: files_tab::FilesPanes::default(),
             selected_opening: None,
             tab_busy: false,
@@ -1661,6 +1665,8 @@ impl Render for Client {
             (self.history_panel(cx), true)
         } else if let Some(files) = self.files_panes.main().filter(|_| self.files_panes.main_active) {
             (files.clone().into_any_element(), true)
+        } else if let Some(reading) = self.reading_tab.as_ref().filter(|_| self.reading_active) {
+            (reading.clone().into_any_element(), true)
         } else if let Some(memo) = self.active_memo(cx) {
             (memo, true)
         } else if let Some(literature) = self.active_literature() {

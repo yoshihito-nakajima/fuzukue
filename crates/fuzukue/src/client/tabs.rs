@@ -713,6 +713,7 @@ impl Client {
         &mut self, index: usize, page: Option<fuzukue_server_protocol::ThreadPage>,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
+        self.reading_active = false;
         self.files_panes.main_active = false;
         self.sidebar_search.visible = false;
         if self.right_area == Some(RightArea::History) {
@@ -821,6 +822,32 @@ impl Client {
         cx.notify();
     }
 
+    pub(super) fn show_reading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reading) = &self.reading_tab {
+            self.reading_active = true;
+            self.sidebar_search.visible = false;
+            self.files_panes.main_active = false;
+            reading.read(cx).focus(cx).focus(window, cx);
+            self.select_right_area(None, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn append_reading(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if text.len() > fuzukue_server_protocol::MAX_DOCUMENT_VIEW_BYTES {
+            return false;
+        }
+        if let Some(reading) = &self.reading_tab {
+            if !reading.update(cx, |reading, cx| reading.append(&text, window, cx)) {
+                return false;
+            }
+        } else {
+            self.reading_tab = Some(cx.new(|cx| super::literature::Reading::new(text, self.locale, window, cx)));
+        }
+        self.show_reading(window, cx);
+        true
+    }
+
     pub(super) fn active_literature(&self) -> Option<Entity<super::literature::Literature>> {
         let tab = self.tabs.get(self.active_tab?)?;
         (self.closing_tab.as_ref() != Some(&tab.opening)).then(|| tab.literature.clone()).flatten()
@@ -833,11 +860,14 @@ impl Client {
     }
 
     pub(super) fn literature_is_active(&self, id: &str) -> bool {
-        !self.files_panes.main_active && self.active_tab.and_then(|index| self.tabs.get(index))
+        !self.reading_active && !self.files_panes.main_active && self.active_tab.and_then(|index| self.tabs.get(index))
             .is_some_and(|tab| tab.literature.is_some() && tab.document.as_ref().is_some_and(|doc| doc.id == id))
     }
 
     pub(super) fn active_document(&self) -> Option<Result<Entity<Viewer>, String>> {
+        if self.reading_active {
+            return None;
+        }
         let tab = self.tabs.get(self.active_tab?)?;
         if self.closing_tab.as_ref() == Some(&tab.opening) {
             return Some(Err(self.locale.text("fuzukue-client-updating-tabs").into()));

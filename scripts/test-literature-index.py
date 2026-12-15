@@ -38,9 +38,16 @@ def fixture(root, *, claims=True, extra_records=0, mutate=False):
     if not claims:
         data["claims"] = {}
     data["mutate"] = mutate
+    data["items"] = [
+        {"id": "ledger-item", "name": "Loan ledger", "src": "log"},
+        {"id": "desk-item", "name": "Loan desk"},
+        {"id": "waiting", "name": "予約待ちの期間"},
+    ]
+    if claims:
+        data["claims"]["waiting"]["tags"] = {"medium": "catalogue"}
     records = [
         {"id": "survey", "src": "log", "loc": "p. 4", "about": "週末の利用は増えた", "direction": "supports"},
-        {"id": "counter", "src": "memo", "about": "平日の利用は同程度", "direction": "against"},
+        {"id": "counter", "src": "memo", "about": "平日の利用は同程度", "direction": "against", "item": "desk-item"},
         {"id": "missing-source", "src": "unknown", "about": "資料の記録なし"},
     ] + [{"id": f"entry-{i:04}", "src": "log", "about": f"貸出 {i}"} for i in range(extra_records)]
     files = {
@@ -51,6 +58,42 @@ def fixture(root, *, claims=True, extra_records=0, mutate=False):
         "pool/claims/reader.md": "---\nclass: conflict\n---\n雨の日の週末に利用が増える。\n",
         "pool/claims/waiting.md": "---\nclass: gap\n---\n予約期間を示す記録が不足。\n",
         "pool/records/reading.yaml": json.dumps(records, ensure_ascii=False),
+        "diagram/maps.yaml": json.dumps({
+            "topic": {"title": "貸出の話題"},
+            "loans": {"title": "貸出の領域", "region_of": "overview"},
+            "internal": {"source_only": True},
+            "overview": {
+                "title": "図書館の全体像",
+                "nodes": {
+                    "library": {"label": "図書館", "xy": [20, 30], "region": "desk"},
+                    "reader": {"label": "利用", "xy": [300, 130], "sub": "週末", "desc": "巡回図書館"},
+                    "unknown": {"label": "未確認", "xy": ["invalid", 10]},
+                },
+                "edges": [
+                    {"id": "study", "from": "library", "to": "reader", "type": "relationship",
+                     "basis": "survey", "label": "比較", "claim": "reader",
+                     "evidence": ["survey", {"record": "counter"}], "status": "stale"},
+                    {"id": "possible", "from": "reader", "to": "unknown",
+                     "via_map": "topic", "status": "unconfirmed"},
+                ],
+                "regions": [{"id": "desk", "label": "貸出", "xy": [0, 10],
+                             "size": [160, 100], "map": "loans", "jump": "loans"}],
+            },
+        }, ensure_ascii=False),
+        "route/main/route.yaml": json.dumps({
+            "title": "図書館を読む",
+            "sections": [
+                {"id": "z", "title": "利用を比較", "lead": "週末の調査", "diagram": "overview",
+                 "items": ["reader", {"card": "waiting"}], "after": "次は予約へ"},
+                {"id": "a", "title": "欠落資料", "items": ["unknown"]},
+            ],
+        }, ensure_ascii=False),
+        "pool/tags.yaml": json.dumps({
+            "medium": {"label": "媒体", "values": {"ledger": "記録簿", "memo": "メモ",
+                                                   "catalogue": "目録"},
+                       "untagged": "タグなし",
+                       "items": {"ledger-item": "ledger", "desk-item": "memo", "waiting": "memo"}},
+        }, ensure_ascii=False),
         "originals/reading.txt": "Original loan log, page 4.\n",
         "originals/view.html": "<p>Unrelated fixture</p>\n",
     }
@@ -124,6 +167,32 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(before, {p.relative_to(self.root): p.read_bytes()
                                   for p in self.root.rglob("*") if p.is_file() and not p.is_symlink()})
 
+    def test_navigation_sidecars_use_authored_order_and_explicit_relationships(self):
+        fixture(self.root)
+        index, shards = self.run_ok()
+        self.assertEqual([entry["id"] for entry in index["maps"]], ["overview", "loans", "topic"])
+        graph = json.loads((shards / "maps-0.json").read_bytes())
+        self.assertEqual(graph["generation"], index["generation"])
+        self.assertEqual(graph["nodes"][0]["xy"], [20, 30])
+        self.assertIsNone(graph["nodes"][2]["xy"])
+        self.assertEqual(graph["regions"][0]["maps"], ["loans"])
+        self.assertEqual(graph["edges"][0]["evidence"], ["survey", "counter"])
+        self.assertEqual(graph["edges"][0]["status"], "stale")
+        self.assertEqual(graph["edges"][1]["claims"], [])
+        self.assertEqual(graph["edges"][1]["maps"], ["topic"])
+        route = json.loads((shards / "routes-0.json").read_bytes())
+        self.assertEqual([section["id"] for section in route["sections"]], ["z", "a"])
+        self.assertEqual(route["sections"][0]["claims"], ["reader", "waiting"])
+        self.assertEqual(route["sections"][0]["after"], "次は予約へ")
+        self.assertEqual(index["facets"][0]["values"], ["記録簿", "メモ", "目録", "タグなし"])
+        entries = {entry["id"]: entry for entry in index["entries"]}
+        self.assertEqual(entries["reader"]["tags"], [[0, 0], [0, 1]])
+        self.assertEqual(entries["waiting"]["tags"], [[0, 2]])
+        self.assertEqual(entries["survey"]["tags"], [[0, 0]])
+        self.assertEqual(entries["counter"]["tags"], [[0, 1]])
+        self.assertEqual(entries["missing-source"]["tags"], [[0, 3]])
+        self.assertEqual(json.loads((shards / "0/0.json").read_bytes())["groups"]["supports"][0]["id"], "survey")
+
     def test_privacy_and_malicious_references(self):
         fixture(self.root)
         data, shards = self.run_ok()
@@ -140,7 +209,7 @@ class IndexTests(unittest.TestCase):
         data, shards = self.run_ok()
         self.assertEqual(len(data["entries"]), 2125)
         self.assertEqual({entry["kind"] for entry in data["entries"]}, {"source", "record"})
-        self.assertEqual(len(list(shards.iterdir())), 22)
+        self.assertEqual(len([p for p in shards.iterdir() if p.is_dir()]), 22)
         self.assertEqual(len(list((shards / "0").iterdir())), 100)
         index = next(i for i, entry in enumerate(data["entries"]) if entry["id"] == "missing-source")
         detail = json.loads((shards / str(index // 100) / f"{index}.json").read_bytes())
@@ -214,7 +283,7 @@ class IndexTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         for name in ("search/query.yaml", "pool/reviews.yaml", "pool/anchors.yml",
-                     "coverage/status.md"):
+                     "coverage/status.md", "diagram/maps.yaml", "route/main/route.yaml", "pool/tags.yaml"):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("first\n", encoding="utf-8")

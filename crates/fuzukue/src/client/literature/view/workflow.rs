@@ -80,13 +80,13 @@ impl Literature {
         cx.notify();
     }
 
-    fn is_active(&self, cx: &App) -> bool {
+    pub(super) fn is_active(&self, cx: &App) -> bool {
         self.client
             .upgrade()
             .is_some_and(|client| client.read(cx).literature_is_active(&self.file.id))
     }
 
-    fn selection_snapshot(&self, cx: &App) -> Option<Selection> {
+    pub(super) fn selection_snapshot(&self, cx: &App) -> Option<Selection> {
         let Load::Ready((location, manifest)) = &self.manifest else {
             return None;
         };

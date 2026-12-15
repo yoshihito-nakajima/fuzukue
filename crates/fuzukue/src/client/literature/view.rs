@@ -1,3 +1,4 @@
+mod navigation;
 mod workflow;
 
 use super::passage::{selected_text, Passage, Purpose, Selection};
@@ -57,6 +58,7 @@ pub(crate) struct Literature {
     reference_task: Option<Task<()>>,
     reference_failed: bool,
     workflow: workflow::Workflow,
+    navigation: navigation::Navigation,
 }
 
 impl Literature {
@@ -103,6 +105,7 @@ impl Literature {
             reference_task: None,
             reference_failed: false,
             workflow: workflow::Workflow::default(),
+            navigation: navigation::Navigation::default(),
         };
         view.reload(cx);
         view
@@ -121,6 +124,7 @@ impl Literature {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.workflow.clear_selection();
+        self.navigation = navigation::Navigation::default();
         self.manifest = Load::Loading;
         self.selected = None;
         self.detail = Load::Loading;
@@ -171,6 +175,8 @@ impl Literature {
 
     fn matching(&self, index: usize) -> bool {
         matches_query(&self.search_text[index], &self.query)
+            && matches!(&self.manifest, Load::Ready((_, manifest))
+                if self.navigation.matches(&manifest.entries[index]))
     }
 
     fn filter(&mut self) {
@@ -209,6 +215,7 @@ impl Literature {
             return;
         };
         let entry = &manifest.entries[index];
+        self.navigation.visible = false;
         let locator = location.detail(&manifest.generation, index);
         let (address, id, kind) = (self.address, entry.id.clone(), entry.kind);
         self.workflow.clear_selection();
@@ -762,6 +769,7 @@ impl Literature {
             Load::Ready(loaded) => loaded,
         };
         detail
+            .child(self.reading_button(cx))
             .children(
                 self.reference_task
                     .as_ref()
@@ -926,7 +934,11 @@ impl gpui_kit::Render for Literature {
                             .aria_label(self.locale.text("literature-search"))
                     }))
                     .children(match &self.manifest {
-                        Load::Ready((_, index)) => Some(self.filters(index, cx)),
+                        Load::Ready((_, index)) => Some(v_flex()
+                            .child(self.filters(index, cx))
+                            .children((!index.maps.is_empty() || !index.routes.is_empty() || !index.facets.is_empty()
+                                || self.selected.is_some()).then(|| self.navigation_controls(index, cx)))
+                            .into_any_element()),
                         Load::Unavailable => Some(self.status(
                             "literature-unavailable",
                             "literature-unavailable",
@@ -946,7 +958,8 @@ impl gpui_kit::Render for Literature {
                         .min_w_0()
                         .when(!wide, |layout| layout.flex_col())
                         .child(self.rows(index, wide, cx))
-                        .child(self.selection(location, index, cx)),
+                        .child(self.navigation_panel(index, cx)
+                            .unwrap_or_else(|| self.selection(location, index, cx))),
                 ),
                 _ => None,
             })

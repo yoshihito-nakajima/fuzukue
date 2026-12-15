@@ -23,7 +23,13 @@ class Project:
         self.records = {record["id"]: record for record in records}
         self.record_file = {rid: record_file for rid in self.records}
         self.searches = {"search-cards": {"date": date(2025, 3, 10), "hits": 12, "screened": 8}}
-        self.items = self.sections = self.points = {}
+        self.diagrams = json.loads((root / "diagram/maps.yaml").read_text(encoding="utf-8"))
+        self.routes = {
+            path.parent.name: json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted(root.glob("route/*/route.yaml"))
+        }
+        self.items = data.get("items", [])
+        self.sections = self.points = {}
         self.data = data
         self.root = root
 
