@@ -312,10 +312,11 @@ pub(super) fn spec(command: &str) -> Option<Spec> {
         "check" => Spec::new("[--json]", 0, 0, &[], &["--json"]),
         "render" => Spec::new("[--sections N] [--out NAME]", 0, 0, &["--sections", "--out"], &[]),
         "build" => Spec::new("[--no-pdf]", 0, 0, &[], &["--no-pdf"]),
+        "watch" => Spec::new("--no-pdf", 0, 0, &[], &["--no-pdf"]),
         "anchor" => Spec::new("ID [--revision SHA256]", 1, 1, &["--revision"], &[]),
         "load" => Spec::new("[--json]", 0, 0, &[], &["--json"]),
         "exemplar" => Spec::new("[FILES...] [-n N] [--min COUNT]", 0, usize::MAX, &["-n", "--min"], &[]),
-        "graph" | "status" | "read" | "html" => Spec::new("", 0, 0, &[], &[]),
+        "fingerprints" | "graph" | "status" | "read" | "html" => Spec::new("", 0, 0, &[], &[]),
         "impact" => Spec::new("ID...", 1, usize::MAX, &[], &[]),
         "terms" => Spec::new("[FILE] [--assumed PROFILE] [--json]", 0, 1, &["--assumed"], &["--json"]),
         "new" => Spec::new("KIND ID [--title TITLE] [--requires IDS] [--explains IDS]",
@@ -338,6 +339,11 @@ pub(super) fn run(command: &str, root: Option<&Path>, args: &Args<'_>) -> Result
         return Ok(2);
     }
     let h = Harness::load(root)?;
+    if command == "watch" {
+        ensure!(root.is_some() && args.flags.contains("--no-pdf"),
+            "use an explicit --root and watch --no-pdf for a trusted writing project");
+        return build::watch(&h);
+    }
     if command == "terms" {
         return terms(&h, args);
     }
@@ -369,6 +375,12 @@ pub(super) fn run(command: &str, root: Option<&Path>, args: &Args<'_>) -> Result
         }
         "load" => load::command(&cards, args.flags.contains("--json"))?,
         "exemplar" => return style::compare(&h, &cards, args),
+        "fingerprints" => {
+            ensure!(errors.is_empty(), "cannot fingerprint unreadable or ambiguous cards");
+            let values: BTreeMap<_, _> = cards.iter().filter(|card| card.is_fact())
+                .map(|card| (&card.id, card.fingerprint())).collect();
+            println!("{}", serde_json::to_string_pretty(&values)?);
+        }
         "status" => status(&h, &cards)?,
         "graph" => graph(&h, &cards)?,
         "impact" => impact(&cards, &args.pos)?,

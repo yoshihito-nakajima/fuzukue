@@ -28,14 +28,6 @@ const ASSETS: &[(&str, &[u8])] = assets![
     "method-harness/assets/native.toml",
     "method-harness/agents/openai.yaml",
     "method-harness/references/harness.md",
-    "method-harness/scripts/book_links.py",
-    "method-harness/scripts/claim_readings.py",
-    "method-harness/scripts/closed_formula.py",
-    "method-harness/scripts/lineage.py",
-    "method-harness/scripts/method.py",
-    "method-harness/scripts/passages.py",
-    "method-harness/scripts/method_reader.py",
-    "method-harness/scripts/source_images.py",
     "paper-structure/SKILL.md",
     "paper-structure/agents/openai.yaml",
     "paper-writing/SKILL.md",
@@ -63,13 +55,6 @@ const ASSETS: &[(&str, &[u8])] = assets![
     "writing-harness/references/harnesses.md",
     "writing-harness/references/outputs-and-editor.md",
     "writing-harness/references/review-loop.md",
-    "writing-harness/scripts/cards.py",
-    "writing-harness/scripts/comment_layer.py",
-    "writing-harness/scripts/exemplar.py",
-    "writing-harness/scripts/external_tools.py",
-    "writing-harness/scripts/pipeline.py",
-    "writing-harness/scripts/reader.py",
-    "writing-harness/scripts/xref.py",
 ];
 
 pub(crate) fn stage(dir: &Path) -> Result<()> {

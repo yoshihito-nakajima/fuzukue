@@ -333,3 +333,26 @@ Git.
 and `sections` mapping each section ID to regions `[PDF page, left, top, right, bottom]` in PDF points
 from the top left, in reading order. The native reader reports this legacy feature as unavailable.
 Source locators with `pdf_page` can still link to the corresponding physical page of a local PDF.
+
+## Selection and review planning
+
+Both commands read local files and emit JSON to stdout. They need no Python, network service or model session.
+
+### Plan a focused reading
+
+Use `method --root PROJECT excerpt --route NAME --target QUERY --suggest` for up to eight matching names. For a selection use `--plan` instead. Select an exact card ID or unique title, a section (`sec:ID` or the title), a proof (`proof:ID`), a declared equation label (`eq:ID`), a code range (`file.rs:12-14`) or an exact goal registered in `route/NAME/excerpts.yaml`. The following example registers one goal.
+
+```yaml
+topics:
+  Check the estimate: [definition, estimate]
+```
+
+The route order includes prerequisites from included routes. Ambiguous selections and missing required cards stop the plan. For the default `--mode standard`, a selected claim brings in directly linked steps through `realizes`. Mode `summary` starts from the target alone. Mode `detailed` also follows references and explicit card mentions. Mode `implementation` requires a directly linked step. All modes follow `requires` and include the claim behind a selected step. The optional positive `--max-cards N` sets `over_limit` if exceeded and never truncates the reading.
+
+The `method-route-selection-v1` plan lists the reasons for selection, omitted cards, evidence locations and the digest of each selected code span. Check `plan_id` again after edits. It identifies this native selection only. It does not certify a typeset parent, publish TeX or HTML, refresh reviews, or validate an external lecture's publication receipt. Inspect the parent and reconcile evidence before sharing any excerpt.
+
+### Inspect a local review job
+
+Use `method --root WORKSPACE rounds --job RELATIVE_JOB_DIR` for the workspace containing the PDF, existing job and outputs. The job's `source.json` must supply `pdf`, `sha256` and `pages`. A missing `plan.json` yields stage `plan`. Its `units` must cover the original pages in order, with each row naming a unique `id`, a nonempty `goal` and inclusive `first` and `last` pages.
+
+The command checks the original PDF digest and the saved file hashes and review chain in `accepted/UNIT/STAGE.json`. It returns the earliest outstanding `write`, `review`, `assemble` or `inspect` stage with its basis, or `checked` for a complete chain. A changed deliverable makes the relevant stage pending. Invalid worker identities or reviews by the author are errors. Use this result to inspect existing work. It does not assess a budget, dispatch a worker, accept a receipt or authorize publication.

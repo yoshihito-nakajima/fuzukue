@@ -17,3 +17,7 @@ Build a fuzukue manuscript deck through `check_cards` and `build_paper`. For the
 6. Rebuild the private preview explicitly with `build --no-pdf`. Read the updated argument, references and diagnostics before reporting.
 
 Keep private samples, code outputs and review notes in the workspace with the author's access controls.
+
+For a trusted local deck, use an explicit `--root DIR` and `watch --no-pdf` for foreground TeX and HTML refresh. It waits for stable edits, does not run a PDF builder and exits on harness configuration changes. Check the changed settings before restarting. Stop it with Ctrl+C. Keep PDF builds explicit.
+
+`fingerprints` returns a JSON mapping of fact card IDs to statement and proof digests. Save it to a new local file and supply it explicitly to the Literature export when checking authored anchors. Refresh this file after editing the cited facts.

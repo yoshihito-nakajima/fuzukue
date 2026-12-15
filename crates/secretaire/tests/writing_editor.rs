@@ -447,3 +447,15 @@ fn new_explanations_keep_numeric_fingerprints_as_strings() {
     rejected(fixture.run(&["anchor", "fresh"], ""), "YAML comment");
     assert_eq!(fixture.read("cards/expl/fresh.md"), annotated);
 }
+
+#[test]
+fn fact_fingerprints_exclude_explanations_and_reject_ambiguous_cards() {
+    let deck = Fixture::new();
+    let output = response(deck.run(&["fingerprints"], ""), 0);
+    assert_eq!(output["toy"], &format!("{:x}", Sha256::digest(b"A synthetic set."))[..8]);
+    assert_eq!(output.as_object().unwrap().len(), 2);
+    assert!(output.get("prose").is_none());
+    deck.write("cards/def/other.md", CARD);
+    assert!(!deck.run(&["fingerprints"], "").status.success());
+    assert!(!deck.run(&["watch"], "").status.success());
+}

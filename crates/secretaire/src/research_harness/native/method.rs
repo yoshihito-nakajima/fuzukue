@@ -19,6 +19,7 @@ mod check;
 mod edit;
 mod html;
 mod reader;
+mod planning;
 mod run;
 
 const FACT: &[&str] = &["claim", "step", "figure", "term", "api", "run"];
@@ -393,6 +394,9 @@ pub(super) fn spec(command: &str) -> Option<Spec> {
         "anchor" => Spec::new("ID [--all] [--to ID...]", 1, 1, &[], &["--all"]).variadic("--to"),
         "set-status" => Spec::new("ID STATUS", 2, 2, &[], &[]),
         "run" => Spec::new("ID [--preview | --approved-plan SHA256]", 1, 1, &["--approved-plan"], &["--preview"]),
+        "excerpt" => Spec::new("--route NAME --target QUERY (--suggest | --plan) [--mode MODE] [--max-cards N]", 0, 0,
+            &["--route", "--target", "--mode", "--max-cards"], &["--suggest", "--plan"]).requiring("--route"),
+        "rounds" => Spec::new("--job DIR", 0, 0, &["--job"], &[]).requiring("--job"),
         "reader" => Spec::new("--route NAME [--out DIR] [--figure-root DIR]...", 0, 0, &["--route", "--out"], &[])
             .requiring("--route").repeatable("--figure-root"),
         "html" => Spec::new("--route NAME [--name NAME] [--out FILE]", 0, 0, &["--route", "--name", "--out"], &[])
@@ -425,6 +429,9 @@ pub(super) fn run(command: &str, root: Option<&Path>, args: &Args<'_>) -> Result
         return Ok(0);
     }
 
+    if matches!(command, "excerpt" | "rounds") {
+        return planning::command(command, path, args);
+    }
     if command == "reader" {
         return reader::command(path, args);
     }

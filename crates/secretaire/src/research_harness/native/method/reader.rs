@@ -28,13 +28,29 @@ type Artifacts = BTreeMap<String, Vec<u8>>;
 
 pub(super) const ROUTE_CSP: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src 'self' file: data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">";
 
-pub(super) fn command(path: &Path, args: &Args<'_>) -> Result<i32> {
+pub(super) fn load_local(path: &Path) -> Result<Root> {
     let path = path.canonicalize()?;
     paths::local(&path, &path, "harness.toml")?;
     for (dir, depth) in [("pool", usize::MAX), ("src", 1), ("route", 3)] {
         paths::tree(&path.join(dir), depth)?;
     }
-    let root = Root::load(&path)?;
+    Root::load(&path)
+}
+
+pub(super) fn ordered_routes<'a>(root: &'a Root, route: &str) -> Result<Vec<(&'a str, &'a Yaml)>> {
+    let mut routes = Vec::new();
+    route_only::collect_routes(
+        root,
+        route,
+        &mut HashSet::new(),
+        &mut HashSet::new(),
+        &mut routes,
+    )?;
+    Ok(routes)
+}
+
+pub(super) fn command(path: &Path, args: &Args<'_>) -> Result<i32> {
+    let root = load_local(path)?;
     let route = args
         .get("--route")
         .context("READER-ROUTE: --route required")?;
@@ -59,7 +75,10 @@ pub(super) fn command(path: &Path, args: &Args<'_>) -> Result<i32> {
     let out = paths::out_path(&root.path, route, args.get("--out"), edition)?;
     let artifacts = match edition {
         paths::Edition::Full => {
-            ensure!(args.multi.is_empty(), "READER-CONFIG: --figure-root requires the route-only edition");
+            ensure!(
+                args.multi.is_empty(),
+                "READER-CONFIG: --figure-root requires the route-only edition"
+            );
             build(&root, route, &config)?
         }
         paths::Edition::RouteOnly => {
@@ -1233,18 +1252,19 @@ impl<'a> Renderer<'a> {
                 return Ok(format!("<p>{title}　画像なし · {source}</p>"));
             };
             let image = if self.route_only {
-                self.preview.route_figure(id).map(|figure| {
-                    (figure.bytes.clone(), figure.format, figure.dimensions)
-                })
+                self.preview
+                    .route_figure(id)
+                    .map(|figure| (figure.bytes.clone(), figure.format, figure.dimensions))
             } else {
                 let path = paths::local(&self.root.path, &self.root.path, file)?;
                 if path.is_file() && translation::is_raster(&path) {
                     let bytes = fs::read(&path)?;
                     let format = image::guess_format(&bytes)
                         .with_context(|| format!("READER-FIGURE {id}: unsupported image bytes"))?;
-                    let dimensions = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format)
-                        .into_dimensions()
-                        .with_context(|| format!("READER-FIGURE {id}: invalid image"))?;
+                    let dimensions =
+                        image::ImageReader::with_format(std::io::Cursor::new(&bytes), format)
+                            .into_dimensions()
+                            .with_context(|| format!("READER-FIGURE {id}: invalid image"))?;
                     Some((bytes, format, dimensions))
                 } else {
                     None

@@ -13,11 +13,11 @@ mod writing;
 pub(super) const USAGE: &str = "Usage: secretaire research-harness <command>\n\
     \x20 export-skills <new-dir>\n\
     \x20 cards <workspace> <deck>\n\
-    \x20 book [--root WORKSPACE] <structure|excerpt|course-structure|sync>\n\
-    \x20 literature [--root DIR] <status|compare --json|ledger|import|screen|record|export>\n\
+    \x20 book [--root WORKSPACE] <structure|excerpt|course-structure|save|set-owner|sync>\n\
+    \x20 literature [--root DIR] <status|check|compare --json|ledger|import|screen|record|queue|show|search-diff|review-input|record-review|impact|closure|fingerprints|export>\n\
     \x20 slide [--root WORKSPACE] <check|anchor|export|map>\n\
-    \x20 method [--root DIR] <init|check|status|anchor|set-status|run|html|reader|list|show|search|new|closure|impact|graph|fingerprints>\n\
-    \x20 writing [--root DIR] <init|check|build|render|read|anchor|load|html|exemplar|status|graph|impact|terms|new|inspect|preview-edit|save-edit|save-comments>\n\
+    \x20 method [--root DIR] <init|check|status|anchor|set-status|run|html|reader|list|show|search|new|excerpt|rounds|closure|impact|graph|fingerprints>\n\
+    \x20 writing [--root DIR] <init|check|build|watch|fingerprints|render|read|anchor|load|html|exemplar|status|graph|impact|terms|new|inspect|preview-edit|save-edit|save-comments>\n\
     \x20 comment-layer PAGE [--lang TAG] [--out FILE]";
 
 pub(super) fn dispatch(args: &[OsString]) -> i32 {

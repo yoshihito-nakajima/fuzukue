@@ -1,13 +1,14 @@
 # Research harness command migration
 
-The released `secretaire` binary embeds the card templates, method scaffolds and HTML comment layer. Run `secretaire research-harness --help` for the command families. A release installation can export the skills and the remaining Python modules with `secretaire research-harness export-skills DIR`. Each harness export includes a `secretaire-path.txt` pointing to the binary that exported it. Use that path if the server's launcher omits `secretaire` from PATH.
+The released `secretaire` binary embeds the card templates, method scaffolds and HTML comment layer. Run `secretaire research-harness --help` for the command families. A release installation can export the skills and native assets with `secretaire research-harness export-skills DIR`. Each harness export includes a `secretaire-path.txt` pointing to the binary that exported it. Use that path if the server's launcher omits `secretaire` from PATH.
 
 | Entry point | Commands |
 |---|---|
-| `secretaire research-harness method [--root DIR]` | `init`, `check`, `status`, `anchor`, `set-status`, `run`, `html`, `reader`, `list`, `show`, `search`, `new`, `closure`, `impact`, `graph`, `fingerprints` |
-| `secretaire research-harness writing [--root DIR]` | `init DIR`, `check`, `build`, `render`, `read`, `anchor`, `load`, `html`, `exemplar`, `status`, `graph`, `impact`, `terms`, `new`, `inspect`, `preview-edit`, `save-edit`, `save-comments` |
+| `secretaire research-harness method [--root DIR]` | `init`, `check`, `status`, `anchor`, `set-status`, `run`, `html`, `reader`, `list`, `show`, `search`, `new`, `excerpt`, `rounds`, `closure`, `impact`, `graph`, `fingerprints` |
+| `secretaire research-harness writing [--root DIR]` | `init DIR`, `check`, `build`, `watch --no-pdf`, `fingerprints`, `render`, `read`, `anchor`, `load`, `html`, `exemplar`, `status`, `graph`, `impact`, `terms`, `new`, `inspect`, `preview-edit`, `save-edit`, `save-comments` |
 | `secretaire research-harness comment-layer PAGE` | `--lang TAG`, `--out FILE` |
-| `fuzukue-cards --root WORKSPACE book` | `structure`, `excerpt`, `course-structure`, `sync` |
+| `fuzukue-cards --root WORKSPACE book` | `structure`, `excerpt`, `course-structure`, `set-owner`, `save`, `sync` |
+| `fuzukue-cards --root DIR literature` | `status`, `check`, `compare --json`, `ledger`, `import`, `screen`, `record`, `queue`, `show`, `search-diff`, `review-input`, `record-review`, `fingerprints`, `closure`, `impact`, `export` |
 | `fuzukue-cards --root WORKSPACE slide` | `check`, `anchor`, `export`, `map` |
 
 These commands run without Python. Method `run` executes the command recorded in the run card. Method `html` uses Pandoc for MathML and displays the TeX source when Pandoc is unavailable. Writing `build` runs an external PDF builder when one is configured and PDFs are enabled. The method and writing references describe the arguments and file formats. [Method reference](../skills/method-harness/references/harness.md), [writing reference](../skills/writing-harness/references/cards.md)
@@ -16,15 +17,19 @@ The packaged `secretaire research-harness` command also runs `book`, `slide` and
 
 Use `method --root DIR run ID --preview` to inspect a selected run, then `run ID --approved-plan SHA256` only after approval of the exact command. The token covers the executable, working directory, cards, declared files, configuration and previous record. The unflagged form executes immediately. A separate `comment-layer PAGE --out COPY` requires a fresh destination.
 
-The standalone Book CLI exports ordered structure, course outlines and excerpts with card coordinates and manuscript hash status. Use `--route SLUG` for read-only access to legacy pool cards and route outlines. [Book reference](book-harness.md#構成抜粋講義ノートのための-cli)
+The standalone Book CLI exports ordered structure, course outlines and excerpts with card coordinates and manuscript hash status. Use `--route SLUG` for legacy pool cards and route outlines. Legacy body and owner edits require the inspected revision. A route copy requires a fresh destination. [Book reference](book-harness.md#構成抜粋講義ノートのための-cli)
 
 The Slide CLI checks revisions, writes Beamer source and maps exported frames to one-based SyncTeX query lines. Only `map --pdf` needs an external `synctex` executable. [Slide reference](slide-harness.md)
+
+## Native Writing refresh
+
+Run `secretaire research-harness writing --root DIR watch --no-pdf` on a trusted local deck. The foreground watcher coalesces changes to card and build inputs, waits for a stable source hash and skips unchanged cycles. It stops if the harness configuration changes and never invokes the PDF builder. Stop it with Ctrl+C. After a rejected edit, correct the input and the next stable revision will be retried. Use `fingerprints` for a local JSON map of statement and proof hashes when exporting linked literature.
 
 ## Native Writing editor
 
 `inspect` returns a card's source and full content revision. `preview-edit` checks a draft from stdin with the local diagnostics and dependency graph. `save-edit` accepts a deliberate body edit against the inspected revision and preserves the front matter and review files. `save-comments` stores copied review text as a new file under `reviews/`. Fuzukue can invoke these commands as subprocesses using the packaged binary and JSON responses. Rendering, checking cross-harness evidence, and refreshing anchors remain explicit operations. The static reader exports comments through the clipboard. [Writing editor reference](../skills/writing-harness/references/outputs-and-editor.md)
 
-The binary embeds the Writing templates, native reader and viewer HTML, and comment layer. Skill export also ships the legacy Python scripts and external-tool helper for compatibility. Legacy Python entry points require Python 3.11+ and PyYAML. The editor uses the packaged Rust binary alone and runs no child processes. PDF generation and Pandoc remain dependencies of the separate rendering workflows when configured.
+The binary embeds the Writing templates, native reader and viewer HTML, and comment layer. A clean skill export contains no legacy Python modules. Existing project copies stay in place. Keep them until any project-specific commands and external tools have been checked. The editor uses the packaged Rust binary alone and runs no child processes. PDF generation and Pandoc remain dependencies of the separate rendering workflows when configured.
 
 `cargo test --locked --offline -p secretaire --test writing_editor --test research_harness_parity -- --nocapture` exercises the built executable with an empty PATH and synthetic fixtures.
 
@@ -65,7 +70,7 @@ Run the synthetic tests with `cargo test --locked --offline -p secretaire --test
 The timing line measures a CLI invocation with an empty PATH and excludes compilation
 and fixture creation.
 
-## Python reference code still shipped
+## Python reference code in the source checkout
 
 - The original `cards.py` and `method.py` interfaces remain available for legacy callers and parity references. A run or builder that explicitly uses `{python}` invokes `python3`.
 - Source setup with `scripts/setup-unix.sh` and the older `scripts/install-server.sh` release installer still require Python 3.8+. The generated `website-preview` recipe instructions use `python3 -m http.server` for optional local serving.

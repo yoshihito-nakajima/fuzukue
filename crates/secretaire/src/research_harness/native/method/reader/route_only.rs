@@ -12,14 +12,7 @@ pub(super) fn build(
     ensure!(root.errors.is_empty(), "{}", root.errors.join("\n"));
     paths::preflight(root, config, Some(figure_roots))?;
 
-    let mut routes = Vec::new();
-    collect_routes(
-        root,
-        route,
-        &mut HashSet::new(),
-        &mut HashSet::new(),
-        &mut routes,
-    )?;
+    let routes = ordered_routes(root,route)?;
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
     let mut passages = HashSet::new();
@@ -221,7 +214,7 @@ fn known_card_id<'a>(root: &'a Root, value: &Yaml) -> Option<&'a str> {
     root.card(value.as_str()?)?.get("id").as_str()
 }
 
-fn collect_routes<'a>(
+pub(super) fn collect_routes<'a>(
     root: &'a Root,
     name: &str,
     active: &mut HashSet<&'a str>,

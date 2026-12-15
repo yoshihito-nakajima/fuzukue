@@ -4,7 +4,7 @@ set -euo pipefail
 exe=$1
 [[ $exe == /* ]] || exe=$PWD/$exe
 stage=$2
-mkdir -p -- "$stage/method/route/smoke" "$stage/book/cards" "$stage/slides/cards" "$stage/corpus"
+mkdir -p -- "$stage/method/route/smoke" "$stage/book/cards" "$stage/slides/cards" "$stage/corpus/pool/claims"
 
 # The packaged binary embeds the templates and the comment layer. Test the
 # installed command with a PATH that cannot supply an interpreter.
@@ -16,9 +16,10 @@ for family in book literature method slide writing; do
 done
 [[ -s "$stage/skills/writing-harness/assets/native-reader.html" ]]
 [[ -s "$stage/skills/method-harness/assets/native.toml" ]]
-[[ -f "$stage/skills/writing-harness/scripts/external_tools.py" ]]
-[[ -f "$stage/skills/writing-harness/scripts/cards.py" ]]
-[[ -f "$stage/skills/method-harness/scripts/method.py" ]]
+shopt -s nullglob
+legacy=("$stage"/skills/*-harness/scripts/*.py)
+[[ ${#legacy[@]} == 0 ]]
+shopt -u nullglob
 "$exe" research-harness method --root "$stage/method" init
 printf '%s\n' 'title: Release smoke' 'sections: []' > "$stage/method/route/smoke/route.yaml"
 "$exe" research-harness method --root "$stage/method" check --route smoke
@@ -27,6 +28,7 @@ printf '%s\n' 'title: Release smoke' 'sections: []' > "$stage/method/route/smoke
 "$exe" research-harness writing init "$stage/writing"
 [[ -d "$stage/method/runs" && -f "$stage/writing/structure.yaml" ]]
 "$exe" research-harness writing --root "$stage/writing" status
+"$exe" research-harness writing --root "$stage/writing" fingerprints
 "$exe" research-harness writing --root "$stage/writing" check --json
 "$exe" research-harness writing --root "$stage/writing" build --no-pdf
 [[ -s "$stage/writing/paper/cards.tex" && -s "$stage/writing/html/index.html" ]]
@@ -51,6 +53,11 @@ done
 printf 'name = "Smoke corpus"\n' > "$stage/corpus/harness.toml"
 (
     cd "$stage"
+    printf '%s\n' '---' 'id: example' '---' 'Example.' > corpus/pool/claims/example.md
+    "$exe" research-harness literature --root corpus review-input --out check example
+    printf '%s\n' 'CLAIM example | ok' > corpus/check/report
+    "$exe" research-harness literature --root corpus record-review --manifest check/manifest.json --report check/report
+    [[ $(<corpus/pool/reviews.yaml) == *'"pass"'* ]]
     "$exe" research-harness literature --root corpus status
     "$exe" research-harness literature --root corpus compare --json
     "$exe" research-harness literature --root corpus ledger --json

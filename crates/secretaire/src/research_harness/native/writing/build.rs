@@ -92,3 +92,43 @@ fn build_pdf(harness: &Harness, value: &toml::Value, tex: &str, source: &str) ->
     harness.write_stamp(&format!("pdf:{tex}"), source, Some(ok))?;
     Ok(ok)
 }
+
+// Only refresh a stable revision. Never reload a changed builder, output path
+// or workspace in the middle of an unattended watch.
+pub(super) fn watch(harness: &Harness) -> Result<i32> {
+    use std::{thread::sleep, time::Duration};
+    let config = harness.root.join("harness.toml");
+    let initial = std::fs::read(&config)?;
+    let mut previous = None;
+    let mut pending = None;
+    let mut reported = false;
+    loop {
+        ensure!(std::fs::read(&config)? == initial, "harness.toml changed, review it before restarting watch");
+        let result = (|| -> Result<()> {
+            let hash = harness.source_hash()?;
+            if previous.as_ref() == Some(&hash) {
+                pending = None;
+            } else if pending.as_ref() != Some(&hash) {
+                pending = Some(hash);
+            } else {
+                let (cards, errors) = harness.cards()?;
+                if harness.source_hash()? != hash {
+                    pending = None;
+                    return Ok(());
+                }
+                ensure!(std::fs::read(&config)? == initial, "harness.toml changed");
+                previous = pending.take();
+                build(harness, &cards, errors, true, &hash)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = &result {
+            if !reported {
+                eprintln!("watch: {error:#}");
+            }
+            pending = None;
+        }
+        reported = result.is_err();
+        sleep(Duration::from_secs(1));
+    }
+}

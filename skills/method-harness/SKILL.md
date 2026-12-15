@@ -13,6 +13,15 @@ m status --route "$route"
 m check --route "$route"
 ```
 
+For a focused reading, resolve a goal on the selected route. Inspect the candidates before planning. Keep the full route and its reviews unchanged.
+
+```sh
+m excerpt --route "$route" --target "$query" --suggest
+m excerpt --route "$route" --target "$query" --mode standard --max-cards 12 --plan
+```
+
+Review `target`, `cards`, `why`, `omitted`, `proofs`, `calculations` and `source_locations`. Check any missing evidence in the complete reader. The selection is a preview. It neither executes a run card nor publishes a lecture. For an existing local review job, use `secretaire research-harness method --root WORKSPACE rounds --job JOB` to inspect the next stage without changing a receipt. See [selection and review planning](references/harness.md#selection-and-review-planning).
+
 Start with the stale or missing evidence reported by the check. Set `id` to a changed card and inspect its prerequisites, users and passage references. Open the reported source locations and affected passages.
 
 ```sh
