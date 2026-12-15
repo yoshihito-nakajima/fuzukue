@@ -1128,7 +1128,7 @@ impl Server {
             defaults.insert(role, default);
         }
         let last_auto = thread.map(|id| self.store.last_auto_models(id)).transpose()?.unwrap_or_default();
-        Ok(Response::RoleModelSettings { defaults, overrides, catalog, last_auto: Some(last_auto) })
+        Ok(Response::RoleModelSettings { supports_auto_fast: true, defaults, overrides, catalog, last_auto: Some(last_auto) })
     }
 
     async fn set_role_model(
@@ -1144,14 +1144,17 @@ impl Server {
             };
             let configured = choice.backend == current.backend && choice.model == current.model
                 && (choice.effort.is_none() || choice.effort == current.effort);
-            if choice.fast || !configured {
+            if choice.auto_fast && (!choice.automatic || choice.fast || backend != fuzukue_server_protocol::ConversationBackend::Codex) {
+                return Ok(error("conversation_model", "Automatic Fast requires an automatic Codex model and Fast not forced on"));
+            }
+            if choice.fast || choice.auto_fast || !configured {
                 let available = self.desk.models(self, backend, true).await.unwrap_or_default();
                 if !configured && !available.iter().any(|model| {
                     model.model == choice.model && choice.effort.as_ref().is_none_or(|e| model.efforts.contains(e))
                 }) {
                     return Ok(error("conversation_model", "The selected model or effort is unavailable"));
                 }
-                if choice.fast && !available.iter().any(|model| {
+                if (choice.fast || choice.auto_fast) && !available.iter().any(|model| {
                     model.supports_fast && (choice.automatic || model.model == choice.model)
                 }) {
                     return Ok(error("conversation_model", "Fast is unavailable for the selected model or service"));
@@ -1194,6 +1197,9 @@ impl Server {
             let Some(backend) = choice.backend else {
                 return Ok(error("conversation_model", "Choose a backend for the model"));
             };
+            if choice.auto_fast {
+                return Ok(error("conversation_model", "Choose automatic Fast in the role settings"));
+            }
             let available = self.desk.models(self, backend, false).await.unwrap_or_default();
             if !available.iter().any(|model| model.model == choice.model && (!choice.fast || model.supports_fast) &&
                 choice.effort.as_ref().is_none_or(|effort| model.efforts.contains(effort)))

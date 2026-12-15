@@ -390,6 +390,7 @@ impl Settings {
             ConversationBackend::Codex => "gpt-6-luna",
         };
         ConversationModelSelection {
+            auto_fast: false,
             fast: false,
             automatic: false,
             backend: Some(backend),

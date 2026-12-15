@@ -26,6 +26,13 @@ pub(super) fn init(tx: &Transaction<'_>) -> Result<()> {
             role TEXT NOT NULL,
             PRIMARY KEY (scope, role)
         );
+        CREATE TABLE IF NOT EXISTS auto_fast_roles (
+            scope TEXT NOT NULL,
+            role TEXT NOT NULL,
+            PRIMARY KEY (scope, role)
+        );
+        CREATE TRIGGER IF NOT EXISTS clear_auto_fast AFTER DELETE ON automatic_roles
+          BEGIN DELETE FROM auto_fast_roles WHERE scope = OLD.scope AND role = OLD.role; END;
         CREATE TABLE IF NOT EXISTS fast_desk_sessions (
             thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE
         );
@@ -63,6 +70,16 @@ pub(super) fn opt_in(
     role: ModelRole,
     selection: Option<&ConversationModelSelection>,
 ) -> Result<()> {
+    if let Some(choice) = selection.filter(|s| s.auto_fast) {
+        anyhow::ensure!(
+            choice.automatic && !choice.fast && choice.backend == Some(ConversationBackend::Codex),
+            "Automatic Fast requires automatic Codex model selection and cannot be forced on"
+        );
+        tx.execute(
+            "INSERT INTO auto_fast_roles(scope, role) VALUES (?1, ?2)",
+            params![scope, role.as_str()],
+        )?;
+    }
     if let Some(choice) = selection.filter(|s| s.fast) {
         anyhow::ensure!(
             choice.backend == Some(ConversationBackend::Codex),
@@ -99,11 +116,13 @@ impl Store {
                 .query_row(
                     "SELECT backend, model, effort,
                         EXISTS(SELECT 1 FROM automatic_roles WHERE scope = ?1 AND role = ?2),
-                        EXISTS(SELECT 1 FROM fast_roles WHERE scope = ?1 AND role = ?2)
+                        EXISTS(SELECT 1 FROM fast_roles WHERE scope = ?1 AND role = ?2),
+                        EXISTS(SELECT 1 FROM auto_fast_roles WHERE scope = ?1 AND role = ?2)
                      FROM role_models WHERE scope = ?1 AND role = ?2",
                     params![thread.unwrap_or_default(), role.as_str()],
                     |row| {
                         Ok(ConversationModelSelection {
+                            auto_fast: row.get(5)?,
                             fast: row.get(4)?,
                             automatic: row.get(3)?,
                             backend: model_backend(Some(&row.get::<_, String>(0)?)),
@@ -218,6 +237,7 @@ mod tests {
         let id = store.create("A")?.id;
         let other = store.create("B")?.id;
         let base = ConversationModelSelection {
+            auto_fast: false,
             fast: false,
             automatic: false,
             backend: Some(ConversationBackend::Codex),
@@ -230,6 +250,7 @@ mod tests {
                 ..base.clone()
             };
             let auto = ConversationModelSelection {
+                auto_fast: true,
                 automatic: true,
                 ..base.clone()
             };
@@ -243,6 +264,25 @@ mod tests {
                 assert!(reopened.role_model(None, sibling)?.is_none());
                 assert!(reopened.role_model(Some(&id), sibling)?.is_none());
             }
+            for invalid in [
+                ConversationModelSelection {
+                    automatic: false,
+                    ..auto.clone()
+                },
+                ConversationModelSelection {
+                    fast: true,
+                    ..auto.clone()
+                },
+                ConversationModelSelection {
+                    backend: Some(ConversationBackend::Claude),
+                    ..auto.clone()
+                },
+            ] {
+                assert!(store.set_role_model(Some(&id), role, Some(&invalid)).is_err());
+                assert_eq!(store.role_model(Some(&id), role)?.as_ref(), Some(&auto));
+            }
+            store.set_role_model(None, role, Some(&auto))?;
+            assert_eq!(store.role_model(None, role)?.as_ref(), Some(&auto));
             store.set_role_model(Some(&id), role, Some(&fast))?;
             assert_eq!(store.role_model(Some(&id), role)?.as_ref(), Some(&fast));
             store.set_role_model(Some(&id), role, None)?;
@@ -259,32 +299,35 @@ mod tests {
         let path = home.path().join("roles.db");
         let store = Store::open(&path)?;
         let thread = store.create("test")?.id;
-        let choice = ConversationModelSelection {
-            fast: true,
-            automatic: true,
-            backend: Some(ConversationBackend::Codex),
-            model: "baseline".into(),
-            effort: None,
-        };
-        for scope in [None, Some(thread.as_str())] {
-            store.set_role_model(scope, ModelRole::Front, Some(&choice))?;
+        for fast in [true, false] {
+            let choice = ConversationModelSelection {
+                auto_fast: !fast,
+                fast,
+                automatic: true,
+                backend: Some(ConversationBackend::Codex),
+                model: "baseline".into(),
+                effort: None,
+            };
+            for scope in [None, Some(thread.as_str())] {
+                store.set_role_model(scope, ModelRole::Front, Some(&choice))?;
+            }
+            let reopened = Store::open(&path)?;
+            assert_eq!(reopened.automatic_backends()?, vec![ConversationBackend::Codex]);
+            for scope in [None, Some(thread.as_str())] {
+                assert_eq!(reopened.role_model(scope, ModelRole::Front)?.as_ref(), Some(&choice));
+            }
+            reopened.write(|tx| {
+                tx.execute("UPDATE role_models SET model = 'fixed'", [])?;
+                tx.execute("UPDATE conversation_models SET model = 'fixed'", [])?;
+                Ok(())
+            })?;
+            for scope in [None, Some(thread.as_str())] {
+                let saved = reopened.role_model(scope, ModelRole::Front)?.unwrap();
+                assert!(!saved.automatic && !saved.fast && !saved.auto_fast);
+                assert_eq!(saved.model, "fixed");
+            }
+            assert!(reopened.automatic_backends()?.is_empty());
         }
-        let reopened = Store::open(&path)?;
-        assert_eq!(reopened.automatic_backends()?, vec![ConversationBackend::Codex]);
-        for scope in [None, Some(thread.as_str())] {
-            assert_eq!(reopened.role_model(scope, ModelRole::Front)?.as_ref(), Some(&choice));
-        }
-        reopened.write(|tx| {
-            tx.execute("UPDATE role_models SET model = 'fixed'", [])?;
-            tx.execute("UPDATE conversation_models SET model = 'fixed'", [])?;
-            Ok(())
-        })?;
-        for scope in [None, Some(thread.as_str())] {
-            let saved = reopened.role_model(scope, ModelRole::Front)?.unwrap();
-            assert!(!saved.automatic && !saved.fast);
-            assert_eq!(saved.model, "fixed");
-        }
-        assert!(reopened.automatic_backends()?.is_empty());
         Ok(())
     }
 }

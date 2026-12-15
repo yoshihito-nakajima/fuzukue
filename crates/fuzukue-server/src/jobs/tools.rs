@@ -322,6 +322,9 @@ pub(crate) fn call(
                 spec.model = None;
                 spec.effort = None;
             }
+            if !choice.automatic || !choice.auto_fast {
+                spec.fast = None;
+            }
             let (id, created) = store.delegate_with_start(
                 thread,
                 route.name(),
@@ -417,6 +420,10 @@ fn check_text(text: &str) -> Result<()> {
 
 pub(crate) fn definitions() -> Vec<Value> {
     let string = json!({"type":"string"});
+    let fast = json!({
+        "type":"boolean",
+        "description":"Auto Fast only. Suggest true for urgent work, false to save quota. Otherwise omit."
+    });
     let tool = |name: &str,
                 description: &str,
                 properties: Value,
@@ -430,8 +437,8 @@ pub(crate) fn definitions() -> Vec<Value> {
     };
     vec![
         tool("retry_integration", "Retry a stopped Toryo integration after addressing its cause. Already integrated results are a no-op. If the desk integrated a heavily edited result by hand, record its commit with git update-ref refs/toryo/manual-integrations/<Toryo-job-id> <commit> in the original repository. Use the Toryo job ID from the result link or the final agent-* component of the job result ref. The recorded commit must be on the configured promotion branch.", json!({"job_id":string}), &["job_id"], false),
-        tool("consult", "Get optional read-only advice on consequential design choices or when explicitly requested. Include the question, relevant decisions and known code facts. Returns advice, not an authorization to act.", json!({"question":string}), &["question"], true),
-        tool("running_work_status", "Only when the user asks what running work is doing, summarize commands, results, errors and waits since the last status request. Covers all running Toryo jobs unless job_id is supplied. Set language to the conversation's language.", json!({"job_id":string,"language":string}), &["language"], true),
+        tool("consult", "Get optional read-only advice on consequential design choices or when explicitly requested. Include the question, relevant decisions and known code facts. Returns advice, not an authorization to act.", json!({"question":string,"fast":fast}), &["question"], true),
+        tool("running_work_status", "Only when the user asks what running work is doing, summarize commands, results, errors and waits since the last status request. Covers all running Toryo jobs unless job_id is supplied. Set language to the conversation's language.", json!({"job_id":string,"language":string,"fast":fast}), &["language"], true),
         tool("push", "Push one full commit SHA through Toryo. Use the approval card for the exact destination and commit. Outside local Mac Dev, Allow All also allows a direct push of the local tip on worker completion.", json!({
             "workspace":{"type":"string","description":"Development environment name. Omit for the default environment."},
             "working_directory":{"type":"string","description":"Absolute Git worktree root on that environment. Required unless the environment has a configured project workspace."},
@@ -454,6 +461,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                      "timeout_ms":{"type":"integer","minimum":1,"description":"Command execution limit in milliseconds. Use 600000 for 600 seconds (10 minutes). Queueing and source copying are separate."}
                  },"required":["argv","timeout_ms"],"additionalProperties":false},
                  "model":string,"effort":string,
+                 "fast":{"type":"boolean","description":"Only for role and model pairs in automatic_worker_fast. True for urgent work, false to save quota or if unhurried. Otherwise omit."},
                  "role":{"type":"string","enum":["light","heavy","bulk"],"default":"light"},"start":{"type":"boolean","default":true},
                  "commit_message":{"type":"string","description":"Explicit Git commit subject with an optional body separated by a blank line. Takes precedence over generated subjects."},
                  "closes":{"type":"array","items":{"type":"integer"}},
@@ -511,16 +519,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn delegate_cannot_override_fast() {
+    fn delegate_preserves_optional_fast_suggestions() -> Result<()> {
         let tools = definitions();
         let schema = &tools.iter().find(|tool| tool["name"] == "delegate").unwrap()["inputSchema"];
         assert_eq!(schema["additionalProperties"], false);
-        assert!(schema["properties"].get("fast").is_none());
+        assert_eq!(schema["properties"]["fast"]["type"], "boolean");
+        let legacy: Delegate = serde_json::from_value(json!({"instruction":"Check"}))?;
+        assert!(serde_json::to_value(legacy)?.get("fast").is_none());
         for fast in [true, false] {
-            assert!(serde_json::from_value::<Delegate>(json!({
+            let spec: Delegate = serde_json::from_value(json!({
                 "instruction":"Check", "role":"bulk", "model":"worker", "fast":fast
-            })).is_err());
+            }))?;
+            let saved: Delegate = serde_json::from_str(&serde_json::to_string(&spec)?)?;
+            assert_eq!(saved.fast, Some(fast));
         }
+        assert!(serde_json::from_value::<Delegate>(json!({"instruction":"Check","fast":"yes"})).is_err());
+        Ok(())
     }
 
     #[test]

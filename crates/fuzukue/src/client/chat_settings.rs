@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 use anyhow::{Result, bail};
 use fuzukue_i18n::{FluentArgs, Locale};
 use fuzukue_server_protocol::{
-    ACTIVE_JOB_LIMIT_RANGE, AutoModelDecision, AutoModelReason, CLAUDE_IMAGE_LIMIT, ChatDefaults,
+    ACTIVE_JOB_LIMIT_RANGE, AutoFastReason, AutoModelDecision, AutoModelReason, CLAUDE_IMAGE_LIMIT, ChatDefaults,
     ConversationBackend, ConversationModelOption, ConversationModelSelection, ModelRole,
     PermissionMode, Request, Response, TORYO_SLOTS_PER_WORKSPACE_RANGE, negotiation,
 };
@@ -16,6 +16,7 @@ use gpui_kit::{
     base::{Button as BaseButton, Disableable as _, NumberInput, StyledExt as _},
     component::{
         ActiveTheme as _, Icon, Sizable as _,
+        button::Button,
         h_flex,
         input::{Input, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
@@ -303,33 +304,96 @@ pub(super) struct ModelSettings {
     pub(super) defaults: BTreeMap<ModelRole, ConversationModelSelection>,
     pub(super) overrides: BTreeMap<ModelRole, ConversationModelSelection>,
     pub(super) catalog: Vec<ConversationModelOption>,
+    supports_auto_fast: bool,
     last_auto: Option<BTreeMap<ModelRole, AutoModelDecision>>,
 }
 
 type ModelMenuItem = (String, bool, ConversationModelSelection);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FastMode {
+    Off,
+    On,
+    Automatic,
+}
+
+impl FastMode {
+    fn label(self, locale: Locale) -> &'static str {
+        locale.text(match self {
+            Self::Off => "fuzukue-client-model-fast-off",
+            Self::On => "fuzukue-client-model-fast-on",
+            Self::Automatic => "fuzukue-client-model-fast-auto",
+        })
+    }
+}
+
 struct ModelMenu<'a> {
     selected: &'a ConversationModelSelection,
     supports_fast: bool,
+    supports_auto_fast: bool,
     current: String,
     options: Vec<ModelMenuItem>,
     effort: Option<(String, Vec<ModelMenuItem>)>,
 }
 
 impl ModelMenu<'_> {
+    fn fast_menu(
+        &self,
+        locale: Locale,
+        discovering: bool,
+    ) -> Option<(&'static str, Vec<ModelMenuItem>)> {
+        if !self.supports_auto_fast {
+            return None;
+        }
+        let current = if self.selected.auto_fast {
+            FastMode::Automatic
+        } else if self.selected.fast {
+            FastMode::On
+        } else {
+            FastMode::Off
+        };
+        // If discovery fails, keep Off available for an existing opt-in.
+        let options = [FastMode::Off, FastMode::On, FastMode::Automatic]
+            .into_iter()
+            .filter(|mode| *mode == FastMode::Off || (self.supports_fast && !discovering))
+            .map(|mode| {
+                (
+                    mode.label(locale).to_owned(),
+                    mode == current,
+                    ConversationModelSelection {
+                        fast: mode == FastMode::On,
+                        auto_fast: mode == FastMode::Automatic,
+                        ..self.selected.clone()
+                    },
+                )
+            })
+            .collect();
+        Some((current.label(locale), options))
+    }
+
     fn toggle_fast(&self, discovering: bool) -> Option<ConversationModelSelection> {
         // Disabling a paid option must work even if discovery is unavailable.
-        if !self.selected.fast && (discovering || !self.supports_fast) {
+        let enabled = self.selected.fast || self.selected.auto_fast;
+        if !enabled && (discovering || !self.supports_fast) {
             return None;
         }
         Some(ConversationModelSelection {
-            fast: !self.selected.fast,
+            fast: !enabled,
+            auto_fast: false,
             ..self.selected.clone()
         })
     }
 }
 
 impl ModelSettings {
+    fn fast_help(&self, locale: Locale) -> &'static str {
+        locale.text(if self.supports_auto_fast {
+            "fuzukue-client-model-fast-auto-help"
+        } else {
+            "fuzukue-client-model-fast-help"
+        })
+    }
+
     fn model_menu(&self, locale: Locale, role: ModelRole, chat: bool) -> ModelMenu<'_> {
         let default = &self.defaults[&role];
         let selection = if chat {
@@ -340,6 +404,9 @@ impl ModelSettings {
         let choice = selection.unwrap_or(default);
         let automatic = locale.text("fuzukue-client-model-automatic");
         let auto = self.last_auto.is_some() && choice.automatic;
+        let supports_auto_fast = auto
+            && self.supports_auto_fast
+            && choice.backend == Some(ConversationBackend::Codex);
         let fast_provider = self
             .catalog
             .iter()
@@ -352,6 +419,7 @@ impl ModelSettings {
                 auto,
                 ConversationModelSelection {
                     automatic: true,
+                    auto_fast: supports_auto_fast && choice.auto_fast,
                     ..choice.clone()
                 },
             ));
@@ -368,6 +436,7 @@ impl ModelSettings {
                 !auto && same,
                 ConversationModelSelection {
                     automatic: false,
+                    auto_fast: false,
                     fast: choice.fast && option.supports_fast,
                     backend: Some(option.backend),
                     model: option.model.clone(),
@@ -390,6 +459,7 @@ impl ModelSettings {
                 !auto,
                 ConversationModelSelection {
                     automatic: false,
+                    auto_fast: false,
                     ..choice.clone()
                 },
             ));
@@ -413,6 +483,7 @@ impl ModelSettings {
                         choice.effort == effort,
                         ConversationModelSelection {
                             effort,
+                            auto_fast: false,
                             ..choice.clone()
                         },
                     )
@@ -423,6 +494,7 @@ impl ModelSettings {
         ModelMenu {
             selected: choice,
             supports_fast,
+            supports_auto_fast,
             current,
             options,
             effort,
@@ -491,6 +563,7 @@ impl RoleModels {
                 defaults,
                 overrides,
                 catalog,
+                supports_auto_fast,
                 last_auto,
             }) if ModelRole::ALL
                 .iter()
@@ -503,6 +576,7 @@ impl RoleModels {
                     defaults,
                     overrides,
                     catalog,
+                    supports_auto_fast,
                     last_auto,
                 });
             }
@@ -591,27 +665,44 @@ impl RoleModels {
             ModelRole::Bulk => "fuzukue-client-model-role-bulk",
         });
         let menu = settings.model_menu(*locale, role, self.thread.is_some());
-        let fast_label = locale.text("fuzukue-client-model-fast");
-        let toggle = menu.toggle_fast(self.discovering);
-        let fast_help = locale.text(if toggle.is_some() {
-            "fuzukue-client-model-fast-help"
+        let fast_id = format!("{id}-fast");
+        let fast_help = if menu.selected.fast
+            || menu.selected.auto_fast
+            || (menu.supports_fast && !self.discovering)
+        {
+            settings.fast_help(*locale)
         } else if self.discovering {
-            "fuzukue-client-models-loading"
+            locale.text("fuzukue-client-models-loading")
         } else {
-            "fuzukue-client-model-fast-unavailable"
-        });
-        let fast = Switch::new(format!("{id}-fast"))
-            .small()
-            .label(fast_label)
-            .accessibility_label(format!("{label} · {fast_label}"))
-            .tooltip(fast_help)
-            .checked(menu.selected.fast)
-            .disabled(self.pending || toggle.is_none())
-            .on_change(cx.listener(move |panel, _, _, cx| {
-                if let Some(selection) = &toggle {
-                    panel.save(role, Some(selection.clone()), cx);
-                }
-            }));
+            locale.text("fuzukue-client-model-fast-unavailable")
+        };
+        let fast = if let Some((current, options)) = menu.fast_menu(*locale, self.discovering) {
+            let button = Button::new(fast_id.clone())
+                .small()
+                .outline()
+                .flex_shrink_0()
+                .label(current)
+                .icon(IconName::ChevronDown)
+                .accessibility_label(format!("{label} · {current}"))
+                .tooltip(fast_help);
+            self.dropdown_items(button, fast_id, role, options, cx)
+        } else {
+            let fast_label = locale.text("fuzukue-client-model-fast");
+            let toggle = menu.toggle_fast(self.discovering);
+            Switch::new(fast_id)
+                .small()
+                .label(fast_label)
+                .accessibility_label(format!("{label} · {fast_label}"))
+                .tooltip(fast_help)
+                .checked(menu.selected.fast || menu.selected.auto_fast)
+                .disabled(self.pending || toggle.is_none())
+                .on_change(cx.listener(move |panel, _, _, cx| {
+                    if let Some(selection) = &toggle {
+                        panel.save(role, Some(selection.clone()), cx);
+                    }
+                }))
+                .into_any_element()
+        };
         let last = self
             .thread
             .as_ref()
@@ -628,7 +719,15 @@ impl RoleModels {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(div().id(format!("{id}-label")).font_semibold().child(label))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id(format!("{id}-label"))
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .font_semibold()
+                                    .child(label),
+                            )
                             .child(fast),
                     )
                     .when(
@@ -691,17 +790,29 @@ impl RoleModels {
         options: Vec<ModelMenuItem>,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let view = cx.weak_entity();
-        let using_global = self.thread.is_some()
-            && self.settings.as_ref().is_some_and(|s| !s.overrides.contains_key(&role));
-        touch_button(id.clone())
+        let button = touch_button(id.clone())
             .outline()
             .w_full()
             .justify_start()
             .label(current.clone())
             .icon(IconName::ChevronDown)
             .tooltip(current)
-            .accessibility_label(field.to_owned())
+            .accessibility_label(field.to_owned());
+        self.dropdown_items(button, id, role, options, cx)
+    }
+
+    fn dropdown_items(
+        &self,
+        button: Button,
+        id: String,
+        role: ModelRole,
+        options: Vec<ModelMenuItem>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let view = cx.weak_entity();
+        let using_global = self.thread.is_some()
+            && self.settings.as_ref().is_some_and(|s| !s.overrides.contains_key(&role));
+        button
             .disabled(self.pending || options.iter().all(|(_, selected, _)| *selected))
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
                 menu = menu.scrollable(true);
@@ -717,7 +828,7 @@ impl RoleModels {
                         })
                         .checked(checked)
                         .on_click(move |_, _, cx| {
-                            // Selecting the same model explicitly pins it to this chat.
+                            // Selecting the same value explicitly pins it to this chat.
                             if !checked || using_global {
                                 let _ = view
                                     .update(cx, |this, cx| this.save(role, Some(selection.clone()), cx));
@@ -743,9 +854,9 @@ impl Render for RoleModels {
                     .defaults
                     .values()
                     .chain(settings.overrides.values())
-                    .any(|s| s.fast)
+                    .any(|s| s.fast || s.auto_fast)
             {
-                help.push(self.locale.text("fuzukue-client-model-fast-help"));
+                help.push(settings.fast_help(self.locale));
             }
         }
         v_flex()
@@ -787,14 +898,34 @@ fn auto_summary(locale: Locale, decision: &AutoModelDecision) -> String {
     });
     let mut args = FluentArgs::new();
     let mut model = model_label(choice.backend, &choice.model);
-    if choice.fast {
+    if choice.fast && decision.fast_reason.is_none() {
         model.push_str(" · ");
         model.push_str(locale.text("fuzukue-client-model-fast"));
     }
     args.set("model", model);
     args.set("effort", effort_label(&locale, choice.effort.as_deref()));
     args.set("reason", reason);
-    locale.format("fuzukue-client-model-last-auto", &args)
+    let mut summary = locale.format("fuzukue-client-model-last-auto", &args);
+    if let Some(reason) = decision.fast_reason {
+        let speed = locale.text(if choice.fast {
+            "fuzukue-client-model-fast"
+        } else {
+            "fuzukue-client-model-normal"
+        });
+        let cause = locale.text(match reason {
+            AutoFastReason::Urgent => "fuzukue-client-model-fast-urgent",
+            AutoFastReason::Standard => "fuzukue-client-model-fast-standard",
+            AutoFastReason::Economy => "fuzukue-client-model-fast-economy",
+            AutoFastReason::Delegated => "fuzukue-client-model-fast-delegated",
+            AutoFastReason::Unsupported => "fuzukue-client-model-fast-unsupported",
+        });
+        let mut speed_args = FluentArgs::new();
+        speed_args.set("speed", speed);
+        speed_args.set("reason", cause);
+        summary.push_str(" · ");
+        summary.push_str(&locale.format("fuzukue-client-model-last-speed", &speed_args));
+    }
+    summary
 }
 
 fn model_label(backend: Option<ConversationBackend>, label: &str) -> String {
@@ -981,6 +1112,7 @@ mod tests {
     fn saved_auto() -> ConversationModelSelection {
         ConversationModelSelection {
             automatic: true,
+            auto_fast: false,
             fast: false,
             backend: Some(ConversationBackend::Codex),
             model: "fixture-front".into(),
@@ -1008,6 +1140,7 @@ mod tests {
                     efforts: vec!["low".into()],
                 },
             ],
+            supports_auto_fast: true,
             last_auto: Some(BTreeMap::new()),
         }
     }
@@ -1214,7 +1347,12 @@ mod tests {
         settings.defaults.insert(role, fast_fixed);
         let pending = settings.model_menu(locale, role, false);
         assert!(pending.options[0].2.fast);
-        assert!(pending.effort.unwrap().1.iter().all(|(_, _, option)| option.fast));
+        assert!(pending
+            .effort
+            .unwrap()
+            .1
+            .iter()
+            .all(|(_, _, option)| option.fast));
         settings.defaults.insert(role, fixed);
         assert!(settings
             .model_menu(locale, role, false)
@@ -1223,8 +1361,73 @@ mod tests {
     }
 
     #[test]
+    fn automatic_speed_is_opt_in_and_cleared_on_return_to_a_fixed_model() {
+        let mut settings = settings();
+        let role = ModelRole::Front;
+        let locale = Locale::JAPANESE;
+        for chat in [false, true] {
+            let menu = settings.model_menu(locale, role, chat);
+            let (label, items) = menu.fast_menu(locale, false).unwrap();
+            assert_eq!(label, "Fast オフ");
+            assert_eq!(items[0], (label.to_owned(), true, saved_auto()));
+            assert_eq!(items[1].0, "Fast オン");
+            assert!(items[1].2.fast && !items[1].2.auto_fast);
+            assert_eq!(items[2].0, "Fast 自動");
+            assert!(!items[2].2.fast && items[2].2.auto_fast);
+            assert!(items.iter().all(|(_, _, choice)| choice.automatic));
+        }
+        let mut enabled = saved_auto();
+        enabled.auto_fast = true;
+        settings.overrides.insert(role, enabled);
+        let menu = settings.model_menu(locale, role, true);
+        let (label, items) = menu.fast_menu(locale, false).unwrap();
+        assert_eq!(label, "Fast 自動");
+        assert!(items[2].1);
+        assert_eq!(items[0].2, saved_auto());
+        assert!(items[1].2.fast && !items[1].2.auto_fast);
+        assert!(menu.options[0].2.auto_fast);
+        assert!(menu.options[1..]
+            .iter()
+            .all(|(_, _, choice)| !choice.fast && !choice.auto_fast));
+        let selection = menu.options[1].2.clone();
+        settings.overrides.insert(role, selection);
+        let fixed = settings.model_menu(locale, role, true);
+        assert!(fixed.fast_menu(locale, false).is_none());
+        assert!(fixed.toggle_fast(false).unwrap().fast);
+    }
+
+    #[test]
+    fn automatic_speed_requires_a_capable_server_and_provider_but_always_allows_opt_out() {
+        let mut settings = settings();
+        let role = ModelRole::Front;
+        let locale = Locale::JAPANESE;
+        settings.supports_auto_fast = false;
+        let legacy = settings.model_menu(locale, role, false);
+        assert!(legacy.fast_menu(locale, false).is_none());
+        assert!(legacy.toggle_fast(false).unwrap().fast);
+        settings.supports_auto_fast = true;
+        let mut choice = saved_auto();
+        choice.auto_fast = true;
+        settings.defaults.insert(role, choice);
+        let pending = settings.model_menu(locale, role, false);
+        let (_, items) = pending.fast_menu(locale, true).unwrap();
+        assert_eq!(items, vec![("Fast オフ".into(), false, saved_auto())]);
+        settings.catalog.clear();
+        let unavailable = settings.model_menu(locale, role, false);
+        assert_eq!(unavailable.fast_menu(locale, false).unwrap().1, items);
+        assert!(!unavailable.options[1].2.auto_fast && !unavailable.options[1].2.fast);
+        settings.defaults.insert(role, saved_auto());
+        let disabled = settings.model_menu(locale, role, false);
+        assert_eq!(
+            disabled.fast_menu(locale, false).unwrap().1,
+            vec![("Fast オフ".into(), true, saved_auto())]
+        );
+    }
+
+    #[test]
     fn older_servers_have_no_automatic_option() {
         let mut settings = settings();
+        settings.supports_auto_fast = false;
         settings.last_auto = None;
         settings.catalog[0].supports_fast = false;
         settings
@@ -1238,6 +1441,34 @@ mod tests {
         assert!(global.toggle_fast(false).is_none());
         let chat = settings.model_menu(Locale::JAPANESE, ModelRole::Front, true);
         assert_eq!(chat.options, global.options);
+    }
+
+    #[test]
+    fn automatic_speed_history_reports_the_actual_speed_and_reason() {
+        for (reason, fast, cause) in [
+            (AutoFastReason::Urgent, true, "急ぎの依頼"),
+            (AutoFastReason::Standard, false, "急ぎの指定なし"),
+            (AutoFastReason::Economy, false, "消費を抑えるため"),
+            (AutoFastReason::Delegated, true, "応対役が速度を指定"),
+            (AutoFastReason::Unsupported, false, "Fast 非対応"),
+        ] {
+            let decision = AutoModelDecision {
+                selection: ConversationModelSelection {
+                    automatic: false,
+                    fast,
+                    ..saved_auto()
+                },
+                reason: AutoModelReason::Quick,
+                fast_reason: Some(reason),
+            };
+            let summary = auto_summary(Locale::JAPANESE, &decision);
+            let speed = if fast { "Fast" } else { "通常" };
+            assert!(
+                summary.contains(&format!("{speed}（{cause}）")),
+                "{summary}"
+            );
+            assert!(summary.contains("軽い作業"));
+        }
     }
 
     #[test]
@@ -1259,12 +1490,14 @@ mod tests {
             let mut decision = AutoModelDecision {
                 selection: ConversationModelSelection {
                     automatic: false,
+                    auto_fast: false,
                     fast: true,
                     backend: Some(ConversationBackend::Codex),
                     model: "fixture-actual".into(),
                     effort: Some("low".into()),
                 },
                 reason,
+                fast_reason: None,
             };
             for (locale, effort, cause) in [(Locale::JAPANESE, "低", ja), (english, "Low", en)] {
                 let summary = auto_summary(locale, &decision);

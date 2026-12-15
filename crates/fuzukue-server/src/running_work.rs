@@ -108,6 +108,15 @@ impl Server {
         thread: Option<&str>,
         query: RunningWorkQuery,
     ) -> Result<RunningWorkReport> {
+        self.running_work_status_with_hint(thread, query, Default::default()).await
+    }
+
+    pub(crate) async fn running_work_status_with_hint(
+        &self,
+        thread: Option<&str>,
+        query: RunningWorkQuery,
+        request: crate::model_roles::ModelRequest<'_>,
+    ) -> Result<RunningWorkReport> {
         let language = query
             .language
             .as_deref()
@@ -215,7 +224,7 @@ impl Server {
                         },
                         move |input| async move {
                             let choice = choice.get_or_init(|| self.select_model(
-                                thread, ModelRole::Light, "Summarize running work", None, false,
+                                thread, ModelRole::Light, "Summarize running work", request,
                             )).await.as_ref().map_err(|error| anyhow::anyhow!(error.to_string()))?;
                             self.desk.isolated_summary(
                                 self, choice, input, MODEL_INSTRUCTIONS,

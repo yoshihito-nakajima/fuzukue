@@ -282,7 +282,7 @@ timeout = 10000
         assert created["permission_mode"] == snapshot()["permission_mode"] == "accept_edits"
         if mock_desk:
             heavy = dict(backend="codex", model="fixture-consult", effort="high", fast=True)
-            bulk = dict(backend="codex", model="fixture-consult", effort="low", automatic=True, fast=True)
+            bulk = dict(backend="codex", model="fixture-consult", effort="low", automatic=True, auto_fast=True)
             delegated = dict(backend="codex", model="fixture-light", effort="high", fast=True)
             response = request(address, op="set_role_model", role="heavy", selection=heavy)
             assert response["defaults"]["heavy"] == heavy, response
@@ -293,7 +293,10 @@ timeout = 10000
             (gate / "expected-role-models.json").write_text(json.dumps({
                 "WAIT_ALPHA": [heavy["model"], heavy["effort"], True],
                 "WAIT_BETA": [delegated["model"], delegated["effort"], True],
+                "LOCAL_EDIT": [delegated["model"], delegated["effort"], False],
                 "NATIVE_FORM": ["fixture", None, False],
+                "PLAN_JOB": [delegated["model"], delegated["effort"], True],
+                "TEST_GATE": [delegated["model"], delegated["effort"], False],
             }))
         ask("delegate", "Fixture delegate WAIT_ALPHA,WAIT_BETA",
             "Call the delegate tool twice now. Use exactly WAIT_ALPHA as the first instruction "
@@ -302,7 +305,9 @@ timeout = 10000
         wait_for(lambda: all((gate / name).exists() for name in ("WAIT_ALPHA", "WAIT_BETA")), "both Toryo jobs")
         if mock_desk:
             settings = request(address, op="get_role_model_settings", thread_id=thread)
-            assert settings["last_auto"] == {"bulk": dict(selection=delegated, reason="delegated")}, settings
+            assert settings["last_auto"] == {
+                "bulk": dict(selection=delegated, reason="delegated", fast_reason="delegated")
+            }, settings
             assert settings["overrides"]["bulk"] == bulk
         alpha, beta = ((gate / name).read_text() for name in ("WAIT_ALPHA", "WAIT_BETA"))
         assert alpha != beta
@@ -329,8 +334,11 @@ timeout = 10000
             assert not settings["defaults"]["heavy"].get("fast", False), settings
             assert settings["overrides"]["bulk"] == bulk, settings
             with closing(sqlite3.connect(home / "conversations.sqlite3")) as db:
-                saved, = db.execute("SELECT remote FROM worker_jobs WHERE id = ?", (alpha,)).fetchone()
+                spec, saved = db.execute("SELECT spec, remote FROM worker_jobs WHERE id = ?", (alpha,)).fetchone()
+                assert "fast" not in json.loads(spec)
                 assert json.loads(saved)["input"]["fast"] is True
+                spec, = db.execute("SELECT spec FROM worker_jobs WHERE id = ?", (beta,)).fetchone()
+                assert json.loads(spec)["fast"] is True
         (gate / "WAIT_ALPHA-release").touch()
         wait_for(lambda: completed("completed", alpha), "completion after hard restart", timeout=120)
         stop()
@@ -345,10 +353,13 @@ timeout = 10000
         assert result["job"]["job"] == alpha
 
         if mock_desk:
-            ask("local-edit", "Fixture delegate LOCAL_EDIT", "")
+            ask("local-edit", "Fixture delegate LOCAL_EDIT\n急がないので節約して", "")
             edit = wait_for(lambda: (gate / "LOCAL_EDIT").read_text() if (gate / "LOCAL_EDIT").exists() else None,
                             "ordinary edit")
             wait_for(lambda: completed("completed", edit), "ordinary edit without a card")
+            settings = request(address, op="get_role_model_settings", thread_id=thread)
+            decision = settings["last_auto"]["bulk"]
+            assert decision["fast_reason"] == "economy" and not decision["selection"].get("fast"), decision
             assert not any(e["type"] == "worker_prompt" and e.get("job_id") == edit
                            for e in snapshot()["events"])
             ask("prompt", "Fixture delegate NATIVE_FORM", "")
@@ -384,6 +395,9 @@ timeout = 10000
                 request(address, **body, approved=approved)
             wait_for(lambda: completed("completed", job), "native approvals relayed")
 
+            # A model suggestion remains valid when manual Fast overrides the proposed tier.
+            manual = dict(bulk, auto_fast=False)
+            request(address, op="set_role_model", thread_id=thread, role="bulk", selection=dict(manual, fast=True))
             request(address, op="set_permission_mode", thread_id=thread, mode="plan")
             ask("plan", "Fixture delegate PLAN_JOB", "")
             job = wait_for(lambda: (gate / "PLAN_JOB").read_text() if (gate / "PLAN_JOB").exists() else None,
@@ -391,6 +405,7 @@ timeout = 10000
             (gate / "PLAN_JOB-release").touch()
             wait_for(lambda: completed("completed", job), "Plan worker completion")
 
+            request(address, op="set_role_model", thread_id=thread, role="bulk", selection=manual)
             request(address, op="set_permission_mode", thread_id=thread, mode="accept_edits")
             ask("gated", "Fixture delegate TEST_GATE", "")
             job = wait_for(lambda: (gate / "TEST_GATE").read_text() if (gate / "TEST_GATE").exists() else None,

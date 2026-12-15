@@ -483,10 +483,12 @@ impl Store {
         Ok(conn.query_row(
             "SELECT backend, model, effort,
                 EXISTS(SELECT 1 FROM automatic_roles WHERE scope = ?1 AND role = 'front'),
-                EXISTS(SELECT 1 FROM fast_roles WHERE scope = ?1 AND role = 'front')
+                EXISTS(SELECT 1 FROM fast_roles WHERE scope = ?1 AND role = 'front'),
+                EXISTS(SELECT 1 FROM auto_fast_roles WHERE scope = ?1 AND role = 'front')
              FROM conversation_models WHERE thread_id = ?1",
             [thread],
             |row| Ok(ConversationModelSelection {
+                auto_fast: row.get(5)?,
                 fast: row.get(4)?,
                 automatic: row.get(3)?,
                 backend: model_backend(row.get::<_, Option<String>>(0)?.as_deref()),
@@ -502,6 +504,7 @@ impl Store {
              FROM desk_conversations WHERE thread_id = ?1 AND model IS NOT NULL",
             [thread],
             |row| Ok(ConversationModelSelection {
+                auto_fast: false,
                 fast: row.get(3)?,
                 automatic: false,
                 backend: model_backend(Some(&row.get::<_, String>(0)?)),
@@ -528,6 +531,7 @@ impl Store {
 
     pub(crate) fn set_conversation_model(&self, thread: &str, model: Option<&str>) -> Result<()> {
         let selection = model.map(|model| ConversationModelSelection {
+            auto_fast: false,
             fast: false,
             automatic: false,
             backend: None,

@@ -252,11 +252,13 @@ def codex_fixture():
                 answer(thread, turn, "Worker update: " + event["status"] + " " + event["text"])
                 continue
             if original.startswith("Fixture consult "):
-                result = call_tool(thread, "consult", question=original)
+                # The fixed consultant role must ignore a Fast proposal.
+                hint = {"fast": True} if original == "Fixture consult high" else {}
+                result = call_tool(thread, "consult", question=original, **hint)
                 answer(thread, turn, json.dumps(result))
                 continue
             if original == "Fixture running work in Japanese":
-                result = call_tool(thread, "running_work_status", language="ja")
+                result = call_tool(thread, "running_work_status", language="ja", fast=False)
                 assert result["language"] == "ja", result
                 assert result["jobs"] == [], result
                 assert result["unavailable"][0]["host"] == "unavailable-test-route", result
@@ -277,18 +279,33 @@ def codex_fixture():
                 answer(thread, turn, "Started")
                 continue
             if original.startswith("Fixture delegate "):
-                for task in original.removeprefix("Fixture delegate ").split(","):
-                    role = {"WAIT_ALPHA": "heavy", "WAIT_BETA": "bulk"}.get(task, "light")
+                # Only the first line becomes the worker instruction. The server
+                # must still respect user preferences on subsequent lines.
+                for task in original.splitlines()[0].removeprefix("Fixture delegate ").split(","):
+                    role = "light"
                     choice = {}
                     if task == "WAIT_ALPHA":
                         # A fixed role must ignore a conflicting suggestion.
+                        role = "heavy"
                         assert "heavy" not in received["automatic_worker_models"]
-                        choice = dict(model="fixture-front", effort="low")
-                    elif task == "WAIT_BETA":
+                        assert "heavy" not in received["automatic_worker_fast"]
+                        choice = dict(model="fixture-front", effort="low", fast=False)
+                    elif task in {"WAIT_BETA", "LOCAL_EDIT"}:
+                        role = "bulk"
+                        if task == "WAIT_BETA":
+                            options = received["automatic_worker_models"]["bulk"]
+                            assert "fixture-heavy" in options, options
+                            assert "high" in options["fixture-light"], options
+                            assert set(received["automatic_worker_fast"]["bulk"]) == {"fixture-consult", "fixture-light"}
+                        choice = dict(model="fixture-light", effort="high", fast=True)
+                    elif task in {"PLAN_JOB", "TEST_GATE"}:
+                        # Automatic model selection with a manual Fast setting.
+                        role = "bulk"
+                        assert "automatic_worker_fast" not in received
                         options = received["automatic_worker_models"]["bulk"]
-                        assert set(options) == {"fixture-consult", "fixture-light"}, options
-                        assert "high" in options["fixture-light"], options
-                        choice = dict(model="fixture-light", effort="high")
+                        if task == "PLAN_JOB":
+                            assert set(options) == {"fixture-consult", "fixture-light"}, options
+                        choice = dict(model="fixture-light", effort="high", fast=task == "TEST_GATE")
                     assert call_tool(thread, "delegate", instruction=task, role=role, **choice)["job_id"]
                 answer(thread, turn, "Jobs queued")
                 continue
@@ -593,13 +610,14 @@ def check_auto_models(address, home, create, saved, compact, stop, start, reject
     heavy = dict(backend="codex", model="fixture-heavy", effort="high")
     automatic = dict(front, automatic=True)
     chat_auto = dict(default, effort="low", automatic=True)
+    adaptive = dict(chat_auto, auto_fast=True)
     inputs = home / "desk-inputs"
     previous = inputs.read_text().splitlines() if inputs.exists() else []
 
     def set_role(role, selection, scope=None):
         return request(address, op="set_role_model", thread_id=scope, role=role, selection=selection)
 
-    def turn(label, text, expected, reason=None):
+    def turn(label, text, expected, reason=None, fast_reason=None):
         started = time.perf_counter()
         cursor = request(address, op="post_message", thread_id=thread,
                          client_request_id=label, text=text)["cursor"]
@@ -620,18 +638,25 @@ def check_auto_models(address, home, create, saved, compact, stop, start, reject
             settings = request(address, op="get_role_model_settings", thread_id=thread)
             decision = settings["last_auto"]["front"]
             assert decision["reason"] == reason and decision["selection"] == expected, decision
+            assert decision.get("fast_reason") == fast_reason, decision
+            if fast_reason:
+                assert settings["overrides"]["front"] == adaptive and settings["defaults"]["front"] == light
         print(f"fixture_reply case={label} model={model} effort={effort} tier={tier} "
               f"first_body_ms={1000*(first-started):.2f} finish_ms={1000*(finished-started):.2f}",
               flush=True)
         return session
 
     initial = request(address, op="get_role_model_settings", thread_id=thread, discover=True)
+    assert initial["supports_auto_fast"] is True
     assert not initial["defaults"]["front"].get("automatic") and not initial["last_auto"]
     assert {light["model"], heavy["model"]} <= {option["model"] for option in initial["catalog"]}
     assert {option["model"] for option in initial["catalog"] if option.get("supports_fast")} == {
         "fixture-consult", "fixture-light",
     }
     reject("conversation_model", op="set_role_model", role="front", selection=dict(heavy, fast=True))
+    for invalid in (dict(light, auto_fast=True), dict(adaptive, fast=True),
+                    dict(adaptive, backend="claude", model="fixture-sonnet")):
+        reject("conversation_model", op="set_role_model", role="front", selection=invalid)
     # Neither the quick nor the complex model is assigned to any role.
     assert not {light["model"], heavy["model"]} & {choice["model"] for choice in initial["defaults"].values()}
     enabled = set_role("front", automatic)
@@ -696,6 +721,32 @@ def check_auto_models(address, home, create, saved, compact, stop, start, reject
     turn("auto-fast-complex", complex_task, dict(default, effort="high", fast=True), "complex")
     set_role("front", chat_auto, thread)
     turn("auto-normal", complex_task, heavy, "complex")
+
+    # One saved policy, changing priority per request without a separate inference.
+    urgent = "至急、この一文を短くして"
+    economy = "急がないのでこの一文を短くして"
+    urgent_complex = "至急、" + complex_task
+    previous = inputs.read_text().splitlines()
+    enabled = set_role("front", adaptive, thread)
+    assert enabled["overrides"]["front"] == adaptive
+    priority = turn("adaptive-urgent", urgent, fast, "quick", "urgent")
+    ordinary = turn("adaptive-standard", quick, light, "quick", "standard")
+    assert ordinary != priority
+    economical = turn("adaptive-economy", economy, light, "quick", "economy")
+    assert economical == ordinary
+    eligible = dict(default, effort="high", fast=True)
+    turn("adaptive-complex", urgent_complex, eligible, "complex", "urgent")
+    stop()
+    start()
+    restored = request(address, op="get_role_model_settings", thread_id=thread)
+    assert restored["overrides"]["front"] == adaptive
+    assert restored["last_auto"]["front"] == dict(selection=eligible, reason="complex", fast_reason="urgent")
+    turn("adaptive-after-restart", quick, light, "quick", "standard")
+    set_role("front", chat_auto, thread)
+    turn("adaptive-disabled", urgent, light, "quick")
+    assert inputs.read_text().splitlines() == previous + [
+        urgent, quick, economy, urgent_complex, quick, urgent,
+    ]
 
 
 def exercise(server_binary, shots=None):

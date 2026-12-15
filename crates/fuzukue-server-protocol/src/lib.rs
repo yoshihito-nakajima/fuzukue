@@ -764,7 +764,10 @@ impl ConversationBackend {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationModelSelection {
-    /// Fast is an explicit per-role opt-in, independent of model and reasoning effort.
+    /// Allow Fast decisions per request. Requires automatic Codex selection and fast=false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_fast: bool,
+    /// Force Fast for this role, independent of model and reasoning effort.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fast: bool,
     /// When automatic, model and effort are retained only for switching back.
@@ -782,6 +785,18 @@ pub struct ConversationModelSelection {
 pub struct AutoModelDecision {
     pub selection: ConversationModelSelection,
     pub reason: AutoModelReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_reason: Option<AutoFastReason>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoFastReason {
+    Urgent,
+    Standard,
+    Economy,
+    Delegated,
+    Unsupported,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1073,6 +1088,8 @@ pub enum Response {
     ConversationAlert,
     ChatDefaults { settings: ChatDefaults },
     RoleModelSettings {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_auto_fast: bool,
         defaults: std::collections::BTreeMap<ModelRole, ConversationModelSelection>,
         overrides: std::collections::BTreeMap<ModelRole, ConversationModelSelection>,
         /// Absent on servers that do not support automatic selection.
