@@ -377,7 +377,7 @@ impl Settings {
 
     pub fn consult_model(&self) -> &str {
         self.models.consult.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(
-            if self.desk.adapter == Some(toryo_core::AgentAdapter::Claude) { "opus" } else { "gpt-6.2-astra" }
+            if self.desk.adapter == Some(toryo_core::AgentAdapter::Claude) { "opus" } else { "gpt-6.3-astra" }
         )
     }
 

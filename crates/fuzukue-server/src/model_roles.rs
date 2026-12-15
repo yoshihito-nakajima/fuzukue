@@ -7,6 +7,9 @@ use toryo_core::AgentAdapter;
 
 use crate::{service::Server, settings::Toryo};
 
+mod automatic;
+use automatic::AutomaticCatalog;
+
 pub(crate) fn backend(adapter: Option<AgentAdapter>) -> ConversationBackend {
     if adapter == Some(AgentAdapter::Claude) {
         ConversationBackend::Claude
@@ -221,14 +224,14 @@ impl Candidate {
         Self {
             option,
             kind,
-            older: has(&["previous generation", "legacy", "deprecated"]),
+            older: has(&["previous generation", "previous-generation", "legacy", "deprecated"])
+                || row["deprecated"] == true,
             images,
         }
     }
 }
 
-// The router only sees a service, its live catalog and the current request.
-// There is deliberately no fixed model, saved effort or role preference here.
+// Capability-based routing for Claude and custom catalogs.
 fn decide(
     backend: ConversationBackend,
     reason: AutoModelReason,
@@ -292,6 +295,7 @@ fn decide(
 pub(crate) struct ModelRequest<'a> {
     pub user: &'a str,
     pub suggested_fast: Option<bool>,
+    pub suggested_effort: Option<&'a str>,
     pub requested: Option<(&'a str, Option<&'a str>)>,
     pub image: bool,
 }
@@ -477,17 +481,23 @@ impl Server {
         for role in [ModelRole::Light, ModelRole::Heavy, ModelRole::Bulk] {
             let choice = self.resolve_role_model(thread, role)?;
             if let Some(backend) = choice.backend.filter(|_| choice.automatic) {
+                // Building the prompt must not block unrelated work on a missing
+                // automatic route. Actual dispatch will surface the specific error.
+                let models = self.desk.auto_catalog(&self.home, backend);
+                let Ok(catalog) = AutomaticCatalog::new(backend, role, models) else {
+                    continue;
+                };
                 let mut candidates = serde_json::Map::new();
                 let mut eligible = Vec::new();
-                for entry in self.desk.auto_catalog(&self.home, backend) {
-                    let model = entry.option;
+                for entry in catalog.candidates() {
+                    let model = &entry.option;
                     if choice.fast && !model.supports_fast {
                         continue;
                     }
                     if choice.auto_fast && model.supports_fast {
                         eligible.push(model.model.clone());
                     }
-                    candidates.insert(model.model, serde_json::json!(model.efforts));
+                    candidates.insert(model.model.clone(), serde_json::json!(model.efforts));
                 }
                 if !candidates.is_empty() {
                     options.insert(role.as_str().to_owned(), candidates.into());
@@ -517,17 +527,8 @@ impl Server {
         let backend = setting
             .backend
             .ok_or_else(|| anyhow::anyhow!("Choose a service for automatic selection"))?;
-        let catalog = self.desk.routing_catalog(&self.home, backend).await?;
-        let (fast, fast_reason) = speed(&setting, request, &catalog);
-        let mut decision = decide(
-            backend,
-            workload(role, text),
-            &catalog,
-            request.requested,
-            request.image,
-            fast,
-        )?;
-        decision.fast_reason = fast_reason;
+        let models = self.desk.routing_catalog(&self.home, backend).await?;
+        let decision = AutomaticCatalog::new(backend, role, models)?.choose(&setting, role, text, request)?;
         if let Some(id) = thread {
             self.store.save_auto_model(id, role, &decision)?;
         }
@@ -550,6 +551,152 @@ mod tests {
             },
             &serde_json::json!({"description":description}),
         )
+    }
+
+    fn current_astra() -> Candidate {
+        let mut astra = candidate("gpt-6.3-astra", "Our most capable and intuitive model.");
+        astra.option.efforts.extend(["xhigh", "max", "ultra", "persistent"].map(String::from));
+        astra.option.supports_fast = true;
+        astra
+    }
+
+    fn automatic_codex() -> ConversationModelSelection {
+        ConversationModelSelection {
+            backend: Some(ConversationBackend::Codex),
+            model: "gpt-6-sol".into(),
+            effort: Some("low".into()),
+            automatic: true,
+            fast: false,
+            auto_fast: true,
+        }
+    }
+
+    #[test]
+    fn automatic_codex_restricts_suggestions_and_execution_to_current_astra() -> Result<()> {
+        let models = vec![
+            candidate("gpt-6-sol", "Legacy model"),
+            candidate("gpt-6.2-sol", "Fast, go-to model for coding and everyday work."),
+            candidate("gpt-6.1-terra", "Efficient model"),
+            candidate("gpt-6-luna", "Fast and affordable"),
+            candidate("gpt-6.2-astra", "Previous generation model"),
+            candidate("default", "Most capable"),
+            current_astra(),
+        ];
+        for role in ModelRole::ALL {
+            let catalog = AutomaticCatalog::new(ConversationBackend::Codex, role, models.clone())?;
+            let [only] = catalog.candidates() else { panic!("unexpected options for {role:?}") };
+            assert_eq!(only.option.model, "gpt-6.3-astra");
+            let efforts: &[&str] = match role {
+                ModelRole::Light | ModelRole::Bulk => &["low", "medium", "high"],
+                ModelRole::Heavy | ModelRole::Consult => &["high", "xhigh", "max", "ultra"],
+                ModelRole::Front => &["medium", "high", "xhigh", "max", "ultra"],
+            };
+            assert_eq!(only.option.efforts, efforts);
+            for stale in ["gpt-6-sol", "gpt-6.2-sol", "gpt-6.2-astra", "missing"] {
+                let request = ModelRequest {
+                    user: "要約",
+                    requested: Some((stale, Some("high"))),
+                    suggested_fast: Some(true),
+                    ..Default::default()
+                };
+                let decision = catalog.choose(&automatic_codex(), role, "要約", request)?;
+                assert_eq!(decision.selection.model, "gpt-6.3-astra");
+                assert_eq!(decision.selection.effort.as_deref(), Some("high"));
+                assert!(decision.selection.fast);
+                assert_ne!(decision.reason, AutoModelReason::Delegated);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_astra_effort_tracks_role_and_depth_and_respects_supported_hints() -> Result<()> {
+        use ModelRole::*;
+        for (role, text, suggested_effort, expected) in [
+            (Front, "こんにちは", None, "medium"),
+            (Front, "デッドロックとは？", None, "medium"),
+            (Front, "実装して", None, "high"),
+            (Front, "セキュリティ監査", None, "ultra"),
+            (Light, "translate", None, "low"),
+            (Light, "書き換え", Some("medium"), "medium"),
+            (Bulk, "translate", None, "low"),
+            (Bulk, "設計・実装・テスト", Some("ultra"), "high"),
+            (Heavy, "実装", Some("low"), "high"),
+            (Heavy, "修正", Some("xhigh"), "xhigh"),
+            (Heavy, "デッドロックの根本原因", None, "ultra"),
+            (Consult, "意見は？", None, "high"),
+            (Consult, "Security audit", None, "ultra"),
+            (Consult, "design, implement and test", Some("persistent"), "ultra"),
+        ] {
+            let catalog = AutomaticCatalog::new(ConversationBackend::Codex, role, vec![current_astra()])?;
+            let request = ModelRequest { user: text, suggested_effort, ..Default::default() };
+            let decision = catalog.choose(&automatic_codex(), role, text, request)?;
+            assert_eq!(decision.selection.effort.as_deref(), Some(expected), "{role:?} {text}");
+            assert!(!decision.selection.fast);
+        }
+        let catalog = AutomaticCatalog::new(
+            ConversationBackend::Codex,
+            Heavy,
+            vec![candidate("gpt-7-astra", "Most capable")],
+        )?;
+        let pick = catalog.choose(&automatic_codex(), Heavy, "security audit", ModelRequest::default())?;
+        assert_eq!(pick.selection.effort.as_deref(), Some("high"));
+        Ok(())
+    }
+
+    #[test]
+    fn capability_limits_never_downgrade_astra() -> Result<()> {
+        use ConversationBackend::Codex;
+        let role = ModelRole::Heavy;
+        let mut newest = candidate("gpt-6.10-astra", "Most capable");
+        newest.images = Some(false);
+        let mut old = current_astra();
+        old.option.model = "gpt-6.9-astra".into();
+        let catalog = AutomaticCatalog::new(Codex, role, vec![old, newest])?;
+        let urgent = ModelRequest { user: "至急", ..Default::default() };
+        let setting = automatic_codex();
+        let decision = catalog.choose(&setting, role, urgent.user, urgent)?;
+        assert_eq!(decision.selection.model, "gpt-6.10-astra");
+        assert!(!decision.selection.fast);
+        assert_eq!(decision.fast_reason, Some(AutoFastReason::Unsupported));
+        let image = ModelRequest { image: true, ..urgent };
+        assert!(catalog.choose(&setting, role, image.user, image).is_err());
+        let fast = ConversationModelSelection { auto_fast: false, fast: true, ..setting };
+        assert!(catalog.choose(&fast, role, urgent.user, urgent).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_current_astra_is_explicit_and_custom_catalogs_still_route() -> Result<()> {
+        use ConversationBackend::{Claude, Codex};
+        let role = ModelRole::Heavy;
+        let mut incompatible = current_astra();
+        incompatible.option.efforts = vec!["low".into()];
+        let mut misleading = candidate("gpt-6.2-sol", "Newest model");
+        misleading.option.label = "Astra 6.3 or newer".into();
+        for model in [
+            misleading,
+            candidate("gpt-6-astra", ""),
+            candidate("gpt-6.2-astra", "Most capable"),
+            candidate("gpt-6.3-astra", "Previous generation model"),
+            candidate("gpt-7-astra", "Legacy"),
+            candidate("gpt-7-astra-mini", "Astra"),
+            incompatible,
+        ] {
+            let mut other = current_astra();
+            other.option.backend = Claude;
+            let result = AutomaticCatalog::new(Codex, role, vec![model, other, candidate("default", "Fast")]);
+            assert!(result.is_err());
+        }
+        for backend in [Codex, Claude] {
+            let mut model = candidate("fixture-heavy", "Most capable");
+            model.option.backend = backend;
+            let catalog = AutomaticCatalog::new(backend, role, vec![model])?;
+            let setting = ConversationModelSelection { backend: Some(backend), ..automatic_codex() };
+            let decision = catalog.choose(&setting, role, "Review", ModelRequest::default())?;
+            assert_eq!(decision.selection.model, "fixture-heavy");
+        }
+        Ok(())
     }
 
     #[test]

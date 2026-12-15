@@ -309,7 +309,7 @@ def open_mac_project(client, socket, key, workspace, repo):
 
 
 def server_config(socket, key, adapter="codex", workspace=None, *, mac=False):
-    model = "sonnet" if adapter == "claude" else ("gpt-6.2-sol" if mac else "gpt-5")
+    model = "sonnet" if adapter == "claude" else ("gpt-6.3-astra" if mac else "gpt-5")
     desk = f'[desk]\nadapter = "{adapter}"\n' if mac else ""
     worker = f'project_adapter = "{adapter}"\n' if mac else ""
     project = f'project_workspace = {json.dumps(workspace)}\n' if workspace else ""

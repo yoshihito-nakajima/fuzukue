@@ -146,6 +146,7 @@ class MacDev(unittest.TestCase):
             self.assertEqual(config["desk"]["adapter"], adapter)
             self.assertEqual(route["project_adapter"], adapter)
             self.assertEqual(route["project_model"], config["models"]["front"])
+            self.assertEqual(route["project_model"], "sonnet" if adapter == "claude" else "gpt-6.3-astra")
             self.assertEqual(route["project_workspace"], workspace)
             self.assertTrue(route["writable"])
             self.assertFalse(route.get("allow_network", False))
