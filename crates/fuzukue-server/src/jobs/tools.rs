@@ -53,7 +53,10 @@ struct TodoSpec { id: i64, spec: String, waiting: bool }
 #[derive(Deserialize)]
 pub(crate) struct CompletionNotice {
     job_id: String,
+    #[serde(default)]
     completed_todo_ids: Vec<i64>,
+    #[serde(default)]
+    also_completed: Vec<CompletionNotice>,
 }
 
 impl CompletionNotice {
@@ -62,12 +65,22 @@ impl CompletionNotice {
             return None;
         }
         let notice: Self = serde_json::from_str(&turn.text).ok()?;
-        (!notice.completed_todo_ids.is_empty()).then_some(notice)
+        let has_ids = notice.reports().any(|item| !item.completed_todo_ids.is_empty());
+        has_ids.then_some(notice)
+    }
+
+    fn reports(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(&self.also_completed)
+    }
+
+    pub(crate) fn rollback_job(&self, args: &Value) -> Option<&str> {
+        let id = args["id"].as_i64()?;
+        self.reports().find(|item| args["state"] == "todo" && item.completed_todo_ids.contains(&id))
+            .map(|item| item.job_id.as_str())
     }
 
     pub(crate) fn allows_rollback(&self, args: &Value) -> bool {
-        matches!(args["state"].as_str(), Some("todo"))
-            && args["id"].as_i64().is_some_and(|id| self.completed_todo_ids.contains(&id))
+        self.rollback_job(args).is_some()
     }
 }
 
@@ -336,10 +349,10 @@ pub(crate) fn call(
             Ok(json!({"updated": true}))
         }
         "todo_set_state" => {
-            let rollback = completion.filter(|notice| notice.allows_rollback(&args));
+            let rollback = completion.and_then(|notice| notice.rollback_job(&args));
             let input: TodoState = serde_json::from_value(args)?;
-            if let Some(notice) = rollback {
-                store.rollback_completed_todo(thread, input.id, &input.state, &notice.job_id)?;
+            if let Some(job) = rollback {
+                store.rollback_completed_todo(thread, input.id, &input.state, job)?;
             } else {
                 store.todo_state(thread, input.id, &input.state, input.evidence.as_deref())?;
             }

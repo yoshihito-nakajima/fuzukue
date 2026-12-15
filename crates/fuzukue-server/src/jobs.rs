@@ -146,6 +146,7 @@ pub(crate) fn front_instructions(cwd: &std::path::Path) -> Result<String> {
     developer.push_str(desk::SOURCE_INSTRUCTIONS);
     developer.push_str("\n\n");
     developer.push_str(DELEGATION);
+    developer.push_str("\nIf worker_event.also_completed is present, review each additional report under the same rules. Give one combined update with distinct outcomes and links, then consider the next independent work once.");
     developer.push_str("\nSet delegate.test.timeout_ms in milliseconds. For a 600-second command use 600000. The MCP response deadline is separate.");
     developer.push_str("\nA direct /stop #N or #N を止めて can already have paused that TODO and requested cancellation. Check current job_status first. A shared job may include other TODOs. Never cancel unrelated work. Keep a user-paused TODO waiting until explicitly resumed.");
     developer.push_str("\n\n");

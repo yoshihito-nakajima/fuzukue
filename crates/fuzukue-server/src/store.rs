@@ -1021,9 +1021,7 @@ impl Store {
                     return Ok(admitted);
                 };
                 if worker {
-                    let body: EventBody = serde_json::from_str(&text)?;
-                    let cursor = append(tx, &thread, &body)?;
-                    record_turn(tx, &thread, cursor, &format!("worker:{id}"), &text)?;
+                    jobs::admit_notices(tx, &thread, id, &text)?;
                 } else {
                     let request = if crate::github::reserved_key(&key) {
                         tx.execute("UPDATE desk_conversations SET resumable = 0 WHERE thread_id = ?1", [&thread])?;

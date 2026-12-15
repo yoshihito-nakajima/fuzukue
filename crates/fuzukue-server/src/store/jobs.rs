@@ -1100,6 +1100,47 @@ fn prompt_kind_text(kind: &PromptKind) -> &'static str {
     }
 }
 
+// Only merge successful completions already waiting behind a busy desk. Keep
+// every event and handoff separately addressable, and never wait to fill a batch.
+pub(super) fn admit_notices(tx: &Transaction<'_>, thread: &str, id: i64, text: &str) -> Result<()> {
+    fn eligible(event: &Value) -> bool {
+        event["type"] == "worker_event" && event["status"] == "completed"
+            && matches!(event["worker_outcome"].as_str(), Some("succeeded" | "no_change"))
+            && event["prompt_id"].is_null() && event["followups"].is_null()
+    }
+    let cursor = append(tx, thread, &serde_json::from_str::<EventBody>(text)?)?;
+    let mut first: Value = serde_json::from_str(text)?;
+    let mut extra = Vec::new();
+    if eligible(&first) {
+        let mut budget = (32 * 1024usize).saturating_sub(text.len());
+        let mut stmt = tx.prepare_cached(
+            "SELECT id, worker, text FROM external_events WHERE thread_id = ?1
+             AND id > ?2 AND delivered = 0 ORDER BY id LIMIT 3"
+        )?;
+        let mut rows = stmt.query(params![thread, id])?;
+        while let Some(row) = rows.next()? {
+            if !row.get::<_, bool>(1)? { break; }
+            let raw: String = row.get(2)?;
+            if raw.len() > budget { break; }
+            let event: Value = serde_json::from_str(&raw)?;
+            if !eligible(&event) { break; }
+            budget -= raw.len();
+            extra.push((row.get::<_, i64>(0)?, event));
+        }
+    }
+    if extra.is_empty() {
+        return super::record_turn(tx, thread, cursor, &format!("worker:{id}"), text);
+    }
+    let mut reports = Vec::with_capacity(extra.len());
+    for (key, event) in extra {
+        append(tx, thread, &serde_json::from_value::<EventBody>(event.clone())?)?;
+        tx.execute("UPDATE external_events SET delivered = 1 WHERE id = ?1", [key])?;
+        reports.push(event);
+    }
+    first["also_completed"] = Value::Array(reports);
+    super::record_turn(tx, thread, cursor, &format!("worker:{id}"), &first.to_string())
+}
+
 fn notify(
     tx: &Transaction<'_>,
     job: &WorkerJob,
@@ -1190,6 +1231,55 @@ mod tests {
         assert!(db.start_draft(&thread, &draft_job, origin).is_err());
         assert!(db.draft_spec(&thread, &draft_job).is_ok());
         assert!(db.active_workers()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ready_successes_share_one_desk_turn_without_merging_todo_ownership() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let db = Store::open(&path)?;
+        let thread = db.create("Deliveries")?.id;
+        db.admit(&thread, "request", "Start ready work")?;
+        let request = db.active_turn(&thread)?.unwrap();
+        let mut links = Vec::new();
+        for i in 0..4 {
+            let todo = db.todo_add(&thread, &format!("item {i}"))?;
+            let spec = json!({"instruction":format!("task {i}"), "closes":[todo]});
+            let (id, _) = db.delegate(&thread, "test", &spec, 4)?;
+            let job = db.active_workers()?.into_iter().find(|j| j.id == id).unwrap();
+            db.checkpoint_worker(&job, Some(r#"{"reported_outcome":"succeeded"}"#), &[])?;
+            let status = if i == 2 { "cancelled" } else { "completed" };
+            db.finish_worker(&job, status, "delivery", None, None, None)?;
+            links.push((todo, id));
+        }
+        let finish = [EventBody::TurnFinished { outcome: "completed".into() }];
+        db.checkpoint(&request, None, None, &finish)?;
+        assert!(db.admit_external_events()?);
+        drop(db);
+        let db = Store::open(&path)?;
+        let turn = db.active_turn(&thread)?.unwrap();
+        let summary: Value = serde_json::from_str(&turn.text)?;
+        assert_eq!(summary["job_id"], links[0].1);
+        assert_eq!(summary["also_completed"].as_array().unwrap().len(), 1);
+        assert_eq!(summary["also_completed"][0]["job_id"], links[1].1);
+        let notice = crate::jobs::tools::CompletionNotice::from_turn(&turn).unwrap();
+        for (todo, job) in &links[..2] {
+            let arg = json!({"id":todo,"state":"todo"});
+            assert_eq!(notice.rollback_job(&arg), Some(job.as_str()));
+            db.rollback_completed_todo(&thread, *todo, "todo", job)?;
+            assert!(db.delegate(&thread, "test", &json!({"refs":[todo]}), 4).is_err());
+        }
+        assert!(!notice.allows_rollback(&json!({"id":links[3].0,"state":"todo"})));
+        assert!(!db.admit_external_events()?);
+        db.checkpoint(&turn, None, None, &finish)?;
+        for (_, job) in &links[2..] {
+            assert!(db.admit_external_events()?);
+            let next = db.active_turn(&thread)?.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&next.text)?["job_id"], *job);
+            db.checkpoint(&next, None, None, &finish)?;
+        }
+        assert!(!db.admit_external_events()?);
         Ok(())
     }
 

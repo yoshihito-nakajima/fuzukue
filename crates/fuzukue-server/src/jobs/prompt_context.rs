@@ -48,7 +48,8 @@ fn defer_long_specs(input: &mut Value) {
     let mut linked: BTreeSet<i64> = request.split(|c: char| !c.is_ascii_digit())
         .filter_map(|id| id.parse().ok()).collect();
     let jobs = input["dispatch"]["jobs"].as_array().into_iter().flatten();
-    for job in jobs.chain(std::iter::once(event)) {
+    let reports = std::iter::once(event).chain(event["also_completed"].as_array().into_iter().flatten());
+    for job in jobs.chain(reports.clone()) {
         for key in ["closes", "refs"] {
             linked.extend(job[key].as_array().into_iter().flatten().filter_map(Value::as_i64));
         }
@@ -56,7 +57,9 @@ fn defer_long_specs(input: &mut Value) {
     let deferred: Vec<_> = candidates.filter_map(|(index, row)| {
         let id = row["id"].as_i64()?;
         let title = row["text"].as_str()?;
-        let reported = event["job_id"].as_str().is_some_and(|job| row["last_job_id"] == job);
+        let reported = reports.clone().any(|notice| {
+            notice["job_id"].as_str().is_some_and(|job| row["last_job_id"] == job)
+        });
         (!linked.contains(&id) && !request.contains(title) && !reported).then_some(index)
     }).collect();
     for index in deferred {

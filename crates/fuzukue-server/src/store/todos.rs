@@ -132,9 +132,11 @@ pub(super) fn check_continuation(tx: &Transaction<'_>, turn: &super::Turn, spec:
     let mut duplicate = tx.prepare_cached(
         "SELECT EXISTS (SELECT 1 FROM todo_worker_jobs WHERE job_id = ?1 AND todo_id = ?2)"
     )?;
-    for id in linked {
-        ensure!(!duplicate.query_row(params![event["job_id"].as_str(), id], |row| row.get::<_, bool>(0))?,
-            "Do not retry TODO {id} from its own worker notification");
+    for notice in std::iter::once(&event).chain(event["also_completed"].as_array().into_iter().flatten()) {
+        for id in &linked {
+            ensure!(!duplicate.query_row(params![notice["job_id"].as_str(), id], |row| row.get::<_, bool>(0))?,
+                "Do not retry TODO {id} from its own worker notification");
+        }
     }
     Ok(())
 }
