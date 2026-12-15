@@ -86,12 +86,16 @@ def codex_fixture():
                 ("fixture-light", "Fixture Light"),
                 ("fixture-heavy", "Fixture Heavy"),
             ]
+            if not first and Path("astra-catalog").exists():
+                page.extend([("gpt-6-sol", "Sol"), ("gpt-6.2-sol", "Sol 6.2"),
+                             ("gpt-6.2-astra", "Astra 6.2"), ("gpt-6.3-astra", "Astra")])
             result = {"data": [{
                 "model": model, "displayName": label, "isDefault": model == "fixture-front",
                 "serviceTiers": [{"id": "priority" if model == "fixture-consult" else "default"}],
                 "additionalSpeedTiers": ["priority"] if model == "fixture-light" else [],
                 "supportedReasoningEfforts": [{"reasoningEffort": effort} for effort in
-                    (("low", "medium", "high") if model == "fixture-consult" else ("low", "high"))],
+                    (("low", "medium", "high", "xhigh", "max", "ultra") if model.endswith("-astra")
+                     else ("low", "medium", "high") if model == "fixture-consult" else ("low", "high"))],
             } for model, label in page], "nextCursor": "next-page" if first else None}
         elif method == "config/read":
             Path("app-server.pid").write_text(str(os.getpid()))
@@ -201,6 +205,20 @@ def codex_fixture():
                 print(original or "<follow-up>", file=log)
             if original == "lost-ack":
                 os._exit(9)
+            if original == "デッドロックの根本原因を調べて":
+                assert received["previous_list_shown_to_user"] == {"list": "todos", "ids": []}
+            if original == "reject-effort":
+                assert params["effort"] != state[thread][1]
+                emit(id=identifier, error={"code": -32602, "message": "Invalid effort"})
+                continue
+            if state[thread][0] != "fixture-chat-title":
+                settings = params["collaborationMode"]["settings"]
+                assert settings["model"] == state[thread][0]
+                assert settings["reasoning_effort"] == params["effort"]
+                if params["effort"] != state[thread][1]:
+                    assert "history" not in received
+                    state[thread][1] = params["effort"]
+                    state_file.write_text(json.dumps(state))
             assert params["effort"] == state[thread][1]
             sequence += 1
             turn = f"turn-{sequence}"
@@ -396,6 +414,8 @@ def codex_fixture():
                 continue
             if original.startswith("fallback"):
                 assert any(event.get("text") == "hello" for event in received["history"])
+            if original == "replacement effort":
+                assert any(event.get("text") == "remember resumed" for event in received["history"])
             if original.startswith("remember"):
                 assert "history" not in received
             answer(thread, turn, original)
@@ -748,6 +768,29 @@ def check_auto_models(address, home, create, saved, compact, stop, start, reject
         urgent, quick, economy, urgent_complex, quick, urgent,
     ]
 
+    # A manual Sol choice survives. Automatic requests on the same chat use
+    # one Astra thread even as effort changes, with no classification calls.
+    stop()
+    (home / "astra-catalog").touch()
+    start()
+    previous = inputs.read_text().splitlines()
+    legacy = dict(light, model="gpt-6-sol")
+    astra = dict(legacy, model="gpt-6.3-astra", effort="medium")
+    set_role("front", legacy, thread)
+    turn("fixed-sol", quick, legacy)
+    set_role("front", dict(legacy, automatic=True), thread)
+    session = turn("auto-astra", quick, astra, "quick")
+    started = time.perf_counter()
+    cursor = request(address, op="post_message", thread_id=thread,
+                     client_request_id="instant-list", text="TODO一覧")["cursor"]
+    events = list(replay(address, thread, cursor - 1, terminal))
+    assert events[-1]["outcome"] == "completed", events
+    assert [e["text"] for e in events if e["type"] == "reply_delta"] == ["このチャットの未完了 TODO (0)"]
+    print(f"fixture_reply case=todo-list calls=0 finish_ms={1000*(time.perf_counter()-started):.2f}")
+    deep = "デッドロックの根本原因を調べて"
+    assert turn("auto-deep", deep, dict(astra, effort="ultra"), "complex") == session
+    assert inputs.read_text().splitlines() == previous + [quick, quick, deep]
+
 
 def exercise(server_binary, shots=None):
     with tempfile.TemporaryDirectory(prefix="fuzukue-server-resident-") as directory:
@@ -866,6 +909,44 @@ project_model = "fixture-worker"
                 return db.execute("SELECT conversation_id, model, effort FROM desk_conversations "
                                   "WHERE thread_id = ?", [thread]).fetchone()
 
+        def check_effort_reuse():
+            thread = create("Effort override")
+            model = "fixture-consult"
+            def select(effort):
+                request(address, op="set_role_model", thread_id=thread, role="front",
+                        selection=dict(backend="codex", model=model, effort=effort, fast=True))
+
+            select("low")
+            finish(thread, post(thread, "initial effort"), reply="initial effort")
+            session = saved(thread)[0]
+            select("high")
+            for message, effort in [("remember higher", "high"), ("remember resumed", "low")]:
+                if effort == "low":
+                    stop()
+                    start()
+                    select(effort)
+                finish(thread, post(thread, message), reply=message)
+                assert saved(thread) == (session, model, effort)
+                assert json.loads((home / "mock-codex.json").read_text())[session] == [model, effort, "priority"]
+                with sqlite3.connect(home / "conversations.sqlite3") as db:
+                    assert db.execute("SELECT 1 FROM fast_desk_sessions WHERE thread_id = ?", [thread]).fetchone()
+
+            select("high")
+            finish(thread, post(thread, "reject-effort"), "failed")
+            assert saved(thread) == (session, model, "low")
+            assert (home / "desk-inputs").read_text().splitlines().count("reject-effort") == 1
+            # A missing native rollout must reopen with the requested effort and history.
+            stop()
+            state_file = home / "mock-codex.json"
+            state = json.loads(state_file.read_text())
+            del state[session]
+            state_file.write_text(json.dumps(state))
+            start()
+            select("medium")
+            finish(thread, post(thread, "replacement effort"), reply="replacement effort")
+            replacement = saved(thread)
+            assert replacement[0] != session and replacement[1:] == (model, "medium")
+
         def work(thread):
             return request(address, op="watch_open_work", thread_id=thread)["work"]
 
@@ -929,6 +1010,7 @@ project_model = "fixture-worker"
             start()
             if shots == "--auto-models":
                 check_auto_models(address, home, create, saved, compact, stop, start, reject)
+                check_effort_reuse()
                 return
             if shots is not None:
                 root = Path(__file__).resolve().parents[3]
@@ -1122,9 +1204,9 @@ project_model = "fixture-worker"
             assert saved(a) == before
             request(address, op="cancel", thread_id=a)
             finish(a, held, "cancelled")
-            finish(a, post(a, "fallback-after-role-edit"), reply="fallback-after-role-edit")
+            finish(a, post(a, "remember-after-role-edit"), reply="remember-after-role-edit")
             assert saved(a)[1:] == ("fixture-consult", "low")
-            assert saved(a)[0] != before[0]
+            assert saved(a)[0] == before[0]
             finish(a, post(a, "remember-new-role-settings"), reply="remember-new-role-settings")
             assert model_choices(new)["model"] is None
             finish(new, post(new, "Report fixture model"), reply="Running model: changed-front")
@@ -1266,6 +1348,7 @@ project_model = "fixture-worker"
             assert events[-1]["outcome"] == "failed", events
             assert sum(row["type"] == "approval" for row in events) == 1, events
             check_auto_models(address, home, create, saved, compact, stop, start, reject)
+            check_effort_reuse()
         except Exception:
             if fixture_log.exists():
                 print(fixture_log.read_text(), file=sys.stderr, end="")

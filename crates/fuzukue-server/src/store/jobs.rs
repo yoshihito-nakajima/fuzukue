@@ -220,6 +220,20 @@ const JOB_STATE: &str = "CASE
     ELSE 'queued' END";
 
 impl Store {
+    // A direct list reply bypasses the resident model. Preserve references such
+    // as "the second one" without replaying titles, specs or the whole chat.
+    pub(crate) fn previous_local_status(&self, turn: &Turn) -> Result<Option<Value>> {
+        self.read(|conn| {
+            let status: Option<String> = conn.query_row(
+                "SELECT json_extract(work, '$.local_status') FROM turns
+                 WHERE thread_id = ?1 AND cursor < ?2 AND finished
+                 ORDER BY cursor DESC LIMIT 1",
+                params![turn.thread_id, turn.cursor], |row| row.get(0),
+            ).optional()?.flatten();
+            Ok(status.map(|s| serde_json::from_str(&s)).transpose()?)
+        })
+    }
+
     pub(crate) fn dispatch_context(&self, thread: &str, defaults: &fuzukue_server_protocol::ChatDefaults) -> Result<Value> {
         self.read(|conn| {
             let mut stmt = conn.prepare_cached(&format!(

@@ -23,6 +23,7 @@ use toryo_core::AgentOutcome;
 mod delivery;
 mod directory;
 mod document_edits;
+mod local_status;
 mod native;
 pub(crate) mod overview;
 mod prompt_context;
@@ -87,6 +88,15 @@ pub async fn run_desk(server: &Arc<Server>, mut turn: Turn) -> Result<()> {
     if server.store.is_passage_turn(&turn)? {
         return document_edits::run_passage(server, &turn).await;
     }
+    if let Some((text, work)) = local_status::reply(server, &turn)? {
+        if server.store.cancel_requested(&turn)? {
+            return finish_desk(server, &turn, "cancelled", Vec::new());
+        }
+        return server.checkpoint(&turn, Some(&work), None, &[
+            Event::ReplyDelta { text, document_edit: None },
+            Event::TurnFinished { outcome: "completed".into() },
+        ]);
+    }
     let result = desk_reply(server, &mut turn).await;
     if server.store.cancel_requested(&turn)? {
         return finish_desk(server, &turn, "cancelled", Vec::new());
@@ -142,12 +152,18 @@ pub(crate) fn front_instructions(cwd: &std::path::Path) -> Result<String> {
     developer.push_str(desk::memory::INSTRUCTIONS);
     developer.push_str(r#"
 
-Keep actionable TODOs current. Check open_todos first. Use short titles and todo_set_spec for details. Ask human-only decisions in chat. Use closes for full delivery and refs for partial work. Preserve manual changes. Let completion update linked TODOs, or use todo_set_state with independent evidence. Remove items only on explicit request.
+Answer questions directly when the conversation and current snapshot suffice. Do not dispatch, consult, or create tracking items for a simple reply. For project work needing access, delegate the concrete task promptly. Give a short first update for longer tasks and report meaningful changes without repeating acknowledgements.
+
+Keep actionable TODOs current. Check open_todos and dispatch.jobs first. Use short titles and todo_set_spec for details. Ask human-only decisions in chat. Use closes for full delivery and refs for partial work. Preserve manual changes. Let completion update linked TODOs, or use todo_set_state with independent evidence. Remove items only on explicit request.
 
 Respect scope and stops. A single-item request queues only that item. For authorized groups, queue ready independent TODOs together via delegate_batch when available, otherwise call delegate separately in this turn. Check dispatch.jobs, dependencies and overlapping edits. Skip waiting, drafted, assigned and done items. Use up to dispatch.thread_queue_free new jobs. workspace_concurrency_limit is a shared execution limit, not a count of free slots. Extra queued jobs can start when slots open.
 
 On completion, advance only remaining authorized independent work. Never retry from a notification, repeat completed steps, or restart stopped work. Questions and integration notices alone do not trigger dispatch. Hand off relevant changes, verification, unresolved issues and revision to the next job. If followups reports incomplete delivery, explain it and review the result. Never poll for capacity or invent continuation turns."#);
-    developer.push_str("\nIn compact input, open_todo_text_blocks is a zero-based array of exact strings. An open_todos row's spec_ref or evidence_ref means its spec or evidence is the string at that index; an inline field retains its usual value. For evidence_parts, concatenate the parts in order with no added separators, using strings verbatim and replacing integers with the strings at those indices. open_todo_common_fields applies to every open_todos row, and memory_index.common_item_fields applies to every memory item. automatic_worker_models_shared and automatic_worker_fast_shared contain groups with roles and value; each listed role has that exact capability value. Combine these with any roles still listed inline under automatic_worker_models or automatic_worker_fast before choosing model, effort, or fast. Missing roles have no automatic capability.");
+    developer.push_str(r#"
+
+Read spec_ref as an index into open_todo_text_blocks. Apply open_todo_common_fields to every row and memory_index.common_item_fields to every memory item. Before acting on any spec_omitted item, fetch its spec via todo_list with ids. Fetch has_evidence details the same way when needed. For a prior handoff use job_status with last_job_id and check the outcome before relying on it. Reuse verified results for the same revision. Forward only relevant findings, dependencies and outstanding checks.
+
+Expand automatic_worker_models_shared and automatic_worker_fast_shared by assigning each group's value to its roles alongside the inline maps. Use only listed capabilities. Prefer omitting model and adjusting effort for the task, reserving ultra for demanding work. Do not copy model names from history. Respect fixed settings and choose Fast only where enabled."#);
     developer.push_str(r#"
 
 Respect the user's configured rules, the selected permission mode and the scope of the request. Proceed with requested routine local work, including edits, small features, tests and delegation, without asking for verbal approval. Resolve ordinary defaults yourself. Ask one focused question only for a consequential unresolved choice the user must make or missing authorization for a destructive or outward action such as publishing, pushing or deploying. Use the native approval card when available. Never duplicate it with a chat confirmation or treat chat as a substitute. Never expose credentials.
@@ -225,8 +241,13 @@ async fn desk_reply(server: &Server, turn: &mut Turn) -> Result<Option<String>> 
     };
     input["memory_index"] =
         serde_json::to_value(server.store.memory_index(&scopes, memory_query)?)?;
-    input["open_todos"] = serde_json::to_value(server.store.todo_list(&turn.thread_id, false)?)?;
+    input["open_todos"] = server.store.prompt_todos(&turn.thread_id)?;
     input["dispatch"] = server.store.dispatch_context(&turn.thread_id, &server.settings.chat_defaults())?;
+    if turn.source() == "user" {
+        if let Some(status) = server.store.previous_local_status(turn)? {
+            input["previous_list_shown_to_user"] = status;
+        }
+    }
     input["request_source"] = json!(turn.source());
     input["permission_mode"] = json!(turn.permission_mode);
     input["environments"] = json!(server.settings.desk_environment_names().await);
@@ -1298,7 +1319,7 @@ async fn prepare(
         effort,
         ..
     } = spec;
-    let catalog = catalog(server, route)?;
+    let catalog = if skills.is_empty() { BTreeMap::new() } else { catalog(server, route)? };
     let snapshots: Vec<_> = skills
         .iter()
         .map(|name| {
@@ -1354,7 +1375,8 @@ async fn prepare(
         server.select_model(
             Some(&turn.thread_id), role, instruction,
             crate::model_roles::ModelRequest {
-                user: original, requested, suggested_fast: spec.fast, ..Default::default()
+                user: original, requested, suggested_fast: spec.fast, suggested_effort: effort.as_deref(),
+                image: patch.is_none() && turn.attachments.iter().any(|file| file.media_type.starts_with("image/")),
             },
         ).await?
     };
@@ -1383,9 +1405,8 @@ async fn prepare(
     if let Some(commit_message) = spec.commit_message.as_ref().filter(|text| !text.trim().is_empty()) {
         input["commit_message"] = json!(commit_message);
     } else if !spec.closes.is_empty() {
-        let todos = server.store.todo_list(&turn.thread_id, true)?;
-        if let Some(todo) = spec.closes.iter().find_map(|id| todos.iter().find(|todo| todo.id == *id)) {
-            input["todo_title"] = json!(todo.text);
+        if let Some(title) = server.store.first_todo_title(&turn.thread_id, &spec.closes)? {
+            input["todo_title"] = json!(title);
         }
     }
     if let Some(patch) = patch {

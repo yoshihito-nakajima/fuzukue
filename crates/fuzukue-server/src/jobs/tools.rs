@@ -41,7 +41,11 @@ struct TodoEdit { id: i64, text: String }
 struct TodoState { id: i64, state: String, evidence: Option<String> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TodoList { #[serde(default)] include_done: bool }
+struct TodoList {
+    #[serde(default)]
+    include_done: bool,
+    ids: Option<Vec<i64>>,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TodoSpec { id: i64, spec: String, waiting: bool }
@@ -238,6 +242,17 @@ struct JobBatch {
     jobs: Vec<Value>,
 }
 
+fn check_skills(server: &Server, route: &crate::settings::Toryo, skills: &[String]) -> Result<()> {
+    // A batch without explicit skills needs no directory walks for validation.
+    if !skills.is_empty() {
+        let available = catalog(server, route)?;
+        for skill in skills {
+            ensure!(available.contains_key(skill), "Unknown project skill {skill}");
+        }
+    }
+    Ok(())
+}
+
 fn queue_delegate(server: &Server, turn: &Turn, args: Value, batch: bool) -> Result<(String, bool)> {
     let thread = &turn.thread_id;
     let store = &server.store;
@@ -272,13 +287,7 @@ fn queue_delegate(server: &Server, turn: &Turn, args: Value, batch: bool) -> Res
             "Document generation requires a writable workspace and permission mode"
         );
     }
-    let available = catalog(server, &route)?;
-    for skill in &spec.skills {
-        ensure!(
-            available.contains_key(skill),
-            "Unknown project skill {skill}"
-        );
-    }
+    check_skills(server, &route, &spec.skills)?;
     let choice = server.resolve_role_model(thread, spec.role.unwrap_or_default().into())?;
     // Never advertise an automatic job's baseline as its actual model.
     // Discard stray suggestions on fixed roles before persisting a draft.
@@ -310,7 +319,9 @@ pub(crate) fn call(
     match name {
         "todo_list" => {
             let input: TodoList = serde_json::from_value(args)?;
-            Ok(serde_json::to_value(store.todo_list(thread, input.include_done)?)?)
+            Ok(serde_json::to_value(store.todo_list_for_ids(
+                thread, input.include_done, input.ids.as_deref(),
+            )?)?)
         }
         "todo_add" => {
             let input: TodoText = serde_json::from_value(args)?;
@@ -391,10 +402,7 @@ pub(crate) fn call(
                     "Document generation requires a writable workspace and permission mode"
                 );
             }
-            let available = catalog(server, &route)?;
-            for skill in &spec.skills {
-                ensure!(available.contains_key(skill), "Unknown project skill {skill}");
-            }
+            check_skills(server, &route, &spec.skills)?;
             store.start_draft(thread, &job_id, turn.cursor)?;
             server.announce_changes();
             Ok(json!({"job_id":job_id, "status":"queued"}))
@@ -459,6 +467,10 @@ fn check_text(text: &str) -> Result<()> {
 
 pub(crate) fn definitions() -> Vec<Value> {
     let string = json!({"type":"string"});
+    let effort = json!({
+        "type":"string",
+        "description":"Optional reasoning effort for automatic roles only."
+    });
     let fast = json!({
         "type":"boolean",
         "description":"Auto Fast only. Suggest true for urgent work, false to save quota. Otherwise omit."
@@ -476,22 +488,25 @@ pub(crate) fn definitions() -> Vec<Value> {
     };
     let mut tools = vec![
         tool("retry_integration", "Retry a stopped Toryo integration after addressing its cause. Already integrated results are a no-op. If the desk integrated a heavily edited result by hand, record its commit with git update-ref refs/toryo/manual-integrations/<Toryo-job-id> <commit> in the original repository. Use the Toryo job ID from the result link or the final agent-* component of the job result ref. The recorded commit must be on the configured promotion branch.", json!({"job_id":string}), &["job_id"], false),
-        tool("consult", "Get optional read-only advice on consequential design choices or when explicitly requested. Include the question, relevant decisions and known code facts. Returns advice, not an authorization to act.", json!({"question":string,"fast":fast}), &["question"], true),
-        tool("running_work_status", "Only when the user asks what running work is doing, summarize commands, results, errors and waits since the last status request. Covers all running Toryo jobs unless job_id is supplied. Set language to the conversation's language.", json!({"job_id":string,"language":string,"fast":fast}), &["language"], true),
+        tool("consult", "Request read-only advice on consequential choices or when asked. Include relevant decisions and code facts. Advice cannot authorize actions.", json!({"question":string,"fast":fast,"effort":effort}), &["question"], true),
+        tool("running_work_status", "Only when the user asks what running work is doing, summarize commands, results, errors and waits since the last status request. Covers all running Toryo jobs unless job_id is supplied. Set language to the conversation's language.", json!({"job_id":string,"language":string,"fast":fast,"effort":effort}), &["language"], true),
         tool("push", "Push one full commit SHA through Toryo. Use the approval card for the exact destination and commit. Outside local Mac Dev, Allow All also allows a direct push of the local tip on worker completion.", json!({
             "workspace":{"type":"string","description":"Development environment name. Omit for the default environment."},
             "working_directory":{"type":"string","description":"Absolute Git worktree root on that environment. Required unless the environment has a configured project workspace."},
             "remote":string,"branch":string,"commit":string,
         }), &["remote", "branch", "commit"], false),
-        tool("todo_list", "List this thread's open TODOs. Set include_done to read history.", json!({"include_done":{"type":"boolean"}}), &[], true),
-        tool("todo_add", "Add actionable work from the conversation without asking first. Text is a short title; put details in the spec using todo_set_spec. Normally delegate actionable TODO work directly with its ID in closes. Check the existing list to avoid duplicates. Human-only checks belong in chat, not this list.", json!({"text":{"type":"string","description":"Short TODO title; put details in todo_set_spec"}}), &["text"], false),
-        tool("todo_edit", "Edit a TODO title in this thread. Text is a short title; put details in the spec using todo_set_spec.", json!({"id":{"type":"integer"},"text":{"type":"string","description":"Short TODO title; put details in todo_set_spec"}}), &["id","text"], false),
-        tool("todo_set_state", "Set a TODO to todo or done. Doing is derived from active linked jobs. Reopen an automatically completed TODO only when the delivered feature is missing required behavior or broken against the agreed specification. Pending or blocked integration, pending deployment or user verification, and tests prevented by sandbox limits are not reasons to reopen it; handle those separately. When setting done manually, verify the result and supply a short evidence note.", json!({"id":{"type":"integer"},"state":{"type":"string","enum":["todo","done"]},"evidence":string}), &["id","state"], false),
+        tool("todo_list", "Read full TODO specs and evidence in this thread. Pass ids to fetch only the needed items. Set include_done to include completed items.", json!({
+            "include_done":{"type":"boolean"},
+            "ids":{"type":"array","items":{"type":"integer"}}
+        }), &[], true),
+        tool("todo_add", "Add a short actionable title directly. Avoid duplicate items. Use todo_set_spec for details and chat for human-only checks.", json!({"text":string}), &["text"], false),
+        tool("todo_edit", "Edit a short TODO title in this thread. Use todo_set_spec for details.", json!({"id":{"type":"integer"},"text":string}), &["id","text"], false),
+        tool("todo_set_state", "Manual completion requires verified evidence. Doing follows active links. Reopen auto-completed items only for missing or broken required behavior. Handle integration, deployment, verification and sandbox limits separately.", json!({"id":{"type":"integer"},"state":{"type":"string","enum":["todo","done"]},"evidence":string}), &["id","state"], false),
         tool("todo_set_spec", "Store a short specification. Keep waiting true for an unresolved decision or a user pause until resolved.", json!({"id":{"type":"integer"},"spec":string,"waiting":{"type":"boolean"}}), &["id","spec","waiting"], false),
         tool("todo_remove", "Remove a TODO only when explicitly requested by the user; completing work uses todo_set_state instead.", json!({"id":{"type":"integer"}}), &["id"], false),
         tool(
             "delegate",
-            "Queue a project job and return its job ID immediately. Toryo uses commit_message if supplied, then the worker's proposed subject, then the title of the first available TODO in closes, then the first line of instruction. Write the worker instruction in English; reply to the user in the user's language. Normally delegate actionable TODO work directly with its ID in closes. Set start to false to save a draft without running it; only an explicit start_job starts a draft. Use the appropriate work role: light for small, routine work; heavy for complex work; bulk for large volumes of routine work. Only for roles in automatic_worker_models or automatic_worker_models_shared, choose a model and optional effort from that role's map of model IDs to supported efforts. Otherwise omit both. Supply explicit TODO IDs from this thread in closes for work that fulfills those items, or refs for related work. A TODO is doing while at least one closes- or refs-linked job is queued, running, or waiting for approval. A closes job can complete the item when it ends. Cancelled, blocked, failed or superseded work and incomplete follow-up delivery leave the item open. The completion notification lists any TODOs moved to done. Omit both lists when no TODO is explicitly linked. Use delegate_batch for multiple ready independent items.",
+            "Queue work and return a job ID. For a draft set start=false, then use start_job only on explicit request. Choose light for routine work, heavy for complex work, bulk for routine volume. For automatic_worker_models or automatic_worker_models_shared, prefer adjusting effort alone. Use only listed models and supported efforts. Omit both for fixed roles. Link this thread's TODO IDs in closes for full delivery or refs for related work. Omit both for unlinked work. Active links imply doing. A successful closes job can mark items done. Check completed_todo_ids and followups. Use delegate_batch for independent items.",
             json!({
                  "instruction":{"type":"string","description":"Worker instructions in English. Start with a short task summary for the fallback result commit subject."},"workspace":string,"skills":{"type":"array","items":string},
                  "working_directory":{"type":"string","description":"Absolute path on the selected development environment"},
@@ -499,7 +514,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                      "argv":{"type":"array","items":string,"minItems":1},
                      "timeout_ms":{"type":"integer","minimum":1,"description":"Command execution limit in milliseconds. Use 600000 for 600 seconds (10 minutes). Queueing and source copying are separate."}
                  },"required":["argv","timeout_ms"],"additionalProperties":false},
-                 "model":string,"effort":string,
+                 "model":string,"effort":effort,
                  "fast":{"type":"boolean","description":"Only for role and model pairs in automatic_worker_fast or automatic_worker_fast_shared. True for urgent work, false to save quota or if unhurried. Otherwise omit."},
                  "role":{"type":"string","enum":["light","heavy","bulk"],"default":"light"},"start":{"type":"boolean","default":true},
                  "commit_message":{"type":"string","description":"Explicit Git commit subject with an optional body separated by a blank line. Takes precedence over generated subjects."},
@@ -572,9 +587,24 @@ pub(crate) fn definitions() -> Vec<Value> {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
-    fn delegate_batch_queues_ready_jobs_once_and_keeps_capacity_limits_separate() -> Result<()> {
+    fn targeted_lookup_and_effort_hints_are_optional() {
+        let tools = definitions();
+        let schema = |name: &str| &tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
+        assert_eq!(schema("todo_list")["required"], json!([]));
+        assert_eq!(schema("todo_list")["properties"]["ids"]["items"]["type"], "integer");
+        for tool in [
+            schema("consult"), schema("running_work_status"), schema("delegate"),
+            &schema("delegate_batch")["properties"]["jobs"]["items"],
+        ] {
+            assert_eq!(tool["properties"]["effort"]["type"], "string");
+            assert_eq!(tool["properties"]["fast"]["type"], "boolean");
+            assert!(!tool["required"].as_array().unwrap().contains(&json!("effort")));
+        }
+    }
+
+    #[cfg(unix)]
+    fn delegate_fixture() -> Result<(tempfile::TempDir, Server)> {
         let home = tempfile::tempdir()?;
         let mut server = crate::service::test_fixture(home.path())?;
         server.settings = toml::from_str(r#"
@@ -589,6 +619,44 @@ mod tests {
             kind = 'this_pc'
             endpoint = 'fixture'
         "#)?;
+        Ok((home, server))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_automatic_roles_keep_effort_only_suggestions_and_fast_is_independent() -> Result<()> {
+        use fuzukue_server_protocol::ModelRole;
+        let (_home, server) = delegate_fixture()?;
+        let db = &server.store;
+        let thread = db.create("Suggestions")?.id;
+        db.admit(&thread, "request", "Work")?;
+        for (role, automatic, auto_fast) in [
+            (ModelRole::Light, false, false),
+            (ModelRole::Heavy, true, false),
+            (ModelRole::Bulk, true, true),
+        ] {
+            let mut choice = server.default_role_model(role)?;
+            choice.automatic = automatic;
+            choice.auto_fast = auto_fast;
+            db.set_role_model(Some(&thread), role, Some(&choice))?;
+            let args = json!({
+                "instruction":"Research", "start":false, "role":role.as_str(),
+                "effort":"high", "fast":true
+            });
+            let result = call(&server, &thread, "delegate", args, None)?;
+            let (_, encoded) = db.draft_spec(&thread, result["job_id"].as_str().unwrap())?;
+            let saved: Delegate = serde_json::from_str(&encoded)?;
+            assert!(saved.model.is_none());
+            assert_eq!(saved.effort.as_deref(), automatic.then_some("high"));
+            assert_eq!(saved.fast, auto_fast.then_some(true));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delegate_batch_queues_ready_jobs_once_and_keeps_capacity_limits_separate() -> Result<()> {
+        let (_home, server) = delegate_fixture()?;
         let db = &server.store;
         let thread = db.create("Batch")?.id;
         db.admit(&thread, "request", "Start independent work")?;

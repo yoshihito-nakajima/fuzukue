@@ -1,13 +1,21 @@
 //! Only the model-facing copy is compacted. UI, MCP and store schemas stay intact.
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+const INLINE_SPEC_BYTES: usize = 1024;
 
 pub(super) fn compact(input: &mut Value) {
+    defer_long_specs(input);
+    compact_lossless(input);
+}
+
+fn compact_lossless(input: &mut Value) {
     if let Some(index) = input.get_mut("memory_index") {
-        if let Some(fields) = common_fields(
-            &mut index["items"],
-            json!({"parent_id":null, "archived":false, "has_children":false}),
-        ) {
+        let mut defaults = json!({"parent_id":null, "archived":false, "has_children":false});
+        if let Some(scope) = index["items"][0]["scope"].as_str() {
+            defaults["scope"] = json!(scope);
+        }
+        if let Some(fields) = common_fields(&mut index["items"], defaults) {
             index["common_item_fields"] = fields;
         }
     }
@@ -21,6 +29,41 @@ pub(super) fn compact(input: &mut Value) {
     share_evidence_reports(input);
     share_role_values(input, "automatic_worker_models", "automatic_worker_models_shared");
     share_role_values(input, "automatic_worker_fast", "automatic_worker_fast_shared");
+}
+
+// Omit whole specifications, never prefixes that could hide a constraint. Keep
+// paused, linked, explicitly named and just-reported work available immediately.
+// The desk fetches other long specs by ID before acting on those TODOs.
+fn defer_long_specs(input: &mut Value) {
+    let Some(rows) = input["open_todos"].as_array() else { return };
+    let mut candidates = rows.iter().enumerate().filter(|(_, row)| {
+        row["state"] == "todo" && row["waiting"] == false
+            && row["spec"].as_str().is_some_and(|spec| spec.len() > INLINE_SPEC_BYTES)
+    }).peekable();
+    if candidates.peek().is_none() {
+        return;
+    }
+    let request = input["original_request"].as_str().unwrap_or_default();
+    let event = &input["worker_event"];
+    let mut linked: BTreeSet<i64> = request.split(|c: char| !c.is_ascii_digit())
+        .filter_map(|id| id.parse().ok()).collect();
+    let jobs = input["dispatch"]["jobs"].as_array().into_iter().flatten();
+    for job in jobs.chain(std::iter::once(event)) {
+        for key in ["closes", "refs"] {
+            linked.extend(job[key].as_array().into_iter().flatten().filter_map(Value::as_i64));
+        }
+    }
+    let deferred: Vec<_> = candidates.filter_map(|(index, row)| {
+        let id = row["id"].as_i64()?;
+        let title = row["text"].as_str()?;
+        let reported = event["job_id"].as_str().is_some_and(|job| row["last_job_id"] == job);
+        (!linked.contains(&id) && !request.contains(title) && !reported).then_some(index)
+    }).collect();
+    for index in deferred {
+        let fields = input["open_todos"][index].as_object_mut().unwrap();
+        fields.remove("spec");
+        fields.insert("spec_omitted".into(), Value::Bool(true));
+    }
 }
 
 // Each reference replaces exactly one original string field. Only publish a
@@ -260,6 +303,90 @@ mod tests {
         input
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn targeted_todos_recover_specs_evidence_and_handoffs_without_loading_other_rows() -> anyhow::Result<()> {
+        use super::super::tools::call;
+        let home = tempfile::tempdir()?;
+        let server = crate::service::test_fixture(home.path())?;
+        let db = &server.store;
+        let thread = db.create("Work")?.id;
+        let other = db.create("Other")?.id;
+        let foreign = db.todo_add(&other, "Not visible")?;
+        db.admit(&thread, "request", "Review previous work")?;
+        let done = db.todo_add(&thread, "Done")?;
+        db.todo_state(&thread, done, "done", Some("Verified"))?;
+        let spec = "条件を省略しないこと。".repeat(80);
+        let mut items = vec![];
+        for n in 0..10 {
+            let id = db.todo_add(&thread, &format!("Item {n}"))?;
+            db.todo_spec(&thread, id, &format!("{spec} {n}"), false)?;
+            items.push(id);
+        }
+        let report = "Previous findings and caveats. ".repeat(60).trim_end().to_owned();
+        let mut last = String::new();
+        for n in 0..3 {
+            (last, _) = db.delegate(&thread, "local", &json!({
+                "instruction":format!("Investigate {n}"), "refs":items
+            }), 1)?;
+            let job = db.active_workers()?.pop().unwrap();
+            db.finish_worker(&job, "completed", &format!("{n}: {report}"), None, None, None)?;
+        }
+        let list = |args| call(&server, &thread, "todo_list", args, None);
+        let full = list(json!({}))?;
+        assert_eq!(full, serde_json::to_value(db.todo_list(&thread, false)?)?);
+        let mut before = json!({"open_todos":full});
+        let mut after = json!({"open_todos":db.prompt_todos(&thread)?});
+        compact_lossless(&mut before);
+        compact(&mut after);
+        let old_bytes = before.to_string().len();
+        let new_bytes = after.to_string().len();
+        println!("todo_prompt_bytes old_compact={old_bytes} on_demand={new_bytes}");
+        assert!(new_bytes * 10 < old_bytes);
+        assert!(!after.to_string().contains(&report));
+        let row = &after["open_todos"][0];
+        assert_eq!(row["id"], items[0]);
+        assert_eq!(row["last_job_id"], last);
+        assert_eq!(row["has_evidence"], true);
+        assert_eq!(row["spec_omitted"], true);
+        let job = call(&server, &thread, "job_status", json!({"job_id":last}), None)?;
+        assert!(job["handoff"]["text"].as_str().unwrap().contains(&report));
+        assert_eq!(list(json!({"ids":[foreign, items[0], items[0], done]}))?, json!([full[0]]));
+        let selected = list(json!({"include_done":true, "ids":[items[0], done, foreign]}))?;
+        assert_eq!(selected[0]["evidence"], "Verified");
+        assert_eq!(selected[1]["spec"], format!("{spec} 0"));
+        assert!(selected[1]["evidence"].as_str().unwrap().contains(&report));
+        assert_eq!(selected.as_array().unwrap().len(), 2);
+        assert_eq!(list(json!({"ids":[]}))?, json!([]));
+        assert!(list(json!({"ids":["wrong"]})).is_err());
+        assert_eq!(db.first_todo_title(&thread, &[foreign, items[7], done])?.as_deref(), Some("Item 7"));
+        assert_eq!(db.first_todo_title(&thread, &[foreign])?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn only_inactive_unmentioned_long_specs_require_a_lookup() {
+        let rows: Vec<_> = (1..=10).map(|n| json!({
+            "id":n, "text":format!("項目{n}"),
+            "spec":if n == 9 { "A".repeat(INLINE_SPEC_BYTES) } else { format!("{n} {}", "条件".repeat(200)) },
+            "state":if n == 1 {"doing"} else {"todo"},
+            "waiting":n == 2,
+        })).collect();
+        let original = json!({
+            "open_todos":rows,
+            "original_request":"#3 と項目4の状況は？",
+            "dispatch":{"jobs":[{"state":"draft", "closes":[5], "refs":[6]}]},
+            "worker_event":{"job_id":"job-1", "closes":[7], "refs":[8], "text":"Current report"}
+        });
+        let mut expected = original.clone();
+        let deferred = expected["open_todos"][9].as_object_mut().unwrap();
+        deferred.remove("spec");
+        deferred.insert("spec_omitted".into(), true.into());
+        let mut actual = original;
+        compact(&mut actual);
+        assert_eq!(expand(actual), expected);
+    }
+
     #[test]
     fn repeated_capabilities_and_evidence_save_real_serialized_bytes() {
         let models: Map<String, Value> = (0..9).map(|n| (
@@ -385,6 +512,7 @@ mod tests {
         });
         let mut new = old.clone();
         compact(&mut new);
+        assert_eq!(new["memory_index"]["common_item_fields"]["scope"], "workspace:paper");
         assert_eq!(new["memory_index"]["items"][5]["worker_shared"], true);
         assert_eq!(new["memory_index"]["items"][6]["has_children"], true);
         assert_eq!(new["open_todos"][9]["spec"], old["open_todos"][9]["spec"]);

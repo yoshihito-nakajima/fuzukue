@@ -66,6 +66,14 @@ const ACTIVE_JOB: &str = "EXISTS (
     WHERE link.todo_id = todo.id AND job.outcome IS NULL AND NOT job.cancelled
 )";
 
+// Both the desk and the UI must still see a closed item with active work.
+const VISIBLE_TODOS: &str = "WITH visible_todos AS (
+    SELECT id FROM thread_todos WHERE thread_id = ?1 AND state != 'done'
+    UNION
+    SELECT link.todo_id FROM worker_jobs job JOIN todo_worker_jobs link ON link.job_id = job.id
+    WHERE job.thread_id = ?1 AND job.outcome IS NULL AND NOT job.cancelled
+)";
+
 pub(super) fn migrate_derived_state(tx: &Transaction<'_>) -> Result<()> {
     // Active items also use a todo base state so they become todo when their last job ends.
     tx.execute("UPDATE thread_todos SET state = 'todo' WHERE state = 'doing'", [])?;
@@ -216,13 +224,7 @@ impl Store {
     }
 
     fn work_snapshot(&self, conn: &rusqlite::Connection, thread: &str) -> Result<serde_json::Value> {
-        let visible_todos = "WITH visible_todos AS (
-            SELECT id FROM thread_todos WHERE thread_id = ?1 AND state != 'done'
-            UNION
-            SELECT link.todo_id FROM worker_jobs job JOIN todo_worker_jobs link ON link.job_id = job.id
-            WHERE job.thread_id = ?1 AND job.outcome IS NULL AND NOT job.cancelled
-        )";
-        let mut todos = conn.prepare_cached(&format!("{visible_todos}
+        let mut todos = conn.prepare_cached(&format!("{VISIBLE_TODOS}
             SELECT todo.id,todo.text,
                 CASE WHEN {ACTIVE_JOB} THEN 'doing' ELSE todo.state END AS display_state, todo.spec
             FROM visible_todos visible JOIN thread_todos todo ON todo.id = visible.id
@@ -232,7 +234,7 @@ impl Store {
             "spec":r.get::<_,String>(3)?
         })))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut jobs = conn.prepare_cached(&format!(
-            "{visible_todos}, visible_jobs AS (
+            "{VISIBLE_TODOS}, visible_jobs AS (
                 SELECT id FROM worker_jobs WHERE thread_id = ?1 AND outcome IS NULL
                 UNION
                 SELECT link.job_id FROM visible_todos todo JOIN todo_worker_jobs link ON link.todo_id = todo.id
@@ -387,12 +389,71 @@ impl Store {
         Ok(work)
     }
 
+    // The model already receives all draft and active links in dispatch.jobs.
+    // Avoid reading accumulated evidence and repeating draft queries per row.
+    // Link only to an actual handoff, ordered by completion, not submission.
+    pub(crate) fn prompt_todos(&self, thread: &str) -> Result<Value> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(&format!("{VISIBLE_TODOS}
+                SELECT todo.id, todo.text,
+                    CASE WHEN {ACTIVE_JOB} THEN 'doing' ELSE todo.state END,
+                    todo.spec, todo.waiting, todo.evidence IS NOT NULL,
+                    (SELECT link.job_id FROM todo_worker_jobs link JOIN external_events event
+                       ON event.thread_id = todo.thread_id AND event.worker
+                       AND event.event_key = char(0) || 'worker:' || link.job_id
+                     WHERE link.todo_id = todo.id AND link.eligible
+                     ORDER BY event.id DESC LIMIT 1)
+                FROM visible_todos visible JOIN thread_todos todo ON todo.id = visible.id
+                WHERE todo.thread_id = ?1 ORDER BY todo.id"))?;
+            let rows = stmt.query_map([thread], |row| {
+                let mut item = serde_json::json!({
+                    "id":row.get::<_,i64>(0)?, "text":row.get::<_,String>(1)?,
+                    "state":row.get::<_,String>(2)?, "spec":row.get::<_,String>(3)?,
+                    "waiting":row.get::<_,bool>(4)?,
+                });
+                if row.get::<_, bool>(5)? {
+                    item["has_evidence"] = true.into();
+                }
+                if let Some(job) = row.get::<_, Option<String>>(6)? {
+                    item["last_job_id"] = job.into();
+                }
+                Ok(item)
+            })?;
+            Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+        })
+    }
+
+    pub(crate) fn first_todo_title(&self, thread: &str, ids: &[i64]) -> Result<Option<String>> {
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT todo.text FROM json_each(?2) requested
+                 JOIN thread_todos todo ON todo.id = requested.value
+                 WHERE todo.thread_id = ?1 ORDER BY requested.key LIMIT 1",
+                params![thread, serde_json::to_string(ids)?], |row| row.get(0),
+            ).optional()?)
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn todo_list(&self, thread: &str, include_done: bool) -> Result<Vec<Todo>> {
+        self.todo_list_for_ids(thread, include_done, None)
+    }
+
+    pub(crate) fn todo_list_for_ids(
+        &self, thread: &str, include_done: bool, ids: Option<&[i64]>,
+    ) -> Result<Vec<Todo>> {
+        // Use primary-key lookups for targeted requests, even with a long history.
+        let filter = if ids.is_some() {
+            "todo.id IN (SELECT value FROM json_each(?3))"
+        } else {
+            "?3 IS NULL"
+        };
+        let ids = ids.map(serde_json::to_string).transpose()?;
         let conn = self.0.lock().unwrap();
         let mut stmt = conn.prepare(&format!("SELECT todo.id,todo.text,
             CASE WHEN {ACTIVE_JOB} THEN 'doing' ELSE todo.state END,
             todo.evidence,todo.spec,todo.waiting FROM thread_todos todo
-            WHERE todo.thread_id = ?1 AND (?2 OR todo.state != 'done' OR {ACTIVE_JOB})
+            WHERE todo.thread_id = ?1 AND {filter} AND (?2 OR todo.state != 'done' OR {ACTIVE_JOB})
             ORDER BY todo.id"))?;
         let mut drafts = conn.prepare(
             "SELECT job.id FROM worker_job_drafts draft JOIN worker_jobs job ON job.id = draft.job_id
@@ -401,7 +462,7 @@ impl Store {
                   OR EXISTS (SELECT 1 FROM json_each(job.spec, '$.refs') WHERE value = ?2))
              ORDER BY job.rowid",
         )?;
-        let rows = stmt.query_map(params![thread, include_done], |r| {
+        let rows = stmt.query_map(params![thread, include_done, ids], |r| {
             let id: i64 = r.get(0)?;
             let draft_job_ids = drafts
                 .query_map(params![thread, id], |row| row.get(0))?
