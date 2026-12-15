@@ -219,7 +219,7 @@ check [--json]
 build [--no-pdf]
 render [--sections N] [--out NAME]
 read
-anchor ID
+anchor ID [--revision SHA256]
 load [--json]
 html
 exemplar [FILES...] [-n N] [--min COUNT]
@@ -254,8 +254,9 @@ The comment layer in `assets/comment-layer.js` works on any HTML page
 with MathJax 3 or KaTeX (formulas are quoted as their TeX source; "where" is the
 card, a `data-comment-label`, or the nearest heading). Add it to another page,
 for example a reading-proof-review page, with
-`secretaire research-harness comment-layer page.html --lang ja`. The command
-inlines the script and replaces previous copies. Use `--out FILE` to write a copy.
+`secretaire research-harness comment-layer page.html --lang ja --out review.html`.
+Pick an unused output path. Omitting `--out` changes the page in place. The command
+inlines the script and replaces previous copies.
 
 ### Card viewer
 

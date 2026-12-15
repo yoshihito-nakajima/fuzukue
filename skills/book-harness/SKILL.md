@@ -20,11 +20,12 @@ Use `fuzukue-cards --root WORKSPACE book` followed by one of these commands.
 Deck and output arguments are relative to the workspace.
 
 - `structure BOOK` returns ordered course section keys and card IDs alongside the complete layout. Heading and proof entries stay in their original order in the layout.
+- For a legacy pool, use `structure BOOK --route SLUG`, then `excerpt BOOK --route SLUG --section KEY` or `--card ID`. These read `route/SLUG/route.yaml`, `pool/` and `route/SLUG/cards/` without conversion. Inspect `sources` and `proves` on individual cards. Use the listed proof card ID to read a separate proof. A catalogue entry alone does not verify the original.
 - `excerpt BOOK --section KEY` or `excerpt BOOK --card ID` exports JSON with the selected card text, its file and line range, and the hash of the exported text. Read each manuscript range's status before citing it. A matching manuscript hash verifies the recorded original range. The current card may have been edited independently.
 - `course-structure LECTURE` produces a `structure.yaml` draft from written and done sections, in the order recorded in `course.toml`. Keep the lecture deck separate from the book. Review the draft before applying it to an existing outline.
 - `sync BOOK` emits the source drift and theorem coverage report. An outstanding finding or lack of tracked sources produces exit status 1.
 
-Excerpt and outline output goes to stdout by default. Use `--out FILE` to save to a fresh file in an existing workspace directory. Keep excerpts local when they contain private material. These commands require no Python, Pandoc or TeX subprocesses.
+Structure, excerpt and outline output goes to stdout by default. Use `--out FILE` to save to a fresh file in an existing workspace directory. Keep excerpts local when they contain private material. These commands require no Python, Pandoc or TeX subprocesses.
 
 ## Rules
 
@@ -36,4 +37,4 @@ Excerpt and outline output goes to stdout by default. Use `--out FILE` to save t
 
 ## Differences from upstream
 
-fuzukue has no `--lines`, `--map` or `--owner`, no `pool/` and `route/` layout, no A1-A6 classification, no `labo book` commands and no `verify_import` coverage report. Do not describe them as available. The guide lists each difference and the migration stages in fuzukue's terms.
+Legacy routes support read-only section and card selection. Route inclusion, alias resolution, pool writes and ownership changes are outside that support. The importer has no `--lines`, `--map` or `--owner`, A1-A6 classification, `labo book` command suite or `verify_import` coverage report. The guide lists the migration stages in fuzukue's terms.

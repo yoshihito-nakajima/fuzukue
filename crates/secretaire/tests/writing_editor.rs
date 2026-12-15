@@ -294,9 +294,6 @@ fn refuses_links_for_cards_review_destinations_and_validation_inputs() {
     );
 
     fs::remove_file(fixture.root.join(CARD_PATH)).unwrap();
-    fs::hard_link(&foreign, fixture.root.join(CARD_PATH)).unwrap();
-    rejected(fixture.run(&["inspect", "toy"], ""), "hard-linked");
-    fs::remove_file(fixture.root.join(CARD_PATH)).unwrap();
     fixture.write(CARD_PATH, CARD);
     symlink(&foreign, fixture.root.join("cards/linked-directory")).unwrap();
     rejected(fixture.run(&["inspect", "toy"], ""), "EDIT-PATH");
@@ -329,4 +326,124 @@ fn refuses_links_for_cards_review_destinations_and_validation_inputs() {
         "EDIT-PATH",
     );
     assert_eq!(fs::read_to_string(&foreign).unwrap(), CARD);
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_linked_cards_are_rejected_when_the_filesystem_permits_links() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join(CARD_PATH);
+    let original = fixture.inspect("toy");
+    let alias = path.with_extension("backup");
+    match fs::hard_link(&path, &alias) {
+        Ok(()) => {
+            rejected(fixture.run(&["inspect", "toy"], ""), "hard-linked");
+            rejected(
+                fixture.run(
+                    &["save-edit", "toy", "--revision", revision(&original)],
+                    draft(),
+                ),
+                "hard-linked",
+            );
+            assert_eq!(fs::read_to_string(&alias).unwrap(), CARD);
+        }
+        // The macOS build sandbox can prohibit link creation even within
+        // one temporary directory. Keep the symlink cases unconditional.
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+            eprintln!("Hard-link fixture unavailable (EPERM), editor link checks unexercised");
+            assert!(!alias.try_exists().unwrap());
+        }
+        Err(error) => panic!("cannot create hard-link fixture: {error}"),
+    }
+    assert_eq!(fixture.read(CARD_PATH), CARD);
+}
+
+#[test]
+fn refresh_legacy_anchors_checks_revision_and_keeps_review_bytes() {
+    let fixture = Fixture::new();
+    let path = "cards/expl/prose.md";
+    let source = "---\r\nid: prose\r\nkind: explanation\r\nrole: intro\r\nexplains: [toy]\r\nanchors: {toy: '00000000'} # reread\r\ncustom: yes\r\n---\r\nFirst.\r\n<!-- unresolved -->\nLast.";
+    fixture.write(path, source);
+    let inspected = fixture.inspect("prose");
+    let args = ["anchor", "prose", "--revision", revision(&inspected)];
+    let current = source.replace("First.", "Edited.");
+    fixture.write(path, &current);
+    rejected(fixture.run(&args, ""), "EDIT-CONFLICT");
+    assert_eq!(fixture.read(path), current);
+    let next = fixture.inspect("prose");
+    let result = fixture.run(&["anchor", "prose", "--revision", revision(&next)], "");
+    assert!(result.status.success(), "{result:?}");
+    let saved = fixture.read(path);
+    assert!(saved.starts_with(current.split_once("anchors:").unwrap().0));
+    assert!(saved.ends_with(current.split_once('}').unwrap().1));
+    assert!(!saved.contains("00000000"));
+    rejected(
+        fixture.run(
+            &["save-edit", "prose", "--revision", revision(&next)],
+            &current,
+        ),
+        "EDIT-CONFLICT",
+    );
+    assert!(fixture.run(&["anchor", "prose"], "").status.success());
+    assert_eq!(fixture.read(path), saved);
+    assert_eq!(
+        fixture.read("reviews/frozen/README.md"),
+        "A previous review.\n"
+    );
+    assert_eq!(fixture.read(CARD_PATH), CARD);
+}
+
+#[test]
+fn preview_build_skips_builder_and_protects_sources_and_notes() {
+    let fixture = Fixture::new();
+    fixture.write("paper/main.tex", "handwritten");
+    for name in [
+        "../cards/def/toy.md",
+        "../reviews/frozen/README.md",
+        "./main.tex",
+        "sub/../main.tex",
+    ] {
+        let result = fixture.run(&["render", "--out", name], "");
+        assert!(!result.status.success(), "{result:?}");
+    }
+    let build = fixture.run(&["build", "--no-pdf"], "");
+    assert!(build.status.success(), "{build:?}");
+    assert!(fixture.read("paper/cards.tex").contains("A synthetic set."));
+    assert!(fixture.read("html/read.html").contains("A synthetic set."));
+    assert!(fixture.read("html/index.html").contains("A synthetic set."));
+    assert_eq!(fixture.read("paper/main.tex"), "handwritten");
+    assert_eq!(
+        fixture.read("reviews/frozen/README.md"),
+        "A previous review.\n"
+    );
+    assert_eq!(fixture.read(CARD_PATH), CARD);
+}
+
+#[test]
+fn new_explanations_keep_numeric_fingerprints_as_strings() {
+    let fixture = Fixture::new();
+    let (statement, fingerprint) = (0..10000)
+        .find_map(|i| {
+            let statement = format!("Synthetic case {i}.");
+            let digest = format!("{:x}", Sha256::digest(statement.as_bytes()));
+            let prefix = &digest[..8];
+            (prefix.bytes().all(|b| b.is_ascii_digit()) && !prefix.starts_with('0'))
+                .then(|| (statement, prefix.to_owned()))
+        })
+        .unwrap();
+    fixture.write(CARD_PATH, &CARD.replace("A synthetic set.", &statement));
+    let created = fixture.run(&["new", "explanation", "fresh", "--explains", "toy"], "");
+    assert!(created.status.success(), "{created:?}");
+    let before = fixture.inspect("fresh");
+    assert!(before["content"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("'{fingerprint}'")));
+    let check = response(fixture.run(&["check", "--json"], ""), 0);
+    assert!(!check["warnings"].to_string().contains("STALE fresh"));
+    let annotated = "---\nid: fresh\nkind: explanation\nrole: intro\nexplains: [toy, use-toy]\nanchors:\n  toy: '00000000' # keep this review\n  use-toy: '00000000'\n---\nKeep me.\n";
+    fixture.write("cards/expl/fresh.md", annotated);
+    rejected(fixture.run(&["anchor", "fresh"], ""), "YAML comment");
+    assert_eq!(fixture.read("cards/expl/fresh.md"), annotated);
 }

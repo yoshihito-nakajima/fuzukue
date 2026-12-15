@@ -13,15 +13,20 @@ use crate::{
     workspace_paths, Card, DeckConfig, Graph,
 };
 
-pub const USAGE: &str = "fuzukue-cards [--root WORKSPACE] slide (check | anchor | export) <deck> [--all | ID...] [--out FILE]";
+pub const USAGE: &str = "fuzukue-cards [--root WORKSPACE] slide check <deck>
+fuzukue-cards [--root WORKSPACE] slide anchor <deck> (--all | ID...)
+fuzukue-cards [--root WORKSPACE] slide export <deck> --out FILE
+fuzukue-cards [--root WORKSPACE] slide map <deck> --tex FILE [--pdf FILE]";
 
 #[derive(Deserialize)]
 struct Layout {
+    title: Option<String>,
     sections: Vec<Section>,
 }
 #[derive(Deserialize)]
 struct Section {
     title: String,
+    #[serde(alias = "items")]
     frames: Vec<Frame>,
 }
 #[derive(Deserialize)]
@@ -38,7 +43,20 @@ enum Frame {
 #[derive(Default, Deserialize, Serialize)]
 struct Anchors {
     revisions: BTreeMap<String, String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
+
+#[derive(Serialize)]
+struct FrameMap {
+    title: String,
+    ids: Vec<String>,
+    first_line: usize,
+    synctex_line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pages: Option<Vec<usize>>,
+}
+
 struct Loaded {
     workspace: PathBuf,
     deck: PathBuf,
@@ -49,6 +67,10 @@ struct Loaded {
 }
 
 pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
+    if args.is_empty() || matches!(args, [help] if help == "--help" || help == "-h") {
+        println!("{USAGE}");
+        return Ok(true);
+    }
     let [command, deck, rest @ ..] = args else {
         bail!("{USAGE}")
     };
@@ -64,12 +86,16 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
     let layout_path = workspace_paths::resolve(&workspace, &deck, &cfg.structure)?;
     let layout: Layout = serde_yaml::from_str(&fs::read_to_string(&layout_path)?)?;
     let graph = Graph::load_deck(&deck, &cfg, &workspace)?;
+    if let Some(problem) = graph.diagnostics.first() {
+        bail!("{}: {}", problem.path.display(), problem.message);
+    }
     let anchor_path = deck.join("slide-anchors.json");
-    let anchors = if anchor_path.exists() {
-        serde_json::from_slice(&fs::read(&anchor_path)?)?
-    } else {
-        Anchors::default()
-    };
+    let original = read_anchors(&anchor_path)?;
+    let anchors = original
+        .as_deref()
+        .map(serde_json::from_slice)
+        .transpose()?
+        .unwrap_or_default();
     let mut state = Loaded {
         workspace,
         deck,
@@ -117,18 +143,19 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
             let mut staged = tempfile::NamedTempFile::new_in(&state.deck)?;
             staged.write_all(&data)?;
             staged.write_all(b"\n")?;
-            staged.persist(&anchor_path)?;
+            ensure!(
+                read_anchors(&anchor_path)? == original,
+                "slide anchors changed during review"
+            );
+            if original.is_some() {
+                staged.persist(&anchor_path)?;
+            } else {
+                staged.persist_noclobber(&anchor_path)?;
+            }
             println!("{}", anchor_path.display());
             Ok(true)
         }
-        "export" => {
-            let [flag, output] = rest else {
-                bail!("export requires --out FILE")
-            };
-            ensure!(flag == "--out", "export requires --out FILE");
-            let out =
-                workspace_paths::resolve(&state.workspace, &state.workspace, Path::new(output))?;
-            ensure!(!out.exists(), "output already exists: {}", out.display());
+        "export" | "map" => {
             for id in &ids {
                 let revision = state.revision(id)?;
                 ensure!(
@@ -136,7 +163,18 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
                     "stale or unanchored slide: {id}"
                 );
             }
-            let tex = state.render()?;
+            let (tex, frames) = state.render()?;
+            if command == "map" {
+                show_map(&state.workspace, rest, &tex, frames)?;
+                return Ok(true);
+            }
+            let [flag, output] = rest else {
+                bail!("export requires --out FILE")
+            };
+            ensure!(flag == "--out", "export requires --out FILE");
+            let out =
+                workspace_paths::resolve(&state.workspace, &state.workspace, Path::new(output))?;
+            ensure!(!out.exists(), "output already exists: {}", out.display());
             let parent = out.parent().context("output needs parent")?;
             ensure!(parent.is_dir(), "output parent missing");
             let mut staged = tempfile::NamedTempFile::new_in(parent)?;
@@ -149,6 +187,79 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
     }
 }
 
+fn read_anchors(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+        Ok(meta) => {
+            ensure!(meta.is_file(), "expected a regular slide-anchors.json");
+            Ok(Some(fs::read(path)?))
+        }
+    }
+}
+
+fn show_map(
+    workspace: &Path,
+    args: &[String],
+    rendered: &str,
+    mut frames: Vec<FrameMap>,
+) -> Result<()> {
+    let (tex, pdf) = match args {
+        [flag, tex] if flag == "--tex" => (tex, None),
+        [flag, tex, option, pdf] if flag == "--tex" && option == "--pdf" => (tex, Some(pdf)),
+        _ => bail!("{USAGE}"),
+    };
+    let source = workspace_paths::resolve(workspace, workspace, Path::new(tex))?;
+    ensure!(
+        source.is_file() && fs::read(&source)? == rendered.as_bytes(),
+        "missing, edited or outdated slide export"
+    );
+    if let Some(pdf) = pdf {
+        let pdf = workspace_paths::resolve(workspace, workspace, Path::new(pdf))?;
+        ensure!(
+            pdf.is_file()
+                && pdf
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("pdf")),
+            "expected a PDF"
+        );
+        for frame in &mut frames {
+            let spec = format!("{}:1:{}", frame.synctex_line, source.display());
+            let result = std::process::Command::new("synctex")
+                .args(["view", "-i", &spec, "-o"])
+                .arg(&pdf)
+                .current_dir(workspace)
+                .output()
+                .context("cannot start synctex view")?;
+            ensure!(
+                result.status.success(),
+                "SyncTeX failed at line {}",
+                frame.synctex_line
+            );
+            let mut pages = BTreeSet::new();
+            for value in std::str::from_utf8(&result.stdout)?
+                .lines()
+                .filter_map(|line| line.strip_prefix("Page:"))
+            {
+                let page = value
+                    .trim()
+                    .parse::<usize>()
+                    .context("invalid SyncTeX page")?;
+                ensure!(page > 0, "invalid SyncTeX page");
+                pages.insert(page);
+            }
+            ensure!(
+                !pages.is_empty(),
+                "no SyncTeX hit at line {}",
+                frame.synctex_line
+            );
+            frame.pages = Some(pages.into_iter().collect());
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(&frames)?);
+    Ok(())
+}
+
 impl Loaded {
     fn ids(&self) -> Result<Vec<String>> {
         let mut seen = BTreeSet::new();
@@ -156,18 +267,26 @@ impl Loaded {
         for section in &self.layout.sections {
             ensure!(!section.title.trim().is_empty(), "empty section title");
             for frame in &section.frames {
+                let mut members = BTreeSet::new();
                 for id in frame.ids() {
+                    ensure!(
+                        !id.starts_with("tex:"),
+                        "reserved slide fragment prefix: {id}"
+                    );
                     ensure!(self.graph.cards.contains_key(id), "unknown slide ID: {id}");
-                    ensure!(seen.insert(id.to_owned()), "duplicate slide ID: {id}");
-                    ids.push(id.to_owned());
+                    ensure!(members.insert(id), "duplicate slide ID: {id}");
+                    if seen.insert(id.to_owned()) {
+                        ids.push(id.to_owned());
+                    }
                 }
                 if let Frame::Detail { cards, tex, .. } = frame {
                     ensure!(!cards.is_empty() || tex.is_some(), "empty frame");
                     if let Some(tex) = tex {
                         self.fragment(tex)?;
                         let id = format!("tex:{}", tex.display());
-                        ensure!(seen.insert(id.clone()), "duplicate slide fragment: {id}");
-                        ids.push(id);
+                        if seen.insert(id.clone()) {
+                            ids.push(id);
+                        }
                     }
                 }
             }
@@ -245,7 +364,7 @@ impl Loaded {
         }
         Ok(format!("{:x}", hash.finalize()))
     }
-    fn render(&self) -> Result<String> {
+    fn render(&self) -> Result<(String, Vec<FrameMap>)> {
         let options = self.cfg.meta.slides.as_ref();
         let ratio = options
             .and_then(|s| s.aspect_ratio.as_ref())
@@ -285,6 +404,7 @@ impl Loaded {
         }
         let title = options
             .and_then(|s| s.title.as_deref())
+            .or(self.layout.title.as_deref())
             .unwrap_or(&self.cfg.meta.title);
         out.push_str(&format!("\\title{{{title}}}\n"));
         if let Some(author) =
@@ -302,15 +422,22 @@ impl Loaded {
             out.push_str(&format!("\\date{{{date}}}\n"));
         }
         out.push_str("\\begin{document}\n\\frame{\\titlepage}\n");
+        let mut frames = Vec::new();
+        let mut line = out.lines().count() + 1;
         for section in &self.layout.sections {
+            let section_start = out.len();
             out.push_str(&format!("\\section{{{}}}\n", section.title));
+            line += out[section_start..].lines().count();
             for frame in &section.frames {
+                let mut ids = Vec::new();
+                let start = out.len();
                 let title = match frame {
                     Frame::Card(id) => &self.graph.cards[id].title,
                     Frame::Detail { frame, .. } => frame,
                 };
                 out.push_str(&format!("\\begin{{frame}}[fragile]{{{title}}}\n"));
                 for id in frame.ids() {
+                    ids.push(id.to_owned());
                     let card = &self.graph.cards[id];
                     out.push_str(&format!(
                         "% slide-id: {id}; revision: {}; card: {}\n",
@@ -342,6 +469,7 @@ impl Loaded {
                 } = frame
                 {
                     let id = format!("tex:{}", path.display());
+                    ids.push(id.clone());
                     out.push_str(&format!(
                         "% slide-id: {id}; revision: {}\n",
                         self.anchors.revisions[&id]
@@ -349,11 +477,22 @@ impl Loaded {
                     out.push_str(&self.fragment(path)?);
                     out.push('\n');
                 }
+                // Beamer reads fragile content back at the closing delimiter.
+                // The opening line can still point at the previous page.
+                let synctex_line = line + out[start..].lines().count();
+                frames.push(FrameMap {
+                    title: title.clone(),
+                    ids,
+                    first_line: line,
+                    synctex_line,
+                    pages: None,
+                });
                 out.push_str("\\end{frame}\n");
+                line = synctex_line + 1;
             }
         }
         out.push_str("\\end{document}\n");
-        Ok(out)
+        Ok((out, frames))
     }
 }
 impl Frame {

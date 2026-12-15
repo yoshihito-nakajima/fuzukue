@@ -15,11 +15,17 @@ Use the standalone native command from Fuzukue or a local terminal. Set `SECRETA
 - Card and review writes use staged file publication. Concurrent `save-edit` calls serialize within a card directory. When working with external editors or commands, coordinate writers since they may publish independently of the editor lock. The revision covers the selected card only. Review files and other cards are preserved. The editor operates on regular files under the selected harness and rejects linked paths and traversal. Use the actual filesystem path when the harness is reached through a symlink.
 - `save-comments` takes the copied comment text as UTF-8 and creates `reviews/NAME.md`, using a lowercase ID-style name. It returns the new relative `path`. Use a fresh name for each export. Include the quote, card ID and relevant revision in the notes when useful for later review.
 
-The editor covers body edits to existing standalone cards. Use `new` for scaffolding and `anchor` after rereading evidence. Metadata edits require a separate source edit. Browser comments remain available via session storage and clipboard export. The CLI saves that export on request and runs entirely as a local process.
+The editor covers body edits to existing standalone cards. Use `new` for scaffolding. Browser comments remain available via session storage and clipboard export. The CLI saves that export on request and runs entirely as a local process.
+
+After reviewing changed facts or evidence, run `anchor ID --revision SHA256` with the citing card's latest inspected revision. The command shares the save lock, updates the fingerprint fields and leaves the Markdown body intact. The legacy `anchor ID` form has no precondition from a previous inspection. Run `check` again because dependencies are separate files. Inspect the card again before editing it. Other metadata edits require a separate source edit.
+
+If refreshing a mapping would discard a YAML comment between entries, the command stops without saving. Keep the note with the review and reconcile that field explicitly. New explanation cards quote numeric fingerprints so legacy YAML readers keep them as strings.
 
 ## Build the writing preview
 
 Use `secretaire research-harness writing build --no-pdf` with an existing author-led harness or create one with `init`. The build checks the cards before writing TeX, a card viewer and the reading page. It records input fingerprints so `check` can report `OUTDATED` after edits. Native fuzukue decks use `build_paper` for manuscript production.
+
+Keep hand-written sources separate from generated outputs. Use a relative `.tex` name under `paper_dir` for `render --out` and build targets. The renderer refuses `main.tex`, traversal and direct collisions with the configured preamble, macros or bibliography. Generated files can be replaced on subsequent builds.
 
 For a standalone PDF, configure a local build command. Install MacTeX on
 macOS to supply `latexmk` and its engines. The preview checks PATH, the

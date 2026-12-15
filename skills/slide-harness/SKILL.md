@@ -1,16 +1,18 @@
 ---
 name: slide-harness
-description: Anchor and export ordered, source-aware slide decks with the Rust fuzukue-cards CLI.
+description: Check and anchor slide inputs, export ordered Beamer source and map fragile frames to SyncTeX lines and PDF pages with the Rust fuzukue-cards CLI.
 ---
 
 # Slide harness
 
-Use `fuzukue-cards --root WORKSPACE slide check DECK` to inspect references and anchors. A nonzero exit means a missing, changed, or unanchored input.
+Use `fuzukue-cards --root WORKSPACE slide` followed by the operations below. Paths are workspace-relative. Keep the original cards, TeX fragments and review comments in place.
 
-After reviewing sources, run `slide anchor DECK ID...` for selected card IDs, or `slide anchor DECK --all` for the entire structure. Anchors are stored in `slide-anchors.json`; keep that file with the deck. Anchor never executes source code.
+1. Read `structure.yaml` and run `check DECK`. Resolve invalid references first. Inspect changed statements, proofs and cited ranges before renewing any anchor.
+2. Run `anchor DECK ID...` for reviewed inputs. Use `tex:fragment.tex` for a fragment. Use `--all` only after reviewing the whole deck. Keep `slide-anchors.json` with the deck. Run `check DECK` again.
+3. Run `export DECK --out OUTPUT.tex` to a fresh path in an existing directory. Inspect the exported source. A card uses `slide.tex`, then `statement.tex`, then its body verbatim. Supply a TeX fragment if the Markdown needs adaptation.
+4. Run `map DECK --tex OUTPUT.tex` for ordered JSON. Each entry gives the title, IDs, opening line and `synctex_line`. Use the closing line in `synctex_line` for forward search. The opening line can land on the previous page.
+5. For a PDF already compiled from this exact export with SyncTeX enabled, add `--pdf OUTPUT.pdf` to `map`. Check the returned one-based pages against the PDF. Keep the matching sidecar beside the PDF. Report skipped or failed lookups explicitly.
 
-Run `slide export DECK --out OUTPUT.tex` for an ordered Beamer source. The output must be a new path. Compile it separately if a PDF is needed. This command does not run TeX or Python.
+Sections accept `frames` or legacy `items`. Use a card ID, `{frame: Title, cards: [id, ...]}`, or `{frame: Title, tex: fragment.tex}`. A frame can combine cards and a fragment. External IDs use `namespace:id`. Repeated frames share input anchors and have separate map entries.
 
-`structure.yaml` supports ordered `sections` and `frames`. A frame can be a card ID, `{frame: Title, cards: [id, ...]}`, or `{frame: Title, tex: fragment.tex}`. Cards can use namespaced IDs from `[external]`. A card's `slide.tex` takes precedence over `statement.tex`; without either, the card body is included. The exporter records card IDs, anchor revisions, and source ranges in TeX comments.
-
-Current gaps: the command exports Beamer source only; PDF compilation and SyncTeX review remain separate. Markdown only cards may need a `slide.tex` fragment for TeX quality. The command does not migrate legacy slide scripts or copy their comments into new sources.
+These commands need no Python. Only the PDF lookup runs `synctex`. PDF compilation and audit remain separate. The map applies to the CLI export. Keep legacy script comments in their original files and do not claim that a historical PDF matches a newly generated export.

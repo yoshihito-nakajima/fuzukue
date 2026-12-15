@@ -123,10 +123,12 @@ fn copy_tree(from: &Path, to: &Path) {
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         let destination = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &destination);
+        let source = entry.path();
+        if source.is_dir() {
+            copy_tree(&source, &destination);
         } else {
-            fs::copy(entry.path(), destination).unwrap();
+            fs::copy(&source, destination)
+                .unwrap_or_else(|error| panic!("copy sample {}: {error}", source.display()));
         }
     }
 }
@@ -135,8 +137,10 @@ fn copy_tree(from: &Path, to: &Path) {
 fn levy_sample_namespaced_cards() {
     let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/lab");
-    copy_tree(&sample, tmp.path());
     let root = tmp.path();
+    for deck in ["slides/levy-talk", "papers/levy-families"] {
+        copy_tree(&sample.join(deck), &root.join(deck));
+    }
     let anchored = cli(root, &["anchor", "slides/levy-talk", "--all"]);
     assert!(anchored.status.success(), "{}", output(&anchored));
     let exported = cli(root, &["export", "slides/levy-talk", "--out", "slides.tex"]);
@@ -146,4 +150,125 @@ fn levy_sample_namespaced_cards() {
     assert!(tex.contains("slide-id: tex:motivation.tex"));
     assert!(tex.contains("\\section{球面での例}"));
     assert!(tex.contains("\\end{document}"));
+    let mapped = cli(root, &["map", "slides/levy-talk", "--tex", "slides.tex"]);
+    assert!(mapped.status.success(), "{}", output(&mapped));
+    let frames: Vec<serde_json::Value> = serde_json::from_slice(&mapped.stdout).unwrap();
+    assert_eq!(frames.len(), 6);
+    assert_eq!(frames[1]["ids"][0], "lf:def-mm-space");
+    assert_eq!(frames[3]["ids"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn legacy_items_and_repeated_cards_map_by_occurrence_and_reject_stale_exports() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::rename(
+        root.join("slides/deck.toml"),
+        root.join("slides/harness.toml"),
+    )
+    .unwrap();
+    let outline = "title: Legacy\nsections:\n- title: Start\n  items: [a, {frame: Together, cards: [a, b], tex: extra.tex}]\n- title: Next\n  items: [c]\n";
+    write(root, "slides/structure.yaml", outline);
+    let fragment = "More.\r\n% \\end{frame} in a comment\r\nLast.";
+    write(root, "slides/extra.tex", fragment);
+    write(
+        root,
+        "slides/slide-anchors.json",
+        r#"{"revisions":{},"comments":[{"id":"a","note":"Keep"}]}"#,
+    );
+    assert!(cli(root, &["--help"]).status.success());
+    let anchor = cli(root, &["anchor", "slides", "--all"]);
+    assert!(anchor.status.success(), "{}", output(&anchor));
+    let stored: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("slides/slide-anchors.json")).unwrap()).unwrap();
+    assert_eq!(stored["comments"][0]["note"], "Keep");
+    assert!(cli(root, &["export", "slides", "--out", "talk.tex"])
+        .status
+        .success());
+    let tex = fs::read_to_string(root.join("talk.tex")).unwrap();
+    assert!(tex.contains("\\title{Legacy}"));
+    let args = ["map", "slides", "--tex", "talk.tex"];
+    let result = cli(root, &args);
+    assert!(result.status.success(), "{}", output(&result));
+    let frames: Vec<serde_json::Value> = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0]["ids"], serde_json::json!(["a"]));
+    assert_eq!(
+        frames[1]["ids"],
+        serde_json::json!(["a", "b", "tex:extra.tex"])
+    );
+    let lines: Vec<_> = tex.lines().collect();
+    for frame in frames {
+        let line = |key: &str| lines[frame[key].as_u64().unwrap() as usize - 1];
+        assert!(line("first_line").starts_with("\\begin{frame}[fragile]"));
+        assert_eq!(line("synctex_line"), "\\end{frame}");
+        assert!(frame.get("pages").is_none());
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("slides/extra.tex")).unwrap(),
+        fragment
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("slides/structure.yaml")).unwrap(),
+        outline
+    );
+    write(root, "slides/extra.tex", "An edit.\n");
+    assert!(output(&cli(root, &args)).contains("stale or unanchored"));
+    assert!(cli(root, &["anchor", "slides", "tex:extra.tex"])
+        .status
+        .success());
+    assert!(output(&cli(root, &args)).contains("outdated slide export"));
+    assert_eq!(fs::read_to_string(root.join("talk.tex")).unwrap(), tex);
+}
+
+#[cfg(unix)]
+#[test]
+fn fragile_forward_search_uses_closing_hit_instead_of_previous_page() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = fixture();
+    let root = tmp.path();
+    assert!(cli(root, &["anchor", "slides", "--all"]).status.success());
+    assert!(cli(root, &["export", "slides", "--out", "deck.tex"])
+        .status
+        .success());
+    let tex = fs::read_to_string(root.join("deck.tex")).unwrap();
+    let mut script = String::from("#!/bin/sh\ncase \"$3\" in\n");
+    let mut page = 1;
+    for (i, line) in tex.lines().enumerate() {
+        if line == "\\end{frame}" {
+            page += 1;
+        } else if !line.starts_with("\\begin{frame}[fragile]") {
+            continue;
+        }
+        script.push_str(&format!("{}:1:*) echo Page:{page} ;;\n", i + 1));
+    }
+    script.push_str("*) exit 1 ;;\nesac\n");
+    write(root, "bin/synctex", &script);
+    fs::set_permissions(root.join("bin/synctex"), fs::Permissions::from_mode(0o755)).unwrap();
+    write(root, "deck.pdf", "synthetic");
+    let lookup = || {
+        Command::new(env!("CARGO_BIN_EXE_fuzukue-cards"))
+            .env("PATH", root.join("bin"))
+            .arg("--root")
+            .arg(root)
+            .args([
+                "slide", "map", "slides", "--tex", "deck.tex", "--pdf", "deck.pdf",
+            ])
+            .output()
+            .unwrap()
+    };
+    let result = lookup();
+    assert!(result.status.success(), "{}", output(&result));
+    let frames: Vec<serde_json::Value> = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        frames
+            .iter()
+            .map(|frame| frame["pages"][0].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [2, 3, 4]
+    );
+    write(root, "bin/synctex", "#!/bin/sh\necho Page:0\n");
+    assert!(!lookup().status.success());
+    write(root, "bin/synctex", "#!/bin/sh\nexit 0\n");
+    assert!(!lookup().status.success());
 }

@@ -78,20 +78,7 @@ pub(super) fn run(command: &str, root: Option<&Path>, args: &Args<'_>) -> Result
         .transpose()?;
     scoped(&harness.root, path.strip_prefix(&harness.root)?)?;
     let original = source_text(&path)?;
-    let revision = hash(original.as_bytes());
-    if let Some(expected) = args.get("--revision") {
-        ensure!(
-            expected.len() == 64
-                && expected
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-            "EDIT-INPUT: expected a lowercase SHA-256 revision"
-        );
-        ensure!(
-            expected == revision,
-            "EDIT-CONFLICT: {name} is at revision {revision}; reopen the card"
-        );
-    }
+    let revision = checked_revision(name, &original, args.get("--revision"))?;
     let original_card = WritingCard::parse(&path, &normalized(&original))?;
     ensure!(
         original_card.id == name,
@@ -134,27 +121,7 @@ pub(super) fn run(command: &str, root: Option<&Path>, args: &Args<'_>) -> Result
     let valid = diagnostics.errors.is_empty();
     let proposed_revision = hash(draft.as_bytes());
     if command == "save-edit" && valid {
-        let changed = revision != proposed_revision;
-        let stage = if changed {
-            let stage = stage_text(parent, &draft)?;
-            stage
-                .as_file()
-                .set_permissions(fs::symlink_metadata(&path)?.permissions())?;
-            stage.as_file().sync_all()?;
-            Some(stage)
-        } else {
-            None
-        };
-        scoped(&harness.root, path.strip_prefix(&harness.root)?)?;
-        ensure!(
-            hash(source_text(&path)?.as_bytes()) == revision,
-            "EDIT-CONFLICT: {name} changed while validating the draft; reopen the card"
-        );
-        if let Some(stage) = stage {
-            stage
-                .persist(&path)
-                .with_context(|| format!("save {relative}"))?;
-        }
+        let changed = save_locked(&harness.root, &path, name, &revision, &draft)?;
         return write_json(&json!({
             "id": name, "path": relative, "revision": proposed_revision, "changed": changed,
         }));
@@ -181,6 +148,57 @@ pub(super) fn run(command: &str, root: Option<&Path>, args: &Args<'_>) -> Result
         "valid": valid, "diagnostics": diagnostics, "affected_facts": facts, "affected_prose": prose,
     }))?;
     Ok(i32::from(!valid))
+}
+
+pub(super) fn checked_revision(name: &str, text: &str, expected: Option<&str>) -> Result<String> {
+    let revision = hash(text.as_bytes());
+    if let Some(expected) = expected {
+        ensure!(
+            expected.len() == 64
+                && expected
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "EDIT-INPUT: expected a lowercase SHA-256 revision"
+        );
+        ensure!(
+            expected == revision,
+            "EDIT-CONFLICT: {name} is at revision {revision}; reopen the card"
+        );
+    }
+    Ok(revision)
+}
+
+// Both body saves and metadata refreshes hold lock_directory through publication.
+pub(super) fn save_locked(
+    root: &Path,
+    path: &Path,
+    name: &str,
+    revision: &str,
+    draft: &str,
+) -> Result<bool> {
+    let changed = revision != hash(draft.as_bytes());
+    let stage = if changed {
+        let stage = stage_text(
+            path.parent().context("card has no parent directory")?,
+            draft,
+        )?;
+        stage
+            .as_file()
+            .set_permissions(fs::symlink_metadata(path)?.permissions())?;
+        stage.as_file().sync_all()?;
+        Some(stage)
+    } else {
+        None
+    };
+    let relative = path.strip_prefix(root)?;
+    scoped(root, relative)?;
+    checked_revision(name, &source_text(path)?, Some(revision))?;
+    if let Some(stage) = stage {
+        stage
+            .persist(path)
+            .with_context(|| format!("save {}", relative.display()))?;
+    }
+    Ok(changed)
 }
 
 fn save_comments(root: &Path, name: &str, text: &str) -> Result<i32> {
@@ -217,7 +235,7 @@ fn stdin_text() -> Result<String> {
     Ok(text)
 }
 
-fn source_text(path: &Path) -> Result<String> {
+pub(super) fn source_text(path: &Path) -> Result<String> {
     ensure!(
         checked(path)?.is_some_and(|metadata| metadata.is_file()),
         "EDIT-PATH: expected a regular file: {}",
@@ -253,7 +271,7 @@ fn write_json(value: &serde_json::Value) -> Result<i32> {
     Ok(0)
 }
 
-fn normalized(text: &str) -> String {
+pub(super) fn normalized(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
@@ -308,7 +326,7 @@ fn configured_path(harness: &Harness, key: &str, default: &str) -> Result<PathBu
     )
 }
 
-fn scoped(root: &Path, relative: &Path) -> Result<PathBuf> {
+pub(super) fn scoped(root: &Path, relative: &Path) -> Result<PathBuf> {
     let mut result = root.to_owned();
     ensure!(
         !relative.as_os_str().is_empty(),
@@ -435,7 +453,7 @@ fn refuse_link_open(options: &mut OpenOptions) {
 }
 
 #[cfg(unix)]
-fn lock_directory(directory: &Path) -> Result<File> {
+pub(super) fn lock_directory(directory: &Path) -> Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = OpenOptions::new()
         .read(true)
@@ -446,7 +464,7 @@ fn lock_directory(directory: &Path) -> Result<File> {
 }
 
 #[cfg(not(unix))]
-fn lock_directory(directory: &Path) -> Result<File> {
+pub(super) fn lock_directory(directory: &Path) -> Result<File> {
     let path = scoped(directory, Path::new(".writing-editor.lock"))?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);

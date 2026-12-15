@@ -14,6 +14,10 @@ Guide: `docs/book-harness.md` in the fuzukue repository. This skill follows the 
 - The importer takes everything it can parse, labelled or not. It does not take a label catalogue, a line range or an owner.
 - `build-latex <deck>` (or the GUI) assembles `build/paper.pdf` from the cards.
 
+## Read an existing book
+
+Use `fuzukue-cards --root WORKSPACE book` followed by `structure BOOK`, `excerpt BOOK --section KEY` or `excerpt BOOK --card ID`. For an existing pool add `--route SLUG` immediately after `BOOK` in these commands. Check the recorded source ranges separately from the excerpt hashes. Use `sync BOOK` for native manuscript drift or `course-structure LECTURE` for a draft lecture outline. Save exports with `--out FILE` to an unused workspace path. These commands read local files without converting them or invoking Python.
+
 ## Rules
 
 1. **Mirror first.** Treat the first import as a read-only mirror. The original manuscript stays the authoritative text. Do not edit cards while people still edit the original, or the two drift apart.
@@ -24,4 +28,4 @@ Guide: `docs/book-harness.md` in the fuzukue repository. This skill follows the 
 
 ## Differences from upstream
 
-fuzukue has no `--lines`, `--map` or `--owner`, no `pool/` and `route/` layout, no A1-A6 classification, no `labo book` commands and no `verify_import` coverage report. Do not describe them as available. The guide lists each difference and the migration stages in fuzukue's terms.
+The importer writes native decks. Legacy pool and route access is read-only and limited to structure and excerpts. There is no `--lines`, `--map` or `--owner`, A1-A6 classification, `labo book` command suite or `verify_import` coverage report.

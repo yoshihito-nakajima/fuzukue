@@ -13,9 +13,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{course, reading_sync, workspace_paths, Card, CardPart, DeckConfig, Graph};
 
-pub const USAGE: &str = "fuzukue-cards [--root WORKSPACE] book structure <book>
+pub const USAGE: &str = "fuzukue-cards [--root WORKSPACE] book structure <book> [--route SLUG] [--out FILE]
 fuzukue-cards [--root WORKSPACE] book sync <book>
-fuzukue-cards [--root WORKSPACE] book excerpt <book> (--section KEY | --card ID) [--out FILE]
+fuzukue-cards [--root WORKSPACE] book excerpt <book> [--route SLUG] (--section KEY | --card ID) [--out FILE]
 fuzukue-cards [--root WORKSPACE] book course-structure <lecture> [--out FILE]";
 
 /// Returns false when a sync report contains outstanding findings.
@@ -34,11 +34,37 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
         "expected a deck directory: {}",
         deck.display()
     );
-    let cfg = DeckConfig::read_in_workspace(&deck, &workspace)?;
+    let mut cfg = DeckConfig::read_in_workspace(&deck, &workspace)?;
+    let (route, options) = match options {
+        [flag, slug, rest @ ..]
+            if flag == "--route" && matches!(command.as_str(), "structure" | "excerpt") =>
+        {
+            ensure!(
+                !slug.is_empty()
+                    && slug
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')),
+                "invalid route slug"
+            );
+            let base = Path::new("route").join(slug);
+            cfg.structure = base.join("route.yaml");
+            cfg.dirs = vec!["pool".into(), base.join("cards")];
+            ensure!(
+                workspace_paths::resolve(&workspace, &deck, &cfg.structure)?.is_file(),
+                "missing route {slug}"
+            );
+            (Some(slug.as_str()), rest)
+        }
+        _ => (None, options),
+    };
     match (command.as_str(), options) {
-        ("structure", []) => {
+        ("structure", output) => {
+            let out = output_path(&workspace, output)?;
             let (layout, sections) = layout(&workspace, &deck, &cfg)?;
-            write_json(&json!({ "sections": sections, "layout": layout }))?;
+            emit_json(
+                out.as_deref(),
+                &json!({ "sections": sections, "layout": layout }),
+            )?;
         }
         ("sync", []) => {
             let report = reading_sync::check(&workspace, &deck)?;
@@ -49,10 +75,8 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
             if matches!(mode.as_str(), "--section" | "--card") =>
         {
             let out = output_path(&workspace, output)?;
-            let excerpt = excerpt(&workspace, &deck, &cfg, mode, selection)?;
-            let mut data = serde_json::to_vec_pretty(&excerpt)?;
-            data.push(b'\n');
-            emit(out.as_deref(), &data)?;
+            let excerpt = excerpt(&workspace, &deck, &cfg, mode, selection, route)?;
+            emit_json(out.as_deref(), &excerpt)?;
         }
         ("course-structure", output) => {
             let out = output_path(&workspace, output)?;
@@ -83,6 +107,15 @@ fn write_json(value: &impl Serialize) -> Result<()> {
     serde_json::to_writer_pretty(&mut out, value)?;
     writeln!(out)?;
     Ok(())
+}
+
+fn emit_json(out: Option<&Path>, value: &impl Serialize) -> Result<()> {
+    if out.is_none() {
+        return write_json(value);
+    }
+    let mut data = serde_json::to_vec_pretty(value)?;
+    data.push(b'\n');
+    emit(out, &data)
 }
 
 fn output_path(workspace: &Path, args: &[String]) -> Result<Option<PathBuf>> {
@@ -188,6 +221,8 @@ fn course_structure(workspace: &Path, lecture: &Path, cfg: &DeckConfig) -> Resul
 struct Excerpt<'a> {
     schema: u32,
     deck: &'a Path,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<&'a str>,
     source_base: PathBuf,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -202,6 +237,10 @@ struct ExcerptCard {
     kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     citation: Option<String>,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    sources: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    proves: Value,
     manuscript_ranges: Vec<ManuscriptRange>,
     parts: Vec<ExcerptPart>,
 }
@@ -231,6 +270,7 @@ fn excerpt<'a>(
     cfg: &DeckConfig,
     mode: &str,
     selection: &str,
+    route: Option<&'a str>,
 ) -> Result<Excerpt<'a>> {
     let section = if mode == "--section" {
         let (_, sections) = layout(workspace, deck, cfg)?;
@@ -255,7 +295,7 @@ fn excerpt<'a>(
     let mut files = BTreeMap::new();
     let mut cards = Vec::new();
     for id in ids {
-        let card = graph
+        let mut card = graph
             .cards
             .remove(&id)
             .with_context(|| format!("missing book card {id}"))?;
@@ -298,6 +338,26 @@ fn excerpt<'a>(
                 }
             })
             .collect();
+        let mut metadata = Value::Null;
+        if route.is_some() {
+            // Pool cards keep a separate proof card and a source catalogue.
+            // Preserve their references without claiming manuscript verification.
+            let path = workspace_paths::resolve(workspace, deck, &card.path)?;
+            let text = fs::read_to_string(path)?;
+            let (front, body) =
+                crate::split_frontmatter(&text).context("missing pool card metadata")?;
+            metadata = serde_yaml::from_str(front)?;
+            ensure!(
+                metadata["id"].as_str() == Some(id.as_str()),
+                "pool card changed: {id}"
+            );
+            if card.statement.is_none() {
+                card.statement = crate::markdown::section(&text, body, "本文");
+            }
+            if card.proof.is_none() {
+                card.proof = crate::markdown::section(&text, body, "証明");
+            }
+        }
         let parts = excerpt_parts(&card, deck_relative);
         ensure!(
             !parts.is_empty(),
@@ -308,12 +368,15 @@ fn excerpt<'a>(
             title: card.title,
             kind: card.kind,
             citation: card.source,
+            sources: metadata["sources"].clone(),
+            proves: metadata["proves"].clone(),
             manuscript_ranges,
             parts,
         });
     }
     Ok(Excerpt {
         schema: 1,
+        route,
         deck: deck_relative,
         source_base,
         section,

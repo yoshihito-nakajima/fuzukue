@@ -329,3 +329,77 @@ fn excerpt_rejects_escaping_outputs_and_existing_symlinks() {
         "Keep external comments"
     );
 }
+
+#[test]
+fn read_only_pool_route_keeps_proof_links_and_omits_review_sections() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let book = root.join("legacy");
+    fs::create_dir_all(book.join("pool/analysis")).unwrap();
+    fs::create_dir_all(book.join("route/intro")).unwrap();
+    fs::write(book.join("route/intro/route.yaml"), "sections:\n- key: limits\n  title: Limits\n  items: [{card: bound, proof: later}, {subsection: Proofs}, proof-bound, {proof_of: bound}]\n").unwrap();
+    fs::write(book.join("pool/analysis/bound.md"), "---\r\nid: bound\r\nkind: theorem\r\nsources: [{id: sample, page: 5}]\r\n---\r\n## 本文\r\n\r\nA bound.\r\n## メモ\r\n<!-- unresolved review -->\r\n").unwrap();
+    fs::write(book.join("pool/analysis/proof-bound.md"), "---\nid: proof-bound\nkind: proof\nproves: bound\n---\n## 証明\nBy induction.\n## Review\nreview notes\n").unwrap();
+    let before = snapshot(root);
+    let structure = json(root, &["book", "structure", "legacy", "--route", "intro"]);
+    assert_eq!(
+        structure["sections"][0]["cards"],
+        serde_json::json!(["bound", "proof-bound"])
+    );
+    assert_eq!(
+        structure["layout"]["sections"][0]["items"][0]["proof"],
+        "later"
+    );
+    let result = json(
+        root,
+        &[
+            "book",
+            "excerpt",
+            "legacy",
+            "--route",
+            "intro",
+            "--section",
+            "limits",
+        ],
+    );
+    let cards = &result["cards"];
+    assert_eq!(result["route"], "intro");
+    assert_eq!(cards[0]["sources"][0]["page"], 5);
+    assert_eq!(cards[0]["parts"][0]["first_line"], 8);
+    assert_eq!(cards[0]["parts"][0]["text"], "A bound.");
+    assert_eq!(cards[1]["proves"], "bound");
+    assert_eq!(cards[1]["parts"][0]["part"], "proof");
+    assert_eq!(cards[1]["parts"][0]["text"], "By induction.");
+    assert!(!result.to_string().contains("review"));
+    for route in ["../intro", "other", ""] {
+        assert!(
+            !cli(root, &["book", "structure", "legacy", "--route", route])
+                .status
+                .success()
+        );
+    }
+    assert_eq!(snapshot(root), before);
+}
+
+#[test]
+fn old_outline_uses_card_ids_and_protects_existing_structure_output() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    copy_layout("templates/book", &root.join("book"));
+    let path = "book/structure.yaml";
+    fs::write(root.join(path), "sections:\n- key: delayed\n  title: Later proofs\n  items: [{proof_of: ch1-thm-example}, {card: ch1-def-example, proof: omit}]\n").unwrap();
+    let data = json(root, &["book", "excerpt", "book", "--section", "delayed"]);
+    assert_eq!(data["cards"][0]["id"], "ch1-thm-example");
+    assert_eq!(data["cards"][1]["id"], "ch1-def-example");
+    let outline = ok(root, &["book", "structure", "book"]);
+    ok(
+        root,
+        &["book", "structure", "book", "--out", "outline.json"],
+    );
+    assert_eq!(fs::read(root.join("outline.json")).unwrap(), outline);
+    let before = snapshot(root);
+    assert!(!cli(root, &["book", "structure", "book", "--out", path])
+        .status
+        .success());
+    assert_eq!(snapshot(root), before);
+}

@@ -525,7 +525,12 @@ pub(crate) fn sections_in(value: &serde_yaml::Value) -> Result<Vec<BookSection>>
         }
         let mut cards = Vec::new();
         for item in section["items"].as_sequence().into_iter().flatten() {
-            let id = item.as_str().or_else(|| item["proof"].as_str());
+            // In older harness outlines, {card: id, proof: later} names a
+            // rendering policy. Only a standalone {proof: id} is a card ID.
+            let id = item.as_str()
+                .or_else(|| item["card"].as_str())
+                .or_else(|| item["proof_of"].as_str())
+                .or_else(|| item["proof"].as_str());
             if let Some(id) = id {
                 if !cards.iter().any(|c| c == id) {
                     cards.push(id.to_owned());

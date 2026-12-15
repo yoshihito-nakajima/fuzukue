@@ -8,10 +8,13 @@ The released `secretaire` binary embeds the card templates, method scaffolds and
 | `secretaire research-harness writing [--root DIR]` | `init DIR`, `check`, `build`, `render`, `read`, `anchor`, `load`, `html`, `exemplar`, `status`, `graph`, `impact`, `terms`, `new`, `inspect`, `preview-edit`, `save-edit`, `save-comments` |
 | `secretaire research-harness comment-layer PAGE` | `--lang TAG`, `--out FILE` |
 | `fuzukue-cards --root WORKSPACE book` | `structure`, `excerpt`, `course-structure`, `sync` |
+| `fuzukue-cards --root WORKSPACE slide` | `check`, `anchor`, `export`, `map` |
 
 These commands run without Python. Method `run` executes the command recorded in the run card. Method `html` uses Pandoc for MathML and displays the TeX source when Pandoc is unavailable. Writing `build` runs an external PDF builder when one is configured and PDFs are enabled. The method and writing references describe the arguments and file formats. [Method reference](../skills/method-harness/references/harness.md), [writing reference](../skills/writing-harness/references/cards.md)
 
-The standalone Book CLI exports ordered structure, course outlines and excerpts with card coordinates and manuscript hash status. Its JSON excerpts and YAML outlines require only the native binary. [Book reference](book-harness.md#構成抜粋講義ノートのための-cli)
+The standalone Book CLI exports ordered structure, course outlines and excerpts with card coordinates and manuscript hash status. Use `--route SLUG` for read-only access to legacy pool cards and route outlines. [Book reference](book-harness.md#構成抜粋講義ノートのための-cli)
+
+The Slide CLI checks revisions, writes Beamer source and maps exported frames to one-based SyncTeX query lines. Only `map --pdf` needs an external `synctex` executable. [Slide reference](slide-harness.md)
 
 ## Native Writing editor
 
@@ -85,6 +88,7 @@ The upstream source is [labo-skills PR #19](https://github.com/momota1029/labo-s
 | `writing-harness/cards.py` | `crates/secretaire/src/research_harness/native/writing.rs` and its submodules implement the standalone writing CLI. |
 | `writing-harness/comment_layer.py` | `crates/fuzukue-reading/src/html.rs` and the CLI in `crates/secretaire/src/research_harness/native.rs` replace the executable entry point, embedding the original JavaScript. The Python module remains an import for the Python preview. |
 | `writing-harness/pipeline.py` | Input hashes and stamps live in `native/writing.rs`. Build orchestration and outdated diagnostics live in `native/writing/build.rs` and `check.rs`. |
+| `writing-harness/external_tools.py` | The optional PDF builder uses `fuzukue_reading::external::external_command_for`. Use `build --no-pdf` to bypass the configured program. |
 | `writing-harness/exemplar.py`, `reader.py`, `xref.py` | `native/writing/style.rs`, `html.rs`, `paper.rs` and `xref.rs` implement the phrase checks, reader, numbering and references. The reader and viewer HTML are embedded from `skills/writing-harness/assets`. |
 | `paper-structure`, `paper-writing` | These skills have prose and settings files. They have no bundled scripts. |
 

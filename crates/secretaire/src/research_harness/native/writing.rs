@@ -312,7 +312,7 @@ pub(super) fn spec(command: &str) -> Option<Spec> {
         "check" => Spec::new("[--json]", 0, 0, &[], &["--json"]),
         "render" => Spec::new("[--sections N] [--out NAME]", 0, 0, &["--sections", "--out"], &[]),
         "build" => Spec::new("[--no-pdf]", 0, 0, &[], &["--no-pdf"]),
-        "anchor" => Spec::new("ID", 1, 1, &[], &[]),
+        "anchor" => Spec::new("ID [--revision SHA256]", 1, 1, &["--revision"], &[]),
         "load" => Spec::new("[--json]", 0, 0, &[], &["--json"]),
         "exemplar" => Spec::new("[FILES...] [-n N] [--min COUNT]", 0, usize::MAX, &["-n", "--min"], &[]),
         "graph" | "status" | "read" | "html" => Spec::new("", 0, 0, &[], &[]),
@@ -363,7 +363,10 @@ pub(super) fn run(command: &str, root: Option<&Path>, args: &Args<'_>) -> Result
         "build" => return build::build(&h, &cards, errors, args.flags.contains("--no-pdf"), &source),
         "read" => html::reader(&h, &cards, &structure::Structure::load(&h)?.context("no structure.yaml")?, &source)?,
         "html" => html::viewer(&h, &cards, errors, structure::Structure::load(&h)?.as_ref(), &source)?,
-        "anchor" => anchor::anchor(&h, &cards, args.pos[0])?,
+        "anchor" => {
+            ensure!(errors.is_empty(), "cannot anchor with unreadable or ambiguous cards: {}", errors.join(", "));
+            anchor::anchor(&h, &cards, args.pos[0], args.get("--revision"))?;
+        }
         "load" => load::command(&cards, args.flags.contains("--json"))?,
         "exemplar" => return style::compare(&h, &cards, args),
         "status" => status(&h, &cards)?,
@@ -544,7 +547,13 @@ fn new_card(h: &Harness, cards: &[WritingCard], args: &Args<'_>) -> Result<()> {
     }
     let anchors = explains.iter().map(|target| {
         let card = cards.get(target).with_context(|| format!("unknown explained card {target}"))?;
-        Ok(format!("{target}: {}", card.fingerprint()))
+        let fingerprint = card.fingerprint();
+        // Legacy YAML resolves all-digit hashes as numbers, including octal.
+        if fingerprint.bytes().all(|b| b.is_ascii_digit()) {
+            Ok(format!("{target}: '{fingerprint}'"))
+        } else {
+            Ok(format!("{target}: {fingerprint}"))
+        }
     }).collect::<Result<Vec<_>>>()?.join(", ");
     let path = h.path("cards_dir", "cards").join(directory).join(format!("{id}.md"));
     let title = args.get("--title").unwrap_or("").replace('\'', "''");

@@ -25,11 +25,32 @@ Markdown の見出し付き部位は共通カードパーサーで前後の空�
 カード本文の抜粋と原稿の照合結果は別の記録であり、取り込み後にカードだけを編集しても
 原稿のハッシュは変わらない。抜粋を使う前に必要な範囲を確認する。
 
-抜粋と講義構成は標準出力に返す。`--out FILE` で保存する場合は、既存ディレクトリ内の
+構成・抜粋・講義構成は標準出力に返す。`--out FILE` で保存する場合は、既存ディレクトリ内の
 未使用のパスを指定する。原稿・カード・講義台帳や既存出力を上書きしない。
 講義の節選択・執筆・査読は [講義ノートの手順](lecture-notes.md) に従う。
 CLI の互換検査には `cargo test --locked --offline -p fuzukue-cards --test book_harness -- --nocapture`
 を使う。テストはリポジトリのサンプルと合成データを用い、空の PATH で CLI を実行する。
+
+### 旧形式を読み取る
+
+既存の本に共有カードとルートがある場合、変換せずに以下の順で読む。
+
+~~~sh
+fuzukue-cards --root WORKSPACE book structure BOOK --route SLUG
+fuzukue-cards --root WORKSPACE book excerpt BOOK --route SLUG --section KEY
+fuzukue-cards --root WORKSPACE book excerpt BOOK --route SLUG --card ID
+~~~
+
+`route/SLUG/route.yaml` の `sections[].items` を使い、抜粋対象の ID を
+`pool/` と `route/SLUG/cards/` から引く。ルート名には英数字・ハイフン・下線を使う。
+通常の構成でも旧形式でも、`{card: ID, proof: later}` の `later` は表示方法であり、
+`{proof_of: ID}` や `{proof: ID}` は証明の位置を示す。各節のカード一覧は初出順で、
+同じ ID は一度だけ出る。正確な配置は `layout` で確認する。
+
+ルートの Markdown では `## 本文` と `## 証明` も抜粋できる。`sources` と
+`proves` はカードに記録された値をそのまま返す。独立した証明カードはその ID で読む。
+出典台帳の内容はハッシュ照合済みとは限らない。ルートの取り込み指定や別名の解決、
+所有権の変更、旧形式への書き出し、旧形式での `sync` は対象外。
 
 ## 取り込んで開く
 
@@ -166,7 +187,7 @@ fuzukue の `kind` は環境名から決める。`theorem`・`lemma`・`definiti
 ### 対応していないこと
 
 - 行範囲の指定（`--lines`）、ラベル表（`--map`）、担当ルートの指定（`--owner`）。入力は主ファイルの全体で、ラベルの有無は問わない。
-- A1〜A6 への種別分類、`sol:` の証明の扱い、`aliases` と `requires`、共有カードを複数の本から使う `pool/` と `route/` の構成。
+- A1〜A6 への種別分類、`sol:` の証明の扱い、`aliases` と `requires` の移行、`pool/` と `route/` へのインポート。既存ルートは上述の構成と抜粋の読み取りだけに対応する。
 - ソース台帳（C2）、`labo book` の各コマンド、PDF の目次・しおり・HTML 見出しの検査。
 - `verify_import.py` のような、項目ごとの本文比較と、取り込まれなかった行の割合の報告。fuzukue の検査は、PDF の抽出本文と AUX の比較、未解決参照の警告、`reading_sync_check` の行範囲ハッシュ照合である。
 - 原本を `retired/` に移す操作。
