@@ -223,7 +223,7 @@ fn plain_ids_match_search_yaml_decisions_and_share_counts() {
 }
 
 #[test]
-fn bare_search_ids_resolve_before_inline_and_authored_evidence() {
+fn bare_search_ids_resolve_before_authored_and_inline_evidence() {
     let (_temp, base, _) = synthetic();
     let root = base.join("Lantern");
     put(
@@ -236,13 +236,75 @@ fn bare_search_ids_resolve_before_inline_and_authored_evidence() {
         "pool/records/linked.yaml",
         "- id: linked\n  src: ledger\n  ext: [screening]\n",
     );
-    Exporter::new(&root, Options::default()).unwrap().refresh().unwrap();
+    Exporter::new(&root, Options::default())
+        .unwrap()
+        .refresh()
+        .unwrap();
     let (manifest, shards) = payload(&base);
     let links = |id| link_ids(&evidence(&manifest, &shards, id).1, "links");
-    assert_eq!(links("lit:reader"), ["lit:screening", "lit:survey", "lit:counter"]);
+    assert_eq!(
+        links("lit:reader"),
+        ["lit:screening", "lit:counter", "lit:survey"]
+    );
     assert_eq!(links("lit:linked"), ["lit:screening", "lit:ledger"]);
     let incoming = link_ids(&evidence(&manifest, &shards, "lit:screening").1, "incoming");
     assert_eq!(incoming, ["lit:reader", "lit:linked"]);
+}
+
+#[test]
+fn body_mentions_keep_authored_record_order_and_add_only_new_references() {
+    let (_temp, base, _) = synthetic();
+    let root = base.join("Lantern");
+    put(
+        &root,
+        "pool/records/extra.yaml",
+        "- id: inline-only\n  src: ledger\n",
+    );
+    put(
+        &root,
+        "pool/claims/reader.md",
+        "---\nid: reader\nsupports: [survey]\nagainst: [{record: counter}]\n---\n## Findings\nSee counter, inline-only, survey, counter.\n",
+    );
+    Exporter::new(&root, Options::default())
+        .unwrap()
+        .refresh()
+        .unwrap();
+    let (manifest, shards) = payload(&base);
+    assert_eq!(
+        link_ids(&evidence(&manifest, &shards, "lit:reader").1, "links"),
+        ["lit:survey", "lit:counter", "lit:inline-only"],
+    );
+    for id in ["lit:counter", "lit:inline-only"] {
+        let back = link_ids(&evidence(&manifest, &shards, id).1, "incoming");
+        assert_eq!(back.iter().filter(|link| *link == "lit:reader").count(), 1);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn unchanged_export_replaces_symlinked_shards_and_subdirectories() {
+    let (_temp, base, _) = synthetic();
+    let root = base.join("Lantern");
+    let refresh = || {
+        Exporter::new(&root, Options::default())
+            .unwrap()
+            .refresh()
+            .unwrap()
+    };
+    refresh();
+    let (_, shards) = payload(&base);
+    for name in ["0", "evidence-0.json"] {
+        let path = shards.join(name);
+        let saved = base.join(name);
+        fs::rename(&path, &saved).unwrap();
+        std::os::unix::fs::symlink(&saved, &path).unwrap();
+    }
+    assert!(refresh().published);
+    let (_, new) = payload(&base);
+    assert!(fs::symlink_metadata(new.join("0")).unwrap().is_dir());
+    assert!(fs::symlink_metadata(new.join("evidence-0.json"))
+        .unwrap()
+        .is_file());
 }
 
 #[test]

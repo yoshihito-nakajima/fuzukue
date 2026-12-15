@@ -138,6 +138,14 @@ pub(crate) fn visit(
 // A node's collection start event covers only the opening delimiter. Track
 // its matching end so edits can replace a full block or flow value.
 pub(super) fn replace_field(input: &str, name: &str, value: &str) -> Result<String> {
+    edit_field(input, name, name, value)
+}
+
+pub(crate) fn replace_quoted_field(input: &str, name: &str, value: &str) -> Result<String> {
+    edit_field(input, name, &serde_json::to_string(name)?, value)
+}
+
+fn edit_field(input: &str, name: &str, encoded: &str, value: &str) -> Result<String> {
     let mut root = None;
     let mut depth = 0;
     let mut key = true;
@@ -200,10 +208,10 @@ pub(super) fn replace_field(input: &str, name: &str, value: &str) -> Result<Stri
         output.replace_range(span, &format!("{leading}{value}{trailing}"));
     } else if flow {
         let comma = if members > 0 { ", " } else { "" };
-        output.insert_str(root.end, &format!("{name}: {value}{comma}"));
+        output.insert_str(root.end, &format!("{encoded}: {value}{comma}"));
     } else {
         let indent = input[..root.start].rsplit('\n').next().unwrap_or_default();
-        output.insert_str(root.start, &format!("{name}: {value}\n{indent}"));
+        output.insert_str(root.start, &format!("{encoded}: {value}\n{indent}"));
     }
     Ok(output)
 }

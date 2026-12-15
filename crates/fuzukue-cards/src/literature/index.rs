@@ -149,14 +149,10 @@ impl Exporter {
         let old_generation = previous.as_ref().map(Previous::generation);
         let old_folder =
             old_generation.map(|generation| base.join(format!("{name}.literature-{generation}")));
-        let mut changed = 0;
-        for file in &mut edition.files {
-            if let (Some(folder), Some(generation)) = (&old_folder, old_generation) {
-                let prior = folder.join(&file.path);
-                file.same = file.matches(&prior, generation);
-            }
-            changed += usize::from(!file.same);
+        if let (Some(folder), Some(generation)) = (&old_folder, old_generation) {
+            edition.compare(folder, generation);
         }
+        let changed = edition.files.iter().filter(|file| !file.same).count();
         let same_manifest = previous.as_ref().is_some_and(|previous| {
             let mut same = data;
             same["generation"] = json!(previous.generation());
@@ -416,6 +412,37 @@ struct Edition {
 }
 
 impl Edition {
+    fn compare(&mut self, folder: &Path, generation: &str) {
+        // Outputs are grouped by directory. Open each parent once, retaining
+        // the same no-follow checks for every component and every leaf.
+        #[cfg(unix)]
+        {
+            use rustix::fs::{openat, Mode, OFlags};
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+            for group in self
+                .files
+                .chunk_by_mut(|a, b| Path::new(&a.path).parent() == Path::new(&b.path).parent())
+            {
+                let parent = Path::new(&group[0].path).parent().unwrap();
+                let Ok(dir) = open_directory(&folder.join(parent)) else {
+                    continue;
+                };
+                for file in group {
+                    let name = Path::new(&file.path).file_name().unwrap();
+                    if let Ok(fd) = openat(&dir, name, flags, Mode::empty()) {
+                        file.same = file.matches(fd.into(), generation);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        for file in &mut self.files {
+            if let Ok(handle) = open_file(&folder.join(&file.path)) {
+                file.same = file.matches(handle, generation);
+            }
+        }
+    }
+
     fn add(&mut self, path: String, data: &Json, bound: bool) -> Result<()> {
         let bytes =
             encode(data, DETAIL_LIMIT).with_context(|| format!("invalid index output {path}"))?;
@@ -454,27 +481,44 @@ struct Output {
 }
 
 impl Output {
-    fn matches(&self, path: &Path, generation: &str) -> bool {
-        let Ok(bytes) = read_bounded(path, self.bytes.len()) else {
+    fn matches(&self, file: fs::File, generation: &str) -> bool {
+        if !file
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() == self.bytes.len() as u64)
+        {
             return false;
-        };
+        }
+        let mut bytes = Vec::with_capacity(self.bytes.len() + 1);
+        if file
+            .take(self.bytes.len() as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return false;
+        }
         if !self.bound {
             return self.bytes == bytes;
         }
-        let mut expected = self.bytes.clone();
-        relocate_generation(&mut expected, generation);
-        expected == bytes
+        let pos = generation_offset(&self.bytes);
+        bytes.len() == self.bytes.len()
+            && bytes[..pos] == self.bytes[..pos]
+            && &bytes[pos..pos + 32] == generation.as_bytes()
+            && bytes[pos + 32..] == self.bytes[pos + 32..]
     }
 }
 
 fn relocate_generation(bytes: &mut [u8], generation: &str) {
+    let pos = generation_offset(bytes);
+    bytes[pos..pos + 32].copy_from_slice(generation.as_bytes());
+}
+
+fn generation_offset(bytes: &[u8]) -> usize {
     let marker = b"\"generation\":\"00000000000000000000000000000000\"";
-    let pos = bytes
+    bytes
         .windows(marker.len())
         .position(|window| window == marker)
         .expect("generation placeholder")
-        + b"\"generation\":\"".len();
-    bytes[pos..pos + 32].copy_from_slice(generation.as_bytes());
+        + b"\"generation\":\"".len()
 }
 
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {

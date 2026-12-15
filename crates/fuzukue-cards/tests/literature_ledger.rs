@@ -290,3 +290,96 @@ fn watcher_keeps_the_last_readable_edition_and_recovers() {
     let prior: Value = serde_json::from_slice(&fs::read(old).unwrap()).unwrap();
     assert_eq!(prior["source_info"]["title"], "月の目録");
 }
+
+#[test]
+fn freeze_check_and_apply_selected_reviews() {
+    let tmp = corpus();
+    let base = tmp.path();
+    let root = base.join("Library");
+    run(base, &["import", "moon", "inbox/query.yaml"]);
+    run(base, &["screen", "moon", "doi:two", "include"]);
+    assert_eq!(run(base, &["queue"])[0]["state"], "unread");
+    run(base, &["record", "moon", "doi:two", "inbox/record.yaml"]);
+    assert_eq!(run(base, &["queue"])[0]["state"], "recorded");
+    put(&root, "inbox/latest.txt", "doi:two\nnew\n");
+    assert_eq!(
+        run(base, &["search-diff", "moon", "inbox/latest.txt"]),
+        json!({"kept":1,"added":["new"],"removed":["3","doi:one"]})
+    );
+    for id in ["first", "second"] {
+        put(
+            &root,
+            &format!("pool/claims/{id}.md"),
+            &format!("---\nid: {id}\nsupports: [moon-1]\n---\n# Findings\n"),
+        );
+    }
+    assert_eq!(run(base, &["check"])["summary"]["claims"], 2);
+    assert_eq!(run(base, &["closure", "first"]), json!(["first", "moon-1"]));
+    assert_eq!(
+        run(base, &["impact", "moon-1"]),
+        json!(["first", "moon-1", "second"])
+    );
+    assert_eq!(
+        run(base, &["fingerprints"])["first"],
+        run(base, &["show", "first"])["status"]["basis"]["first"]
+    );
+    let freeze = ["review-input", "--out", "inbox/frozen"];
+    reject(base, &["review-input", "--out", "../escape"]);
+    assert_eq!(run(base, &freeze)["frozen"], 2);
+    reject(base, &freeze);
+    let packet = fs::read_to_string(root.join("inbox/frozen/cards.md")).unwrap();
+    assert!(packet.contains("<!-- CONTEXT moon-1 -->") && !packet.contains("private search terms"));
+    let apply = [
+        "record-review",
+        "--manifest",
+        "inbox/frozen/manifest.json",
+        "--report",
+        "inbox/report",
+    ];
+    let path = root.join("pool/reviews.yaml");
+    put(
+        &root,
+        "inbox/report",
+        "CLAIM first | ok\nCLAIM first | ok\n",
+    );
+    reject(base, &apply);
+    assert!(!path.exists());
+    put(
+        &root,
+        "inbox/report",
+        "CLAIM first | major | unclear | clarify\nCLAIM second | ok\n",
+    );
+    assert_eq!(
+        run(base, &[apply.as_slice(), &["--ids", "first"]].concat())["recorded"],
+        1
+    );
+    assert_eq!(
+        run(base, &["ledger", "--json"])["reviews"],
+        json!({"findings":1,"unread":1})
+    );
+    let saved = format!("# keep this note\n{}", fs::read_to_string(&path).unwrap());
+    fs::write(&path, &saved).unwrap();
+    let second = root.join("pool/claims/second.md");
+    let body = fs::read_to_string(&second).unwrap();
+    fs::write(&second, format!("{body}\n## Claim\nRevised text\n")).unwrap();
+    reject(base, &apply);
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    fs::write(&second, body).unwrap();
+    assert_eq!(run(base, &apply)["recorded"], 2);
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .starts_with("# keep this note\n"));
+    assert_eq!(
+        run(base, &["ledger", "--json"])["reviews"],
+        json!({"findings":1,"pass":1})
+    );
+    put(
+        &root,
+        "inbox/report",
+        "CLAIM first | ok\nCLAIM second | ok\n",
+    );
+    run(base, &apply);
+    let review = run(base, &["show", "first"]);
+    assert!(review["review"].get("severity").is_none());
+    assert_eq!(review["review"]["result"], "pass");
+}

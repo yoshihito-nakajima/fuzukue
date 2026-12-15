@@ -4,6 +4,9 @@ use anyhow::{bail, Result};
 
 pub fn run(root: &std::path::Path, root_selected: bool, args: &[String]) -> Result<bool> {
     if let [export, options @ ..] = args {
+        if super::review::COMMANDS.contains(&export.as_str()) {
+            return super::review::run(root, root_selected, export, options);
+        }
         if export == "export" {
             literature_export(root, root_selected, options)?;
             return Ok(true);
@@ -18,7 +21,7 @@ pub fn run(root: &std::path::Path, root_selected: bool, args: &[String]) -> Resu
     let json = match args {
         [status] if status == "status" => false,
         [compare, flag] if compare == "compare" && flag == "--json" => true,
-        _ => bail!("usage: fuzukue-cards [--root DIR] literature (status | compare --json | ledger [SEARCH] --json | import SEARCH FILE | screen SEARCH HIT include|exclude [REASON] | record SEARCH HIT FILE | export [--watch])"),
+        _ => bail!("usage: fuzukue-cards [--root DIR] literature (status | check | compare --json | queue | show ID | fingerprints | impact ID | closure ID | search-diff SEARCH FILE | review-input --out DIR | record-review --manifest FILE --report FILE | ledger [SEARCH] --json | import SEARCH FILE | screen SEARCH HIT include|exclude [REASON] | record SEARCH HIT FILE | export [--watch])"),
     };
     let harness = super::Harness::load(root)?;
     if json {

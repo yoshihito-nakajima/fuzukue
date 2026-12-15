@@ -9,7 +9,7 @@ use crate::translation::yaml::{self, Event};
 
 const HIT_LIMIT: usize = 40_000;
 
-fn hits(raw: &str) -> impl Iterator<Item = (Cow<'_, str>, Option<Json>)> {
+pub(super) fn hits(raw: &str) -> impl Iterator<Item = (Cow<'_, str>, Option<Json>)> {
     raw.split([
         '\r', '\n', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
     ])
@@ -43,7 +43,7 @@ pub(super) fn count_search_ids(raw: &str, meta: &Mapping) -> (usize, usize) {
     (total, screened)
 }
 
-fn ids<'a>(harness: &'a Harness, search: &Metadata) -> Option<&'a str> {
+pub(super) fn ids<'a>(harness: &'a Harness, search: &Metadata) -> Option<&'a str> {
     let path = Path::new(string(search.fields.get("ids_file"))?);
     harness.search_id_files.get(path).map(String::as_str)
 }
@@ -339,7 +339,7 @@ fn screen(
     )
 }
 
-fn publish(
+pub(super) fn publish(
     root: &Path,
     path: &Path,
     edit: Option<(String, String)>,
@@ -372,10 +372,10 @@ fn publish(
     staged.as_file().sync_all()?;
     let dest = root.join(path);
     if let Some(old) = old {
-        ensure!(input.read(path)? == old, "search changed, retry screening");
+        ensure!(input.read(path)? == old, "entry changed, retry the edit");
         ensure!(
             !fs::metadata(&dest)?.permissions().readonly(),
-            "read-only search"
+            "read-only entry"
         );
         staged.persist(&dest)?;
     } else {

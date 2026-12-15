@@ -468,8 +468,11 @@ pub(super) fn graph(
             "record" => (&harness.records[id].fields, &["src"][..]),
             _ => (&harness.sources[id].metadata.fields, &[][..]),
         };
-        // The legacy traversal visits local dependencies before authored fields.
+        // Body references are a sorted set. An incidental mention must not
+        // move a declared record ahead of its siblings or evidence group.
+        // Keep external references first and append any body-only records.
         let refs = targets(meta, &["ext"], Some(ns))
+            .chain(targets(meta, fields, Some(ns)))
             .chain(
                 harness
                     .dependencies
@@ -478,7 +481,6 @@ pub(super) fn graph(
                     .flatten()
                     .map(|key| format!("{ns}:{key}")),
             )
-            .chain(targets(meta, fields, Some(ns)))
             .collect();
         let title = safe_title(entry["title"].as_str(), id);
         let mut node = json!({"kind": kind, "entry": ordinal});

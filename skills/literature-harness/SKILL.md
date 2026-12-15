@@ -89,3 +89,13 @@ exported review basis. The index includes outgoing and reverse evidence links,
 missing targets and change propagation. See the
 [index documentation](../../docs/literature-index.md) for native input paths,
 scope rules, and the legacy comparison command.
+
+## Review a local selection
+
+Use `queue` for included search hits, unread first. Use `search-diff SEARCH FILE` to compare two ID lists without editing the ledger. `show ID` returns local metadata, including private fields. `closure ID...` follows review bases, `impact ID...` follows their reverse links. Both include the starting IDs. Use `check` for diagnostics and `fingerprints` for the current local digests.
+
+1. Run `review-input --out inbox/round1 --max 10` under an explicit corpus root. The parent must already exist and the output must be new. Without claim IDs, this selects claims without a current pass. Supply claim IDs to choose a subset.
+2. Review the selected claims against the cited records in `cards.md`. Keep this material local. Write one line for each checked claim to a separate report. Use `CLAIM id | ok` or `CLAIM id | major | finding | repair`. Use `minor` for smaller findings.
+3. Use `record-review --manifest inbox/round1/manifest.json --report inbox/report.txt --ids a,b` to apply only the checked selection. Omitting `--ids` requests every claim in the manifest. Duplicate or missing decisions, unresolved references, changed bases and any edit which would lose a YAML comment block publication. Refresh the index and inspect any remaining findings.
+
+The command never contacts a provider. It does not create conversation TODOs.
