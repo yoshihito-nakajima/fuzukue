@@ -1032,6 +1032,7 @@ async fn follow(
         let cursor = frame["cursor"].as_u64().context("Toryo omitted the event cursor")?;
         let previous_overview = remote.overview.clone();
         let was_started = remote.started;
+        let previous_prompt = remote.prompts.front().map(|prompt| prompt.id);
         if let Some(mut events) = project_progress(remote, &job.id, cursor, &frame["event"])? {
             if is_text_delta(&frame) {
                 project_buffered_text(&mut stream, remote, &job.id, &mut events)?;
@@ -1041,6 +1042,11 @@ async fn follow(
                     status: "running".into(), title: None, model: None });
             }
             save(server, job, remote, &events)?;
+            // Evaluate a new head only after its cursor and prompt are durable.
+            // A pending manual decision still waits for a control signal or the safety tick.
+            if remote.prompts.front().is_some_and(|p| !p.sent && Some(p.id) != previous_prompt) {
+                tick.reset_immediately();
+            }
             let event = &frame["event"];
             if event["type"] == "native" && event["method"] == "toryo/rate_limits" {
                 if let Ok(limits) = serde_json::from_value(event["details"].clone()) {

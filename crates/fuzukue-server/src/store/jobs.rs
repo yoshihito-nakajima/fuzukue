@@ -1025,6 +1025,7 @@ pub(super) fn decide(
     prompt: &str,
     kind: &PromptKind,
     event: &EventBody,
+    wake: &mut Option<String>,
 ) -> Result<Action> {
     if let EventBody::ApprovalDecided { approved, .. } = event {
         // Plan may review the read-only folder policy. It can never grant
@@ -1059,12 +1060,14 @@ pub(super) fn decide(
             return Ok(Action::Conflict);
         }
     }
-    let changed = tx.execute(
+    *wake = tx.query_row(
         "UPDATE worker_prompts SET closed = 1 WHERE id = ?1 AND kind = ?2 AND closed = 0
-         AND job_id IN (SELECT id FROM worker_jobs WHERE thread_id = ?3 AND outcome IS NULL AND cancelled = 0)",
+         AND job_id IN (SELECT id FROM worker_jobs WHERE thread_id = ?3 AND outcome IS NULL AND cancelled = 0)
+         RETURNING job_id",
         params![prompt, prompt_kind_text(kind), thread],
-    )?;
-    if changed == 0 {
+        |row| row.get(0),
+    ).optional()?;
+    if wake.is_none() {
         return Ok(Action::Conflict);
     }
     Ok(Action::Accepted(append(tx, thread, event)? as u64))
@@ -1834,6 +1837,7 @@ mod tests {
                 text: "Which option?".into(),
             }],
         )?;
+        let mut controls = db.subscribe_worker_controls();
         assert!(matches!(
             db.answer(&unrelated, "worker-question", "wrong thread")?,
             Action::Conflict
@@ -1842,6 +1846,7 @@ mod tests {
             db.approve(&thread, "worker-question", true)?,
             Action::Conflict
         ));
+        assert!(controls.try_recv().is_err());
         assert!(matches!(
             db.answer_worker(&thread, "worker-question", "The first")?,
             Action::Accepted(_)
@@ -1850,6 +1855,8 @@ mod tests {
             db.answer_worker(&thread, "worker-question", "again")?,
             Action::Conflict
         ));
+        assert_eq!(controls.try_recv()?, job.id);
+        assert!(controls.try_recv().is_err());
         drop(db);
 
         let db = Store::open(&path)?;

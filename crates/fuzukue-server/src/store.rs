@@ -655,6 +655,24 @@ impl Store {
         Ok(())
     }
 
+    // A turn-level effort change retains the native context and its
+    // compaction state. Updating conversation_id would clear the Fast marker.
+    pub(crate) fn update_conversation_effort(&self, thread: &str, session: &Conversation) -> Result<()> {
+        self.write(|tx| {
+            anyhow::ensure!(!compaction::running(tx, thread)?, "The conversation is busy");
+            let changed = tx.execute(
+                "UPDATE desk_conversations SET effort = ?2
+                 WHERE thread_id = ?1 AND resumable = 1 AND conversation_id = ?3
+                   AND runtime = ?4 AND model_provider IS ?5 AND model IS ?6
+                   AND EXISTS(SELECT 1 FROM fast_desk_sessions WHERE thread_id = ?1) = ?7",
+                params![thread, session.effort, session.id, session.runtime,
+                    session.model_provider, session.model, session.fast],
+            )?;
+            anyhow::ensure!(changed == 1, "The desk session changed");
+            Ok(())
+        })
+    }
+
     pub fn set_conversation(&self, thread_id: &str, conversation: &Conversation) -> Result<()> {
         self.write(|tx| {
             compaction::reset(tx, thread_id)?;
@@ -1137,10 +1155,10 @@ impl Store {
     }
 
     pub(crate) fn answer_worker(&self, id: &str, prompt_id: &str, text: &str) -> Result<Action> {
-        self.write(|tx| jobs::decide(tx, id, prompt_id, &PromptKind::Question, &EventBody::WorkerAnswered {
+        self.decide(id, prompt_id, PromptKind::Question, EventBody::WorkerAnswered {
             prompt_id: prompt_id.to_owned(),
             text: text.to_owned(),
-        }))
+        })
     }
 
     pub fn answer(&self, id: &str, prompt_id: &str, text: &str) -> Result<Action> {
@@ -1158,15 +1176,19 @@ impl Store {
     }
 
     fn decide(&self, id: &str, prompt_id: &str, kind: PromptKind, event: EventBody) -> Result<Action> {
-        self.write(|tx| {
+        let mut wake = None;
+        let action = self.write(|tx| {
             if title(tx, id)?.is_none() {
                 return Ok(Action::Missing);
             }
+            if matches!(event, EventBody::WorkerAnswered { .. }) {
+                return jobs::decide(tx, id, prompt_id, &kind, &event, &mut wake);
+            }
             let Some((turn, Some(pending), None)) = active(tx, id)? else {
-                return jobs::decide(tx, id, prompt_id, &kind, &event);
+                return jobs::decide(tx, id, prompt_id, &kind, &event, &mut wake);
             };
             if pending != prompt_id {
-                return jobs::decide(tx, id, prompt_id, &kind, &event);
+                return jobs::decide(tx, id, prompt_id, &kind, &event, &mut wake);
             }
             if prompt_kind(tx, id, turn, prompt_id)? != kind {
                 return Ok(Action::Conflict);
@@ -1177,7 +1199,12 @@ impl Store {
                 params![id, turn],
             )?;
             Ok(Action::Accepted(cursor as u64))
-        })
+        })?;
+        // Notify only after the worker can read the committed answer.
+        if let Some(job) = wake {
+            let _ = self.3.send(job);
+        }
+        Ok(action)
     }
 
     pub fn prompt_decision(&self, turn: &Turn, prompt_id: &str) -> Result<Option<EventBody>> {
