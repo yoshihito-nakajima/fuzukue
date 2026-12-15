@@ -95,9 +95,9 @@ def inputs(base, project, specs, fingerprint_specs, parser, relative):
         info = path.stat()
         return info.st_dev, info.st_ino
 
-    # Directory identities also detect overlap on case-insensitive filesystems.
-    root_ids = {directory_id(project)}
-    ancestor_ids = set()
+    # Compare identities as well as paths so case aliases cannot change the result.
+    project_id = directory_id(project)
+    project_ancestors = {directory_id(parent) for parent in project.parents if base in parent.parents}
     for kind, spec in specs:
         ns, _, value = spec.partition("=")
         if not NAMESPACE.fullmatch(ns) or ns in seen:
@@ -108,13 +108,24 @@ def inputs(base, project, specs, fingerprint_specs, parser, relative):
             raise ValueError("Choose a corpus directory")
         root_id = directory_id(root)
         ancestors = {directory_id(parent) for parent in root.parents if base in parent.parents}
-        if root_id in root_ids or root_id in ancestor_ids or ancestors & root_ids:
+        if root_id == project_id or root_id in project_ancestors or project_id in ancestors:
             raise ValueError("Choose non-overlapping corpus directories")
-        root_ids.add(root_id)
-        ancestor_ids.update(ancestors)
-        roots.append((ns, kind, root))
+        roots.append((ns, kind, root, root_id, ancestors))
 
-    for ns, kind, root in roots:
+    for index, (_, kind, root, root_id, ancestors) in enumerate(roots):
+        for _, other_kind, other, other_id, other_ancestors in roots[:index]:
+            if root_id == other_id:
+                raise ValueError("Choose non-overlapping corpus directories")
+            if root_id not in other_ancestors and other_id not in ancestors:
+                continue
+            method, writing = ((root, other) if kind == "method" else (other, root))
+            allowed = (kind != other_kind and {kind, other_kind} == {"method", "writing"}
+                       and directory_id(writing.parent) == directory_id(method)
+                       and writing.name.casefold() not in {"pool", "src", "route", "runs"})
+            if not allowed:
+                raise ValueError("Choose non-overlapping corpus directories")
+
+    for ns, kind, root, _, _ in roots:
         paths = []
         visited = 0
         for scope in (("cards",) if kind == "writing" else ("pool", "src", "route")):

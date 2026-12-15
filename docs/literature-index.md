@@ -78,9 +78,14 @@ Supply the namespace-to-directory bindings and any fingerprint files
 explicitly. Paths in these options are relative to the literature project's
 parent directory in the authorized workspace. Corpus roots can be siblings
 of the project or nested below its parent, such as `Books/Demo/Manuscript`.
-Roots must be distinct and non-overlapping, outside the literature project,
-and reachable without hidden components, traversal or symlinks. The exporter
-scans only the declared roots and their supported card layouts.
+Roots must be distinct and outside the literature project, and reachable
+without hidden components, traversal or symlinks. One narrow nesting is
+allowed: a Writing root may be an immediate child of its declared Method root,
+such as `--method method=Books/Demo --writing writing=Books/Demo/Manuscript`.
+The Writing child cannot be named `pool`, `src`, `route` or `runs`, regardless
+of case. All other overlapping roots are rejected. The exporter scans only
+the declared roots and their supported card layouts; it does not scan other
+children of the Method root.
 
 ```sh
 /usr/bin/python3 -I -B scripts/export-literature-index.py \

@@ -293,6 +293,60 @@ Project.fingerprint = fingerprint
                                     "--writing", f"writing={path}")
                 self.assertNotEqual(result.returncode, 0)
 
+    def test_method_with_immediate_writing_child(self):
+        fixture(self.root)
+        evidence_fixture(self.root)
+        base = self.root.parent
+        (base / "Books").mkdir()
+        (base / "Method").rename(base / "Books/Demo")
+        method = base / "Books/Demo"
+        (base / "Manuscript").rename(method / "Manuscript")
+        (method / "Nearby/cards/book").mkdir(parents=True)
+        (method / "Nearby/cards/book/ignored.md").write_text(
+            '---\n{"id":"unapproved"}\n---\n', encoding="utf-8")
+        (base / "literature-fingerprints.json").write_text(
+            '{"survey":"v1"}', encoding="utf-8")
+        options = (("--method", "method=Books/Demo", "--writing", "writing=Books/Demo/Manuscript"),
+                   ("--writing", "writing=Books/Demo/Manuscript", "--method", "method=Books/Demo"))
+        for order in options:
+            with self.subTest(order=order):
+                result = run_export(self.root, self.trusted, *order,
+                                    "--fingerprints", "method=Books/Demo/fingerprints.json",
+                                    "--fingerprints", "lit=literature-fingerprints.json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                data, shards = payload(self.root)
+                nodes = {node["id"]: (i, node) for i, node in enumerate(data["evidence"])}
+                self.assertEqual(nodes["method:estimate"][1]["path"],
+                                 "Books/Demo/route/loan/finding/estimate.md")
+                self.assertEqual(nodes["writing:chapter"][1]["path"],
+                                 "Books/Demo/Manuscript/cards/book/chapter.md")
+                self.assertNotIn("method:unapproved", nodes)
+                self.assertNotIn("writing:unapproved", nodes)
+
+                def links(key, direction):
+                    index = nodes[key][0]
+                    detail = json.loads((shards / f"evidence-{index}.json").read_bytes())
+                    return {link["id"]: link["status"] for link in detail[direction]}
+
+                self.assertEqual(links("writing:chapter", "links")["method:estimate"], "changed")
+                self.assertEqual(links("method:estimate", "incoming")["writing:chapter"], "changed")
+                self.assertEqual(links("method:estimate", "links")["lit:survey"], "current")
+                self.assertEqual(links("lit:survey", "incoming")["method:estimate"], "current")
+                self.assertEqual(nodes["method:duplicate"][1]["kind"], "ambiguous")
+
+        for child in ("pool", "src", "route", "runs", "POOL", "Src", "ROUTE", "Runs"):
+            (method / child).mkdir(exist_ok=True)
+            with self.subTest(child=child):
+                for order in (("--method", "method=Books/Demo", "--writing", f"writing=Books/Demo/{child}"),
+                              ("--writing", f"writing=Books/Demo/{child}", "--method", "method=Books/Demo")):
+                    self.assertNotEqual(run_export(self.root, self.trusted, *order).returncode, 0)
+        for writing, method_path in (("Books", "Books/Demo"),
+                                     ("Books/Demo/Manuscript", "Books/Demo/Manuscript"),
+                                     ("Books/Demo", "Books/Demo/Manuscript")):
+            with self.subTest(writing=writing, method=method_path):
+                self.assertNotEqual(run_export(self.root, self.trusted, "--writing", f"writing={writing}",
+                                                "--method", f"method={method_path}").returncode, 0)
+
     def test_evidence_import_rejects_path_escape_and_processes(self):
         fixture(self.root)
         evidence_fixture(self.root)
