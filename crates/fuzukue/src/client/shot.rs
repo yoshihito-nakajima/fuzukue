@@ -1391,7 +1391,7 @@ impl Runner {
             }
             self.assert_visible(cx, &model, true)?;
             self.assert_visible(cx, &effort, true)?;
-            self.assert_visible(cx, &format!("global-model-{role}-fast"), true)?;
+            self.assert_role_fast(cx, "global", role)?;
         }
         self.scroll_settings_to(cx, &["global-model-front-model"])?;
         self.capture(cx, "fuzukue-client-global-models.png")?;
@@ -1427,6 +1427,7 @@ impl Runner {
         self.assert_visible(cx, "chat-model-front-reset", true)?;
         self.assert_visible(cx, "chat-model-front-effort", false)?;
         self.capture(cx, "chat-model-automatic.png")?;
+        self.assert_role_fast(cx, "chat", "front")?;
         self.click(cx, "chat-model-front-fast")?;
         self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), true, true).await?;
         self.capture(cx, "chat-model-fast.png")?;
@@ -1438,7 +1439,7 @@ impl Runner {
             // The chat settings popover scrolls when the window is short.
             self.scroll_area_to(cx, "chat-settings-content", &[&format!("chat-model-{role}-model")])?;
             self.assert_visible(cx, &format!("chat-model-{role}-model"), true)?;
-            self.assert_visible(cx, &format!("chat-model-{role}-fast"), true)?;
+            self.assert_role_fast(cx, "chat", role)?;
             self.assert_visible(cx, &format!("chat-model-{role}-reset"), false)?;
         }
         self.scroll_area_to(cx, "chat-settings-content", &["chat-model-front-model"])?;
@@ -1684,6 +1685,24 @@ impl Runner {
         smol::Timer::after(Duration::from_millis(180)).await;
         self.capture(cx, "attachments-reduced.png")?;
         Ok(())
+    }
+
+    fn assert_role_fast(&self, cx: &mut AsyncApp, scope: &str, role: &str) -> Result<()> {
+        let id = format!("{scope}-model-{role}");
+        cx.update_window(self.handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let label = window.shot_element_bounds(&format!("{id}-label"))
+                .with_context(|| format!("Missing {id} role label"))?;
+            let fast = window.shot_element_bounds(&format!("{id}-fast"))
+                .with_context(|| format!("Missing {id} Fast switch"))?;
+            let gap = fast.left() - label.right();
+            ensure!(
+                gap >= px(0.) && gap <= crate::sizes::TARGET_GAP + px(2.)
+                    && (label.center().y - fast.center().y).abs() <= px(1.),
+                "{id} Fast must sit immediately beside its role label: {label:?}, {fast:?}"
+            );
+            Ok(())
+        })?
     }
 
     async fn choose_model_option(&self, cx: &mut AsyncApp, field: &str, index: usize) -> Result<()> {

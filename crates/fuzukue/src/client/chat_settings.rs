@@ -623,7 +623,14 @@ impl RoleModels {
                     .items_center()
                     .flex_wrap()
                     .gap_2()
-                    .child(div().font_semibold().flex_grow(1.).child(label))
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().id(format!("{id}-label")).font_semibold().child(label))
+                            .child(fast),
+                    )
                     .when(
                         self.thread.is_some() && settings.overrides.contains_key(&role),
                         |row| {
@@ -636,8 +643,7 @@ impl RoleModels {
                                     })),
                             )
                         },
-                    )
-                    .child(fast),
+                    ),
             )
             .child(
                 h_flex()
