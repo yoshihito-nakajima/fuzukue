@@ -133,14 +133,24 @@ class MacResident:
 
     def desktop_open(self):
         require(private_file(self.launcher), "Missing Mac Dev launcher")
-        # Do not keep the bundle executable alive as a non-GUI process. Each
-        # Finder/Dock open can now reach the same profile's supervisor.
+        # LaunchServices can terminate descendants when the short-lived bundle
+        # entry exits, even with setsid(). Give each open its own one-shot job.
+        # The same launcher handles the profile lock and any resident handoff.
         log = self.root / "launcher.log"
         private_file(log)
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
         with os.fdopen(os.open(log, flags, 0o600), "ab") as stream:
-            sp.Popen([self.launcher], stdin=sp.DEVNULL, stdout=stream, stderr=stream,
-                     cwd=self.root, start_new_session=True)
+            # Keep it out of LaunchAgents. Only the opt-in resident setting
+            # registers a login item. launchd reads the plist during bootstrap.
+            with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                label = "com.fuzukue.developer.open." + uuid.uuid4().hex
+                job = Path(tmp) / (label + ".plist")
+                job.write_bytes(plistlib.dumps(dict(
+                    Label=label, ProgramArguments=[str(self.launcher)], WorkingDirectory=str(self.root),
+                    RunAtLoad=True, LaunchOnlyOnce=True, KeepAlive=False,
+                    StandardOutPath=str(log), StandardErrorPath=str(log))))
+                sp.run(["/bin/launchctl", "bootstrap", f"gui/{os.getuid()}", job],
+                       stdin=sp.DEVNULL, stdout=stream, stderr=stream, check=True)
 
     def recover(self):
         # A killed supervisor releases the profile lock, but its children
@@ -926,14 +936,20 @@ class Developer:
         opening = not mac.background
         while True:
             client = mac.gui
-            if any(stop.exists() or proc.poll() is not None for proc, stop in workers):
-                return None
+            for proc, stop in workers:
+                code = proc.poll()
+                if code is not None or stop.exists():
+                    reason = f"exited ({code})" if code is not None else "drain requested"
+                    print(f"Mac Dev: {stop.stem} {reason}", flush=True)
+                    return None
             if mac.stopping():
                 # --stop cancels queued transitions but leaves a connected
                 # client time to save drafts and quit normally.
                 if not mac.exiting and client and client.poll() is None:
                     time.sleep(.25)
                     continue
+                print("Mac Dev: supervisor received SIGTERM" if mac.exiting else "Mac Dev: stop requested",
+                      flush=True)
                 return None
             with mac.gate():
                 if mac.open.exists():

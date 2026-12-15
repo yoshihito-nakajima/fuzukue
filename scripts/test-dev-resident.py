@@ -16,6 +16,27 @@ from unittest.mock import patch
 scripts = Path(__file__).resolve().parent
 
 
+def bootstrap(command, **kwargs):
+    home = Path.home()
+    root = home / ".fuzukue-dev"
+    assert command[:3] == ["/bin/launchctl", "bootstrap", f"gui/{os.getuid()}"]
+    job = Path(command[3])
+    assert job.parent.parent == root
+    spec = plistlib.loads(job.read_bytes())
+    assert spec["Label"] == job.stem and job.stem.startswith("com.fuzukue.developer.open.")
+    assert spec["ProgramArguments"] == [str(root / "fuzukue-dev")]
+    assert spec["RunAtLoad"] and spec["LaunchOnlyOnce"] and not spec.get("KeepAlive")
+    assert spec["WorkingDirectory"] == str(root)
+    assert spec["StandardOutPath"] == spec["StandardErrorPath"] == str(root / "launcher.log")
+    assert kwargs["check"]
+    with (home / "submissions").open("a") as log:
+        print(job, file=log)
+    if (home / "reject").exists():
+        raise sp.CalledProcessError(5, command)
+    sp.Popen(spec["ProgramArguments"], cwd=root, stdin=sp.DEVNULL, stdout=kwargs["stdout"],
+             stderr=kwargs["stderr"], start_new_session=True)
+
+
 def fixture(exe, args):
     home = Path.home()
     root = home / ".fuzukue-dev"
@@ -27,7 +48,11 @@ def fixture(exe, args):
         # No listening socket in a sandbox. The supervisor only needs the
         # readiness line and socket metadata. Never connect to a real service.
         with patch.object(Path, "is_socket", lambda path: path == endpoint and path.is_file()):
-            runpy.run_path(script, run_name="__main__")
+            if "--open" in args:
+                with patch.object(sp, "run", bootstrap):
+                    runpy.run_path(script, run_name="__main__")
+            else:
+                runpy.run_path(script, run_name="__main__")
         return
     pid = os.getpid()
     build = exe.parent.name[0]
@@ -314,12 +339,30 @@ esac
         sp.run([entry], env=self.env, check=True, timeout=5)
         second = self.opened(2)
         self.assertEqual(first[2:], second[2:])
+        jobs = (self.home / "submissions").read_text().splitlines()
+        self.assertEqual(len(set(Path(job).stem for job in jobs)), 2)
+        self.assertFalse(any(Path(job).exists() for job in jobs))
         self.command("--stop")
         time.sleep(.4)
         self.assertFalse(self.rows("drain"))
         self.close(second)
         self.wait(lambda: not (self.root / "supervising").exists())
         self.assertEqual(len(self.rows("stopped")), 2)
+
+    def test_nonresident_open_is_one_shot_and_bootstrap_failure_is_visible(self):
+        reject = self.home / "reject"
+        reject.touch()
+        self.assertNotEqual(self.start("--open").wait(timeout=5), 0)
+        self.assertFalse(self.rows("toryo-server"))
+        self.assertFalse(Path((self.home / "submissions").read_text().strip()).exists())
+        reject.unlink()
+        self.command("--open")
+        client = self.opened(1)
+        self.assertFalse((self.home / "Library/LaunchAgents").exists())
+        self.assertFalse((self.root / "resident-server").exists())
+        self.close(client)
+        self.wait(lambda: len(self.rows("stopped")) == 2)
+        self.assertEqual(len(self.rows("open")), 1)
 
     def test_failed_reconnect_preserves_resident_session(self):
         self.command("--resident", "on")
