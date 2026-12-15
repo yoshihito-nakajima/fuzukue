@@ -487,16 +487,38 @@ pub(super) fn graph(
         ("section", "pool/sections.yaml"),
         ("point", "pool/points.yaml"),
     ] {
-        for (id, meta) in keyed(read_value(input, path)?)? {
-            let refs = targets(&meta, &["ext"], None)
+        let mut documents = keyed(read_value(input, path)?)?;
+        let folder = if kind == "section" {
+            "pool/sections"
+        } else {
+            "pool/points"
+        };
+        documents.extend(markdown_documents(input, folder)?);
+        for (id, meta) in documents {
+            let mut refs: Vec<String> = targets(&meta, &["ext"], None)
                 .chain(targets(
                     &meta,
                     &[
-                        "items", "claims", "evidence", "points", "sections", "records",
+                        "items", "claims", "evidence", "points", "sections", "records", "main",
+                        "also", "says", "against",
                     ],
                     Some(ns),
                 ))
                 .collect();
+            if kind == "point" {
+                if let Some(claims) = meta.get("claims").and_then(Value::as_mapping) {
+                    refs.extend(targets(claims, &["main", "also"], Some(ns)));
+                }
+                for section in one_or_many(meta.get("sections")) {
+                    if let Some(fields) = section.as_mapping() {
+                        refs.extend(targets(
+                            fields,
+                            &["main", "also", "says", "against"],
+                            Some(ns),
+                        ));
+                    }
+                }
+            }
             graph.add(ns, &id, json!({"kind": kind, "title": safe_title(string(meta.get("title").or_else(|| meta.get("label"))), &id)}),
                 refs, anchors.get(&id).or_else(|| meta.get("anchors")))?;
         }

@@ -116,7 +116,15 @@ as an atlas.
 Native navigation reads the map dictionary in `diagram/maps.yaml`, each
 authored route in `route/<id>/route.yaml`, and the facets in `pool/tags.yaml`.
 `pool/items.yaml` associates source IDs with item IDs. Optional
-`pool/sections.yaml` and `pool/points.yaml` contain evidence nodes.
+`pool/sections.yaml` and `pool/points.yaml` contain evidence nodes. The split
+layout also reads `pool/diagrams/*.yaml` (IDs from file stems) and front matter
+in `pool/sections/*.md` and `pool/points/*.md`. Both layouts may coexist;
+duplicate evidence IDs are marked ambiguous, while duplicate diagram IDs
+reject the refresh. Diagram ordering is overview, region, then topic, with
+`source_only` diagrams omitted. Section `main` and `also` cite claims. Points
+cite `sections`, nested `claims.main` and `claims.also`, and flat `says` and
+`against`; inline section claim references are included. A failed refresh
+keeps the last published edition.
 Items, sections and points accept lists with `id` fields or dictionaries
 keyed by ID. `pool/anchors.yaml` maps citer IDs to target fingerprints.
 Use `route-id/section-id` as a citer key for an authored route section.
