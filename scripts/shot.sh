@@ -11,6 +11,7 @@ usage() {
     echo "       scripts/shot.sh --fuzukue-client-tabs [out-dir]" >&2
     echo "       scripts/shot.sh --fuzukue-client-editor [out-dir]" >&2
     echo "       scripts/shot.sh --fuzukue-client-folder-actions [out-dir]" >&2
+    echo "       scripts/shot.sh --fuzukue-client-research [out-dir]" >&2
     echo "       scripts/shot.sh --fuzukue-client-rename [out-dir]" >&2
     echo "       scripts/shot.sh --fuzukue-client-restart [out-dir]" >&2
     echo "       scripts/shot.sh --fuzukue-client-attachments ADDRESS [out-dir]" >&2
@@ -30,6 +31,8 @@ latency_fixture=false
 tabs_fixture=false
 editor_fixture=false
 rename_fixture=false
+research_fixture=false
+unset FUZUKUE_SHOT_RESEARCH
 restart_fixture=false
 git_fixture=false
 auto_review=0
@@ -57,6 +60,13 @@ while [[ $# -gt 0 ]]; do
             [[ $git_fixture == false && $workshop_fixture == false && -z $second_project ]] || usage
             mode=fuzukue-client
             rename_fixture=true
+            shift
+            break
+            ;;
+        --fuzukue-client-research)
+            [[ $git_fixture == false && $workshop_fixture == false && -z $second_project ]] || usage
+            mode=fuzukue-client
+            research_fixture=true
             shift
             break
             ;;
@@ -391,7 +401,10 @@ fi
 client=$client_target/debug/$client_bin
 # Another Toryo job can replace the shared client while we build the fixture server.
 if [[ ( $stem == fuzukue-client || $editor_fixture == true ) && $client_target == /build/target && -z $attachment_address ]]; then
-    pinned_client=$(mktemp "$client_target/shot-client.XXXXXXXX")
+    # Method locates the native secretaire executable beside the client.
+    pin_dir=$client_target
+    if [[ $research_fixture == true ]]; then pin_dir=$client_target/debug; fi
+    pinned_client=$(mktemp "$pin_dir/shot-client.XXXXXXXX")
     ln -f -- "$client" "$pinned_client"
     client=$pinned_client
 fi
@@ -430,6 +443,13 @@ elif [[ $restart_fixture == true ]]; then
         -p fuzukue-server -p toryo-core --bins >&2
     # The scenario starts and restarts its own servers; this address stays unused.
     address=127.0.0.1:9
+elif [[ $research_fixture == true ]]; then
+    bash "$root/scripts/worker-cargo.sh" build --locked --manifest-path "$root/Cargo.toml" \
+        -p fuzukue-server -p toryo-core -p secretaire --bins >&2
+    export FUZUKUE_SHOT_RESEARCH="$run/research"
+    setsid python3 -I -B "$root/tests/shots/research-fixture.py" "$client_target/debug" "$run" >"$run/server.log" 2>&1 &
+    server=$!
+    server_group=-$server
 elif [[ $rename_fixture == true ]]; then
     bash "$root/scripts/worker-cargo.sh" build --locked --manifest-path "$root/Cargo.toml" \
         -p fuzukue-server -p toryo-core --bins >&2

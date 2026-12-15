@@ -209,6 +209,7 @@ struct Client {
     reading_tab: Option<Entity<literature::Reading>>,
     reading_active: bool,
     method: Option<Entity<method::Method>>,
+    method_conversation: Option<EditorTab>,
     files_panes: files_tab::FilesPanes,
     selected_opening: Option<EditorTab>,
     tab_busy: bool,
@@ -327,6 +328,7 @@ impl Client {
             reading_tab: None,
             reading_active: false,
             method: None,
+            method_conversation: None,
             files_panes: files_tab::FilesPanes::default(),
             selected_opening: None,
             tab_busy: false,
@@ -499,6 +501,7 @@ impl Client {
             return;
         }
         self.reset_history_pages();
+        self.method_conversation = Some(opening.clone());
         self.selected_opening = Some(opening.clone());
         self.chat_link_task = None;
         self.selected = Some(id.clone());

@@ -11,6 +11,7 @@ mod files;
 mod github;
 mod history_profile;
 mod literature;
+mod research;
 mod restart;
 mod sidebar_resize;
 mod tabs;
@@ -90,7 +91,9 @@ pub(super) fn run(
                     view,
                     output,
                 };
-                let result = if std::env::var_os("FUZUKUE_SHOT_TAB_PROFILE").is_some() {
+                let result = if std::env::var_os("FUZUKUE_SHOT_RESEARCH").is_some() {
+                    runner.verify_research(cx).await
+                } else if std::env::var_os("FUZUKUE_SHOT_TAB_PROFILE").is_some() {
                     runner.profile_tab_switches(cx).await
                 } else if std::env::var_os("FUZUKUE_SHOT_HISTORY_PROFILE").is_some() {
                     runner.profile_history(address, cx).await
@@ -1378,7 +1381,7 @@ impl Runner {
         self.wait(cx, "cancelled job", |view| {
             view.selected.as_deref() == Some(&cancelled)
                 && view.transcript.as_ref().is_some_and(|t| !t.active && t.pending.is_none()
-                    && t.lines.iter().any(|line| line.text == "Cancelled"))
+                    && t.lines.iter().any(|line| line.text == view.locale.text("fuzukue-client-delegation-cancelled")))
         })
         .await?;
         let delegated = seed(address, "Delegated review", "Review the example").await?;

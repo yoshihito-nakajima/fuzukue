@@ -12,6 +12,12 @@
 
 合成原稿カードから方法カードへ進み、逆参照から原稿へ戻って、変更の影響を受けた候補を選びます。追加先の会話を選んだ状態で確認ボタンを表示します。画像は `literature-evidence-trace.png` と `literature-review-todos.png` です。
 
+`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client-research /tmp/research-shots` は、一時ディレクトリ内の実サーバー、棟梁と Rust 版のハーネスを使用します。確認対象は架空の資料と専用の会話です。外部 AI への送信はありません。
+
+- 方法カードに親会話がなく、直前の会話タブも開いていない場合は実行を拒否します（`method-unbound.png`）。実行前に会話、コマンド、作業場所を表示します。準備後に会話を Plan に変えると実行を拒否します。確認モードに戻して再度準備し、明示的に承認した一回だけ実行します。リーダーの生成後に `code.html` の結果、保存した実行記録の同一性、実行回数を検査します。画像は `method-approval.png`、`method-plan-denied.png`、`method-saved-run.png`、`method-reader.png` です。
+- 方法のカードから参照元の原稿を開き、原稿から元の方法に戻ります。タブのパスを照合してから、文献の根拠をたどって索引を開きます（`method-to-writing.png`、`writing-to-method.png`、`method-to-literature.png`）。
+- 文献の根拠記録に不正な変更を加えても旧版を保つこと、修正して新版を生成すると旧版の選択からは TODO を登録できないことを検査します。再読込後に未査読の候補を選択解除し、選んだ要再査読の一件だけが会話の TODO に残ることをサーバーで確かめます。画像は `literature-review-preserved.png`、`literature-review-outdated.png`、`literature-review-selected.png`、`literature-review-created.png` です。
+
 リッチ文書の試作は `bash scripts/shot.sh --rich-document <出力先>` で確認できます。専用 Xvfb で `fuzukue-client` を起動し、コピーした架空の文書を使って資料への移動、固定図、左右入替、狭幅表示、ノード位置の保存を検証します。
 
 `bash scripts/shot.sh --fuzukue-client <出力先>` は、取り込みが止まったジョブカードと再試行ボタンを `fuzukue-client-integration-stopped.png` に撮影します。利用枠については、Claude が警告色になるタイトルバーを `fuzukue-client-rate-limits.png` に、タップして開く詳細を `fuzukue-client-rate-limit-details.png` に保存します。
@@ -20,7 +26,7 @@
 
 `FUZUKUE_SHOT_DIRECTORY_REVIEW=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、Mac の作業先の承認カードを `mac-directory-review.png` に保存します。架空のパスと作業先 ID を使い、承認・却下の両方が表示されるまで待ちます。実際の実行許可は変更しません。
 
-`FUZUKUE_SHOT_FOLLOWUPS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、架空の会話で進行中の作業と承認待ちの作業を `desk-activity.png` に、ツール実行中の送信待ち一覧を `desk-followups.png` に保存します。先頭のメッセージを開いた編集欄は `desk-followup-edit.png`、狭い画面での受付の承認待ちは `desk-approval.png` で確認できます。狭い画面で、追送後の複数項目の維持（`desk-steering-narrow.png`）、完了時と停止時の消去（`desk-complete-narrow.png`、`desk-stopping-narrow.png`）も確認します。承認と取り込み再試行の対象選択は `desk-batch-approval.png` と `desk-batch-integration.png` に保存します。プロバイダーには接続しません。
+`FUZUKUE_SHOT_FOLLOWUPS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、架空の会話で進行中の作業と承認待ちの作業を `desk-activity.png` に、ツール実行中の送信待ち一覧を `desk-followups.png` に保存します。先頭のメッセージを開いた編集欄は `desk-followup-edit.png`、狭い画面での受付の承認待ちは `desk-approval.png` で確認できます。割り込み後も作業の一覧と停止対象が変わらず、通常幅と狭い画面で各行が重ならないことを検査します（`desk-steering.png`、`desk-steering-narrow.png`）。狭い画面で完了時の一覧の消去（`desk-complete-narrow.png`）と、次の作業の実行中、停止中、停止後の状態（`desk-running-narrow.png`、`desk-stopping-narrow.png`、`desk-stopped-narrow.png`）も確認します。承認と取り込み再試行の対象選択は `desk-batch-approval.png` と `desk-batch-integration.png` に保存します。プロバイダーには接続しません。
 
 `FUZUKUE_SHOT_CONTEXT=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、架空の会話の使用率をタップし、手動圧縮のメニュー、処理中、失敗、圧縮後の使用率待ちを `context-menu.png`、`context-running.png`、`context-failed.png`、`context-awaiting.png` に保存します。選択前の送信抑止、履歴・TODO・下書きの保持、圧縮中と完了後の Dev の再起動保留理由も確認します。プロバイダーには接続しません。
 

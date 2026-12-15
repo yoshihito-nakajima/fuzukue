@@ -257,7 +257,7 @@ impl Literature {
     fn evidence_target(&self, cx: &Context<Self>) -> AnyElement {
         let mut box_ = v_flex().gap_2();
         if let Some(notice) = &self.evidence.notice {
-            box_ = box_.child(div().child(notice.clone()));
+            box_ = box_.child(div().id("evidence-notice").child(notice.clone()));
         }
         if self.evidence.checked.is_empty() {
             return box_.into_any_element();

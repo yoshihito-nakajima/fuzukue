@@ -14,7 +14,7 @@ use std::{
 use anyhow::{ensure, Context as _, Result};
 use fuzukue_i18n::Locale;
 use fuzukue_server_protocol::{
-    DocumentLocator, FileEntry, Request, Response, ENVIRONMENT_DOCUMENT_ROOT,
+    DocumentLocator, EditorTabTarget, FileEntry, PermissionMode, Request, Response, ENVIRONMENT_DOCUMENT_ROOT,
 };
 use gpui_kit::{
     base::StyledExt as _,
@@ -86,7 +86,7 @@ pub(super) struct Method {
     links_task: Option<Task<()>>,
     action: Option<Task<()>>,
     notice: Option<String>,
-    run_preview: Option<(DocumentFile, PathBuf, run_action::Preview)>,
+    run_preview: Option<(DocumentFile, String, PathBuf, run_action::Preview)>,
 }
 
 impl Client {
@@ -306,29 +306,46 @@ impl Method {
             && super::remote_enrollment::configured().is_none()
     }
 
-    fn run_permitted(&self, cx: &Context<Self>) -> bool {
-        self.local_reader_available() && self.client.upgrade().is_some_and(|client| {
-            let client = client.read(cx);
-            client.method_source().as_ref() == Some(&self.file)
-                && client.transcript.as_ref().is_some_and(|transcript| {
-                    transcript.permission_mode != fuzukue_server_protocol::PermissionMode::Plan
-                })
-        })
+    // Opening a document clears the live transcript. Prefer its parent and
+    // otherwise use only the last selected conversation while its tab is open.
+    fn run_thread(&self, cx: &Context<Self>) -> Option<String> {
+        let client = self.client.upgrade()?;
+        let client = client.read(cx);
+        if !self.local_reader_available() || client.method_source().as_ref() != Some(&self.file)
+            || client.files_panes.main_active || client.reading_active {
+            return None;
+        }
+        if let Some(parent) = client.tabs.get(client.active_tab?)?.document.as_ref()?.parent.as_ref() {
+            return (!parent.archived).then(|| parent.thread_id.clone());
+        }
+        let opening = client.method_conversation.as_ref()?;
+        let EditorTabTarget::Conversation { thread_id } = &opening.target else { return None; };
+        (client.closing_tab.as_ref() != Some(opening) && client.tabs.iter().any(|tab| &tab.opening == opening))
+            .then(|| thread_id.clone())
+    }
+
+    async fn check_permission(address: SocketAddr, thread: &str) -> Result<()> {
+        let request = Request::GetThreadPage { thread_id: thread.to_owned(), before: None, pending_request: None };
+        let reply = timed(wire::command(address, &request)).await?;
+        let page = super::history_pages::validate_page(reply, thread, None)?;
+        ensure!(page.thread.permission_mode != PermissionMode::Plan, "Method execution is not permitted in Plan mode.");
+        Ok(())
     }
 
     fn prepare_run(&mut self, id: String, cx: &mut Context<Self>) {
         if self.action.is_some() { return; }
-        if !self.run_permitted(cx) || !card_id(&id) {
-            self.notice = Some("Method execution permission is unknown or denied.".into());
+        let Some(thread) = self.run_thread(cx).filter(|_| card_id(&id)) else {
+            self.notice = Some(label(self.locale, "Open a conversation first to check execution permissions.", "実行権限を確認するため、先に会話を開いてください。").into());
             cx.notify();
             return;
-        }
+        };
         self.run_preview = None;
         let Some(Source::Method(root)) = Source::of(&self.file.locator.relative_path) else { return; };
         let config = at(&self.file.locator, join(root, "harness.toml"));
         let (address, file) = (self.address, self.file.clone());
         self.action = Some(cx.spawn(async move |view, cx| {
             let result = async {
+                Self::check_permission(address, &thread).await?;
                 let root = timed(local_root(address, config)).await?;
                 let plan = smol::unblock({ let root = root.clone(); let id = id.clone(); move || run_action::preview(&root, &id) }).await?;
                 Ok::<_, anyhow::Error>((root, plan))
@@ -336,9 +353,9 @@ impl Method {
             let _ = view.update(cx, |this, cx| {
                 this.action = None;
                 this.notice = match result {
-                    Ok((root, plan)) if this.file == file && this.run_permitted(cx)
+                    Ok((root, plan)) if this.file == file && this.run_thread(cx).as_ref() == Some(&thread)
                         && matches!(&this.content, Some(Ok(Content::Card(card))) if card.run_id.as_deref() == Some(id.as_str())) => {
-                        this.run_preview = Some((file, root, plan));
+                        this.run_preview = Some((file, thread, root, plan));
                         None
                     }
                     Ok(_) => Some("Method selection or permission changed; prepare again.".into()),
@@ -352,30 +369,33 @@ impl Method {
 
     fn confirm_run(&mut self, cx: &mut Context<Self>) {
         if self.action.is_some() { return; }
-        if !self.run_permitted(cx) {
+        let Some((_, thread, _, _)) = &self.run_preview else { return; };
+        if self.run_thread(cx).as_ref() != Some(thread) {
             self.run_preview = None;
             self.notice = Some("Method execution permission changed; nothing ran.".into());
             cx.notify();
             return;
         }
         let selected_id = match &self.content { Some(Ok(Content::Card(card))) => card.run_id.as_deref(), _ => None };
-        let Some((file, root, plan)) = run_action::consume_if_current(&mut self.run_preview, |(file, _, plan)| {
+        let Some((file, thread, root, plan)) = run_action::consume_if_current(&mut self.run_preview, |(file, _, _, plan)| {
             file == &self.file && selected_id == Some(plan.id.as_str())
         }) else {
             self.notice = Some("Method selection changed; prepare again.".into());
             cx.notify();
             return;
         };
+        let address = self.address;
         self.notice = Some(label(self.locale, "Running selected Method card…", "選択した実行カードを実行中…").into());
         self.action = Some(cx.spawn(async move |view, cx| {
-            let allowed = view.update(cx, |this, cx| {
-                this.file == file && this.run_permitted(cx)
+            let allowed = Self::check_permission(address, &thread).await.is_ok()
+                && view.update(cx, |this, cx| {
+                this.file == file && this.run_thread(cx).as_ref() == Some(&thread)
                     && matches!(&this.content, Some(Ok(Content::Card(card))) if card.run_id.as_deref() == Some(plan.id.as_str()))
             }).unwrap_or(false);
             if !allowed {
                 let _ = view.update(cx, |this, cx| {
                     this.action = None;
-                    this.notice = Some("Method selection or permission changed; nothing ran.".into());
+                    this.notice = Some(label(this.locale, "Method selection or permission changed. Nothing ran.", "選択または実行権限が変更されたため、実行しませんでした。").into());
                     cx.notify();
                 });
                 return;
@@ -454,7 +474,7 @@ impl gpui_kit::Render for Method {
                     .children(
                         self.notice
                             .as_ref()
-                            .map(|notice| div().child(notice.clone())),
+                            .map(|notice| div().id(if self.action.is_some() { "method-working" } else { "method-notice" }).child(notice.clone())),
                     )
                     .child(match &self.content {
                         None => div().child(l.text("literature-loading")).into_any_element(),
@@ -605,9 +625,10 @@ impl Method {
                 panel = panel.child(touch_button("method-prepare-run").ghost()
                     .label(label(l, "Prepare selected run", "選択した実行を準備"))
                     .on_click(cx.listener(move |this, _, _, cx| this.prepare_run(id.clone(), cx))));
-                if let Some((file, _, plan)) = &self.run_preview {
-                    if file == &self.file && plan.id == card.id {
+                if let Some((file, thread, _, plan)) = &self.run_preview {
+                    if file == &self.file && plan.id == card.id && self.run_thread(cx).as_ref() == Some(thread) {
                         panel = panel.child(v_flex().gap_1()
+                            .child(div().child(format!("{} · {thread}", label(l, "Conversation", "会話"))))
                             .child(div().child(format!("ID: {}", plan.id)))
                             .child(div().child(format!("argv: {}", serde_json::to_string(&plan.argv).unwrap_or_default())))
                             .child(div().child(format!("cwd: {}", plan.cwd))))
@@ -626,8 +647,8 @@ impl Method {
                 "Saved execution records",
                 "保存済み実行記録",
             )));
-            for (id, record) in &card.runs {
-                panel = panel.child(div().child(match record {
+            for (row, (id, record)) in card.runs.iter().enumerate() {
+                panel = panel.child(div().id(format!("method-{}-run-{row}", if record.is_ok() { "saved" } else { "missing" })).child(match record {
                     Ok(record) => format!(
                         "{id} · {} · {} {}",
                         record.date,

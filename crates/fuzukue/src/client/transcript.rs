@@ -340,7 +340,7 @@ impl Transcript {
                             return;
                         }
                         ("failed", None) => self.locale().text("fuzukue-client-work-failed").into(),
-                        ("cancelled", _) => "Cancelled".into(),
+                        ("cancelled", _) => self.locale().text("fuzukue-client-delegation-cancelled").into(),
                         _ => outcome,
                     };
                     self.push(role, text);
