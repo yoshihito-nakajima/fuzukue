@@ -133,24 +133,14 @@ class MacResident:
 
     def desktop_open(self):
         require(private_file(self.launcher), "Missing Mac Dev launcher")
-        # LaunchServices can terminate descendants when the short-lived bundle
-        # entry exits, even with setsid(). Give each open its own one-shot job.
-        # The same launcher handles the profile lock and any resident handoff.
+        # Do not keep the bundle executable alive as a non-GUI process. Each
+        # Finder/Dock open can now reach the same profile's supervisor.
         log = self.root / "launcher.log"
         private_file(log)
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
         with os.fdopen(os.open(log, flags, 0o600), "ab") as stream:
-            # Keep it out of LaunchAgents. Only the opt-in resident setting
-            # registers a login item. launchd reads the plist during bootstrap.
-            with tempfile.TemporaryDirectory(dir=self.root) as tmp:
-                label = "com.fuzukue.developer.open." + uuid.uuid4().hex
-                job = Path(tmp) / (label + ".plist")
-                job.write_bytes(plistlib.dumps(dict(
-                    Label=label, ProgramArguments=[str(self.launcher)], WorkingDirectory=str(self.root),
-                    RunAtLoad=True, LaunchOnlyOnce=True, KeepAlive=False,
-                    StandardOutPath=str(log), StandardErrorPath=str(log))))
-                sp.run(["/bin/launchctl", "bootstrap", f"gui/{os.getuid()}", job],
-                       stdin=sp.DEVNULL, stdout=stream, stderr=stream, check=True)
+            sp.Popen([self.launcher], stdin=sp.DEVNULL, stdout=stream, stderr=stream,
+                     cwd=self.root, start_new_session=True)
 
     def recover(self):
         # A killed supervisor releases the profile lock, but its children
