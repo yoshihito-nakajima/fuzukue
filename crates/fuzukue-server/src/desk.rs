@@ -293,7 +293,7 @@ impl Desk {
     }
 
     pub async fn reply(
-        &self, server: &Server, turn: &mut Turn, request: Request<'_>, cwd: &Path,
+        &self, server: &Server, turn: &mut Turn, mut request: Request<'_>, cwd: &Path,
     ) -> Result<Option<String>> {
         let developer = request.developer;
         let image = turn.attachments.iter().any(|file| file.media_type.starts_with("image/"));
@@ -302,10 +302,17 @@ impl Desk {
         } else {
             ""
         };
-        let next = server.select_model(
-            Some(&turn.thread_id), ModelRole::Front, text,
-            crate::model_roles::ModelRequest { user: text, image, ..Default::default() },
-        ).await?;
+        // Independent cold-start probes can overlap. Keep the same bounded
+        // wait and only advertise environments confirmed by the live routes.
+        let (next, environments) = tokio::join!(
+            server.select_model(
+                Some(&turn.thread_id), ModelRole::Front, text,
+                crate::model_roles::ModelRequest { user: text, image, ..Default::default() },
+            ),
+            server.settings.desk_environment_names(),
+        );
+        let next = next?;
+        request.input["environments"] = serde_json::json!(environments);
         let first = self.reply_once(server, turn, request, cwd, &next, true).await?;
         if first.as_ref().is_some_and(|text| text.trim().is_empty()) && server.store.has_chat_followup(turn)? {
             return Ok(first);

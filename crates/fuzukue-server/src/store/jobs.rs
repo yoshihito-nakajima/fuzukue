@@ -280,8 +280,11 @@ impl Store {
                 }
                 jobs.push(job);
             }
+            let occupied = jobs.iter().filter(|row| {
+                !matches!(row["state"].as_str(), Some("waiting_dependency" | "dependency_held"))
+            }).count() as u32;
             Ok(serde_json::json!({
-                "thread_queue_free": defaults.max_active_jobs_per_thread.saturating_sub(jobs.iter().filter(|row| !matches!(row["state"].as_str(), Some("waiting_dependency" | "dependency_held"))).count() as u32),
+                "thread_queue_free": defaults.max_active_jobs_per_thread.saturating_sub(occupied),
                 "workspace_concurrency_limit": defaults.toryo_slots_per_workspace,
                 "jobs": jobs,
             }))
@@ -749,8 +752,8 @@ impl Store {
             ).context("No active draft with that ID in this thread")?;
             ensure!(tx.execute("UPDATE worker_job_drafts SET start_origin = ?1 WHERE job_id = ?2 AND start_origin IS NULL", params![origin, id])? == 1, "Job is not a draft");
             let spec: Value = serde_json::from_str(&spec)?;
-            todos::check_ready_to_close(tx, thread, &spec)?;
             orchestration::validate(tx, thread, &spec)?;
+            todos::check_ready_to_close(tx, thread, &spec)?;
             orchestration::enqueue(tx, thread, id, &spec)?;
             append(tx, thread, &EventBody::WorkerStatus {
                 job_id: id.to_owned(), workspace, status: "queued".into(),

@@ -613,6 +613,11 @@ impl Connection {
         let posts = server.store.subscribe_chat_posts();
         let mut recovery_posts = posts.resubscribe();
         let mut usage = ContextUsage::measured(&server.home);
+        if let Some(measurement) = usage.measurement.as_mut() {
+            // Measure the serialized text sent in turn/start. This excludes
+            // session instructions, images and any provider-side history.
+            measurement.turn_text_bytes = params["input"][0]["text"].as_str().map(str::len);
+        }
         let started = self.call("turn/start", params, Some(tx)).await?;
         let turn = field(&started["turn"], "id")?;
         let terminal = matches!(started["turn"]["status"].as_str(), Some("completed" | "interrupted" | "failed"));

@@ -78,7 +78,7 @@ fn compact_lossless(input: &mut Value) {
     }
     if let Some(fields) = common_fields(
         &mut input["open_todos"],
-        json!({"evidence":null, "spec":"", "waiting":false}),
+        json!({"evidence":null, "spec":"", "waiting":false, "has_evidence":true}),
     ) {
         input["open_todo_common_fields"] = fields;
     }
@@ -405,7 +405,9 @@ mod tests {
         println!("todo_prompt_bytes old_compact={old_bytes} on_demand={new_bytes}");
         assert!(new_bytes * 10 < old_bytes);
         assert!(!after.to_string().contains(&report));
-        let row = &after["open_todos"][0];
+        assert_eq!(after["open_todo_common_fields"]["has_evidence"], true);
+        let expanded = expand(after);
+        let row = &expanded["open_todos"][0];
         assert_eq!(row["id"], items[0]);
         assert_eq!(row["last_job_id"], last);
         assert_eq!(row["has_evidence"], true);

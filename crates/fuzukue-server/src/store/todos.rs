@@ -92,20 +92,20 @@ pub(super) fn check_ready_to_close(tx: &Transaction<'_>, thread: &str, spec: &Va
         "SELECT EXISTS (
             SELECT 1 FROM thread_todos todo
             WHERE todo.thread_id = ?1 AND todo.id = ?2 AND todo.state = 'todo' AND NOT todo.waiting
-            AND NOT EXISTS (
+            AND (?3 OR NOT EXISTS (
                 SELECT 1 FROM todo_worker_jobs link JOIN worker_jobs job ON job.id = link.job_id
                 WHERE link.todo_id = todo.id AND job.outcome IS NULL
-            )
-            AND NOT EXISTS (
+            ))
+            AND (?3 OR NOT EXISTS (
                 SELECT 1 FROM worker_job_drafts draft JOIN worker_jobs job ON job.id = draft.job_id
                 WHERE job.thread_id = todo.thread_id AND job.outcome IS NULL AND draft.start_origin IS NULL
                 AND (EXISTS (SELECT 1 FROM json_each(job.spec, '$.closes') WHERE value = todo.id)
                      OR EXISTS (SELECT 1 FROM json_each(job.spec, '$.refs') WHERE value = todo.id))
-            )
+            ))
         )",
     )?;
     for id in ids {
-        ensure!(ready.query_row(params![thread, id], |row| row.get::<_, bool>(0))?,
+        ensure!(ready.query_row(params![thread, id, spec["allow_duplicate"] == true], |row| row.get::<_, bool>(0))?,
             "TODO {id} is unavailable, waiting, closed, or already linked to unfinished work");
     }
     Ok(())

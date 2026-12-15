@@ -10,6 +10,7 @@ static FILE_LOCK: Mutex<()> = Mutex::new(());
 pub(super) struct TurnMeasurement {
     path: PathBuf,
     started: Instant,
+    pub(super) turn_text_bytes: Option<usize>,
     first_response_ms: Option<u64>,
     last_input_tokens: Option<u64>,
     last_cached_input_tokens: Option<u64>,
@@ -26,7 +27,7 @@ impl TurnMeasurement {
     }
 
     fn at(path: PathBuf) -> Self {
-        Self { path, started: Instant::now(), first_response_ms: None,
+        Self { path, started: Instant::now(), turn_text_bytes: None, first_response_ms: None,
             last_input_tokens: None, last_cached_input_tokens: None, last_output_tokens: None,
             steer_started: None, steers_submitted: 0, steers_confirmed: 0, max_steer_confirm_ms: None }
     }
@@ -73,6 +74,7 @@ impl TurnMeasurement {
 
     fn record(&self) -> Value {
         json!({"wall_ms":self.elapsed_ms(), "first_response_ms":self.first_response_ms,
+            "turn_text_bytes":self.turn_text_bytes,
             "steers_submitted":self.steers_submitted, "steers_confirmed":self.steers_confirmed,
             "max_steer_confirm_ms":self.max_steer_confirm_ms,
             "first_response_scope":"turn/start request to first nonempty agent message delta or completed agent message",
@@ -90,6 +92,7 @@ impl TurnMeasurement {
             .unwrap_or_default().into_iter().filter_map(|row| {
                 let wall = row["wall_ms"].as_u64()?;
                 Some(json!({"wall_ms":wall,
+                    "turn_text_bytes":row["turn_text_bytes"].as_u64(),
                     "steers_submitted":row["steers_submitted"].as_u64(),
                     "steers_confirmed":row["steers_confirmed"].as_u64(),
                     "max_steer_confirm_ms":row["max_steer_confirm_ms"].as_u64(),
@@ -162,6 +165,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("records.json");
         let mut m = TurnMeasurement::at(path.clone());
+        m.turn_text_bytes = Some("確認".len());
         m.steer_submitted();
         assert!(m.record()["max_steer_confirm_ms"].is_null());
         m.steer_started = Some(Instant::now() - std::time::Duration::from_millis(20));
@@ -172,6 +176,8 @@ mod tests {
         drop(TurnMeasurement::at(path.clone()));
         let rows: Vec<Value> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(rows[0]["steers_submitted"], 0);
+        assert!(rows[0]["turn_text_bytes"].is_null());
+        assert_eq!(rows[1]["turn_text_bytes"], 6);
         assert!(rows[0]["max_steer_confirm_ms"].is_null());
         assert_eq!(rows[1]["steers_submitted"], 2);
         assert_eq!(rows[1]["steers_confirmed"], 1);
