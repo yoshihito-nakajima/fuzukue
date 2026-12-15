@@ -663,3 +663,315 @@ fn imported_pool_edit_is_revision_checked_and_preserves_reviews_and_proof_owner(
         assert!(!save(current).status.success());
     }
 }
+
+fn lesson_book(root: &Path) {
+    let deck = root.join("legacy");
+    fs::create_dir_all(deck.join("route/intro")).unwrap();
+    fs::create_dir_all(deck.join("pool")).unwrap();
+    fs::write(deck.join("route/intro/route.yaml"), "sections:\n- key: main\n  items: [proof, old-id, demo]\n- key: basics\n  items: [def, other]\n").unwrap();
+    for (id, fields, body) in [
+        (
+            "claim",
+            "kind: A2\naliases: [old-id]\nrequires: [old-def]",
+            "## 仮定\nInput.\n## 結論\nResult.\n## 量化子\nAll.",
+        ),
+        (
+            "proof",
+            "kind: A3\nproves: old-id\nrequires: [demo]",
+            "## Plan\nPlan.\n## Proof technique\nPrivate.\n## Steps\nBy [by: old-def].",
+        ),
+        (
+            "demo",
+            "kind: A4\nillustrates: claim",
+            "## 設定\nExample.\n## 確認\nWorks.",
+        ),
+        (
+            "def",
+            "kind: A1\naliases: [old-def]",
+            "## Definition\nDefinition.",
+        ),
+        (
+            "other",
+            "kind: A6",
+            "## 規約\nConvention.\n## 適用範囲\nScope.",
+        ),
+    ] {
+        fs::write(deck.join(format!("pool/{id}.md")), format!("---\nid: {id}\ntitle: {id}\n{fields}\n---\n{body}\n## Review\nPrivate. [[secret]]\n")).unwrap();
+    }
+}
+
+#[test]
+fn focused_lesson_orders_dependencies_and_pins_decisions_without_review_credit() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    lesson_book(root);
+    let args = [
+        "book",
+        "plan-lesson",
+        "legacy",
+        "--route",
+        "intro",
+        "--goal",
+        "old-id",
+    ];
+    let before = snapshot(root);
+    let candidate = json(root, &args);
+    assert_eq!(candidate["goals"], serde_json::json!(["claim"]));
+    assert_eq!(
+        candidate["order"],
+        serde_json::json!(["demo", "def", "claim", "proof"])
+    );
+    assert_eq!(
+        candidate["core"],
+        serde_json::json!(["demo", "claim", "proof"])
+    );
+    assert_eq!(candidate["boundary"]["def"]["claim"][0], "requires");
+    assert_eq!(candidate["boundary"]["def"]["proof"][0], "by");
+    assert_eq!(candidate["status"], "candidate");
+    let run = |extra: &[&str]| cli(root, &[args.as_slice(), extra].concat());
+    let included: Value = serde_json::from_slice(&run(&["--include", "old-def"]).stdout).unwrap();
+    assert_eq!(included["core"], candidate["order"]);
+    assert_eq!(included["boundary"], serde_json::json!({}));
+    for pair in [
+        ["--goal", "claim"],
+        ["--include", "other"],
+        ["--goal", "missing"],
+        ["--include", "claim"],
+    ] {
+        assert!(!run(&pair).status.success());
+    }
+    assert_eq!(before, snapshot(root));
+    let decisions = r#"{"level":"standalone","outcome":"Know the result","bridges":{"def":{"mode":"assume","text":"Definition","check":"State it"}}}"#;
+    let file = root.join("choices.json");
+    fs::write(&file, decisions).unwrap();
+    assert!(!run(&["--decisions", "choices.json"]).status.success());
+    fs::write(&file, decisions.replace("standalone", "assumed")).unwrap();
+    assert!(run(&["--decisions", "choices.json", "--out", "plan.json"])
+        .status
+        .success());
+    let verify = ["--decisions", "choices.json", "--verify", "plan.json"];
+    assert!(run(&verify).status.success());
+    let path = root.join("legacy/pool/def.md");
+    fs::write(
+        &path,
+        fs::read_to_string(&path)
+            .unwrap()
+            .replace("Definition.", "New definition."),
+    )
+    .unwrap();
+    assert!(!run(&verify).status.success());
+}
+
+#[test]
+fn preflight_and_split_preserve_public_ranges_and_diff_only_reading_content() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    lesson_book(root);
+    let snapshot_before = snapshot(&root.join("legacy"));
+    let prior = json(root, &["book", "preflight", "legacy", "--route", "intro"]);
+    assert_eq!(prior["ok"], true);
+    let split = [
+        "book",
+        "split-reader",
+        "legacy",
+        "--route",
+        "intro",
+        "--out",
+        "copy",
+    ];
+    let summary = json(root, &split);
+    assert_eq!(summary["sha256"], prior["sha256"]);
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(root.join("copy/manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["files"].as_array().unwrap().len(), 2);
+    let bytes = fs::read(root.join("copy/section-0001.json")).unwrap();
+    assert_eq!(
+        manifest["files"][0]["sha256"],
+        format!("{:x}", Sha256::digest(&bytes))
+    );
+    let section: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(section["cards"][0]["parts"][1]["part"], "steps");
+    assert_eq!(section["cards"][0]["parts"][1]["first_line"], 13);
+    assert!(!section.to_string().contains("Private."));
+    assert!(!cli(root, &split).status.success());
+    assert_eq!(snapshot_before, snapshot(&root.join("legacy")));
+    let compare = [
+        "book",
+        "compare-readers",
+        "legacy",
+        "--route",
+        "intro",
+        "--prior",
+        "copy/manifest.json",
+    ];
+    let path = root.join("legacy/pool/claim.md");
+    let change = |before: &str, after: &str| {
+        fs::write(
+            &path,
+            fs::read_to_string(&path).unwrap().replace(before, after),
+        )
+        .unwrap()
+    };
+    change("Private.", "Other review.");
+    assert_eq!(json(root, &compare)["changed"], serde_json::json!([]));
+    change("Result.", "New result.");
+    assert_eq!(
+        json(root, &compare)["changed"],
+        serde_json::json!(["claim"])
+    );
+    let outline = root.join("legacy/route/intro/route.yaml");
+    fs::write(
+        &outline,
+        fs::read_to_string(&outline)
+            .unwrap()
+            .replace("def, other", "other, def"),
+    )
+    .unwrap();
+    assert_eq!(
+        json(root, &compare)["moved"],
+        serde_json::json!(["def", "other"])
+    );
+    change("old-def", "unplaced");
+    let failure = cli(root, &["book", "preflight", "legacy", "--route", "intro"]);
+    assert_eq!(failure.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&failure.stdout).contains("unplaced"));
+    assert!(!cli(root, &compare).status.success());
+    change("unplaced", "proof");
+    let cycle = cli(
+        root,
+        &[
+            "book",
+            "plan-lesson",
+            "legacy",
+            "--route",
+            "intro",
+            "--goal",
+            "old-id",
+        ],
+    );
+    assert!(!cycle.status.success());
+    assert!(String::from_utf8_lossy(&cycle.stderr).contains("cyclic prerequisites"));
+}
+
+#[test]
+fn blank_inline_proof_needs_a_placed_proof_before_splitting() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    lesson_book(root);
+    let route = root.join("legacy/route/intro/route.yaml");
+    let claim = root.join("legacy/pool/claim.md");
+    let blank =
+        "---\nid: claim\nkind: A2\naliases: [old-id]\n---\n## 本文\nResult.\n## 証明\n   \n";
+    fs::write(&route, "sections:\n- key: main\n  items: [claim]\n").unwrap();
+    fs::write(&claim, blank).unwrap();
+    let preflight = ["book", "preflight", "legacy", "--route", "intro"];
+    let result = cli(root, &preflight);
+    assert_eq!(result.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["findings"]["claim"][0], "no proof in reader");
+    let split = [
+        "book",
+        "split-reader",
+        "legacy",
+        "--route",
+        "intro",
+        "--out",
+        "copy",
+    ];
+    assert!(!cli(root, &split).status.success());
+    assert!(!root.join("copy").exists());
+    fs::write(&claim, format!("{blank}By definition.\n")).unwrap();
+    assert_eq!(json(root, &preflight)["ok"], true);
+    fs::write(&claim, blank).unwrap();
+    fs::write(
+        &route,
+        "sections:\n- key: main\n  items: [def, claim, demo, proof]\n",
+    )
+    .unwrap();
+    assert_eq!(json(root, &preflight)["ok"], true);
+}
+
+#[test]
+fn native_lesson_uses_requires_and_explicit_card_references() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    copy_layout("templates/book", &root.join("book"));
+    let plan = json(
+        root,
+        &["book", "plan-lesson", "book", "--goal", "ch1-thm-example"],
+    );
+    assert_eq!(
+        plan["order"],
+        serde_json::json!(["ch1-def-example", "ch1-thm-example"])
+    );
+    assert_eq!(
+        plan["boundary"]["ch1-def-example"]["ch1-thm-example"],
+        serde_json::json!(["ref", "requires"])
+    );
+    let saved = ["book", "preflight", "book", "--out", "before.json"];
+    ok(root, &saved);
+    assert!(!cli(root, &saved).status.success());
+    let comparison = json(
+        root,
+        &["book", "compare-readers", "book", "--prior", "before.json"],
+    );
+    assert_eq!(comparison["sha256"], comparison["prior"]);
+}
+
+#[test]
+fn truth_tables_check_all_rows_aliases_and_explicit_witnesses() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    copy_layout("templates/book", &root.join("book"));
+    let path = root.join("book/cards/expl/ch1-intro.md");
+    let text = r#"---
+id: ch1-intro
+---
+## Statement
+\begin{array}{cc|cc}
+p&q&p\to q&\neg(p\land q)\\\hline
+T&T&T&F\\
+T&F&F&T\\
+F&T&T&T\\
+F&F&\mathrm{T}&T
+\end{array}
+\begin{array}{c|c}
+p&A\\
+T&F
+\end{array}
+## Notes
+\begin{array}{unsupported}
+"#;
+    fs::write(&path, text).unwrap();
+    fs::write(root.join("aliases.json"), r#"{"2":{"A":"¬p"}}"#).unwrap();
+    let args = [
+        "book",
+        "check-truth-tables",
+        "book",
+        "--card",
+        "ch1-intro",
+        "--count",
+        "2",
+        "--aliases",
+        "aliases.json",
+        "--witness",
+        "2=F",
+    ];
+    let before = snapshot(root);
+    let result = json(root, &args);
+    assert_eq!(result["tables"][0]["rows"], 4);
+    assert_eq!(result["tables"][0]["outputs"], 8);
+    assert_eq!(result["tables"][1]["witness"], "F");
+    assert!(!cli(root, &args[..9]).status.success());
+    assert_eq!(before, snapshot(root));
+    for (from, to) in [
+        ("T&T&T&F", "T&T&F&F"),
+        ("T&F&F&T", "T&T&T&F"),
+        ("T&F&F&T", ""),
+        ("p\\to q", "p→q→p"),
+        ("T&F\n", "T&T\n"),
+    ] {
+        fs::write(&path, text.replace(from, to)).unwrap();
+        assert!(!cli(root, &args).status.success(), "{from} -> {to}");
+    }
+}

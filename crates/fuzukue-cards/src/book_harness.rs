@@ -2,6 +2,8 @@
 
 mod legacy;
 mod pool;
+mod reader;
+mod truth;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -22,9 +24,14 @@ fuzukue-cards [--root WORKSPACE] book save <book> --route SLUG --out FILE
 fuzukue-cards [--root WORKSPACE] book save <book> --route SLUG --card ID --revision SHA256 --from FILE
 fuzukue-cards [--root WORKSPACE] book set-owner <book> --route SLUG --card ID --revision SHA256 --owner ROUTE
 fuzukue-cards [--root WORKSPACE] book excerpt <book> [--route SLUG] (--section KEY | --card ID) [--out FILE]
+fuzukue-cards [--root WORKSPACE] book plan-lesson <book> [--route SLUG] --goal ID... [--include ID]... [--decisions FILE] [--verify FILE] [--out FILE]
+fuzukue-cards [--root WORKSPACE] book preflight <book> [--route SLUG] [--out FILE]
+fuzukue-cards [--root WORKSPACE] book compare-readers <book> [--route SLUG] --prior FILE [--out FILE]
+fuzukue-cards [--root WORKSPACE] book split-reader <book> [--route SLUG] --out DIR
+fuzukue-cards [--root WORKSPACE] book check-truth-tables <book> [--route SLUG] --card ID --count N [--aliases FILE] [--witness N=T|F]...
 fuzukue-cards [--root WORKSPACE] book course-structure <lecture> [--out FILE]";
 
-/// Returns false when a sync report contains outstanding findings.
+/// Returns false when a sync or preflight report contains outstanding findings.
 pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
     if args.is_empty() || matches!(args, [help] if help == "--help") {
         println!("{USAGE}");
@@ -50,7 +57,16 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
             if flag == "--route"
                 && matches!(
                     command.as_str(),
-                    "structure" | "excerpt" | "sync" | "save" | "set-owner"
+                    "structure"
+                        | "excerpt"
+                        | "sync"
+                        | "save"
+                        | "set-owner"
+                        | "plan-lesson"
+                        | "preflight"
+                        | "compare-readers"
+                        | "split-reader"
+                        | "check-truth-tables"
                 ) =>
         {
             (
@@ -61,6 +77,13 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
         _ => (None, options),
     };
     match (command.as_str(), options) {
+        ("plan-lesson" | "preflight" | "compare-readers" | "split-reader", _) => {
+            return reader::run(&workspace, &deck, &cfg, route, command, options);
+        }
+        ("check-truth-tables", [flag, id, rest @ ..]) if flag == "--card" => {
+            let excerpt = excerpt(&workspace, &deck, &cfg, flag, id, route)?;
+            truth::check(&workspace, &excerpt.cards[0], rest)?;
+        }
         ("structure", output) => {
             let out = output_path(&workspace, output)?;
             let result = if let Some(route) = route {
@@ -326,12 +349,32 @@ fn excerpt<'a>(
         |s| s.cards.clone(),
     );
     ensure!(!ids.is_empty(), "empty book section {selection}");
-    let mut graph = match &mut route {
+    let graph = match &mut route {
         Some(route) => std::mem::take(&mut route.graph),
         None => load_cards(workspace, deck, cfg)?,
     };
     let main = reading_sync::manuscript_main(workspace, deck, cfg)?;
     let source_root = main.as_deref().and_then(Path::parent).unwrap_or(deck);
+    export_cards(
+        workspace,
+        deck,
+        source_root,
+        &graph,
+        route.as_ref(),
+        section,
+        &ids,
+    )
+}
+
+fn export_cards<'a>(
+    workspace: &Path,
+    deck: &'a Path,
+    source_root: &Path,
+    graph: &Graph,
+    route: Option<&legacy::Route>,
+    section: Option<course::BookSection>,
+    ids: &[String],
+) -> Result<Excerpt<'a>> {
     let source_base = source_root.strip_prefix(workspace)?.to_owned();
     let deck_relative = deck.strip_prefix(workspace)?;
     let mut files = BTreeMap::new();
@@ -339,9 +382,9 @@ fn excerpt<'a>(
     for id in ids {
         let card = graph
             .cards
-            .remove(&id)
+            .get(id)
             .with_context(|| format!("missing book card {id}"))?;
-        let manuscript_ranges = reading_sync::range_locations(&card)
+        let manuscript_ranges = reading_sync::range_locations(card)
             .into_iter()
             .map(|location| {
                 let sha256 = card.source_sha256.get(location);
@@ -383,21 +426,20 @@ fn excerpt<'a>(
         // Preserve references and recorded ownership independently of the
         // manuscript's verified source ranges.
         let metadata = route
-            .as_ref()
-            .and_then(|route| route.metadata.get(&id))
+            .and_then(|route| route.metadata.get(id))
             .unwrap_or(&Value::Null);
-        let parts = excerpt_parts(&card, deck_relative);
+        let parts = excerpt_parts(card, deck_relative);
         ensure!(
             !parts.is_empty(),
             "book card {id} has no statement, proof or standalone Markdown body"
         );
         cards.push(ExcerptCard {
-            revision: route.as_ref().and_then(|r| r.revisions.get(&id).cloned()),
+            revision: route.and_then(|r| r.revisions.get(id).cloned()),
             owner: metadata["owner"].clone(),
-            id,
-            title: card.title,
-            kind: card.kind,
-            citation: card.source,
+            id: id.clone(),
+            title: card.title.clone(),
+            kind: card.kind.clone(),
+            citation: card.source.clone(),
             sources: metadata["sources"].clone(),
             proves: metadata["proves"].clone(),
             aliases: metadata["aliases"].clone(),
@@ -408,7 +450,7 @@ fn excerpt<'a>(
     }
     Ok(Excerpt {
         schema: 1,
-        route: route.map(|route| route.slug),
+        route: route.map(|route| route.slug.clone()),
         deck: deck_relative,
         source_base,
         section,
@@ -432,6 +474,9 @@ fn excerpt_parts(card: &Card, deck: &Path) -> Vec<ExcerptPart> {
         }
     }
     if card.statement.is_none() && card.proof.is_none() && card.tex.is_empty() {
+        if let Some(parts) = legacy::structured_parts(card, deck) {
+            return parts;
+        }
         parts.extend(excerpt_part(
             "body",
             deck.join(&card.path),

@@ -1,6 +1,6 @@
 ---
 name: book-harness
-description: Inspect native Book structure, export source-traceable card excerpts and lecture outlines, and import and verify existing LaTeX books in fuzukue.
+description: Inspect Book routes, plan prerequisite-aware lessons, compare and split readers, check truth tables, extract cited cards, and import and verify LaTeX books in fuzukue.
 ---
 
 # Book harness
@@ -26,6 +26,16 @@ Deck and output arguments are relative to the workspace.
 - `sync BOOK` emits the source drift and theorem coverage report. An outstanding finding or lack of tracked sources produces exit status 1.
 
 Structure, excerpt and outline output goes to stdout by default. Use `--out FILE` to save to a fresh file in an existing workspace directory. Keep excerpts local when they contain private material. These commands require no Python, Pandoc or TeX subprocesses.
+
+## Prepare a lesson or reread
+
+Insert `--route SLUG` immediately after BOOK for existing pool routes. Keep these reports local. They grant no review credit.
+
+1. Use `preflight BOOK --out before.json` to check placement, prerequisites, proof links and reading text. Resolve findings before splitting or comparing. Use `sync` independently for manuscript drift.
+2. Use `plan-lesson BOOK --goal ID` before exporting full text. Repeat `--goal ID` or add related material with `--include ID`. Read `core` first. `order` lists all dependencies in prerequisite order. Review each omitted prerequisite in `boundary` with its referring cards. For old A/B cards, excerpts retain the named reading sections, omitting separate review and proof-technique headings.
+3. To record a decision, add `--decisions FILE --out lesson.json`. Supply JSON such as `{"outcome":"Apply the rule","level":"standalone","bridges":{"def":{"mode":"teach","text":"State the definition","check":"Classify an example"}}}`. Give each boundary ID one bridge. Use `teach`, `given` or `assume`. Choose level `assumed` exactly when any bridge uses `assume`. Repeat the same command with `--verify lesson.json` in place of `--out lesson.json` before reuse. Reassess changed plans.
+4. For a revised reader use `compare-readers BOOK --prior before.json` to focus on added, removed, moved or changed cards. Use `split-reader BOOK --out DIR` only when separate JSON excerpts are needed. Choose a fresh path and check for the final `manifest.json`, also accepted by `--prior`. These commands use Fuzukue decks and manifests. Legacy HTML bundles and review receipts need separate checks.
+5. For explicit two-valued TeX arrays use `check-truth-tables BOOK --card ID --count N`. Only for a declared single valuation add `--witness 2=F` (table 2, final output F). Optional `--aliases FILE` maps table numbers to formula aliases, e.g. `{"2":{"A":"¬p"}}`. This checks truth values and coverage, and leaves proof validity to the reviewer.
 
 ## Rules
 

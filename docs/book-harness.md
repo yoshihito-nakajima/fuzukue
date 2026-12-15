@@ -33,6 +33,79 @@ Markdown の見出し付き部位は共通カードパーサーで前後の空�
 CLI の互換検査には `cargo test --locked --offline -p fuzukue-cards --test book_harness -- --nocapture`
 を使う。テストはリポジトリのサンプルと合成データを用い、空の PATH で CLI を実行する。
 
+### 読解目標から授業を組む
+
+次の例は `templates/book` を `BOOK` として使う。旧形式では各コマンドの `BOOK` 直後に
+`--route SLUG` を入れる。点検と計画はローカルの作業用で、査読台帳や原本を更新しない。
+
+~~~sh
+fuzukue-cards --root WORKSPACE book preflight BOOK --out before.json
+fuzukue-cards --root WORKSPACE book plan-lesson BOOK --goal ch1-thm-example
+fuzukue-cards --root WORKSPACE book plan-lesson BOOK --goal ch1-thm-example --include ch1-def-example
+~~~
+
+`preflight` は空の本文、配置されていないカードや参照、旧 A2 の証明欠落、A3 の証明先の欠落、
+前提の循環を点検し、問題があれば `findings` と終了ステータス 1 を返す。原稿のずれは `sync` で別に点検する。
+
+`--goal ID` と `--include ID` は複数回指定できる。目標からたどれない追加カードや別名での重複は拒否する。
+`order` は全候補の読解順で、`requires`・`refines`・`implements` の先を先に、独立した証明は主張の後に置く。
+同順位なら読本での初出順を使う。本文の `[[ID]]`、`[by: ID]`、`\Cref{card:ID}`、旧形式の
+`references`・`forward` などは参照としてたどる。相互参照だけでは循環と判定しない。
+`core` は目標と明示した追加カード、関連する結果・証明・演習、証明や演習に必要な例を残した短い案。
+`boundary` には省いた前提ごとに、どこから何の理由で参照したかが残る。
+
+次は `ch1-def-example` を授業中に補う場合の `decisions.json` の例。
+
+~~~json
+{
+  "outcome": "定義を使って定理の仮定を検査できる",
+  "level": "standalone",
+  "bridges": {
+    "ch1-def-example": {
+      "mode": "teach",
+      "text": "冒頭で定義を述べ、例を一つ示す",
+      "check": "別の例が条件を満たすか説明する"
+    }
+  }
+}
+~~~
+
+各境界に `teach`（その場で教える）、`given`（既定の入力として与える）、`assume`（既知とする）
+のいずれかと確認方法を書く。一つでも `assume` があれば `level` は `assumed`、それ以外は `standalone`。
+境界がなければ `bridges` は空オブジェクトにする。次の二つ目の操作は、読本の内容・配置、計画や判断が
+保存時と変わっていたら失敗する。成功しても状態は `plan-only` のままで、数学的な妥当性は人が確かめる。
+
+~~~sh
+fuzukue-cards --root WORKSPACE book plan-lesson BOOK --goal ch1-thm-example --decisions decisions.json --out lesson.json
+fuzukue-cards --root WORKSPACE book plan-lesson BOOK --goal ch1-thm-example --decisions decisions.json --verify lesson.json
+~~~
+
+### 節ごとに読み、改訂箇所だけを比べる
+
+~~~sh
+fuzukue-cards --root WORKSPACE book split-reader BOOK --out reading-copy
+fuzukue-cards --root WORKSPACE book compare-readers BOOK --prior before.json
+~~~
+
+`split-reader` は新規ディレクトリに節ごとの抜粋 `section-0001.json` などを作り、最後に
+`manifest.json` へ各ファイルの SHA-256 を記録する。途中で失敗した場合は未完成の出力を使わない。
+`compare-readers` は、以前の `preflight` 結果か分割時の `manifest.json` の読本ハッシュを検算し、
+現在の配置と読み取り対象の内容を比較する。`added`、`removed`、`changed`、`moved` から再読する
+カードを絞る。分割した各ファイルの再検証や旧 HTML の JavaScript の移設は行わない。
+
+### カード内の二値真理値表
+
+~~~sh
+fuzukue-cards --root WORKSPACE book check-truth-tables BOOK --card ID --count 2 --aliases aliases.json --witness 2=F
+~~~
+
+本文と証明に現れる順で TeX の `array` を数える。入力列は 1〜10 個の英字 1 字、最初の
+`|` より右は論理式、各行の値は `T` または `F`。否定・連言・選言・含意・同値を扱い、
+入れ子の二項演算には括弧が必要。全割り当ての重複・欠落と出力を検査する。
+`--witness 2=F` のように明示した表だけは 1 行で、最後の列が指定値になることを検査する。
+別名は `{"2":{"A":"¬p"}}` のように表番号ごとに指定する。別名も 1 行の表もなければ
+両オプションを省く。旧版の外部参照束・査読証跡や Fitch 式証明の検査は対象外。
+
 ### 旧形式を読み取る
 
 既存の本に共有カードとルートがある場合、変換せずに以下の順で読む。
@@ -49,7 +122,8 @@ fuzukue-cards --root WORKSPACE book excerpt BOOK --route SLUG --card ID
 `{proof_of: ID}` や `{proof: ID}` は証明の位置を示す。各節のカード一覧は初出順で、
 同じ ID は一度だけ出る。正確な配置は `layout` で確認する。
 
-ルートの Markdown では `## 本文` と `## 証明` も抜粋できる。`sources` と
+ルートの Markdown では `## 本文` と `## 証明` も抜粋できる。本文がない旧 A1〜A6・B1〜B5 は、
+仮定・結論・方針・段階など日英の読者向け見出しを抜粋する。査読欄と証明の手筋は部位に含めない。`sources` と
 `proves` はカードに記録された値をそのまま返す。独立した証明カードはその ID で読む。
 出典台帳の内容はハッシュ照合済みとは限らない。
 
@@ -223,7 +297,7 @@ fuzukue の `kind` は環境名から決める。`theorem`・`lemma`・`definiti
 ### 対応していないこと
 
 - 行範囲の指定（`--lines`）、ラベル表（`--map`）、担当ルートの指定（`--owner`）。入力は主ファイルの全体で、ラベルの有無は問わない。
-- A1〜A6 への種別分類、`sol:` の証明の扱い、`aliases` と `requires` の移行、`pool/` と `route/` へのインポート。既存ルートは上述の構成と抜粋の読み取りだけに対応する。
+- A1〜A6 への種別分類、`sol:` の証明の扱い、`aliases` と `requires` の移行、`pool/` と `route/` へのインポート。既存ルートの読み取り・点検・限定的な編集は上述の CLI を使う。
 - ソース台帳（C2）、`labo book` の各コマンド、PDF の目次・しおり・HTML 見出しの検査。
 - `verify_import.py` のような、項目ごとの本文比較と、取り込まれなかった行の割合の報告。fuzukue の検査は、PDF の抽出本文と AUX の比較、未解決参照の警告、`reading_sync_check` の行範囲ハッシュ照合である。
 - 原本を `retired/` に移す操作。

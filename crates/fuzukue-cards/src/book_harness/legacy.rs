@@ -197,3 +197,88 @@ fn visit(
     ));
     Ok(())
 }
+
+/// A/B cards without an imported Body store prose in named sections. Keep the
+/// actual ranges so that editorial notes or a proof technique between sections
+/// never appear inside a quoted passage.
+pub(super) fn structured_parts(card: &crate::Card, deck: &Path) -> Option<Vec<super::ExcerptPart>> {
+    let headings: &[(&str, &str, &str)] = match card.kind.as_str() {
+        "A1" => &[
+            ("definition", "定義", "Definition"),
+            ("premise", "前提", "Premises"),
+            ("notation", "記法", "Notation"),
+            ("caution", "注意", "Caution"),
+        ],
+        "A2" => &[
+            ("hypotheses", "仮定", "Hypotheses"),
+            ("conclusion", "結論", "Conclusion"),
+            ("quantifiers", "量化子", "Quantifiers"),
+            ("boundary", "境界の場合", "Boundary cases"),
+            ("remarks", "備考", "Remarks"),
+            ("application", "使いどころ", "When to use it"),
+        ],
+        "A3" => &[
+            ("plan", "方針", "Plan"),
+            ("steps", "段階", "Steps"),
+            ("boundary-check", "境界の場合の確認", "Boundary check"),
+            ("used-hyps", "使った仮定", "Hypotheses used"),
+            ("overview", "証明の概略", "Proof outline"),
+        ],
+        "A4" => &[
+            ("setting", "設定", "Setting"),
+            ("verification", "確認", "Verification"),
+            ("lesson", "何が分かるか", "What it shows"),
+        ],
+        "A5" => &[
+            ("question", "問", "Question"),
+            ("solution", "解答", "Solution"),
+            ("uses", "使う主張", "Claims used"),
+        ],
+        "A6" => &[
+            ("convention", "規約", "Convention"),
+            ("scope", "適用範囲", "Scope"),
+            ("exceptions", "例外の宣言のしかた", "Declaring exceptions"),
+        ],
+        "B1" => &[
+            ("question", "問い", "Question"),
+            ("why", "なぜ自然か", "Why natural"),
+            ("leads", "次に導くもの", "Leads to"),
+        ],
+        "B2" => &[
+            ("done", "済んだこと", "Done"),
+            ("missing", "足りないこと", "Missing"),
+            ("next", "次にすること", "Next"),
+        ],
+        "B3" => &[
+            ("later", "後で示すこと", "To be shown later"),
+            ("no-use", "今は使わない旨", "Not used yet"),
+        ],
+        "B4" => &[
+            ("established", "確立したこと", "Established"),
+            ("left", "残ったこと", "Left open"),
+        ],
+        "B5" => &[
+            ("endpoint", "問いと終点", "Question and endpoint"),
+            ("known", "前提とする既知事実", "Assumed known results"),
+            ("conventions", "規約", "Conventions"),
+            ("reader", "想定する読者", "Intended reader"),
+        ],
+        _ => return None,
+    };
+    let mut sections = crate::markdown::card_sections(&card.body).peekable();
+    sections.peek()?;
+    let mut result = vec![];
+    for (name, body) in sections {
+        if let Some(&(part, _, _)) = headings
+            .iter()
+            .find(|(_, ja, en)| name == *ja || name == *en)
+        {
+            let text = body.trim();
+            let offset = text.as_ptr() as usize - card.body.as_ptr() as usize;
+            let line =
+                card.body_line + card.body[..offset].bytes().filter(|&b| b == b'\n').count() as u64;
+            result.extend(super::excerpt_part(part, deck.join(&card.path), line, text));
+        }
+    }
+    Some(result)
+}
