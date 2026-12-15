@@ -241,6 +241,8 @@ def index_entries(lit, project, root, tags):
         if classification not in CLASSES:
             raise ExportError("Unknown claim classification")
         review = reviews.get(cid)
+        if review in ("unread", "unreviewed"):
+            review = None
         if review is not None and review not in REVIEWS:
             raise ExportError("Unknown review state")
         closure = mapping(lit.closure(project, cid))
@@ -362,7 +364,13 @@ def write_json(path, data, limit):
         handle.write(raw)
 
 
-def export(root, trusted):
+def offline_adapter(event, args):
+    if event.startswith(("socket.", "subprocess.", "os.exec", "os.spawn", "os.fork",
+                         "os.posix_spawn", "os.system", "os.startfile", "pty.spawn")):
+        raise ExportError("The trusted adapter attempted network or process access")
+
+
+def export(root, trusted, imports=(), fingerprints=(), namespace="lit"):
     root = root.resolve(strict=True)
     trusted = trusted.resolve(strict=True)
     if not root.is_dir() or not relative(root.name) or trusted.suffix != ".py" or not trusted.is_file():
@@ -381,6 +389,29 @@ def export(root, trusted):
     before = snapshot(root)
     adapter_digest = hashlib.sha256(trusted.read_bytes()).digest()
     lit = load_trusted(trusted)
+    evidence = load_trusted(Path(__file__).with_name("literature_evidence.py"))
+    yaml = getattr(lit, "yaml", None)
+
+    def parse_header(text):
+        try:
+            return json.loads(text, object_pairs_hook=evidence.json_object)
+        except json.JSONDecodeError:
+            if yaml is None or not hasattr(yaml, "SafeLoader"):
+                raise ExportError("YAML cards require a trusted adapter exposing PyYAML")
+
+            class UniqueKeysLoader(yaml.SafeLoader):
+                def construct_mapping(self, node, deep=False):
+                    self.flatten_mapping(node)
+                    pairs = self.construct_pairs(node, deep=deep)
+                    return evidence.json_object(pairs)
+
+            return yaml.load(text, Loader=UniqueKeysLoader)
+
+    def external_inputs():
+        return evidence.inputs(root.parent, root, imports, fingerprints, parse_header, relative)
+
+    imported, prints = external_inputs()
+    evidence.guard_fingerprint(lit.Project, prints)
     project = lit.Project(root)
     navigation = load_trusted(Path(__file__).with_name("literature_navigation.py"))
     raw_tags = getattr(project, "tags", None)
@@ -419,12 +450,20 @@ def export(root, trusted):
                     "id": did, "generation": generation, **document,
                 }, DETAIL_LIMIT)
                 navigation_fields[kind].append({"id": did, "title": title})
+        if imports or fingerprints or callable(getattr(project, "deps", None)):
+            nodes, links = evidence.graph(project, namespace, entries, routes, imported, prints, navigation.ids)
+            for ordinal, node in enumerate(nodes):
+                write_json(detail_folder / f"evidence-{ordinal}.json", {
+                    "id": node["id"], "generation": generation, **links[node["id"]],
+                }, DETAIL_LIMIT)
+            navigation_fields["evidence"] = nodes
         write_json(staging / "manifest.json", {
             "format": "fuzukue-literature", "version": 1, "generation": generation,
             "title": field(mapping(mapping(project.cfg).get("project")), "title") or root.name,
             "entries": entries, **navigation_fields,
         }, CATALOG_LIMIT)
-        if snapshot(root) != before or hashlib.sha256(trusted.read_bytes()).digest() != adapter_digest:
+        if (snapshot(root) != before or external_inputs() != (imported, prints)
+                or hashlib.sha256(trusted.read_bytes()).digest() != adapter_digest):
             raise ExportError("Authoritative files changed during export; retry")
         detail_folder.rename(published)
         try:
@@ -441,10 +480,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-root", type=Path, required=True)
     parser.add_argument("--trusted-lit", type=Path, required=True)
+    parser.add_argument("--literature-namespace", default="lit")
+    parser.add_argument("--writing", action="append", default=[], metavar="NS=SIBLING")
+    parser.add_argument("--method", action="append", default=[], metavar="NS=SIBLING")
+    parser.add_argument("--fingerprints", action="append", default=[], metavar="NS=RELATIVE_JSON")
     args = parser.parse_args()
+    imports = [("writing", spec) for spec in args.writing] + [("method", spec) for spec in args.method]
+    sys.addaudithook(offline_adapter)
     try:
         with open(os.devnull, "w") as quiet, redirect_stdout(quiet), redirect_stderr(quiet):
-            name = export(args.project_root, args.trusted_lit)
+            name = export(args.project_root, args.trusted_lit, imports, args.fingerprints, args.literature_namespace)
         print(name)
     except ExportError as error:
         parser.exit(1, f"Literature export failed: {error}\n")

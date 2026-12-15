@@ -10,6 +10,8 @@
 
 文献シナリオでは、全体マップから領域のマップへ移動し、ノードに関連する記録とタグによる絞り込みを確認します。ルートの節と主張の選択範囲を一時的な読書タブに追加します。画像は `literature-map.png` と `literature-reading.png` です。
 
+合成原稿カードから方法カードへ進み、逆参照から原稿へ戻って、変更の影響を受けた候補を選びます。追加先の会話を選んだ状態で確認ボタンを表示します。画像は `literature-evidence-trace.png` と `literature-review-todos.png` です。
+
 リッチ文書の試作は `bash scripts/shot.sh --rich-document <出力先>` で確認できます。専用 Xvfb で `fuzukue-client` を起動し、コピーした架空の文書を使って資料への移動、固定図、左右入替、狭幅表示、ノード位置の保存を検証します。
 
 `bash scripts/shot.sh --fuzukue-client <出力先>` は、取り込みが止まったジョブカードと再試行ボタンを `fuzukue-client-integration-stopped.png` に撮影します。利用枠については、Claude が警告色になるタイトルバーを `fuzukue-client-rate-limits.png` に、タップして開く詳細を `fuzukue-client-rate-limit-details.png` に保存します。

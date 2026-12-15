@@ -105,11 +105,42 @@ def fixture(root, *, claims=True, extra_records=0, mutate=False):
     (root.parent / "outside.txt").write_text("Synthetic boundary sentinel\n", encoding="utf-8")
 
 
-def run_export(root, trusted=FIXTURE):
+def run_export(root, trusted=FIXTURE, *options):
     return subprocess.run(
-        [sys.executable, "-I", "-B", str(EXPORTER), "--project-root", str(root), "--trusted-lit", str(trusted)],
+        [sys.executable, "-I", "-B", str(EXPORTER), "--project-root", str(root), "--trusted-lit", str(trusted), *options],
         text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
     )
+
+
+
+IMPORT_OPTIONS = ("--writing", "writing=Manuscript", "--method", "method=Method",
+                  "--fingerprints", "method=Method/fingerprints.json")
+
+
+def evidence_fixture(root):
+    def card(path, metadata):
+        path = root.parent / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("---\n" + json.dumps(metadata) + "\n---\nSynthetic manuscript body sentinel\n",
+                        encoding="utf-8")
+
+    card("Manuscript/cards/book/chapter.md", {
+        "id": "chapter", "title": "Loan chapter",
+        "evidence": ["method:estimate", "lit:reader", "lit:absent", "other:absent", "reader"],
+        "evidence_anchors": {"method:estimate": "old", "lit:reader": "v1"},
+    })
+    card("Method/route/loan/finding/estimate.md", {
+        "id": "estimate", "title": "Loan estimate", "evidence": ["lit:survey"],
+        "requires": ["writing:chapter", "duplicate", "unverified", "listed"],
+        "anchors": {"lit:survey": "v1", "unverified": "old", "listed": "old"},
+    })
+    card("Method/src/duplicate.md", {"id": "duplicate"})
+    card("Method/pool/test/duplicate.md", {"id": "duplicate"})
+    card("Method/pool/test/unverified.md", {"id": "unverified"})
+    (root.parent / "Method/fingerprints.json").write_text(
+        '{"estimate":"v2","listed":"new"}', encoding="utf-8",
+    )
+    (root.parent / "Method/src/escape.md").symlink_to(root.parent / "outside.txt")
 
 
 def payload(root):
@@ -129,6 +160,66 @@ class IndexTests(unittest.TestCase):
             FIXTURE.read_text(encoding="utf-8") + '\nprint("Synthetic adapter diagnostic")\n',
             encoding="utf-8",
         )
+
+    def test_bidirectional_evidence_and_guarded_fingerprints(self):
+        fixture(self.root)
+        evidence_fixture(self.root)
+        with self.trusted.open("a", encoding="utf-8") as adapter:
+            adapter.write("""
+def fingerprint(self, key):
+    assert ':' not in key, 'external fingerprint call escaped'
+    return 'v1'
+Project.fingerprint = fingerprint
+
+def deps(self, key):
+    assert self.fingerprint('method:estimate') == 'v2'
+    assert self.fingerprint('unapproved:missing') is None
+    return {'method:estimate'} if key == 'reader' else set()
+Project.deps = deps
+
+_original_review = review_state
+def review_state(project):
+    assert project.fingerprint('method:estimate') == 'v2'
+    return _original_review(project)
+""")
+        result = run_export(self.root, self.trusted, *IMPORT_OPTIONS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data, shards = payload(self.root)
+        nodes = {node["id"]: (i, node) for i, node in enumerate(data["evidence"])}
+
+        def links(key, direction):
+            i, _ = nodes[key]
+            detail = json.loads((shards / f"evidence-{i}.json").read_bytes())
+            self.assertEqual((detail["id"], detail["generation"]), (key, data["generation"]))
+            return {link["id"]: link["status"] for link in detail[direction]}
+
+        self.assertEqual(links("writing:chapter", "links"), {
+            "method:estimate": "changed", "lit:reader": "current",
+            "lit:absent": "missing", "other:absent": "unsupported", "reader": "unsupported",
+        })
+        self.assertEqual(links("method:estimate", "incoming")["writing:chapter"], "changed")
+        self.assertEqual(links("lit:survey", "incoming")["method:estimate"], "current")
+        self.assertEqual(links("method:estimate", "links")["method:duplicate"], "ambiguous")
+        self.assertEqual(links("method:estimate", "links")["method:unverified"], "unknown")
+        self.assertEqual(links("method:estimate", "links")["method:listed"], "changed")
+        self.assertTrue(nodes["writing:chapter"][1]["impacted"])
+        self.assertTrue(nodes["lit:reader"][1]["impacted"])
+        self.assertEqual(nodes["lit:reader"][1]["review"], "stale")
+        self.assertEqual(nodes["writing:chapter"][1]["path"], "Manuscript/cards/book/chapter.md")
+        self.assertNotIn("Synthetic manuscript body sentinel", json.dumps(data))
+        self.assertNotIn(str(self.root.parent), json.dumps(data))
+        self.assertNotIn("method:escape", nodes)
+
+    def test_evidence_import_rejects_path_escape_and_processes(self):
+        fixture(self.root)
+        evidence_fixture(self.root)
+        self.assertNotEqual(run_export(self.root, self.trusted, "--writing", "writing=../Manuscript").returncode, 0)
+        (self.root.parent / "alias").symlink_to(self.root.parent / "Method", target_is_directory=True)
+        self.assertNotEqual(run_export(self.root, self.trusted, "--method", "method=alias").returncode, 0)
+        with self.trusted.open("a", encoding="utf-8") as adapter:
+            adapter.write("\nimport subprocess\nsubprocess.run(['must-not-run'])\n")
+        result = run_export(self.root, self.trusted)
+        self.assertIn("attempted network or process access", result.stderr)
 
     def run_ok(self):
         result = run_export(self.root, self.trusted)
@@ -380,7 +471,8 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--shot-fixture":
         root = Path(sys.argv[2])
         fixture(root)
-        result = run_export(root)
+        evidence_fixture(root)
+        result = run_export(root, FIXTURE, *IMPORT_OPTIONS)
         if result.returncode:
             raise SystemExit(result.stderr)
     else:

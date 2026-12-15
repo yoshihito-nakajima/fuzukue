@@ -1243,6 +1243,12 @@ impl Server {
             Request::ListThreads => Response::Threads {
                 threads: self.store.list()?,
             },
+            Request::AddLiteratureReviewTodos { thread_id, items } => {
+                match self.store.add_literature_review_todos(&thread_id, &items)? {
+                    Some(created) => Response::LiteratureReviewTodosAdded { thread_id, created },
+                    None => missing(),
+                }
+            }
             Request::GetChatDefaults => Response::ChatDefaults {
                 settings: self.settings.chat_defaults(),
             },
@@ -1484,6 +1490,7 @@ impl Server {
             response,
             Response::Accepted { .. } | Response::MessageQueued { .. }
                 | Response::DocumentParentChanged { .. } | Response::ThreadRenamed { .. }
+                | Response::LiteratureReviewTodosAdded { created: 1.., .. }
         ) {
             self.announce_changes();
         }

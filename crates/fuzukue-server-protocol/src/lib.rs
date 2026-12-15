@@ -410,6 +410,7 @@ pub enum Request {
     Hello { #[serde(flatten)] offer: negotiation::Hello },
     UpdateStatus,
     ListThreads,
+    AddLiteratureReviewTodos { thread_id: String, items: Vec<LiteratureReviewTodo> },
     /// The durable open tab set, in display order.
     ListEditorTabs,
     /// Dedicated connection for one draft-capable editor window.
@@ -1072,6 +1073,14 @@ pub enum EventBody {
     },
 }
 
+pub const MAX_LITERATURE_REVIEW_TODOS: usize = 24;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiteratureReviewTodo {
+    pub key: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
@@ -1139,6 +1148,7 @@ pub enum Response {
     CursorExpired { code: String, thread: Thread, cursor: u64 },
     ChatModels { front: String, workers: Vec<WorkerModel> },
     Threads { threads: Vec<ThreadSummary> },
+    LiteratureReviewTodosAdded { thread_id: String, created: usize },
     EditorTabs {
         tabs: Vec<EditorTab>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

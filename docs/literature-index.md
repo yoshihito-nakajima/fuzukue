@@ -72,6 +72,72 @@ PNG, JPEG, GIF and WebP. For an indexed card or original, the exporter checks
 the file's location without copying the original into the export. The UI
 displays license and terms information as text.
 
+## Manuscript and method evidence
+
+Place the optional corpora beside the literature project in the authorized
+workspace. For example, place `Lantern`, `Manuscript` and `Method` in the
+same directory. Supply the namespace-to-directory bindings and any fingerprint
+files explicitly. Paths in these options are relative to the literature
+project's parent directory.
+
+```sh
+/usr/bin/python3 -I -B scripts/export-literature-index.py \
+  --trusted-lit "$TRUSTED_LIT_PY" --project-root "$CORPUS_DIRECTORY" \
+  --literature-namespace lit --writing writing=Manuscript --method method=Method \
+  --fingerprints method=Method/fingerprints.json \
+  --fingerprints writing=Manuscript/fingerprints.json
+```
+
+Each fingerprint file is optional. Supply previously prepared JSON such as
+`{"estimate":"revision-2"}`, with bare IDs as keys and fingerprints as strings.
+Use the same fingerprint scheme as the authored anchors. No corpus command is
+needed to import. The exporter intercepts qualified fingerprint calls, including
+calls made by the trusted adapter's review or closure functions. It resolves
+those calls from the supplied JSON and returns an unknown value for absent keys.
+It uses the adapter's local fingerprint API for literature entries and blocks
+Python process and socket audit events in the CLI. The trusted adapter still
+runs with the operator's file permissions.
+
+- Writing reads only front matter in `cards/*/*.md`. Set `id`, optionally
+  `title`, and list qualified IDs under `evidence`. For example, list
+  `method:estimate` and set `evidence_anchors: {"method:estimate":"revision-1"}`.
+- Method reads `pool/**/*.md`, `src/*.md` and
+  `route/*/{card,map,finding}/*.md`. Set `id` and optionally `title`.
+  Dependencies come from `requires`, `evidence`, `realizes`, `shows` and
+  `produced_by`. A bare method ID refers to the card's own namespace.
+  Use `anchors` keyed by the referenced ID. Qualify IDs for cross-corpus links.
+- Literature uses claim and record `ext`, local dependencies, source and record
+  relationships, project sections and points, and the authored items in route
+  sections. Route section IDs appear as `lit:route.section`. Local literature
+  anchors come from the adapter's citer-to-target mapping.
+
+Cards support JSON objects between the Markdown front matter delimiters.
+YAML requires a trusted adapter that exposes PyYAML. The exporter rejects duplicate
+metadata keys. Exported locations are scoped relative card paths or IDs. An
+explicit ID listed only in a fingerprint file has a fingerprint but no card
+location. Missing targets, unknown fingerprints, unsupported references,
+unanchored links and duplicate IDs remain visible. IDs are case-sensitive.
+The exporter skips symlinked card paths. The synthetic inputs used by the
+verification command are prepared by `scripts/test-literature-index.py --shot-fixture`.
+
+Open **Trace evidence** and search by title or qualified ID. Open a manuscript
+card from its scoped location, or follow its outgoing links to literature and
+method evidence. Follow **Referenced by** from an evidence entry to see direct
+consumers and repeat to inspect longer paths. Fingerprint change propagates to
+known consumers as a review candidate, including through cycles. A match
+confirms fingerprint equality. Review status still comes from the literature
+adapter. The exporter does not rewrite anchors, resolve offsets into manuscript
+prose, or infer links from names. The optional v1 evidence catalogue has up to
+20,000 summaries. Each node loads one generation-bound 512 KiB evidence file.
+
+Select review candidates for unread claims, stale reviews, findings or changed
+dependencies. The panel shows the selected TODO text and the destination
+conversation title and ID. Choose the conversation and confirm to add the
+selected work items to its TODO list. Confirmation checks the index generation.
+Repeated confirmation of the same entry and reason in the same conversation
+does not create a second TODO, even if the index was refreshed or the prior TODO
+was edited or removed. Creating TODOs sends no chat message.
+
 ## Verification
 
 ```sh
@@ -85,4 +151,5 @@ CARGO_NET_OFFLINE=true FUZUKUE_SHOT_LITERATURE=1 FUZUKUE_HARNESS_LANG=ja \
 The Linux scenario uses the fictional Lantern Library, compares evidence and
 opens an original. Its PNGs are `literature-compare.png`, `literature-original.png`
 and `literature-gaps.png`. Map and reading views add `literature-map.png` and
-`literature-reading.png`. Use `FUZUKUE_HARNESS_LANG=en` for the English labels.
+`literature-reading.png`. Evidence tracing and the TODO confirmation screen
+add `literature-evidence-trace.png` and `literature-review-todos.png`. Use `FUZUKUE_HARNESS_LANG=en` for the English labels.

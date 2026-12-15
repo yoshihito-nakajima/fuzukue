@@ -46,7 +46,7 @@ impl Navigation {
 }
 
 impl Literature {
-    fn navigate(&mut self, route: bool, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn navigate(&mut self, route: bool, index: usize, cx: &mut Context<Self>) {
         let Load::Ready((location, manifest)) = &self.manifest else {
             return;
         };

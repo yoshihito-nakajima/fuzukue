@@ -1,4 +1,5 @@
 mod navigation;
+mod evidence;
 mod passage;
 mod reading;
 mod view;
@@ -183,6 +184,8 @@ struct Manifest {
     routes: Vec<navigation::Descriptor>,
     #[serde(default)]
     facets: Vec<navigation::Facet>,
+    #[serde(default)]
+    evidence: Vec<evidence::Node>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -226,6 +229,7 @@ impl Manifest {
                 "Invalid literature entry"
             );
         }
+        evidence::validate(&index)?;
         Ok(index)
     }
 }

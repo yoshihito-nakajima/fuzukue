@@ -1,4 +1,5 @@
 mod navigation;
+mod evidence;
 mod workflow;
 
 use super::passage::{selected_text, Passage, Purpose, Selection};
@@ -59,6 +60,7 @@ pub(crate) struct Literature {
     reference_failed: bool,
     workflow: workflow::Workflow,
     navigation: navigation::Navigation,
+    evidence: evidence::EvidenceView,
 }
 
 impl Literature {
@@ -75,6 +77,7 @@ impl Literature {
         cx.subscribe(&input, |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.query = normalize(&input.read(cx).value());
+                this.evidence.query_changed();
                 this.filter();
                 cx.notify();
             }
@@ -106,6 +109,7 @@ impl Literature {
             reference_failed: false,
             workflow: workflow::Workflow::default(),
             navigation: navigation::Navigation::default(),
+            evidence: evidence::EvidenceView::default(),
         };
         view.reload(cx);
         view
@@ -125,6 +129,7 @@ impl Literature {
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.workflow.clear_selection();
         self.navigation = navigation::Navigation::default();
+        self.evidence.reset();
         self.manifest = Load::Loading;
         self.selected = None;
         self.detail = Load::Loading;
@@ -216,6 +221,7 @@ impl Literature {
         };
         let entry = &manifest.entries[index];
         self.navigation.visible = false;
+        self.evidence.visible = false;
         let locator = location.detail(&manifest.generation, index);
         let (address, id, kind) = (self.address, entry.id.clone(), entry.kind);
         self.workflow.clear_selection();
@@ -740,6 +746,10 @@ impl Literature {
                     .child(entry.id.clone()),
             )
             .child(div().text_xl().font_semibold().child(entry.title.clone()))
+            .children(manifest.evidence.iter().position(|node| node.entry == Some(index)).map(|node| {
+                self.button("literature-trace-entry", "literature-evidence-trace")
+                    .on_click(cx.listener(move |this, _, _, cx| this.trace(node, cx)))
+            }))
             .children(entry.class.map(|class| {
                 h_flex()
                     .gap_3()
@@ -936,6 +946,7 @@ impl gpui_kit::Render for Literature {
                     .children(match &self.manifest {
                         Load::Ready((_, index)) => Some(v_flex()
                             .child(self.filters(index, cx))
+                            .children((!index.evidence.is_empty()).then(|| self.evidence_toggle(cx)))
                             .children((!index.maps.is_empty() || !index.routes.is_empty() || !index.facets.is_empty()
                                 || self.selected.is_some()).then(|| self.navigation_controls(index, cx)))
                             .into_any_element()),
@@ -957,9 +968,14 @@ impl gpui_kit::Render for Literature {
                         .min_h_0()
                         .min_w_0()
                         .when(!wide, |layout| layout.flex_col())
-                        .child(self.rows(index, wide, cx))
-                        .child(self.navigation_panel(index, cx)
-                            .unwrap_or_else(|| self.selection(location, index, cx))),
+                        .when(self.evidence.visible, |layout| {
+                            layout.child(self.evidence_panel(location, index, cx))
+                        })
+                        .when(!self.evidence.visible, |layout| {
+                            layout.child(self.rows(index, wide, cx))
+                                .child(self.navigation_panel(index, cx)
+                                    .unwrap_or_else(|| self.selection(location, index, cx)))
+                        }),
                 ),
                 _ => None,
             })
