@@ -35,9 +35,15 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 dev-history-import = []
+dev-todo-complete = []
 dev-relay = []
 
 [[bin]]
 name = "dev-history-import"
 path = "src/history_cli.rs"
 required-features = ["dev-history-import"]
+
+[[bin]]
+name = "dev-todo-complete"
+path = "src/todo_cli.rs"
+required-features = ["dev-todo-complete"]

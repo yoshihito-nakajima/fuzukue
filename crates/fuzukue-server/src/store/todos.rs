@@ -6,6 +6,9 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Serialize;
 use serde_json::Value;
 
+#[cfg(all(unix, feature = "dev-todo-complete"))]
+pub(crate) mod complete;
+
 #[derive(Debug, Serialize)]
 pub(crate) struct Todo {
     pub id: i64,
@@ -574,8 +577,7 @@ impl Store {
     }
 
     pub(crate) fn todo_state(&self, thread: &str, id: i64, state: &str, evidence: Option<&str>) -> Result<()> {
-        ensure!(matches!(state, "todo" | "done"), "Invalid TODO state");
-        ensure!(state != "done" || evidence.is_some_and(|s| !s.trim().is_empty() && s.len() <= 4096), "Completion requires a short evidence note");
+        validate_state(state, evidence)?;
         self.write(|tx| set_state(tx, thread, id, state, evidence))
     }
 
@@ -621,6 +623,12 @@ impl Store {
         ensure!(conn.execute("DELETE FROM thread_todos WHERE thread_id=?1 AND id=?2", params![thread,id])? == 1, "Unknown TODO in this thread");
         Ok(())
     }
+}
+
+fn validate_state(state: &str, evidence: Option<&str>) -> Result<()> {
+    ensure!(matches!(state, "todo" | "done"), "Invalid TODO state");
+    ensure!(state != "done" || evidence.is_some_and(|s| !s.trim().is_empty() && s.len() <= 4096), "Completion requires a short evidence note");
+    Ok(())
 }
 
 fn set_state(tx: &Transaction<'_>, thread: &str, id: i64, state: &str, evidence: Option<&str>) -> Result<()> {
