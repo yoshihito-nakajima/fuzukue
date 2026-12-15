@@ -31,6 +31,7 @@ mod connections;
 mod document_browser;
 mod document_commands;
 mod document_content;
+mod literature;
 mod document_paths;
 mod document_rename;
 mod external;
@@ -1662,6 +1663,8 @@ impl Render for Client {
             (files.clone().into_any_element(), true)
         } else if let Some(memo) = self.active_memo(cx) {
             (memo, true)
+        } else if let Some(literature) = self.active_literature() {
+            (literature.into_any_element(), true)
         } else {
             match self.active_document() {
                 Some(Ok(viewer)) => {

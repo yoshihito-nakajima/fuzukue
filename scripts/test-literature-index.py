@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Test the offline literature contract, or prepare the headless catalogue."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURE = ROOT / "tests/shots/fixtures/literature/lit.py"
+EXPORTER = ROOT / "scripts/export-literature-index.py"
+
+
+def catalogue():
+    return {
+        "sources": {
+            "log": {"path": "src/log.md", "title": "巡回図書館の記録",
+                    "originals": ["originals/reading.txt", "../outside.txt",
+                                  "originals/escape.txt", "originals/view.html", "/outside.txt"],
+                    "private_field": "omit-this-field"},
+            "memo": {"path": "src/memo.md", "title": "貸出窓口の調査"},
+        },
+        "claims": {
+            "reader": {"path": "pool/claims/reader.md", "title": "巡回図書館の利用",
+                       "class": "conflict", "review": "stale", "conditions": "週末",
+                       "supports": ["survey"], "against": [{"record": "counter", "condition": "平日"}],
+                       "null": ["counter"], "context": ["dangling"]},
+            "waiting": {"path": "pool/claims/waiting.md", "title": "予約待ちの期間",
+                        "class": "gap", "review": "pass"},
+        },
+    }
+
+
+def fixture(root, *, claims=True, extra_records=0, mutate=False):
+    data = catalogue()
+    if not claims:
+        data["claims"] = {}
+    data["mutate"] = mutate
+    records = [
+        {"id": "survey", "src": "log", "loc": "p. 4", "about": "週末の利用は増えた", "direction": "supports"},
+        {"id": "counter", "src": "memo", "about": "平日の利用は同程度", "direction": "against"},
+        {"id": "missing-source", "src": "unknown", "about": "資料の記録なし"},
+    ] + [{"id": f"entry-{i:04}", "src": "log", "about": f"貸出 {i}"} for i in range(extra_records)]
+    files = {
+        # The synthetic adapter reads only the fixture payload from a TOML comment.
+        "catalogue.toml": "# Synthetic adapter fixture\n# " + json.dumps(data, ensure_ascii=False),
+        "src/log.md": "---\ntitle: 巡回図書館の記録\n---\nSource notes unique to the card.\n",
+        "src/memo.md": "# 窓口調査\n",
+        "pool/claims/reader.md": "---\nclass: conflict\n---\n雨の日の週末に利用が増える。\n",
+        "pool/claims/waiting.md": "---\nclass: gap\n---\n予約期間を示す記録が不足。\n",
+        "pool/records/reading.yaml": json.dumps(records, ensure_ascii=False),
+        "originals/reading.txt": "Original loan log, page 4.\n",
+        "originals/view.html": "<p>Unrelated fixture</p>\n",
+    }
+    for name, contents in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents, encoding="utf-8")
+    (root / "originals/escape.txt").symlink_to(root.parent / "outside.txt")
+    (root.parent / "outside.txt").write_text("Synthetic boundary sentinel\n", encoding="utf-8")
+
+
+def run_export(root, trusted=FIXTURE):
+    return subprocess.run(
+        [sys.executable, "-I", "-B", str(EXPORTER), "--project-root", str(root), "--trusted-lit", str(trusted)],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+
+
+def payload(root):
+    manifest = root.with_name(root.name + ".fuzukue-literature.json")
+    data = json.loads(manifest.read_bytes())
+    shards = root.with_name(root.name + ".literature-" + data["generation"])
+    return data, shards
+
+
+class IndexTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "Lantern"
+        self.trusted = self.root.parent / "lit.py"
+        self.trusted.write_text(
+            FIXTURE.read_text(encoding="utf-8") + '\nprint("Synthetic adapter diagnostic")\n',
+            encoding="utf-8",
+        )
+
+    def run_ok(self):
+        result = run_export(self.root, self.trusted)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "Lantern.fuzukue-literature.json")
+        self.assertEqual(result.stderr, "")
+        return payload(self.root)
+
+    def test_contract_conflict_gaps_and_reviews(self):
+        fixture(self.root)
+        before = {p.relative_to(self.root): p.read_bytes()
+                  for p in self.root.rglob("*") if p.is_file() and not p.is_symlink()}
+        index, shards = self.run_ok()
+        self.assertEqual(index["version"], 1)
+        self.assertEqual(index["title"], "灯台図書館")
+        claim, gap = index["entries"][:2]
+        self.assertEqual((claim["class"], claim["review"]), ("conflict", "stale"))
+        self.assertEqual((gap["class"], gap["review"]), ("gap", "pass"))
+        detail = json.loads((shards / "0/0.json").read_bytes())
+        self.assertEqual(detail["body"], "雨の日の週末に利用が増える。\n")
+        self.assertEqual(detail["card"], "pool/claims/reader.md")
+        groups = detail["groups"]
+        self.assertEqual(groups["supports"][0]["loc"], "p. 4")
+        self.assertEqual(groups["supports"][0]["file"], "pool/records/reading.yaml")
+        self.assertEqual(groups["supports"][0]["conditions"], "雨の日")
+        self.assertEqual(groups["against"][0]["group_conditions"], "平日")
+        self.assertEqual(groups["against"][0]["loc"], "")
+        self.assertEqual(groups["null"][0]["id"], "counter")
+        self.assertEqual(groups["context"], [{"id": "dangling", "missing": True}])
+        support = groups["supports"][0]["source_info"]
+        self.assertEqual((support["depth"], support["license"], support["terms_url"]),
+                         ("primary", "CC0", "https://example.invalid/terms"))
+        self.assertEqual(detail["searches"], [
+            {"id": "search-cards", "date": "2025-03-10", "hits": "12", "screened": "8"}
+        ])
+        self.assertEqual(before, {p.relative_to(self.root): p.read_bytes()
+                                  for p in self.root.rglob("*") if p.is_file() and not p.is_symlink()})
+
+    def test_privacy_and_malicious_references(self):
+        fixture(self.root)
+        data, shards = self.run_ok()
+        content = json.dumps(data) + "".join(p.read_text(encoding="utf-8") for p in shards.rglob("*.json"))
+        for forbidden in ("omit-this-field", "Source notes unique", "Original loan log",
+                          "outside.txt", "escape.txt", "view.html", str(self.root)):
+            self.assertNotIn(forbidden, content)
+        self.assertIn("originals/reading.txt", content)
+        self.assertFalse((self.root / ".fuzukue-literature.json").exists())
+        self.assertEqual((shards.stat().st_mode & 0o777), 0o700)
+
+    def test_source_and_record_only_large_catalogue(self):
+        fixture(self.root, claims=False, extra_records=2120)
+        data, shards = self.run_ok()
+        self.assertEqual(len(data["entries"]), 2125)
+        self.assertEqual({entry["kind"] for entry in data["entries"]}, {"source", "record"})
+        self.assertEqual(len(list(shards.iterdir())), 22)
+        self.assertEqual(len(list((shards / "0").iterdir())), 100)
+        index = next(i for i, entry in enumerate(data["entries"]) if entry["id"] == "missing-source")
+        detail = json.loads((shards / str(index // 100) / f"{index}.json").read_bytes())
+        self.assertIsNone(detail["record"]["source_info"])
+
+    def test_refresh_and_concurrent_source_change(self):
+        fixture(self.root)
+        first, old = self.run_ok()
+        second, fresh = self.run_ok()
+        self.assertNotEqual(first["generation"], second["generation"])
+        self.assertTrue((old / "0/0.json").exists())
+        self.assertTrue((fresh / "0/0.json").exists())
+        cfg = self.root / "catalogue.toml"
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace('"mutate": false', '"mutate": true'), encoding="utf-8")
+        failed = run_export(self.root)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("changed during export", failed.stderr)
+        self.assertEqual(payload(self.root)[0], second)
+
+    def test_oversize_atomic_failure_and_destination_symlink(self):
+        fixture(self.root)
+        first, _ = self.run_ok()
+        (self.root / "pool/claims/reader.md").write_text("x" * (512 * 1024 + 1), encoding="utf-8")
+        self.assertEqual(run_export(self.root).returncode, 1)
+        self.assertEqual(payload(self.root)[0], first)
+        other = self.root.parent / "Other"
+        fixture(other)
+        destination = other.with_name(other.name + ".fuzukue-literature.json")
+        destination.symlink_to(self.root.parent / "outside.txt")
+        self.assertEqual(run_export(other).returncode, 1)
+        self.assertEqual(destination.read_text(encoding="utf-8"), "Synthetic boundary sentinel\n")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--shot-fixture":
+        root = Path(sys.argv[2])
+        fixture(root)
+        result = run_export(root)
+        if result.returncode:
+            raise SystemExit(result.stderr)
+    else:
+        unittest.main()

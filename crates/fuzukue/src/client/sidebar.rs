@@ -888,6 +888,9 @@ impl Client {
     }
 
     pub(super) fn tab_label(&self, tab: &Tab, cx: &Context<Self>) -> String {
+        if let Some(literature) = &tab.literature {
+            return literature.read(cx).title().unwrap_or_else(|| self.locale.text("literature-title")).to_owned();
+        }
         let label = match &tab.opening.target {
             EditorTabTarget::Conversation { thread_id } => self
                 .threads

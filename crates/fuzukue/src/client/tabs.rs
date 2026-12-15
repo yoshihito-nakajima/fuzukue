@@ -39,6 +39,7 @@ pub(super) struct Tab {
     pub(super) opening: EditorTab,
     pub(super) pinned: bool,
     pub(super) viewer: Option<Entity<Viewer>>,
+    pub(super) literature: Option<Entity<super::literature::Literature>>,
     pub(super) last_activity: Option<std::time::Instant>,
     pub(super) document: Option<Document>,
     pub(super) memo: Option<MemoEditor>,
@@ -347,7 +348,7 @@ impl Client {
         let mut loaded = self
             .tabs
             .iter()
-            .filter(|tab| tab.viewer.is_some() || tab.memo.is_some())
+            .filter(|tab| tab.viewer.is_some() || tab.literature.is_some() || tab.memo.is_some())
             .map(|tab| tab.opening.clone())
             .collect::<Vec<_>>();
         cx.spawn_in(window, async move |view, cx| {
@@ -555,6 +556,7 @@ impl Client {
                     opening,
                     pinned,
                     viewer: None,
+                    literature: None,
                     last_activity: None,
                     document: None,
                     memo: None,
@@ -564,7 +566,7 @@ impl Client {
             tab.pinned = pinned;
             if let Some(content) = content {
                 match content {
-                    Ok(TabContent::Document(document)) if tab.viewer.is_none() => {
+                    Ok(TabContent::Document(document)) if tab.viewer.is_none() && tab.literature.is_none() => {
                         let legacy = document.locator.toryo_id.strip_prefix("local-client-")
                             .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
                         if legacy {
@@ -573,6 +575,16 @@ impl Client {
                                 Some(error) => format!("{message} {error}"),
                                 None => message.into(),
                             });
+                        } else if super::literature::is_index(&document.locator.relative_path) {
+                            let client = cx.weak_entity();
+                            let file = DocumentFile::from(&document);
+                            let (address, locale) = (self.address, self.locale);
+                            let literature = cx.new(|cx| super::literature::Literature::new(
+                                client, address, file, locale, window, cx,
+                            ));
+                            cx.observe(&literature, |_, _, cx| cx.notify()).detach();
+                            tab.literature = Some(literature);
+                            tab.error = None;
                         } else {
                             let paths = self.document_paths.as_ref().ok().cloned();
                             let locale = self.locale;
@@ -671,7 +683,7 @@ impl Client {
         if self.active_tab == Some(index) || self.tab_has_draft(tab, cx) {
             self.focus_tab(index, window, cx);
             self.record_active_tab_use(cx);
-        } else if tab.viewer.is_some() || tab.memo.is_some()
+        } else if tab.viewer.is_some() || tab.literature.is_some() || tab.memo.is_some()
             || matches!(tab.opening.target, EditorTabTarget::Conversation { .. })
         {
             self.select_open_tab(tab.opening.clone(), window, cx);
@@ -703,10 +715,9 @@ impl Client {
             }
             EditorTabTarget::Document { .. } => {
                 self.clear_conversation();
-                let focus = self.tabs[index]
-                    .viewer
-                    .as_ref()
-                    .and_then(|viewer| viewer.read(cx).tab_focus(cx))
+                let tab = &self.tabs[index];
+                let focus = tab.literature.as_ref().map(|view| view.read(cx).focus(cx))
+                    .or_else(|| tab.viewer.as_ref().and_then(|viewer| viewer.read(cx).tab_focus(cx)))
                     .unwrap_or_else(|| self.tab_focus.clone());
                 focus.focus(window, cx);
             }
@@ -793,6 +804,16 @@ impl Client {
             None => {}
         }
         cx.notify();
+    }
+
+    pub(super) fn active_literature(&self) -> Option<Entity<super::literature::Literature>> {
+        let tab = self.tabs.get(self.active_tab?)?;
+        (self.closing_tab.as_ref() != Some(&tab.opening)).then(|| tab.literature.clone()).flatten()
+    }
+
+    pub(super) fn literature_is_active(&self, id: &str) -> bool {
+        !self.files_panes.main_active && self.active_tab.and_then(|index| self.tabs.get(index))
+            .is_some_and(|tab| tab.literature.is_some() && tab.document.as_ref().is_some_and(|doc| doc.id == id))
     }
 
     pub(super) fn active_document(&self) -> Option<Result<Entity<Viewer>, String>> {

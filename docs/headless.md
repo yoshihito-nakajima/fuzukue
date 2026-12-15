@@ -6,6 +6,8 @@
 
 ## 実行方法
 
+`CARGO_NET_OFFLINE=true FUZUKUE_SHOT_LITERATURE=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client /tmp/fuzukue-literature-shots` は、架空の図書館の索引を Files から開き、日本語検索、分類・査読状態の絞り込み、証拠比較、原本の閲覧と索引の再読み込みを検証します。`literature-compare.png`、`literature-original.png`、`literature-gaps.png` を保存します。[文献索引の仕様と運用](literature-index.md)も参照してください。
+
 リッチ文書の試作は `bash scripts/shot.sh --rich-document <出力先>` で確認できます。専用 Xvfb で `fuzukue-client` を起動し、コピーした架空の文書を使って資料への移動、固定図、左右入替、狭幅表示、ノード位置の保存を検証します。
 
 `bash scripts/shot.sh --fuzukue-client <出力先>` は、取り込みが止まったジョブカードと再試行ボタンを `fuzukue-client-integration-stopped.png` に撮影します。利用枠については、Claude が警告色になるタイトルバーを `fuzukue-client-rate-limits.png` に、タップして開く詳細を `fuzukue-client-rate-limit-details.png` に保存します。
