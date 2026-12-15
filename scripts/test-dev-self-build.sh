@@ -857,14 +857,6 @@ for i, arg in enumerate(sys.argv):
         for other in ["fuzukue", "fuzukue-self-update", "labo"]:
             (home / other).write_text("untouched")
         env = dict(os.environ, HOME=str(home), FAKE_OS=system, EXPECTED_TREE="local", EXPECTED_SOURCE=sync)
-        # Keep Mac tool discovery inside the fixture even on a Homebrew host.
-        local_bin = home / ".local/bin"
-        local_bin.mkdir(parents=True)
-        for tool in ("codex", "claude", "node"):
-            fake = local_bin / tool
-            fake.write_text("#!/bin/sh\nexit 1\n")
-            fake.chmod(0o700)
-        env["PATH"] = str(local_bin) + os.pathsep + env["PATH"]
         for key in ("CI", "SSH_CONNECTION", "SSH_TTY", "MOCK_HEADLESS"):
             env.pop(key, None)
         env.update(WSL_DISTRO_NAME="Ubuntu-Fixture", XDG_DATA_HOME=str(home / "XDG Data"),

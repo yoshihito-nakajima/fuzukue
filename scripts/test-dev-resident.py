@@ -174,11 +174,11 @@ esac
                 self.fail(self.log.read_text() + self.events.read_text())
             time.sleep(.04)
 
-    def opened(self, n):
+    def opened(self, n, *, phase="running"):
         self.wait(lambda: len(self.rows("open")) >= n)
         _, pid, build, address, box = self.rows("open")[n - 1]
         control = self.root / box
-        self.wait(lambda: json.loads((control / "status.json").read_text())["phase"] == "running")
+        self.wait(lambda: json.loads((control / "status.json").read_text())["phase"] == phase)
         return pid, build, address, control
 
     def close(self, client, code=0):
@@ -291,7 +291,10 @@ esac
         self.assertEqual(self.rows("fuzukue-server")[0][2], "a")
         self.assertEqual(json.loads(self.state.read_text()), state)
         self.command()
-        client = self.opened(1)
+        client = self.opened(1, phase="error")
+        status = json.loads((client[3] / "status.json").read_text())
+        self.assertIn(dev["SWITCH_ERRORS"]["client"], status["detail"])
+        self.assertIn("a" * 10, status["detail"])
         self.assertEqual(client[1], "a")
         self.assertEqual(self.rows("failed")[0][2], "b")
         self.assertEqual(json.loads(self.state.read_text())["current"], state["current"])
