@@ -641,11 +641,7 @@ impl FilesTab {
                             .filter(|file| super::super::method::is_source(&file.locator.relative_path))
                             .map(|file| {
                                 let id = file.id.clone();
-                                let label = if self.locale == fuzukue_i18n::Locale::JAPANESE {
-                                    "タブで開く"
-                                } else {
-                                    "Open in tab"
-                                };
+                                let label = self.locale.text("fuzukue-client-files-open-in-tab");
                                 touch_button(self.pane.id("preview-source-tab"))
                                     .ghost()
                                     .label(label)

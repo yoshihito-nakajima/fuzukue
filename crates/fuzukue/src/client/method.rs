@@ -114,7 +114,7 @@ impl Client {
         let label = if writing {
             self.locale.text("literature-evidence-title")
         } else {
-            label(self.locale, "Method", "方法")
+            self.locale.text("fuzukue-client-method-title")
         };
         Some(
             touch_button("open-method")
@@ -273,7 +273,7 @@ impl Method {
         };
         let config = at(&self.file.locator, join(&routes.root, "harness.toml"));
         let (address, locale) = (self.address, self.locale);
-        self.notice = Some(label(locale, "Opening native reader…", "リーダーを準備中…").into());
+        self.notice = Some(locale.text("fuzukue-client-method-opening").into());
         self.action = Some(cx.spawn(async move |view, cx| {
             let result = async {
                 let root = timed(local_root(address, config)).await?;
@@ -284,11 +284,7 @@ impl Method {
                 this.action = None;
                 this.notice = match result {
                     Ok(message) if page.is_none() => Some(message.unwrap_or_else(|| {
-                        label(
-                            locale,
-                            "Reader built. Open a page to read the saved edition.",
-                            "リーダーを生成しました。保存された版をページから開けます。",
-                        )
+                        locale.text("fuzukue-client-method-built")
                         .into()
                     })),
                     Ok(_) => None,
@@ -335,7 +331,7 @@ impl Method {
     fn prepare_run(&mut self, id: String, cx: &mut Context<Self>) {
         if self.action.is_some() { return; }
         let Some(thread) = self.run_thread(cx).filter(|_| card_id(&id)) else {
-            self.notice = Some(label(self.locale, "Open a conversation first to check execution permissions.", "実行権限を確認するため、先に会話を開いてください。").into());
+            self.notice = Some(self.locale.text("fuzukue-client-method-conversation-required").into());
             cx.notify();
             return;
         };
@@ -385,7 +381,7 @@ impl Method {
             return;
         };
         let address = self.address;
-        self.notice = Some(label(self.locale, "Running selected Method card…", "選択した実行カードを実行中…").into());
+        self.notice = Some(self.locale.text("fuzukue-client-method-running").into());
         self.action = Some(cx.spawn(async move |view, cx| {
             let allowed = Self::check_permission(address, &thread).await.is_ok()
                 && view.update(cx, |this, cx| {
@@ -395,7 +391,7 @@ impl Method {
             if !allowed {
                 let _ = view.update(cx, |this, cx| {
                     this.action = None;
-                    this.notice = Some(label(this.locale, "Method selection or permission changed. Nothing ran.", "選択または実行権限が変更されたため、実行しませんでした。").into());
+                    this.notice = Some(this.locale.text("fuzukue-client-method-canceled").into());
                     cx.notify();
                 });
                 return;
@@ -426,12 +422,12 @@ impl gpui_kit::Render for Method {
             .child(div().text_xl().child(if writing {
                 l.text("literature-evidence-title")
             } else {
-                label(l, "Method", "方法")
+                l.text("fuzukue-client-method-title")
             }))
             .child(
                 touch_button("method-source")
                     .ghost()
-                    .label(label(l, "Back to source", "元の文書に戻る"))
+                    .label(l.text("fuzukue-client-method-back"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let _ = this.client.update(cx, |client, cx| {
                             client.method = None;
@@ -447,7 +443,7 @@ impl gpui_kit::Render for Method {
             .child(
                 touch_button("method-reload")
                     .ghost()
-                    .label(label(l, "Reload saved files", "保存済みファイルを再読込"))
+                    .label(l.text("fuzukue-client-method-reload"))
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             );
         v_flex()
@@ -489,18 +485,10 @@ impl gpui_kit::Render for Method {
 impl Method {
     fn route_panel(&self, routes: &Routes, cx: &Context<Self>) -> AnyElement {
         let l = self.locale;
-        let mut panel = v_flex().gap_3().child(div().font_semibold().child(label(
-            l,
-            "Reading routes",
-            "読書ルート",
-        )));
+        let mut panel = v_flex().gap_3().child(div().font_semibold().child(l.text("fuzukue-client-method-routes")));
         let Some(route) = routes.names.get(routes.selected) else {
             return panel
-                .child(label(
-                    l,
-                    "No Method routes found.",
-                    "方法のルートが見つかりません。",
-                ))
+                .child(l.text("fuzukue-client-method-no-routes"))
                 .into_any_element();
         };
         let choices = h_flex()
@@ -527,8 +515,8 @@ impl Method {
         panel = panel
             .child(choices)
             .child(div().child(match routes.edition {
-                Edition::Full => label(l, "Full edition with translation", "翻訳つきの完全版"),
-                Edition::RouteOnly => label(l, "Route-only edition", "ルートのみの版"),
+                Edition::Full => l.text("fuzukue-client-method-full-edition"),
+                Edition::RouteOnly => l.text("fuzukue-client-method-route-edition"),
             }));
         let locator = at(
             &self.file.locator,
@@ -538,7 +526,7 @@ impl Method {
             panel = panel.child(
                 touch_button("method-route-source")
                     .ghost()
-                    .label(label(l, "Open route source", "ルートの定義を開く"))
+                    .label(l.text("fuzukue-client-method-route-source"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_document(locator.clone(), window, cx);
                     })),
@@ -546,29 +534,25 @@ impl Method {
         }
         if !self.local_reader_available() {
             return panel
-                .child(label(
-                    l,
-                    "Browser reading and reader builds require a local environment file.",
-                    "ブラウザーでの閲覧とリーダーの生成にはローカル環境のファイルが必要です。",
-                ))
+                .child(l.text("fuzukue-client-method-local-required"))
                 .into_any_element();
         }
         let mut actions = h_flex().flex_wrap().gap_2().child(
             touch_button("method-build-reader")
                 .ghost()
-                .label(label(l, "Build native reader", "リーダーを生成"))
+                .label(l.text("fuzukue-client-method-build"))
                 .on_click(cx.listener(|this, _, _, cx| this.reader(None, cx))),
         );
         for (file, name) in [
             (
                 "index.html",
-                label(l, "Open reader in browser", "ブラウザーで読む"),
+                l.text("fuzukue-client-method-open-browser"),
             ),
             (
                 "code.html",
-                label(l, "Code and saved run evidence", "コードと保存済み実行記録"),
+                l.text("fuzukue-client-method-evidence"),
             ),
-            ("faithful.html", label(l, "Faithful translation", "忠実訳")),
+            ("faithful.html", l.text("fuzukue-client-method-translation")),
         ] {
             if file != "faithful.html" || routes.edition == Edition::Full {
                 actions = actions.child(
@@ -605,14 +589,14 @@ impl Method {
         if let Some(stage) = &card.stage {
             panel = panel.child(div().child(format!(
                 "{} · {stage}",
-                label(l, "Declared validation stage", "宣言された検証段階")
+                l.text("fuzukue-client-method-stage")
             )));
             if let Some(Source::Method(root)) = Source::of(&self.file.locator.relative_path) {
                 let config = at(&self.file.locator, join(root, "harness.toml"));
                 panel = panel.child(
                     touch_button("method-harness")
                         .ghost()
-                        .label(label(l, "Open Method configuration", "方法の設定を開く"))
+                        .label(l.text("fuzukue-client-method-config"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_document(config.clone(), window, cx);
                         })),
@@ -623,53 +607,41 @@ impl Method {
             if self.local_reader_available() {
                 let id = id.clone();
                 panel = panel.child(touch_button("method-prepare-run").ghost()
-                    .label(label(l, "Prepare selected run", "選択した実行を準備"))
+                    .label(l.text("fuzukue-client-method-prepare"))
                     .on_click(cx.listener(move |this, _, _, cx| this.prepare_run(id.clone(), cx))));
                 if let Some((file, thread, _, plan)) = &self.run_preview {
                     if file == &self.file && plan.id == card.id && self.run_thread(cx).as_ref() == Some(thread) {
                         panel = panel.child(v_flex().gap_1()
-                            .child(div().child(format!("{} · {thread}", label(l, "Conversation", "会話"))))
+                            .child(div().child(format!("{} · {thread}", l.text("fuzukue-client-method-conversation"))))
                             .child(div().child(format!("ID: {}", plan.id)))
                             .child(div().child(format!("argv: {}", serde_json::to_string(&plan.argv).unwrap_or_default())))
                             .child(div().child(format!("cwd: {}", plan.cwd))))
                             .child(touch_button("method-confirm-run").primary()
-                                .label(label(l, "Confirm and run once", "確認して一度だけ実行"))
+                                .label(l.text("fuzukue-client-method-confirm"))
                                 .on_click(cx.listener(|this, _, _, cx| this.confirm_run(cx))));
                     }
                 }
             } else {
-                panel = panel.child(label(l, "Running requires a local file and known execution permission.", "実行にはローカルのファイルと確認済みの実行権限が必要です。"));
+                panel = panel.child(l.text("fuzukue-client-method-run-requirements"));
             }
         }
         if !card.runs.is_empty() {
-            panel = panel.child(div().font_semibold().child(label(
-                l,
-                "Saved execution records",
-                "保存済み実行記録",
-            )));
+            panel = panel.child(div().font_semibold().child(l.text("fuzukue-client-method-records")));
             for (row, (id, record)) in card.runs.iter().enumerate() {
                 panel = panel.child(div().id(format!("method-{}-run-{row}", if record.is_ok() { "saved" } else { "missing" })).child(match record {
                     Ok(record) => format!(
                         "{id} · {} · {} {}",
                         record.date,
-                        label(l, "exit", "終了コード"),
+                        l.text("fuzukue-client-method-exit"),
                         record.exit
                     ),
                     Err(_) => format!(
                         "{id} · {}",
-                        label(
-                            l,
-                            "Record missing or unreadable",
-                            "記録なし、または読み取り不可"
-                        )
+                        l.text("fuzukue-client-method-unreadable")
                     ),
                 }));
             }
-            panel = panel.child(label(
-                l,
-                "Rebuild the native reader to check record freshness against current inputs.",
-                "現在の入力に対する記録の鮮度は、リーダーを再生成して確認できます。",
-            ));
+            panel = panel.child(l.text("fuzukue-client-method-freshness"));
         }
         panel.child(self.evidence_panel(cx)).into_any_element()
     }
@@ -686,11 +658,7 @@ impl Method {
             Some(Err(error)) => return panel.child(format!("{error:#}")).into_any_element(),
             Some(Ok(None)) => {
                 return panel
-                    .child(label(
-                        l,
-                        "No exported evidence node matches this saved card.",
-                        "この保存済みカードに対応する証拠が文献索引にありません。",
-                    ))
+                    .child(l.text("fuzukue-client-method-missing-evidence"))
                     .into_any_element()
             }
             Some(Ok(Some(graph))) => graph,
@@ -699,7 +667,7 @@ impl Method {
         let mut panel = panel.child(
             touch_button("method-literature-index")
                 .ghost()
-                .label(label(l, "Open literature index", "文献索引を開く"))
+                .label(l.text("fuzukue-client-method-literature"))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_document(index.clone(), window, cx)
                 })),
@@ -714,11 +682,7 @@ impl Method {
             panel = panel.child(
                 touch_button("method-evidence-origin")
                     .ghost()
-                    .label(label(
-                        l,
-                        "Return to this card’s evidence",
-                        "元のカードの証拠へ戻る",
-                    ))
+                    .label(l.text("fuzukue-client-method-back-to-evidence"))
                     .on_click(cx.listener(move |this, _, _, cx| this.trace(origin, cx))),
             );
         }
@@ -728,7 +692,7 @@ impl Method {
                 panel = panel.child(
                     touch_button("method-evidence-source")
                         .ghost()
-                        .label(label(l, "Open linked card", "参照先のカードを開く"))
+                        .label(l.text("fuzukue-client-method-open-card"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_document(locator.clone(), window, cx)
                         })),
@@ -801,14 +765,6 @@ impl Method {
                     })),
             )
             .into_any_element()
-    }
-}
-
-fn label(locale: Locale, english: &'static str, japanese: &'static str) -> &'static str {
-    if locale == Locale::JAPANESE {
-        japanese
-    } else {
-        english
     }
 }
 

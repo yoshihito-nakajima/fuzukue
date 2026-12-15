@@ -105,6 +105,13 @@ impl<'ast> Visit<'ast> for Literals {
 
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
 
+    fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
+        // Inline unit tests use the same fixture policy as test modules.
+        if !self.skip_tests || !function.attrs.iter().any(|a| a.path().is_ident("test")) {
+            syn::visit::visit_item_fn(self, function);
+        }
+    }
+
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
         if !self.skip_tests
             || !module.attrs.iter().any(|attr| {
@@ -383,6 +390,10 @@ fn ui_source_has_no_new_japanese_literals() {
                 | "client/shot/chat_markdown.rs" // Japanese Markdown composer fixture.
                 | "client/shot/chat_diagrams.rs" // Japanese chat and inline diagram fixture.
                 | "client/shot/compaction.rs" // Japanese conversation, TODO and draft fixture.
+                | "client/shot/chat_followup.rs" // Synthetic Japanese steering and follow-up messages.
+                | "client/shot/literature.rs" // Synthetic corpus titles and paths.
+                | "client/shot/research.rs" // Synthetic Method and Writing fixtures.
+                | "client/literature/transport_tests.rs" // Unicode file path fixtures.
                 | "client/shot/followups.rs" // Japanese desk follow-up and activity fixture.
                 | "client/rich_document/shot.rs" // Japanese document fixture expectations.
                 | "shot/navigation_shortcuts_test.rs" // IME preedit test fixture.
