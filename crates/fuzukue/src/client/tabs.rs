@@ -50,11 +50,13 @@ impl Tab {
     pub(super) fn has_unsaved_changes(&self, cx: &Context<Client>) -> bool {
         self.memo.as_ref().is_some_and(|memo| memo.dirty(cx))
             || self.viewer.as_ref().is_some_and(|viewer| viewer.read(cx).has_unsaved_changes(cx))
+            || self.literature.as_ref().is_some_and(|view| view.read(cx).passage_draft_pending(cx))
     }
 
     pub(super) fn is_saving(&self, cx: &Context<Client>) -> bool {
         self.memo.as_ref().is_some_and(|memo| memo.saving)
             || self.viewer.as_ref().is_some_and(|viewer| viewer.read(cx).saving())
+            || self.literature.as_ref().is_some_and(|view| view.read(cx).passage_busy())
     }
 }
 
@@ -582,7 +584,10 @@ impl Client {
                             let literature = cx.new(|cx| super::literature::Literature::new(
                                 client, address, file, locale, window, cx,
                             ));
-                            cx.observe(&literature, |_, _, cx| cx.notify()).detach();
+                            cx.observe(&literature, |client, _, cx| {
+                                client.report_tab_drafts();
+                                cx.notify();
+                            }).detach();
                             tab.literature = Some(literature);
                             tab.error = None;
                         } else {
@@ -649,6 +654,13 @@ impl Client {
         let index = focused.or_else(|| {
             previous.as_ref().and_then(|tab| self.tab_index(&tab.target))
         });
+        if previous.as_ref() != index.map(|index| &self.tabs[index].opening) {
+            if let Some(view) = previous.as_ref().and_then(|opening| {
+                self.tabs.iter().find(|tab| &tab.opening == opening)?.literature.clone()
+            }) {
+                view.update(cx, |view, cx| view.clear_passage_selection(cx));
+            }
+        }
         self.active_tab = index;
         if let Some(index) = focused {
             self.focus_tab_with_page(index, first_page, window, cx);
@@ -705,6 +717,9 @@ impl Client {
         self.sidebar_search.visible = false;
         if self.right_area == Some(RightArea::History) {
             self.select_right_area(None, cx);
+        }
+        if self.active_tab != Some(index) {
+            self.clear_literature_passage(cx);
         }
         self.active_tab = Some(index);
         let opening = self.tabs[index].opening.clone();
@@ -809,6 +824,12 @@ impl Client {
     pub(super) fn active_literature(&self) -> Option<Entity<super::literature::Literature>> {
         let tab = self.tabs.get(self.active_tab?)?;
         (self.closing_tab.as_ref() != Some(&tab.opening)).then(|| tab.literature.clone()).flatten()
+    }
+
+    pub(super) fn clear_literature_passage(&self, cx: &mut Context<Self>) {
+        if let Some(view) = self.active_literature() {
+            view.update(cx, |view, cx| view.clear_passage_selection(cx));
+        }
     }
 
     pub(super) fn literature_is_active(&self, id: &str) -> bool {

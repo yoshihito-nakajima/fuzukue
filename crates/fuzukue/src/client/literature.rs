@@ -1,3 +1,4 @@
+mod passage;
 mod view;
 
 use std::{collections::HashSet, future::Future, net::SocketAddr, time::Duration};

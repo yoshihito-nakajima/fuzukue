@@ -6,7 +6,7 @@
 
 ## 実行方法
 
-`CARGO_NET_OFFLINE=true FUZUKUE_SHOT_LITERATURE=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client /tmp/fuzukue-literature-shots` は、架空の図書館の索引を Files から開き、日本語検索、分類・査読状態の絞り込み、証拠比較、原本の閲覧と索引の再読み込みを検証します。`literature-compare.png`、`literature-original.png`、`literature-gaps.png` を保存します。[文献索引の仕様と運用](literature-index.md)も参照してください。
+`CARGO_NET_OFFLINE=true FUZUKUE_SHOT_LITERATURE=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client /tmp/fuzukue-literature-shots` は、架空の図書館の索引を Files から開き、日本語検索、分類・査読状態の絞り込み、証拠比較、原本の閲覧と索引の再読み込みを検証します。`literature-compare.png`、`literature-original.png`、`literature-gaps.png` を保存します。主張から選んだ範囲で調査と独立査読の下書きを編集し、別々の会話に送る操作も検証します。置換案を貼り付けて差分を開き、却下と明示的な保存を試します。対応する画像は `literature-research-draft.png`、`literature-review-draft.png`、`literature-proposal-diff.png` です。[文献索引の仕様と運用](literature-index.md)も参照してください。
 
 リッチ文書の試作は `bash scripts/shot.sh --rich-document <出力先>` で確認できます。専用 Xvfb で `fuzukue-client` を起動し、コピーした架空の文書を使って資料への移動、固定図、左右入替、狭幅表示、ノード位置の保存を検証します。
 

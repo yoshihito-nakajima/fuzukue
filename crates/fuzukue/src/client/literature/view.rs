@@ -1,3 +1,7 @@
+mod workflow;
+
+use super::passage::{selected_text, Passage, Purpose, Selection};
+
 use fuzukue_i18n::{FluentArgs, Locale};
 use gpui_kit::{
     base::{Selectable as _, StyledExt as _},
@@ -52,6 +56,7 @@ pub(crate) struct Literature {
     evidence_pages: [usize; 4],
     reference_task: Option<Task<()>>,
     reference_failed: bool,
+    workflow: workflow::Workflow,
 }
 
 impl Literature {
@@ -97,6 +102,7 @@ impl Literature {
             evidence_pages: [0; 4],
             reference_task: None,
             reference_failed: false,
+            workflow: workflow::Workflow::default(),
         };
         view.reload(cx);
         view
@@ -114,6 +120,7 @@ impl Literature {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
+        self.workflow.clear_selection();
         self.manifest = Load::Loading;
         self.selected = None;
         self.detail = Load::Loading;
@@ -187,6 +194,7 @@ impl Literature {
             .selected
             .is_some_and(|index| !self.rows.contains(&index))
         {
+            self.workflow.clear_selection();
             self.selected = None;
             self.detail = Load::Loading;
             self.body = None;
@@ -203,6 +211,7 @@ impl Literature {
         let entry = &manifest.entries[index];
         let locator = location.detail(&manifest.generation, index);
         let (address, id, kind) = (self.address, entry.id.clone(), entry.kind);
+        self.workflow.clear_selection();
         self.selected = Some(index);
         self.detail = Load::Loading;
         self.body = None;
@@ -784,6 +793,7 @@ impl Literature {
                                 .aria_label(self.locale.text("literature-claim-body")),
                         )
                     }))
+                    .children(self.body.as_ref().map(|_| self.passage_controls(cx)))
                     .children(
                         (!loaded.conditions.is_empty())
                             .then(|| self.field("literature-conditions", &loaded.conditions, cx)),

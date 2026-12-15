@@ -26,9 +26,25 @@ pub(super) async fn write_document(
     text: String,
     locale: Locale,
 ) -> Result<DocumentWriteOutcome, String> {
+    write_document_at(address, id, None, expected_revision, text, locale).await
+}
+
+pub(super) async fn write_document_at(
+    address: SocketAddr,
+    id: &str,
+    locator: Option<DocumentLocator>,
+    expected_revision: String,
+    text: String,
+    locale: Locale,
+) -> Result<DocumentWriteOutcome, String> {
     let operation_id = format!("{:032x}", rand::random::<u128>());
-    let request = Request::WriteDocument {
-        document_id: id.into(), operation_id: operation_id.clone(), expected_revision, text,
+    let request = match locator {
+        Some(locator) => Request::WriteDocumentAtLocation {
+            document_id: id.into(), locator, operation_id: operation_id.clone(), expected_revision, text,
+        },
+        None => Request::WriteDocument {
+            document_id: id.into(), operation_id: operation_id.clone(), expected_revision, text,
+        },
     };
     let unconfirmed = || locale.text("fuzukue-client-document-save-unconfirmed").to_owned();
     let mut connection = wire::Connection::open(address, &request).await.map_err(|_| unconfirmed())?;

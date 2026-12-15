@@ -191,12 +191,16 @@ pub enum DocumentParentExpectation {
     Thread { thread_id: String },
 }
 
+pub const MAX_DOCUMENT_PASSAGE_REQUEST_BYTES: usize = 128 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DocumentRoute {
     Parent { expected_parent: DocumentParentExpectation },
     /// An instruction from an existing conversation leaves the document's parent alone.
     Thread { thread_id: String },
+    /// Start a new, isolated passage conversation without changing the document parent.
+    Passage { locator: DocumentLocator, title: String },
 }
 
 /// Stable identity of a tab across close, restore, and restart.
@@ -646,6 +650,14 @@ pub enum Request {
     /// Save the confirmed text at the expected revision on a supported Toryo host.
     WriteDocument {
         document_id: DocumentId,
+        operation_id: String,
+        expected_revision: String,
+        text: String,
+    },
+    /// Save only while both the registered location and content revision match.
+    WriteDocumentAtLocation {
+        document_id: DocumentId,
+        locator: DocumentLocator,
         operation_id: String,
         expected_revision: String,
         text: String,
