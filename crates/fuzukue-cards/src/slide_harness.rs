@@ -1,4 +1,6 @@
 //! Ordered, source-aware slide exports. Inputs are never rewritten or executed.
+mod plan;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
@@ -14,6 +16,8 @@ use crate::{
 };
 
 pub const USAGE: &str = "fuzukue-cards [--root WORKSPACE] slide check <deck>
+fuzukue-cards [--root WORKSPACE] slide check <slide-harness.toml> [--html] [--pdf FILE]
+fuzukue-cards [--root WORKSPACE] slide anchor <slide-harness.toml> (--all | ID...) [--html]
 fuzukue-cards [--root WORKSPACE] slide anchor <deck> (--all | ID...)
 fuzukue-cards [--root WORKSPACE] slide export <deck> --out FILE
 fuzukue-cards [--root WORKSPACE] slide map <deck> --tex FILE [--pdf FILE]";
@@ -76,6 +80,9 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
     };
     let workspace = workspace.canonicalize()?;
     let deck = workspace_paths::resolve(&workspace, &workspace, Path::new(deck))?;
+    if deck.is_file() && deck.extension().is_some_and(|ext| ext == "toml") {
+        return plan::run(&workspace, &deck, command, rest);
+    }
     ensure!(deck.is_dir(), "expected slide deck: {}", deck.display());
     let cfg = DeckConfig::read_in_workspace(&deck, &workspace)?;
     ensure!(cfg.meta.kind == "slides", "deck is not slides");
@@ -108,6 +115,15 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
     match command.as_str() {
         "check" if rest.is_empty() => {
             let mut ok = true;
+            for removed in state
+                .anchors
+                .revisions
+                .keys()
+                .filter(|id| !ids.contains(id))
+            {
+                println!("removed {removed}");
+                ok = false;
+            }
             for id in ids {
                 match state.revision(&id) {
                     Ok(revision) if state.anchors.revisions.get(&id) == Some(&revision) => {
@@ -135,24 +151,15 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
             for id in &selected {
                 ensure!(ids.contains(id), "slide ID not in structure: {id}");
             }
+            if rest == ["--all"] {
+                state.anchors.revisions.retain(|id, _| ids.contains(id));
+            }
             for id in selected {
                 let revision = state.revision(&id)?;
                 state.anchors.revisions.insert(id, revision);
             }
             let data = serde_json::to_vec_pretty(&state.anchors)?;
-            let mut staged = tempfile::NamedTempFile::new_in(&state.deck)?;
-            staged.write_all(&data)?;
-            staged.write_all(b"\n")?;
-            ensure!(
-                read_anchors(&anchor_path)? == original,
-                "slide anchors changed during review"
-            );
-            if original.is_some() {
-                staged.persist(&anchor_path)?;
-            } else {
-                staged.persist_noclobber(&anchor_path)?;
-            }
-            println!("{}", anchor_path.display());
+            save_anchors(&anchor_path, &data, &original)?;
             Ok(true)
         }
         "export" | "map" => {
@@ -185,6 +192,25 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
         }
         _ => bail!("{USAGE}"),
     }
+}
+
+fn save_anchors(path: &Path, data: &[u8], original: &Option<Vec<u8>>) -> Result<()> {
+    let mut staged =
+        tempfile::NamedTempFile::new_in(path.parent().context("missing anchor directory")?)?;
+    staged.write_all(data)?;
+    staged.write_all(b"\n")?;
+    staged.as_file().sync_all()?;
+    ensure!(
+        &read_anchors(path)? == original,
+        "slide anchors changed during review"
+    );
+    if original.is_some() {
+        staged.persist(path)?;
+    } else {
+        staged.persist_noclobber(path)?;
+    }
+    println!("{}", path.display());
+    Ok(())
 }
 
 fn read_anchors(path: &Path) -> Result<Option<Vec<u8>>> {

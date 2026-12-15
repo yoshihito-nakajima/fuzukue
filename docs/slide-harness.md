@@ -26,6 +26,45 @@ fuzukue-cards --root examples/lab slide map slides/levy-talk --tex talk.tex --pd
 
 This calls `synctex view` on each closing line and returns sorted, distinct `pages` from the hits. A missing tool, failed query, empty result or invalid page fails the command. Without `--pdf`, pages are omitted. Never infer a page from frame order because overlays can change the page count. A lookup cannot establish that the PDF and sidecar are current. Retain the original review files when regenerating a deck.
 
+## Existing Markdown talks and HTML reviews
+
+For the Markdown PLAN format, pass the talk's configuration file in place of a deck directory. The packaged executable also accepts the prefix `secretaire research-harness slide --root WORKSPACE`. Each check runs locally. Pass `--pdf FILE` to a PLAN check only when the Beamer PDF carries slide labels and `pdfinfo` is available.
+
+```sh
+fuzukue-cards --root WORKSPACE slide check TALK/slide-harness.toml --html
+fuzukue-cards --root WORKSPACE slide anchor TALK/slide-harness.toml intro result --html
+fuzukue-cards --root WORKSPACE slide check TALK/slide-harness.toml --html --pdf TALK/talk.pdf
+```
+
+Inspect changes before updating named slide IDs. Use `--all` only after reviewing the whole PLAN. It removes obsolete entries, stopping if a removed frame has extra metadata. Unknown IDs, missing sources and unsupported versions fail without replacing the anchor file. The HTML comments under `reviews/html-comments/` remain separate.
+
+The PLAN uses consecutive numbered entries with a backticked Slide ID and either a Structural reason or comma-separated, backticked Evidence references. The configuration paths below resolve relative to the TOML file, within the workspace.
+
+```toml
+plan = "PLAN.md"
+[sources.paper]
+kind = "writing"
+path = "../Manuscript"
+[sources.demo]
+kind = "method"
+path = "../Algorithm"
+[sources.survey]
+kind = "literature"
+path = "../Corpus"
+[sources.diagram]
+kind = "file"
+path = "diagram.svg"
+[html]
+slides = "fragments"
+style_card = "style.md"
+stylesheet = "talk.css"
+assets = ["diagram"]
+```
+
+File and Writing inputs use SHA-256 over the file bytes. Method cards also use the legacy section fingerprint and include selected source lines for steps. Local Literature claims include the fingerprints of their records, searches and transitive dependencies. A stale Literature pin must be reconciled before updating slide anchors. Missing pins are reported separately. This adapter cannot authenticate Book proof closures, Method run or reading-claim versions, Method claims with pinned Book bases or external Literature dependencies.
+
+With `--html`, the checker reads static `SLIDE-ID.html` fragments in PLAN order, checks the two optional style files and fingerprints referenced images using the legacy `src="/html/asset/diagram"` convention. A `data-from="intro#proof"` element tracks the complete earlier element marked `data-target="proof"`, including its nested content. A change can make several slides stale. A partial HTML trial can omit frames. The checker requires balanced markup and rejects raw script and style elements. It runs no JavaScript and does not render the presentation. Omitting `--html` leaves existing HTML versions untouched.
+
 ## Compatibility and limits
 
 The CLI accepts the existing renderer's `sections[].frames` and older `items` spelling. Title precedence is `[slides].title`, outline title, then deck title. `DeckConfig` accepts the usual `deck.toml`, `cards.toml` and `harness.toml` manifests with `kind = "slides"`. It uses the configured theme, aspect ratio and macro tables.
