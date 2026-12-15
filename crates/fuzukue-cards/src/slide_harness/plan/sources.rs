@@ -1,4 +1,4 @@
-mod book;
+pub(crate) mod book;
 mod method;
 mod reading;
 use super::*;

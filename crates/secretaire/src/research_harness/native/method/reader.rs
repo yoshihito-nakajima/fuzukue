@@ -261,7 +261,6 @@ fn build(root: &Root, route: &str, config: &toml::Table) -> Result<Artifacts> {
     let mut warnings: BTreeSet<_> = warnings.into_iter().map(|(_, message)| message).collect();
     for (feature, detail) in [
         ("source_regions", "原文 PDF の切り抜き画像"),
-        ("fold_evidence", "付録内の証拠単位の折りたたみ"),
         ("fact_page", "外部の証明ページ指定"),
     ] {
         if options
@@ -912,9 +911,22 @@ impl<'a> Renderer<'a> {
         ))
     }
 
+    fn fold_evidence(&self) -> Result<bool> {
+        self.config
+            .get("reader")
+            .and_then(|reader| reader.get("fold_evidence"))
+            .map(|value| {
+                value
+                    .as_bool()
+                    .context("READER-CONFIG: fold_evidence は真偽値")
+            })
+            .unwrap_or(Ok(false))
+    }
+
     fn reading(&mut self, passage: &Passage<'a>, steps: &[&Step<'_>]) -> Result<String> {
         let mut html = self.prose(string(passage.data, "note"));
         let route_only = self.route_only;
+        let fold_evidence = self.fold_evidence()?;
         let mut render = |link: Option<&'a Yaml>, code_part: bool, text: &str| -> Result<String> {
             let Some(link) = link else {
                 return Ok(self.prose(text));
@@ -1009,7 +1021,12 @@ impl<'a> Renderer<'a> {
                         ("Proof", "証明"),
                     ] {
                         let text = fact.section(field);
-                        if !text.is_empty() {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if fold_evidence {
+                            write!(body, "<details class=\"evidence\"><summary>{label}｜{title}</summary><section data-fact-part=\"{field}\">{}</section></details>", self.prose(text))?;
+                        } else {
                             write!(
                                 body,
                                 "<section data-fact-part=\"{field}\"><h5>{label}</h5>{}</section>",
@@ -1037,7 +1054,11 @@ impl<'a> Renderer<'a> {
                             self.prose(fact["statement"].as_str().unwrap_or_default())
                         )?;
                         if !proof.is_empty() {
-                            write!(body, "<h5>証明</h5>{}", self.prose(proof))?;
+                            if fold_evidence {
+                                write!(body, "<details class=\"evidence\"><summary>証明</summary>{}</details>", self.prose(proof))?;
+                            } else {
+                                write!(body, "<h5>証明</h5>{}", self.prose(proof))?;
+                            }
                         } else {
                             body.push_str("<p>証明の記録なし</p>");
                         }
@@ -1243,10 +1264,40 @@ impl<'a> Renderer<'a> {
             if let Some(entry) = entries.iter().find(|entry| entry["id"] == *id_ref) {
                 write!(
                     sketches,
-                    "<li>{}{}</li>",
+                    "<li>{}{}{}</li>",
                     self.claim_link(id, entry, true),
-                    self.prose(string(entry, "point"))
+                    self.prose(string(entry, "point")),
+                    self.prose(string(&walk["reading"], string(entry, "id")))
                 )?;
+            }
+        }
+        let mut bridge = self.prose(string(walk, "bridge"));
+        if let Some(parts) = walk["bridge"].as_sequence() {
+            let card = escape(string(step.link, "card"));
+            for part in parts {
+                let first = part["line"].as_i64().context("bridge line")?;
+                let last = part["through"].as_i64().unwrap_or(first);
+                let lines = if first == last {
+                    first.to_string()
+                } else {
+                    format!("{first}–{last}")
+                };
+                write!(bridge, "<section id=\"{anchor}--bridge-{}\"><p><a href=\"code.html#c-{card}-L{first}\">{lines}行</a>",
+                    escape(string(part, "id")))?;
+                if let Some(target) = part.get("math") {
+                    let entry = entries
+                        .iter()
+                        .find(|e| e["id"] == *target)
+                        .context("bridge math")?;
+                    write!(bridge, " · {}", self.claim_link(id, entry, true))?;
+                }
+                if let Some(target) = part.get("book") {
+                    let source = items(step.passage.data)
+                        .find(|l| l["role"] == "book" && l["key"] == *target)
+                        .context("bridge book")?;
+                    write!(bridge, " · 書籍 {}", escape(string(source, "card")))?;
+                }
+                write!(bridge, "</p>{}</section>", self.prose(string(part, "text")))?;
             }
         }
         let mut rows = String::new();
@@ -1286,14 +1337,20 @@ impl<'a> Renderer<'a> {
             step.number,
             link_title(self.root, step.link)
         );
+        if let Some(purpose) = walk["purpose"].as_str() {
+            write!(
+                output,
+                "<section data-step-part=\"purpose\"><h5>目的</h5>{}</section>",
+                self.prose(purpose)
+            )?;
+        }
         write!(output, concat!(
             "<section data-step-part=\"sketch\"><h5>証明の筋</h5><ul>{}</ul></section>",
             "<section data-step-part=\"claim\" id=\"{}\"><h5>コードの主張</h5>{}{}</section>",
             "<section data-step-part=\"realization\"><h5>定理と計算の対応</h5>",
             "<table class=\"realization\"><thead><tr><th>数学の側</th><th>計算の側</th><th>種類</th><th>実装で満たす仮定</th><th>範囲外・誤差</th></tr></thead><tbody>{}</tbody></table></section>",
             "<section data-step-part=\"bridge\"><h5>つながりの証明</h5>{}</section>"
-        ), sketches, claim_anchor, self.prose(string(claim, "statement")), self.prose(string(claim, "reason")), rows,
-            self.prose(string(walk, "bridge")))?;
+        ), sketches, claim_anchor, self.prose(string(claim, "statement")), self.prose(string(claim, "reason")), rows, bridge)?;
         let card = self
             .root
             .card(string(step.link, "card"))
@@ -1425,7 +1482,12 @@ impl<'a> Renderer<'a> {
             FigureView::Faithful => format!("<details id=\"{anchor}\" class=\"source-figure\"><summary>{title}を表示</summary>{image}{caption}<p>{source}</p></details>"),
             FigureView::Main | FigureView::Proof => {
                 let suffix = if matches!(view, FigureView::Proof) { "--reading" } else { "" };
-                format!("<figure class=\"passage-figure\" id=\"{anchor}{suffix}\">{image}<figcaption><strong>{title}</strong> {panel}{cue}{caption}<p>{source}</p></figcaption></figure>")
+                let figure = format!("<figure class=\"passage-figure\" id=\"{anchor}{suffix}\">{image}<figcaption><strong>{title}</strong> {panel}{cue}{caption}<p>{source}</p></figcaption></figure>");
+                if matches!(view, FigureView::Proof) && self.fold_evidence()? {
+                    format!("<details class=\"evidence\"><summary>{title} {panel}</summary>{figure}</details>")
+                } else {
+                    figure
+                }
             }
         })
     }

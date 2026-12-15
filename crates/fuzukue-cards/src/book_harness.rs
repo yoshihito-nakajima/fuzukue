@@ -5,6 +5,9 @@ mod pool;
 mod reader;
 mod truth;
 
+// Use the same proof-sensitive versions for slides and Method reader links.
+pub use crate::slide_harness::plan::sources::book::RouteEvidence;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};

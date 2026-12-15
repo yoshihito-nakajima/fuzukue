@@ -99,12 +99,7 @@ pub(super) fn build(
         }
     }
     if let Some(reader) = config.get("reader") {
-        for option in [
-            "paragraph_ledger",
-            "source_regions",
-            "fold_evidence",
-            "fact_page",
-        ] {
+        for option in ["paragraph_ledger", "source_regions", "fact_page"] {
             if reader
                 .get(option)
                 .is_some_and(|value| value.as_bool() != Some(false))

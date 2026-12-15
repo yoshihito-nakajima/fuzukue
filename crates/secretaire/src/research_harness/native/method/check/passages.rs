@@ -17,12 +17,18 @@ pub(in crate::research_harness::native::method) struct Books<'a> {
     workspace: PathBuf,
     config: Option<&'a toml::Value>,
     facts: HashMap<String, (PathBuf, Json)>,
+    routed: fuzukue_cards::book_harness::RouteEvidence,
+    legacy_workspace: PathBuf,
 }
 
 impl<'a> Books<'a> {
     pub fn excerpts(&mut self, reference: &str) -> Result<Vec<(String, Json)>> {
         self.version(reference)?;
         let (namespace, id) = reference.split_once(':').context("book reference")?;
+        if let Some((path, route)) = self.route(namespace)? {
+            let fact = self.routed.excerpt(&path, &route, id)?;
+            return Ok(vec![(reference.to_owned(), fact)]);
+        }
         let (_, facts) = &self.facts[namespace];
         let mut pending = vec![id];
         let mut seen = HashSet::new();
@@ -39,12 +45,34 @@ impl<'a> Books<'a> {
 
     pub fn new(root: &Root, config: &'a toml::Table) -> Self {
         let workspace = local_workspace(root).to_path_buf();
-        Self { workspace, config: config.get("book_harnesses"), facts: HashMap::new() }
+        let legacy_workspace = root.path.ancestors().find(|path| {
+            path.join(".agents").is_dir() || path.join(".git").exists() || path.join("fuzukue.toml").is_file()
+        }).unwrap_or(&root.path).to_owned();
+        Self { workspace, config: config.get("book_harnesses"), facts: HashMap::new(),
+            routed: Default::default(), legacy_workspace }
+    }
+
+    fn route(&self, namespace: &str) -> Result<Option<(PathBuf, String)>> {
+        let Some(config) = self.config.and_then(|entries| entries.get(namespace)) else { return Ok(None) };
+        let Some(owner) = config.get("route") else { return Ok(None) };
+        let owner = owner.as_str().filter(|s| ID.is_match(s))
+            .with_context(|| message("book_root", &[namespace]))?;
+        let path = config.get("root").and_then(toml::Value::as_str).map(Path::new)
+            .filter(|p| p.is_relative() && p.starts_with("local"))
+            .with_context(|| message("book_root", &[namespace]))?;
+        let path = resolve(&self.legacy_workspace.join(path))?;
+        ensure!(path.is_dir() && path.starts_with(self.legacy_workspace.join("local")),
+            "{}", message("missing_book", &[namespace]));
+        Ok(Some((path, owner.to_owned())))
     }
 
     pub fn version(&mut self, reference: &str) -> Result<String> {
         let (namespace, id) = reference.split_once(':').filter(|(_, id)| ID.is_match(id))
             .with_context(|| message("invalid_book_ref", &[reference]))?;
+        if let Some((path, owner)) = self.route(namespace)? {
+            return self.routed.version(&self.legacy_workspace, &path, &owner, id)
+                .map_err(|error| anyhow::anyhow!("{reference} ({owner}): {error:#}"));
+        }
         let config = self.config.and_then(|configs| configs.get(namespace))
             .with_context(|| message("invalid_book_ref", &[reference]))?;
         let path = config.get("root").and_then(toml::Value::as_str).map(Path::new)

@@ -362,36 +362,46 @@ struct Part {
 
 // Section names and volatile review sections follow the Book templates. Unknown
 // headings are not hashed by the legacy format. Reject wholly unrecognized cards.
+fn section_key(kind: &str, name: &str) -> Option<&'static str> {
+    Some(match (kind, name.to_ascii_lowercase().as_str()) {
+        (_, "本文" | "body (imported text)") => "body",
+        ("A1", "定義" | "definition") => "definition",
+        ("A1", "前提" | "premises") => "premise",
+        ("A1", "記法" | "notation") => "notation",
+        ("A2", "仮定" | "hypotheses") => "hypotheses",
+        ("A2", "結論" | "conclusion") => "conclusion",
+        ("A2", "量化子" | "quantifiers") => "quantifiers",
+        ("A2", "境界の場合" | "boundary cases") => "boundary",
+        ("A3", "方針" | "plan") => "plan",
+        ("A3", "段階" | "steps") => "steps",
+        ("A3", "境界の場合の確認" | "boundary check") => "boundary-check",
+        ("A3", "使った仮定" | "hypotheses used") => "used-hyps",
+        ("A4", "設定" | "setting") => "setting",
+        ("A4", "確認" | "verification") => "verification",
+        ("A4", "何が分かるか" | "what it shows") => "lesson",
+        ("A5", "問" | "question") => "question",
+        ("A5", "解答" | "solution") => "solution",
+        ("A5", "使う主張" | "claims used") => "uses",
+        ("A6", "規約" | "convention") => "convention",
+        ("A6", "適用範囲" | "scope") => "scope",
+        ("A6", "例外の宣言のしかた" | "declaring exceptions") => "exceptions",
+        _ => return None,
+    })
+}
+
 fn fingerprint((path, meta): &(PathBuf, Yaml)) -> Result<String> {
     let raw = fs::read_to_string(path)?;
-    let (_, body) = split_frontmatter(&raw).context("missing Book front matter")?;
+    fingerprint_text(path, meta, &raw)
+}
+
+fn fingerprint_text(path: &Path, meta: &Yaml, raw: &str) -> Result<String> {
+    let (_, body) = split_frontmatter(raw).context("missing Book front matter")?;
     let kind = meta["kind"].as_str().context("missing Book kind")?;
     let variant = meta["variant"].as_str().unwrap_or("");
     let mut sections = BTreeMap::new();
     for (name, text) in card_sections(body) {
-        let key = match (kind, name.to_ascii_lowercase().as_str()) {
-            (_, "本文" | "body (imported text)") => "body",
-            ("A1", "定義" | "definition") => "definition",
-            ("A1", "前提" | "premises") => "premise",
-            ("A1", "記法" | "notation") => "notation",
-            ("A2", "仮定" | "hypotheses") => "hypotheses",
-            ("A2", "結論" | "conclusion") => "conclusion",
-            ("A2", "量化子" | "quantifiers") => "quantifiers",
-            ("A2", "境界の場合" | "boundary cases") => "boundary",
-            ("A3", "方針" | "plan") => "plan",
-            ("A3", "段階" | "steps") => "steps",
-            ("A3", "境界の場合の確認" | "boundary check") => "boundary-check",
-            ("A3", "使った仮定" | "hypotheses used") => "used-hyps",
-            ("A4", "設定" | "setting") => "setting",
-            ("A4", "確認" | "verification") => "verification",
-            ("A4", "何が分かるか" | "what it shows") => "lesson",
-            ("A5", "問" | "question") => "question",
-            ("A5", "解答" | "solution") => "solution",
-            ("A5", "使う主張" | "claims used") => "uses",
-            ("A6", "規約" | "convention") => "convention",
-            ("A6", "適用範囲" | "scope") => "scope",
-            ("A6", "例外の宣言のしかた" | "declaring exceptions") => "exceptions",
-            _ => continue,
+        let Some(key) = section_key(kind, name.trim()) else {
+            continue;
         };
         ensure!(
             sections
@@ -410,4 +420,71 @@ fn fingerprint((path, meta): &(PathBuf, Yaml)) -> Result<String> {
         data.push_str(&format!("\n{key}:{text}"));
     }
     Ok(format!("{:x}", Sha256::digest(data)))
+}
+
+/// One immutable read operation. Reuse a pool across its configured routes,
+/// keeping the choice of proof and all dependency pins specific to each route.
+#[derive(Default)]
+pub struct RouteEvidence {
+    pools: BTreeMap<PathBuf, Book>,
+}
+
+impl RouteEvidence {
+    /// Resolve a legacy Method reference under workspace/local. Never refresh a pin.
+    pub fn version(
+        &mut self,
+        workspace: &Path,
+        root: &Path,
+        owner: &str,
+        id: &str,
+    ) -> Result<String> {
+        let root = workspace_paths::resolve(workspace, workspace, root)?;
+        ensure!(
+            root.starts_with(workspace.canonicalize()?.join("local")) && root.is_dir(),
+            "expected Book in workspace/local"
+        );
+        version(workspace, &root, owner, id, &mut self.pools)
+    }
+
+    /// Read only the cited card and the proof selected by the validated route.
+    /// Other proofs, notes and unrelated cards stay out of the reader.
+    pub fn excerpt(&self, root: &Path, owner: &str, id: &str) -> Result<Value> {
+        let book = self
+            .pools
+            .get(&root.canonicalize()?)
+            .context("unresolved Book pool")?;
+        let (_, parts) = book
+            .versions
+            .get(&(owner.to_owned(), id.to_owned()))
+            .context("unresolved Book version")?;
+        let content = |key: &str| -> Result<String> {
+            let (path, meta) = &book.cards[key];
+            ensure!(
+                path.canonicalize()? == *path && path.is_file(),
+                "changed Book source path"
+            );
+            let raw = fs::read_to_string(path)?;
+            let (front, body) = split_frontmatter(&raw).context("missing Book metadata")?;
+            ensure!(
+                &legacy_harness_yaml(front)? == meta
+                    && fingerprint_text(path, meta, &raw)? == book.fingerprints[key],
+                "Book source changed during review: {key}"
+            );
+            let kind = meta["kind"].as_str().context("missing Book kind")?;
+            let text = card_sections(body)
+                .filter(|(name, _)| section_key(kind, name.trim()).is_some())
+                .map(|(_, value)| value.trim())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            ensure!(
+                !text.trim().is_empty(),
+                "empty Book statement or proof {key}"
+            );
+            Ok(text)
+        };
+        let proof_id = parts.get(1);
+        let proof = proof_id.map(|pid| content(pid)).transpose()?;
+        let title = book.cards[id].1["title"].as_str().unwrap_or(id);
+        Ok(json!({"title":title,"statement":content(id)?,"proof_id":proof_id,"proof":proof}))
+    }
 }

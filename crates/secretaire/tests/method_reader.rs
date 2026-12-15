@@ -566,6 +566,44 @@ fn method_reader_legacy_route_minimal() {
 }
 
 #[test]
+fn method_reader_folds_only_on_request_and_preserves_evidence() {
+    for route_only in [true, false] {
+        let fixture = Fixture::new();
+        let mut config = fixture.read("harness.toml");
+        if route_only {
+            config = config
+                .replace("translation = \"translation.yaml\"\n", "")
+                .replace("appendices = true\n", "");
+        }
+        let page = || {
+            if route_only {
+                fixture.route_page("index")
+            } else {
+                fixture.page("index")
+            }
+        };
+        let render = |value: &str| {
+            fixture.write(
+                "harness.toml",
+                &config.replace("[reader]", &format!("[reader]\nfold_evidence = {value}")),
+            );
+            fixture.reader()
+        };
+        assert_success(render("false"));
+        assert!(!page().contains("<details class=\"evidence\">"));
+        let result = render("true");
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("fold_evidence"));
+        assert_success(result);
+        let html = page();
+        assert!(html.contains("<details class=\"evidence\"><summary>証明｜補足命題</summary>"));
+        assert!(html.contains("</summary><figure class=\"passage-figure\""));
+        assert!(html.contains("補足の証明。") && html.contains("本の証明。"));
+        assert_failure(render("123"), "fold_evidence");
+        assert_eq!(page(), html);
+    }
+}
+
+#[test]
 fn method_reader_legacy_route_passages_and_saved_evidence() {
     let fixture = Fixture::new();
     let config = fixture

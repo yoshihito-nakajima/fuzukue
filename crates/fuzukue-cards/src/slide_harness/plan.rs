@@ -2,7 +2,7 @@
 //! Reject sources without a faithful revision calculation rather than refreshing
 //! their anchors using an unrelated file or card hash.
 mod html;
-mod sources;
+pub(crate) mod sources;
 use super::{read_anchors, save_anchors, workspace_paths};
 use anyhow::{bail, ensure, Context, Result};
 use regex::Regex;

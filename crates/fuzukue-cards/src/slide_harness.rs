@@ -1,5 +1,5 @@
 //! Ordered, source-aware slide exports. Inputs are never rewritten or executed.
-mod plan;
+pub(crate) mod plan;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
