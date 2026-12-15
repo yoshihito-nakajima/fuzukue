@@ -12,6 +12,7 @@ pub(super) struct Input<'a> {
     root: &'a Path,
     bytes: usize,
     entries: usize,
+    yaml_bytes: usize,
 }
 
 impl<'a> Input<'a> {
@@ -25,7 +26,12 @@ impl<'a> Input<'a> {
             root,
             bytes: 0,
             entries: 0,
+            yaml_bytes: 0,
         })
+    }
+
+    pub(super) fn parse_yaml(&mut self, text: &str) -> Result<serde_yaml::Value> {
+        super::format::parse_yaml(text, &mut self.yaml_bytes)
     }
 
     pub(super) fn list(&mut self, relative: &Path, extension: &str) -> Result<Vec<PathBuf>> {

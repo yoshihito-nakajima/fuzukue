@@ -14,9 +14,17 @@ pub(crate) struct Scalar<'a> {
 
 pub(crate) enum Event<'a> {
     Scalar(Scalar<'a>),
-    Alias,
-    Mapping { flow: bool, has_properties: bool },
-    Sequence { has_properties: bool },
+    Alias(&'a str),
+    Mapping {
+        flow: bool,
+        anchor: Option<&'a str>,
+        tagged: bool,
+    },
+    Sequence {
+        anchor: Option<&'a str>,
+        tagged: bool,
+    },
+    DocumentStart,
     End,
 }
 
@@ -55,6 +63,11 @@ pub(crate) fn visit(
             let mut event = event.assume_init();
             let end = event.type_ == yaml::YAML_STREAM_END_EVENT;
             let span = event.start_mark.index as usize..event.end_mark.index as usize;
+            let optional_name = |ptr: *const u8| -> Result<Option<&str>> {
+                Ok((!ptr.is_null())
+                    .then(|| CStr::from_ptr(ptr.cast()).to_str())
+                    .transpose()?)
+            };
             let event_result = match event.type_ {
                 yaml::YAML_SCALAR_EVENT => {
                     let scalar = event.data.scalar;
@@ -78,22 +91,36 @@ pub(crate) fn visit(
                         _ => Err(anyhow::anyhow!("invalid UTF-8 in card YAML")),
                     }
                 }
-                yaml::YAML_ALIAS_EVENT => visit(Event::Alias, span),
-                yaml::YAML_MAPPING_START_EVENT => visit(
-                    Event::Mapping {
-                        flow: event.data.mapping_start.style == yaml::YAML_FLOW_MAPPING_STYLE,
-                        has_properties: !event.data.mapping_start.anchor.is_null()
-                            || !event.data.mapping_start.tag.is_null(),
-                    },
-                    span,
-                ),
-                yaml::YAML_SEQUENCE_START_EVENT => visit(
-                    Event::Sequence {
-                        has_properties: !event.data.sequence_start.anchor.is_null()
-                            || !event.data.sequence_start.tag.is_null(),
-                    },
-                    span,
-                ),
+                yaml::YAML_ALIAS_EVENT => CStr::from_ptr(event.data.alias.anchor.cast())
+                    .to_str()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|name| visit(Event::Alias(name), span)),
+                yaml::YAML_MAPPING_START_EVENT => {
+                    let mapping = event.data.mapping_start;
+                    optional_name(mapping.anchor).and_then(|anchor| {
+                        visit(
+                            Event::Mapping {
+                                flow: mapping.style == yaml::YAML_FLOW_MAPPING_STYLE,
+                                anchor,
+                                tagged: !mapping.tag.is_null(),
+                            },
+                            span,
+                        )
+                    })
+                }
+                yaml::YAML_SEQUENCE_START_EVENT => {
+                    let sequence = event.data.sequence_start;
+                    optional_name(sequence.anchor).and_then(|anchor| {
+                        visit(
+                            Event::Sequence {
+                                anchor,
+                                tagged: !sequence.tag.is_null(),
+                            },
+                            span,
+                        )
+                    })
+                }
+                yaml::YAML_DOCUMENT_START_EVENT => visit(Event::DocumentStart, span),
                 yaml::YAML_MAPPING_END_EVENT | yaml::YAML_SEQUENCE_END_EVENT => {
                     visit(Event::End, span)
                 }
@@ -165,7 +192,11 @@ pub(super) fn replace_field(input: &str, name: &str, value: &str) -> Result<Stri
         } else {
             ""
         };
-        let trailing = if input[span.clone()].ends_with('\n') { "\n" } else { "" };
+        let trailing = if input[span.clone()].ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
         output.replace_range(span, &format!("{leading}{value}{trailing}"));
     } else if flow {
         let comma = if members > 0 { ", " } else { "" };

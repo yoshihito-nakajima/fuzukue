@@ -226,6 +226,74 @@ fn incomplete_basis_is_visible_in_comparison() {
 }
 
 #[test]
+fn local_aliases_preserve_fingerprints_classification_and_review() {
+    let temp = corpus();
+    let root = Path::new(temp.path().file_name().unwrap());
+    fixture(root);
+    let records_file = "pool/records/moon.yaml";
+    let anchored = r#"
+- id: record-a
+  src: source-a
+  about: &north
+    system: 北
+  values: &values [true, 42, &label "月", *label]
+- id: record-b
+  src: &source source-b
+  about: {system: 南}
+- id: record-c
+  src: *source
+  same_data_as: record-a
+  about: *north
+  values: *values
+- id: record-d
+  src: *source
+  about: *north
+  value: 9000
+"#;
+    let expanded = anchored
+        .replace("about: &north\n    system: 北", "about: {system: 北}")
+        .replace("*north", "{system: 北}")
+        .replace("&values ", "")
+        .replace("&label ", "")
+        .replace("*label", "\"月\"")
+        .replace("*values", "[true, 42, \"月\", \"月\"]")
+        .replace("&source ", "")
+        .replace("*source", "source-b");
+    put(root, records_file, &expanded);
+    claim(
+        root,
+        "shared",
+        "evidence: [record-a, {record: record-b, condition: 雨}]\nsupports: [record-a, {record: record-b, condition: 雨}]\n",
+        "",
+    );
+    let initial = Harness::load(root).unwrap();
+    assert_eq!(
+        initial.statuses["shared"].classification,
+        Classification::Common
+    );
+    store_review(
+        root,
+        "shared",
+        "findings",
+        &initial.statuses["shared"].basis,
+    );
+    let expected = Harness::load(root).unwrap();
+    put(root, records_file, anchored);
+    claim(
+        root,
+        "shared",
+        "evidence: &evidence [record-a, {record: record-b, condition: 雨}]\nsupports: *evidence\n",
+        "",
+    );
+    let actual = Harness::load(root).unwrap();
+    assert_eq!(actual.statuses["shared"].review, "findings");
+    assert_eq!(
+        serde_json::to_value(actual.comparison()).unwrap(),
+        serde_json::to_value(expected.comparison()).unwrap()
+    );
+}
+
+#[test]
 fn reject_malformed_duplicate_and_oversized_inputs() {
     let temp = corpus();
     let root = Path::new(temp.path().file_name().unwrap());
@@ -244,7 +312,7 @@ fn reject_malformed_duplicate_and_oversized_inputs() {
         ),
         (
             "- &row {id: record-a, src: source-a}\n- *row",
-            "anchor or explicit tag",
+            "duplicate ID",
         ),
         ("[]\n---\n[]", "multiple YAML documents"),
     ] {
@@ -264,6 +332,22 @@ fn reject_malformed_duplicate_and_oversized_inputs() {
     put(root, "search/query.yaml", "{}");
     put(root, "src/mismatched.md", "---\nid: other-id\n---\n");
     assert!(format!("{:#}", Harness::load(root).unwrap_err()).contains("filename stem"));
+}
+
+#[test]
+fn cli_reports_alias_errors_with_the_input_path() {
+    let temp = corpus();
+    let root = Path::new(temp.path().file_name().unwrap());
+    let file = "pool/records/moon.yaml";
+    put(root, file, "- &loop [*loop]");
+    let output = Command::new(env!("CARGO_BIN_EXE_fuzukue-cards"))
+        .args(["--root", root.to_str().unwrap(), "literature", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains(file), "{stderr}");
+    assert!(stderr.contains("cyclic YAML alias *loop"), "{stderr}");
 }
 
 #[cfg(unix)]
@@ -320,4 +404,51 @@ fn synthetic_timing() {
         500
     );
     eprintln!("literature synthetic load: 5000 records, 500 claims, 2 sources in {elapsed:?}");
+}
+
+#[test]
+fn synthetic_shared_sequence_timing() {
+    const GROUPS: usize = 128;
+    const REFERENCES: usize = 3200;
+    let temp = corpus();
+    let root = Path::new(temp.path().file_name().unwrap());
+    source(root, "source-a");
+    let mut records = String::new();
+    for i in 0..GROUPS {
+        let values = (0..32)
+            .map(|n| (i * 32 + n).to_string())
+            .collect::<Vec<_>>();
+        writeln!(
+            records,
+            "- {{id: seed-{i}, src: source-a, values: &group-{i} [{}]}}",
+            values.join(", ")
+        )
+        .unwrap();
+    }
+    for i in 0..REFERENCES {
+        writeln!(
+            records,
+            "- {{id: record-{i}, src: source-a, values: *group-{}}}",
+            i % GROUPS
+        )
+        .unwrap();
+    }
+    put(root, "pool/records/moon.yaml", &records);
+    let start = Instant::now();
+    let loaded = Harness::load(root).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(loaded.summary().records, GROUPS + REFERENCES);
+    assert!(loaded.diagnostics.is_empty());
+    for i in 0..REFERENCES {
+        assert_eq!(
+            loaded.records[&format!("record-{i}")].fields["values"],
+            loaded.records[&format!("seed-{}", i % GROUPS)].fields["values"]
+        );
+    }
+    // Each row has 41 events including the sequence and mapping delimiters.
+    let events = 2 + (GROUPS + REFERENCES) * 41;
+    assert!(events <= 140_000);
+    eprintln!(
+        "literature synthetic load: {REFERENCES} references to {GROUPS} sequences, {events} expanded events in {elapsed:?}"
+    );
 }

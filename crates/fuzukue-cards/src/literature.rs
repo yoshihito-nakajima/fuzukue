@@ -12,7 +12,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 
-use self::format::{parse_yaml, python_json, sha8, space};
+use self::format::{python_json, sha8, space};
 use self::input::Input;
 use crate::{card_sections, split_frontmatter};
 
@@ -350,7 +350,7 @@ fn read_cards(
         let card = (|| -> Result<_> {
             let (front, body) =
                 split_frontmatter(&text).context("missing or incomplete YAML front matter")?;
-            let fields = mapping(parse_yaml(front)?)?;
+            let fields = mapping(input.parse_yaml(front)?)?;
             let id = id_field(&fields, "id")?;
             ensure!(
                 id == stem(&path)?,
@@ -373,7 +373,8 @@ fn read_cards(
 }
 
 fn read_yaml(input: &mut Input<'_>, path: &Path) -> Result<Value> {
-    parse_yaml(&input.read(path)?).with_context(|| format!("{}: invalid YAML", path.display()))
+    let text = input.read(path)?;
+    input.parse_yaml(&text).with_context(|| format!("{}: invalid YAML", path.display()))
 }
 
 fn mapping(value: Value) -> Result<Mapping> {
@@ -616,7 +617,7 @@ fn read_reviews(input: &mut Input<'_>) -> Result<BTreeMap<String, StoredReview>>
         return Ok(BTreeMap::new());
     };
     (|| {
-        mapping(parse_yaml(&text)?)?
+        mapping(input.parse_yaml(&text)?)?
             .into_iter()
             .map(|(id, value)| {
                 let id = id.as_str().context("expected review claim ID")?;
