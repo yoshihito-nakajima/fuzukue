@@ -113,9 +113,11 @@ depth, license and terms. Source depth uses a nonempty `depth` value first,
 then `records` for type `database`, `list` or `own` or nonempty `coverage`,
 and `bib` otherwise. The same depth appears in source and nested record details.
 Claim search histories use explicit `searches` and local search references.
-When `ids_file` is present, trimmed nonempty lines determine `hits`, and lines
-with a `decisions` key determine `screened`. Other search layouts use explicit
-metadata counts. A corpus containing only sources or records opens
+When `ids_file` is present, trimmed nonempty lines determine `hits`. A line is
+`screened` when it carries a JSON `decisions` key or its ID is a key in the
+search YAML's top-level `decisions` mapping. Each search is counted once per
+projection, even when several claims cite it. Other search
+layouts use explicit metadata counts. A corpus containing only sources or records opens
 as an atlas.
 
 Native navigation reads the map dictionary in `diagram/maps.yaml`, each

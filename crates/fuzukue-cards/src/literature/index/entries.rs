@@ -72,6 +72,8 @@ pub(super) fn project(
     };
 
     let mut summary_bytes = 0;
+    // A search can appear on many claims; count it once per projection.
+    let mut search_counts = BTreeMap::<&str, (usize, usize)>::new();
     let mut put = |summary: Json, detail: Json| -> Result<()> {
         let ordinal = entries.len();
         ensure!(ordinal < ENTRY_LIMIT, "too many literature entries");
@@ -157,16 +159,8 @@ pub(super) fn project(
                 .get(sid)
                 .map_or(&empty, |search| &search.fields);
             let counts = meta.get("ids_file").and_then(Value::as_str)
-                .and_then(|path| harness.search_id_files.get(Path::new(path)))
-                .map(|raw| {
-                    let lines: Vec<_> = raw.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-                    let screened = lines.iter().filter(|line| {
-                        serde_json::from_str::<Json>(line)
-                            .ok()
-                            .is_some_and(|row| row.get("decisions").is_some())
-                    }).count();
-                    (lines.len(), screened)
-                });
+                .and_then(|path| harness.search_id_files.get(Path::new(path)).map(|raw| (path, raw)))
+                .map(|(_, raw)| *search_counts.entry(sid).or_insert_with(|| count_search_ids(raw, meta)));
             let row = json!({
                 "id": sid, "date": field(meta, &["date", "searched_at"])?,
                 "hits": counts.map(|(hits, _)| hits.to_string()).unwrap_or(field(meta, &["hits"])?),
@@ -233,6 +227,28 @@ pub(super) fn project(
         }
     }
     Ok(entries)
+}
+
+fn count_search_ids(raw: &str, meta: &Mapping) -> (usize, usize) {
+    let decisions: BTreeSet<_> = meta.get("decisions")
+        .and_then(Value::as_mapping)
+        .into_iter()
+        .flat_map(Mapping::keys)
+        .filter_map(Value::as_str)
+        .collect();
+    let mut hits = 0;
+    let mut screened = 0;
+    for line in raw.split(['\r', '\n', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}'])
+        .map(|line| line.trim_matches(space)).filter(|line| !line.is_empty()) {
+        hits += 1;
+        let row = serde_json::from_str::<Json>(line).ok();
+        let inline = row.as_ref().is_some_and(|row| row.get("decisions").is_some());
+        let id = row.as_ref().and_then(|row| row.get("id")).and_then(Json::as_str).unwrap_or(line);
+        if inline || decisions.contains(id) {
+            screened += 1;
+        }
+    }
+    (hits, screened)
 }
 
 #[derive(Default)]

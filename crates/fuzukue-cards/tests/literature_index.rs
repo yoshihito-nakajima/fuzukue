@@ -60,6 +60,24 @@ fn link_ids(value: &Value, field: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
+fn same_directory_hardlinks_work(base: &Path) -> bool {
+    let probe = tempfile::NamedTempFile::new_in(base).unwrap();
+    let link = base.join("link-capability-probe");
+    let result = fs::hard_link(probe.path(), &link).is_ok();
+    if result {
+        fs::remove_file(link).unwrap();
+    }
+    result
+}
+
+fn shard_file_count(folder: &Path) -> usize {
+    fs::read_dir(folder).unwrap().map(|entry| {
+        let path = entry.unwrap().path();
+        if path.is_dir() { shard_file_count(&path) } else { 1 }
+    }).sum()
+}
+
 #[test]
 fn point_resolves_section_claims_and_refreshes_on_section_edits() {
     let (_temp, base, _) = synthetic();
@@ -172,6 +190,36 @@ fn source_depth_search_counts_and_evidence_order_refresh() {
     let search = &detail(&without_ids, &shards, "claim", "reader")["searches"][0];
     assert_eq!(search["hits"], "12");
     assert_eq!(search["screened"], "8");
+}
+
+#[test]
+fn plain_ids_match_search_yaml_decisions_and_share_counts() {
+    let (_temp, base, _) = synthetic();
+    let root = base.join("Lantern");
+    put(&root, "pool/claims/waiting.md", "---\nid: waiting\nsearches: [screening]\n---\nWaiting\n");
+    let ids = (0..133).map(|n| format!("doi:item-{n}\n")).collect::<String>();
+    let decisions = (0..133).map(|n| format!("  doi:item-{n}: include\n")).collect::<String>();
+    put(&root, "search/screening.txt", &ids);
+    put(&root, "search/screening.yaml", &format!("ids_file: search/screening.txt\ndecisions:\n{decisions}"));
+    let mut exporter = Exporter::new(&root, Options::default()).unwrap();
+    exporter.refresh().unwrap();
+    let (index, shards) = payload(&base);
+    for id in ["reader", "waiting"] {
+        let search = &detail(&index, &shards, "claim", id)["searches"][0];
+        assert_eq!(search["hits"], "133");
+        assert_eq!(search["screened"], "133");
+    }
+    let fewer = (0..132).map(|n| format!("  doi:item-{n}: include\n")).collect::<String>();
+    put(&root, "search/screening.yaml", &format!(
+        "ids_file: search/screening.txt\ndecisions:\n{fewer}  doi:outside: include\n"
+    ));
+    assert!(exporter.refresh().unwrap().published);
+    let (index, shards) = payload(&base);
+    for id in ["reader", "waiting"] {
+        let search = &detail(&index, &shards, "claim", id)["searches"][0];
+        assert_eq!(search["hits"], "133");
+        assert_eq!(search["screened"], "132");
+    }
 }
 
 fn synthetic() -> (TempDir, PathBuf, Options) {
@@ -427,6 +475,8 @@ fn aggregate_and_split_evidence_have_matching_links() {
 #[test]
 fn fresh_repeat_one_change_and_invalid_refresh() {
     let (_temp, base, _) = synthetic();
+    #[cfg(unix)]
+    let hardlinks_work = same_directory_hardlinks_work(&base);
     let root = base.join("Lantern");
     let records = (0..1000)
         .map(|i| format!("- id: atlas-{i:04}\n  src: ledger\n  about: Loan {i}\n"))
@@ -458,8 +508,22 @@ fn fresh_repeat_one_change_and_invalid_refresh() {
     assert_ne!(changed.generation, fresh.generation);
     assert_eq!(changed.changed_files, 2);
     #[cfg(unix)]
-    assert_eq!(changed.reused_details, 1004);
+    if hardlinks_work {
+        assert_eq!(changed.reused_details, 1004);
+    } else {
+        assert_eq!(changed.reused_details, 0);
+        assert_eq!(changed.written_files, shard_file_count(&old_shards) + 1);
+    }
     let (current, new_shards) = payload(&base);
+    #[cfg(unix)]
+    if !hardlinks_work {
+        assert!(old_shards.is_dir());
+        for (ordinal, entry) in manifest["entries"].as_array().unwrap().iter().enumerate() {
+            if entry["id"] == "atlas-0123" { continue; }
+            let name = format!("{}/{ordinal}.json", ordinal / 100);
+            assert_eq!(fs::read(old_shards.join(&name)).unwrap(), fs::read(new_shards.join(name)).unwrap());
+        }
+    }
     assert_eq!(
         detail(&manifest, &old_shards, "record", "atlas-0123")["record"]["about"],
         "Loan 123"
