@@ -20,7 +20,7 @@ Use `secretaire research-harness book --root WORKSPACE` followed by one of these
 Deck and output arguments are relative to the workspace.
 
 - `structure BOOK` returns ordered course section keys and card IDs alongside the complete layout. Heading and proof entries stay in their original order in the layout.
-- For a legacy pool, use `structure BOOK --route SLUG`, then `excerpt BOOK --route SLUG --section KEY` or `--card ID`. These read `route/SLUG/route.yaml`, `pool/` and the reachable routes' `cards/` directories without conversion. `includes` lists route slugs in reading order. Each dependency appears once before its parent in `route_order`. Use the combined `sections` for selection and `layout` for the selected route’s original spellings. Card `aliases` lists resolve to a single ID. Ambiguous names and cyclic includes stop the export. Inspect `sources` and `proves` on individual cards. Use the listed proof card ID to read a separate proof. A catalogue entry alone does not verify the original.
+- For a legacy pool, use `structure BOOK --route SLUG`, then `excerpt BOOK --route SLUG --section KEY` or `--card ID`. These read `route/SLUG/route.yaml`, `pool/` and the reachable routes' `card/` or `cards/` directories without conversion. `includes` lists route slugs in reading order. Each dependency appears once before its parent in `route_order`. Use the combined `sections` for selection and `layout` for the selected route’s original spellings. Card `aliases` lists resolve to a single ID. Ambiguous names and cyclic includes stop the export. Inspect `sources` and `proves` on individual cards. Use the listed proof card ID to read a separate proof. A catalogue entry alone does not verify the original.
 - `excerpt BOOK --section KEY` or `excerpt BOOK --card ID` exports JSON with the selected card text, its file and line range, and the hash of the exported text. Read each manuscript range's status before citing it. A matching manuscript hash verifies the recorded original range. The current card may have been edited independently.
 - `course-structure LECTURE` produces a `structure.yaml` draft from written and done sections, in the order recorded in `course.toml`. Keep the lecture deck separate from the book. Review the draft before applying it to an existing outline.
 - `sync BOOK` emits the source drift and theorem coverage report. An outstanding finding or lack of tracked sources produces exit status 1.
@@ -37,4 +37,11 @@ Structure, excerpt and outline output goes to stdout by default. Use `--out FILE
 
 ## Differences from upstream
 
-Legacy routes support read-only section and card selection. Inspect the recorded `owner_route` on the excerpt. Pool writes, ownership changes, saving a legacy outline and legacy sync remain unsupported. Keep any edited route and its comments in place. Choose a new output file for excerpts. The importer has no `--lines`, `--map` or `--owner`, A1-A6 classification, `labo book` command suite or `verify_import` coverage report. The guide lists the migration stages in fuzukue's terms.
+For a legacy outline, `save BOOK --route SLUG --out COPY.yaml` copies the unexpanded YAML byte for byte to a fresh file. Use `sync BOOK --route SLUG` for a read-only comparison of imported Body fingerprints against anchors and recorded manuscript hashes. Look at `findings` and `checked`. Do not refresh an anchor as a side effect.
+
+Only with explicit approval, edit one imported `legacy: true` Markdown pool card by its canonical ID. Obtain the whole-file `revision` from a fresh excerpt before **each** operation.
+
+- `set-owner BOOK --route SLUG --card ID --revision SHA256 --owner NEW_ROUTE` updates only `owner_route`. The destination must already list this card. A3 proof selection (`owner`) and borrowing records remain separate.
+- `save BOOK --route SLUG --card ID --revision SHA256 --from FILE` replaces the imported Body section from a workspace-relative text file. Supply no headings, front matter or reviews. Keep inline comments for manual reconciliation. Reinspect and sync after the edit.
+
+Choose a new output file for excerpts. The importer has no `--lines`, `--map` or `--owner`, A1-A6 classification, `labo book` command suite or `verify_import` coverage report. The guide lists the migration stages in fuzukue's terms.

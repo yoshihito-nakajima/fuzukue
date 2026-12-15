@@ -56,7 +56,37 @@ fuzukue-cards --root WORKSPACE book excerpt BOOK --route SLUG --card ID
 `includes` にルート名のリストがあるときは、各ルートを指定順に一度ずつ取り込み元より先に読む。
 `route_order` で訪問順を、`sections` で全体の節キーを確認する。`layout` は選んだルートの元の配置を保つ。
 カードの `aliases` リストにある別名は正規 ID に解決する。循環、ルートの欠落、別名の重複はエラーになる。
-`owner_route` は記録されていれば抜粋に含む。所有権の変更、旧形式への書き出し、旧形式での `sync` は対象外。
+ルート固有カードは旧版の `route/SLUG/card/` と `cards/` の両方を読む。節に `key` がないときは
+`id` を使う。抜粋にはカードファイル全体の SHA-256 を `revision` に、記録された
+`owner_route`（担当ルート）と `owner`（A3 の代表証明）を別々に返す。
+
+### 旧形式の保存と照合
+
+`book save BOOK --route SLUG --out COPY.yaml` は選んだ `route.yaml` をコメントや改行を含めて
+未使用の出力先へコピーする。取り込み先を展開して元のルートに書き戻す処理は行わない。
+
+次の操作は旧インポーターが作った `legacy: true` のプールカードを**直接更新**する。
+対象の正規 ID と変更内容について利用者の承認を得る。毎回 `excerpt` で最新の
+`cards[].revision` を取得し、部位の `sha256` と取り違えないようにする。
+
+```sh
+fuzukue-cards --root WORKSPACE book excerpt BOOK --route old --card lemma
+fuzukue-cards --root WORKSPACE book set-owner BOOK --route old --card lemma --revision SHA256 --owner new
+# 変更後に抜粋を取り直してから、新しい revision を使う
+fuzukue-cards --root WORKSPACE book save BOOK --route new --card lemma --revision NEW_SHA256 --from draft.txt
+fuzukue-cards --root WORKSPACE book sync BOOK --route new
+```
+
+`set-owner` は対象カードを掲載する既存ルートを指定する。変更するのは `owner_route` だけで、
+A3 の `owner`、証明の所属、借用記録は変えない。`--from` は本文だけの UTF-8 ファイルを
+ワークスペース相対で指定する。`## 本文` または英語の Body 節を一つだけ持つカードで、
+前付けとレビュー等の別節を保持する。本文中に HTML コメントがある場合や、同時編集、
+曖昧なメタデータ、リンクされた書き込み先を検出した場合は保存を中止する。
+
+`sync --route` は選んだ節のカードについて、旧版の `anchors` と原稿範囲のハッシュを
+読み取り専用で照合する。旧インポート本文の指紋は種類、variant、空白を正規化した本文から計算する。
+新しい指紋は `fingerprints` に出る。未対応形式の参照先を `unverified` とし、
+不一致・欠落や照合対象がゼロの場合は終了コード 1 を返す。レビューとアンカーの更新は行わない。
 
 ## 取り込んで開く
 

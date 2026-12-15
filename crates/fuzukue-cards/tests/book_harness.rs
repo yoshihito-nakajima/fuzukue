@@ -541,3 +541,125 @@ fn ambiguous_aliases_invalid_includes_and_cycles_fail_before_export() {
         assert_eq!(snapshot(root), before);
     }
 }
+
+#[test]
+fn imported_pool_edit_is_revision_checked_and_preserves_reviews_and_proof_owner() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let old = root.join("old");
+    for name in ["first", "second"] {
+        let route = old.join("route").join(name);
+        fs::create_dir_all(route.join("card")).unwrap();
+        fs::write(
+            route.join("route.yaml"),
+            "# Review comment\nsections:\n- id: chapter\n  title: Title\n  items: [lemma, glue]\n",
+        )
+        .unwrap();
+    }
+    // The legacy fingerprint is SHA256("A2\nunclassified\nbody:Original result.")[:8].
+    fs::write(
+        old.join("route/first/card/glue.md"),
+        "---\nid: glue\nkind: B1\nanchors: {lemma: 6d7710f7}\n---\n## 本文\nBridge\n",
+    )
+    .unwrap();
+    fs::create_dir_all(old.join("pool/math")).unwrap();
+    let path = old.join("pool/math/lemma.md");
+    let original="---\nid: lemma\nkind: A2\nvariant: unclassified\nlegacy: true\naliases: [lem:orig]\nowner_route: first  # keep\n---\n## 本文\n\nOriginal result.\n\n## Review\nDo not overwrite.\n".replace('\n',"\r\n");
+    fs::write(&path, &original).unwrap();
+    let proof = old.join("pool/math/proof-lemma.md");
+    fs::write(&proof,"---\nid: proof-lemma\nkind: A3\nlegacy: true\nowner: true\nproves: lemma\n---\n## 本文\nProof.\n").unwrap();
+    let proof_before = fs::read(&proof).unwrap();
+    let inspect = [
+        "book", "excerpt", "old", "--route", "first", "--card", "lem:orig",
+    ];
+    let result = json(root, &inspect);
+    let revision = result["cards"][0]["revision"].as_str().unwrap();
+    assert_eq!(
+        revision,
+        format!("{:x}", Sha256::digest(original.as_bytes()))
+    );
+    let check = ["book", "sync", "old", "--route", "first"];
+    assert_eq!(json(root, &check)["fingerprints"]["lemma"], "6d7710f7");
+    let copy = [
+        "book",
+        "save",
+        "old",
+        "--route",
+        "first",
+        "--out",
+        "copy.yaml",
+    ];
+    ok(root, &copy);
+    assert!(!cli(root, &copy).status.success());
+    assert_eq!(
+        fs::read(old.join("route/first/route.yaml")).unwrap(),
+        fs::read(root.join("copy.yaml")).unwrap()
+    );
+    let change = |owner: &str| {
+        cli(
+            root,
+            &[
+                "book",
+                "set-owner",
+                "old",
+                "--route",
+                "first",
+                "--card",
+                "lemma",
+                "--revision",
+                revision,
+                "--owner",
+                owner,
+            ],
+        )
+    };
+    assert!(!change("../escape").status.success());
+    assert!(change("second").status.success());
+    assert!(!change("first").status.success());
+    let next = original.replace("owner_route: first", "owner_route: second");
+    assert_eq!(fs::read_to_string(&path).unwrap(), next);
+    let result = json(root, &inspect);
+    let current = result["cards"][0]["revision"].as_str().unwrap();
+    let save = |rev: &str| {
+        cli(
+            root,
+            &[
+                "book",
+                "save",
+                "old",
+                "--route",
+                "first",
+                "--card",
+                "lemma",
+                "--revision",
+                rev,
+                "--from",
+                "draft.txt",
+            ],
+        )
+    };
+    fs::write(root.join("draft.txt"), "## Review\nReplace").unwrap();
+    assert!(!save(current).status.success());
+    fs::write(root.join("draft.txt"), "Revised\nresult.\n").unwrap();
+    assert!(!save(revision).status.success());
+    assert!(save(current).status.success());
+    assert!(!save(current).status.success());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        next.replace("Original result.", "Revised\r\nresult.")
+    );
+    assert_eq!(fs::read(proof).unwrap(), proof_before);
+    let sync = cli(root, &check);
+    assert!(!sync.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&sync.stdout).unwrap()["findings"][0]["status"],
+        "stale"
+    );
+    #[cfg(unix)]
+    {
+        let result = json(root, &inspect);
+        let current = result["cards"][0]["revision"].as_str().unwrap();
+        fs::hard_link(&path, root.join("review.md")).unwrap();
+        assert!(!save(current).status.success());
+    }
+}

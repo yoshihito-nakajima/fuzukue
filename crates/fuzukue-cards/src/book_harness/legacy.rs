@@ -12,6 +12,8 @@ use super::{course, load_cards, workspace_paths, DeckConfig, Graph};
 pub(super) struct Route {
     pub slug: String,
     pub layout: Value,
+    pub revision: String,
+    pub revisions: BTreeMap<String, String>,
     pub sections: Vec<course::BookSection>,
     pub order: Vec<String>,
     pub graph: Graph,
@@ -33,7 +35,9 @@ impl Route {
         let mut ordered = Vec::new();
         let mut order = Vec::new();
         cfg.dirs = vec!["pool".into()];
-        for (name, layout) in &routes {
+        for (name, layout, _) in &routes {
+            cfg.dirs
+                .push(PathBuf::from("route").join(name).join("card"));
             cfg.dirs
                 .push(PathBuf::from("route").join(name).join("cards"));
             order.push(name.clone());
@@ -42,7 +46,14 @@ impl Route {
                 let sections = sections
                     .as_sequence()
                     .with_context(|| format!("invalid sections in route {name}"))?;
-                ordered.extend(sections.iter().cloned());
+                for mut section in sections.iter().cloned() {
+                    if let Some(id) = section.get("id").and_then(Value::as_str).map(str::to_owned) {
+                        if section["key"].is_null() {
+                            section["key"] = Value::String(id);
+                        }
+                    }
+                    ordered.push(section);
+                }
             } else {
                 ensure!(
                     layout["includes"]
@@ -60,9 +71,11 @@ impl Route {
         let mut graph = load_cards(workspace, deck, cfg)?;
         let mut aliases = BTreeMap::new();
         let mut metadata = BTreeMap::new();
+        let mut revisions = BTreeMap::new();
         for (id, card) in &mut graph.cards {
             let path = workspace_paths::resolve(workspace, deck, &card.path)?;
             let text = fs::read_to_string(path)?;
+            revisions.insert(id.clone(), super::pool::digest(text.as_bytes()));
             let (front, body) =
                 crate::split_frontmatter(&text).context("missing pool card metadata")?;
             let fields: Value = serde_yaml::from_str(front)?;
@@ -79,6 +92,11 @@ impl Route {
                         .as_str()
                         .filter(|s| !s.trim().is_empty())
                         .with_context(|| format!("invalid alias for {id}"))?;
+                    // import_tex.py includes the original label as an alias,
+                    // even when that label already is the canonical ID.
+                    if alias == id {
+                        continue;
+                    }
                     ensure!(
                         aliases.insert(alias.to_owned(), id.clone()).is_none(),
                         "ambiguous book alias {alias}"
@@ -86,7 +104,9 @@ impl Route {
                 }
             }
             if card.statement.is_none() {
-                card.statement = crate::markdown::section(&text, body, "本文");
+                card.statement = crate::markdown::section(&text, body, "本文")
+                    .or_else(|| crate::markdown::section(&text, body, "Body (imported text)"))
+                    .or_else(|| crate::markdown::section(&text, body, "Body"));
             }
             if card.proof.is_none() {
                 card.proof = crate::markdown::section(&text, body, "証明");
@@ -108,10 +128,12 @@ impl Route {
                 seen.insert(id.clone())
             });
         }
-        let (slug, layout) = routes.pop().context("missing selected route")?;
+        let (slug, layout, revision) = routes.pop().context("missing selected route")?;
         Ok(Self {
             slug,
             layout,
+            revision,
+            revisions,
             sections,
             order,
             graph,
@@ -131,7 +153,7 @@ fn visit(
     name: &str,
     active: &mut BTreeSet<String>,
     seen: &mut BTreeSet<String>,
-    routes: &mut Vec<(String, Value)>,
+    routes: &mut Vec<(String, Value, String)>,
 ) -> Result<()> {
     ensure!(
         !name.is_empty()
@@ -168,6 +190,10 @@ fn visit(
     }
     active.remove(name);
     seen.insert(name.to_owned());
-    routes.push((name.to_owned(), layout));
+    routes.push((
+        name.to_owned(),
+        layout,
+        super::pool::digest(text.as_bytes()),
+    ));
     Ok(())
 }

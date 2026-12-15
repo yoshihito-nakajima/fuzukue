@@ -1,6 +1,7 @@
-//! Local Book exports. Source decks and course ledgers are read-only inputs.
+//! Local Book exports and revision-checked updates of imported Markdown pool cards.
 
 mod legacy;
+mod pool;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -16,7 +17,10 @@ use sha2::{Digest, Sha256};
 use crate::{course, reading_sync, workspace_paths, Card, CardPart, DeckConfig, Graph};
 
 pub const USAGE: &str = "fuzukue-cards [--root WORKSPACE] book structure <book> [--route SLUG] [--out FILE]
-fuzukue-cards [--root WORKSPACE] book sync <book>
+fuzukue-cards [--root WORKSPACE] book sync <book> [--route SLUG]
+fuzukue-cards [--root WORKSPACE] book save <book> --route SLUG --out FILE
+fuzukue-cards [--root WORKSPACE] book save <book> --route SLUG --card ID --revision SHA256 --from FILE
+fuzukue-cards [--root WORKSPACE] book set-owner <book> --route SLUG --card ID --revision SHA256 --owner ROUTE
 fuzukue-cards [--root WORKSPACE] book excerpt <book> [--route SLUG] (--section KEY | --card ID) [--out FILE]
 fuzukue-cards [--root WORKSPACE] book course-structure <lecture> [--out FILE]";
 
@@ -30,7 +34,11 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
         bail!("{USAGE}")
     };
     let workspace = workspace.canonicalize()?;
+    let requested = workspace.join(deck);
     let deck = workspace_paths::resolve(&workspace, &workspace, Path::new(deck))?;
+    if matches!(command.as_str(), "save" | "set-owner") {
+        ensure!(deck == requested, "use the original book path for edits");
+    }
     ensure!(
         deck.is_dir(),
         "expected a deck directory: {}",
@@ -39,7 +47,11 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
     let mut cfg = DeckConfig::read_in_workspace(&deck, &workspace)?;
     let (route, options) = match options {
         [flag, slug, rest @ ..]
-            if flag == "--route" && matches!(command.as_str(), "structure" | "excerpt") =>
+            if flag == "--route"
+                && matches!(
+                    command.as_str(),
+                    "structure" | "excerpt" | "sync" | "save" | "set-owner"
+                ) =>
         {
             (
                 Some(legacy::Route::load(&workspace, &deck, &mut cfg, slug)?),
@@ -52,12 +64,29 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
         ("structure", output) => {
             let out = output_path(&workspace, output)?;
             let result = if let Some(route) = route {
-                json!({ "sections": route.sections, "layout": route.layout, "route_order": route.order })
+                json!({ "sections": route.sections, "layout": route.layout, "route_order": route.order, "route_revision": route.revision })
             } else {
                 let (layout, sections) = layout(&workspace, &deck, &cfg)?;
                 json!({ "sections": sections, "layout": layout })
             };
             emit_json(out.as_deref(), &result)?;
+        }
+        ("save", [flag, _]) if flag == "--out" => {
+            let route = route.context("save requires --route")?;
+            let path = deck.join("route").join(route.slug).join("route.yaml");
+            let data = fs::read(path)?;
+            ensure!(
+                pool::digest(&data) == route.revision,
+                "outline changed while copying"
+            );
+            emit(output_path(&workspace, options)?.as_deref(), &data)?;
+        }
+        ("save" | "set-owner", _) => {
+            let route = route.context("pool updates require --route")?;
+            pool::update(&workspace, &deck, &route, command, options)?;
+        }
+        ("sync", []) if route.is_some() => {
+            return pool::sync(&workspace, &deck, &cfg, route.as_ref().unwrap());
         }
         ("sync", []) => {
             let report = reading_sync::check(&workspace, &deck)?;
@@ -238,6 +267,10 @@ struct ExcerptCard {
     aliases: Value,
     #[serde(skip_serializing_if = "Value::is_null")]
     owner_route: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    owner: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
     manuscript_ranges: Vec<ManuscriptRange>,
     parts: Vec<ExcerptPart>,
 }
@@ -359,6 +392,8 @@ fn excerpt<'a>(
             "book card {id} has no statement, proof or standalone Markdown body"
         );
         cards.push(ExcerptCard {
+            revision: route.as_ref().and_then(|r| r.revisions.get(&id).cloned()),
+            owner: metadata["owner"].clone(),
             id,
             title: card.title,
             kind: card.kind,
