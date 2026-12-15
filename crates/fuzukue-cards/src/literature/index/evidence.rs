@@ -483,6 +483,7 @@ pub(super) fn graph(
         )?;
     }
 
+    let mut sections = BTreeMap::<String, Option<Vec<String>>>::new();
     for (kind, path) in [
         ("section", "pool/sections.yaml"),
         ("point", "pool/points.yaml"),
@@ -495,6 +496,15 @@ pub(super) fn graph(
         };
         documents.extend(markdown_documents(input, folder)?);
         for (id, meta) in documents {
+            if kind == "section" && token(&id) {
+                let claims = targets(&meta, &["main", "also"], Some(ns)).collect();
+                // A duplicate section has no single claim list to resolve.
+                if sections.contains_key(&id) {
+                    sections.insert(id.clone(), None);
+                } else {
+                    sections.insert(id.clone(), Some(claims));
+                }
+            }
             let mut refs: Vec<String> = targets(&meta, &["ext"], None)
                 .chain(targets(
                     &meta,
@@ -516,6 +526,18 @@ pub(super) fn graph(
                             &["main", "also", "says", "against"],
                             Some(ns),
                         ));
+                    } else if let Some(id) = section.as_str() {
+                        let local = split(id)
+                            .filter(|(owner, _)| *owner == ns)
+                            .map(|(_, id)| id)
+                            .or_else(|| token(id).then_some(id));
+                        if let Some(Some(claims)) = local.and_then(|id| sections.get(id)) {
+                            ensure!(
+                                refs.len() + claims.len() <= EDGE_LIMIT,
+                                "too many evidence references"
+                            );
+                            refs.extend(claims.iter().cloned());
+                        }
                     }
                 }
             }

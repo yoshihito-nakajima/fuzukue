@@ -51,6 +51,89 @@ fn evidence(manifest: &Value, shards: &Path, id: &str) -> (Value, Value) {
     (summary.clone(), data)
 }
 
+fn link_ids(value: &Value, field: &str) -> Vec<String> {
+    value[field]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|link| link["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn point_resolves_section_claims_and_refreshes_on_section_edits() {
+    let (_temp, base, _) = synthetic();
+    let root = base.join("Lantern");
+    put(&root, "pool/sections.yaml", "first: {main: reader, also: [waiting, reader]}\nsecond: {main: waiting, also: [absent, reader]}\n");
+    put(&root, "pool/points.yaml", "observation: {sections: [first, second, first, missing], claims: {main: reader}, records: [survey]}\n");
+    let mut exporter = Exporter::new(&root, Options::default()).unwrap();
+    exporter.refresh().unwrap();
+    let (index, shards) = payload(&base);
+    let point = evidence(&index, &shards, "lit:observation").1;
+    assert_eq!(
+        link_ids(&point, "links"),
+        [
+            "lit:first",
+            "lit:second",
+            "lit:missing",
+            "lit:survey",
+            "lit:reader",
+            "lit:waiting",
+            "lit:absent"
+        ]
+    );
+    assert_eq!(point["links"][2]["status"], "missing");
+    let incoming = link_ids(&evidence(&index, &shards, "lit:waiting").1, "incoming");
+    assert!(incoming.contains(&"lit:observation".to_owned()));
+    assert_eq!(
+        incoming
+            .iter()
+            .filter(|id| id.as_str() == "lit:observation")
+            .count(),
+        1
+    );
+
+    put(
+        &root,
+        "pool/sections.yaml",
+        "first: {main: reader}\nsecond: {main: absent}\n",
+    );
+    assert!(exporter.refresh().unwrap().published);
+    let (updated, shards) = payload(&base);
+    assert_eq!(
+        link_ids(&evidence(&updated, &shards, "lit:observation").1, "links"),
+        [
+            "lit:first",
+            "lit:second",
+            "lit:missing",
+            "lit:survey",
+            "lit:reader",
+            "lit:absent"
+        ]
+    );
+    assert!(
+        !link_ids(&evidence(&updated, &shards, "lit:waiting").1, "incoming")
+            .contains(&"lit:observation".to_owned())
+    );
+
+    put(&root, "pool/sections.yaml", "first: {main: [invalid}\n");
+    assert!(exporter.refresh().is_err());
+    assert_eq!(payload(&base).0, updated);
+    fs::remove_file(root.join("pool/sections.yaml")).unwrap();
+    assert!(exporter.refresh().unwrap().published);
+    let (removed, shards) = payload(&base);
+    assert_eq!(
+        link_ids(&evidence(&removed, &shards, "lit:observation").1, "links"),
+        [
+            "lit:first",
+            "lit:second",
+            "lit:missing",
+            "lit:survey",
+            "lit:reader"
+        ]
+    );
+}
+
 fn synthetic() -> (TempDir, PathBuf, Options) {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
@@ -254,6 +337,16 @@ fn split_layout_refresh_and_reverse_evidence() {
 fn aggregate_and_split_evidence_have_matching_links() {
     let (_temp, base, _) = synthetic();
     let root = base.join("Lantern");
+    put(
+        &root,
+        "pool/sections.yaml",
+        "summary: {title: Loan summary, main: reader, also: [waiting, reader]}\n",
+    );
+    put(
+        &root,
+        "pool/points.yaml",
+        "observation: {sections: [summary], records: [survey]}\n",
+    );
     let mut exporter = Exporter::new(&root, Options::default()).unwrap();
     exporter.refresh().unwrap();
     let (aggregate, shards) = payload(&base);
@@ -264,12 +357,12 @@ fn aggregate_and_split_evidence_have_matching_links() {
     put(
         &root,
         "pool/sections/summary.md",
-        "---\nid: summary\ntitle: Loan summary\nclaims: [reader]\n---\n",
+        "---\nid: summary\ntitle: Loan summary\nmain: reader\nalso: [waiting, reader]\n---\n",
     );
     put(
         &root,
         "pool/points/observation.md",
-        "---\nid: observation\nrecords: [survey]\n---\n",
+        "---\nid: observation\nsections: [summary]\nrecords: [survey]\n---\n",
     );
     let unchanged = exporter.refresh().unwrap();
     assert!(!unchanged.published);
