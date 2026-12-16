@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-const EXAMPLE: &str = include_str!("../../../docs/examples/inhibitor-case/inhibitors/demo.json");
+const EXAMPLE: &str = include_str!("../../../tests/fixtures/inhibitor-case/inhibitors/demo.json");
 const STAGES: [&str; 8] = [
     "00_今回の実験",
     "01_製品情報",
@@ -410,7 +410,7 @@ fn inhibitor_case_rejects_malformed_passages_and_size_limits() {
 
 fn lecture() -> Value {
     serde_json::from_str(include_str!(
-        "../../../docs/examples/inhibitor-case/inhibitors/lecture.json"
+        "../../../tests/fixtures/inhibitor-case/inhibitors/lecture.json"
     ))
     .unwrap()
 }

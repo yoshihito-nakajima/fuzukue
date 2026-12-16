@@ -146,4 +146,3 @@ function studySlides(pages) {
     overrides.join('')+'</Types>');
   return studyZip(files);
 }
-

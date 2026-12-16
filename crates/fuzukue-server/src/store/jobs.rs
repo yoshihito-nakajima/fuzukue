@@ -1109,15 +1109,9 @@ impl Store {
                 Some(_) => false,
                 None => status == "completed" || snapshot.is_some(), // legacy checkpoints
             };
-            let current = !user_cancelled && !matches!(status, "cancelled" | "interrupted")
+            let current = !user_cancelled && cancellation_reason.is_none() && !matches!(status, "cancelled" | "interrupted")
                 && followups.is_none() && !outcome.is_some_and(|o| o.kind == AgentOutcome::Blocked);
-            let has_worker_result = reported_outcome.is_some_and(|outcome| outcome != "unreported")
-                || snapshot.is_some()
-                || remote.as_ref().is_some_and(|checkpoint| {
-                    checkpoint["has_saved_worker_output"] == true
-                });
-            let may_close_todos = current && successful_result && cancellation_reason.is_none()
-                && (status != "failed" || has_worker_result);
+            let may_close_todos = current && successful_result;
             let completed_todos = todos::finish_worker_links(tx, &job.id, may_close_todos, &evidence)?;
             let open = tx.prepare(
                 "UPDATE worker_prompts SET closed = 1 WHERE job_id = ?1 AND closed = 0 RETURNING id",

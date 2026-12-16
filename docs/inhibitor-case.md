@@ -2,7 +2,7 @@
 
 ## 一つの比較を読むための入力
 
-最初に [主論文と図を読む合成例 lecture.json](examples/inhibitor-case/inhibitors/lecture.json) を開いてください。下の手順で `demo` を `lecture` に置き換えると、主論文の選定から口頭説明、報告書まで確認できます。製品ページのパス、掲載箇所、文献番号、数値はすべて説明用の架空の値です。外部照会は行いません。空の `init` から始める場合も、この例の `sources[2]` と `report` が記入見本です。
+最初に [主論文と図を読む合成例 lecture.json](../tests/fixtures/inhibitor-case/inhibitors/lecture.json) を開いてください。下の手順で `demo` を `lecture` に置き換えると、主論文の選定から口頭説明、報告書まで確認できます。製品ページのパス、掲載箇所、文献番号、数値はすべて説明用の架空の値です。外部照会は行いません。空の `init` から始める場合も、この例の `sources[2]` と `report` が記入見本です。
 
 1. 製品の表示名は `product.label` に残します。品番やウェル名を含むときは薬剤名を `product.compound` に別記します。省略時はラベル全体を使います。`current.drug`、実験の `conditions.drug`、比較の `drug` を同じ表記にそろえます。標的名だけの一致や部分一致は採用しません。
 2. 一次論文は `kind: primary`。製品ページで実際に掲載を確かめたら、その論文の `tocris` に `product`（薬剤名）、`page`（Tocris 製品ページの HTTPS URL）、`locator`（欄内の項目番号など）、`verified: true` を記録します。`role` は Background References なら `background`、Citations なら `citation`。掲載確認と論文中の使用確認は別です。
@@ -34,7 +34,7 @@
 
 ## 比較を保留する例
 
-[合成例の全入力 JSON](examples/inhibitor-case/inhibitors/demo.json) に、増殖中に薬剤を添加した今回の実験と、同じ細胞モデルで培地だけを切り替えた架空の一次研究を収録しています。試料・ラン ID、文献、製品はすべて架空です。例ではキナーゼ活性とタンパク質を測定した箇所を追えます。今回の曝露と mRNA の方向は保留になります。
+[合成例の全入力 JSON](../tests/fixtures/inhibitor-case/inhibitors/demo.json) に、増殖中に薬剤を添加した今回の実験と、同じ細胞モデルで培地だけを切り替えた架空の一次研究を収録しています。試料・ラン ID、文献、製品はすべて架空です。例ではキナーゼ活性とタンパク質を測定した箇所を追えます。今回の曝露と mRNA の方向は保留になります。
 
 ## 合成例から始める
 
@@ -42,7 +42,7 @@ macOS または Linux で、リポジトリのルートから例を空のロー�
 
 ```sh
 mkdir -p ./inhibitor-pilot/inhibitors
-cp docs/examples/inhibitor-case/inhibitors/demo.json ./inhibitor-pilot/inhibitors/demo.json
+cp tests/fixtures/inhibitor-case/inhibitors/demo.json ./inhibitor-pilot/inhibitors/demo.json
 fuzukue-cards --root ./inhibitor-pilot literature inhibitor plan demo
 ```
 

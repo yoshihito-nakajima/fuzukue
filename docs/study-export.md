@@ -3,13 +3,13 @@
 `reading-companion study` は UTF-8 の原稿から、スクリプト・スタイル・教材を一つに収めた**個人用 HTML** を作る。外部サービスやサーバーは不要。[Files の「編集・出力」](study-reader.md#個人用の写しを編集する)でも同じ Rust API を使える。
 
 ```sh
-reading-companion study crates/fuzukue-reading/examples/tide.study.md --out tide.html
+reading-companion study crates/fuzukue-reading/tests/fixtures/tide.study.md --out tide.html
 ```
 
 未インストールの場合はリポジトリのルートで次を実行する。
 
 ```sh
-cargo run --offline --locked -p fuzukue-reading --bin reading-companion -- study crates/fuzukue-reading/examples/tide.study.md --out tide.html
+cargo run --offline --locked -p fuzukue-reading --bin reading-companion -- study crates/fuzukue-reading/tests/fixtures/tide.study.md --out tide.html
 ```
 
 出力先の既存 HTML は置換される。原稿は書き換えない。例の観測値と資料は架空で、2 節目の PDF は未添付。原文だけでも読める。配布の練習では 1 節目だけを選ぶ。
@@ -65,7 +65,7 @@ pub fn render(input: &str) -> anyhow::Result<String> // fuzukue_reading::study
 
 入力はフェンスを含む全文。ファイルシステム、シェル、ネットワークにはアクセスしない。成功時に自己完結した個人用 HTML を返す。原稿はデータとして埋め込み、スクリプトは固定アセットのハッシュで制限する。ホスト側は信頼できない HTML を特権付き WebView で実行しない。生成物の外部リンク・ダウンロードはブラウザー側の機能に依存する。
 
-形式は [架空の教材](../crates/fuzukue-reading/examples/tide.study.md) を参照。開始行はバッククォート三つに続けて `fuzukue-study`、続いて JSON オブジェクト一つ、最終行はバッククォート三つ。前後の本文、未知のキー、HTML タグ、重複した節 ID はエラーになる。
+形式は [架空の教材](../crates/fuzukue-reading/tests/fixtures/tide.study.md) を参照。開始行はバッククォート三つに続けて `fuzukue-study`、続いて JSON オブジェクト一つ、最終行はバッククォート三つ。前後の本文、未知のキー、HTML タグ、重複した節 ID はエラーになる。
 
 - 必須は `version`（整数 1）、`id`、`title`、空でない `sections`。節では `id`、`chapter`、`title`、`lecture`、`source` が必須。任意で `translation`、`notes`、`figure`。
 - `source` は `title`、`location`、`rights` が必須。`original`、`quote`、`url`（HTTP / HTTPS）、`pdf`（原稿基準の相対パス）、`page`（1 始まりの整数）は任意。パスはスラッシュ区切り。絶対パス、親参照、パーセント符号化は使えない。

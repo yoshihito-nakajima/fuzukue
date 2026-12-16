@@ -2,7 +2,7 @@ use fuzukue_reading::study::render;
 use serde_json::{json, Value};
 use std::{fs, process::Command};
 
-const STUDY: &str = include_str!("../examples/tide.study.md");
+const STUDY: &str = include_str!("../tests/fixtures/tide.study.md");
 fn fixture() -> Value {
     serde_json::from_str(
         STUDY

@@ -17,7 +17,7 @@ fn inhibitor_case_packaged_snapshot_opens_in_both_readers() {
     fs::create_dir(root.path().join("inhibitors")).unwrap();
     fs::write(
         root.path().join("inhibitors/demo.json"),
-        include_str!("../../../docs/examples/inhibitor-case/inhibitors/demo.json"),
+        include_str!("../../../tests/fixtures/inhibitor-case/inhibitors/demo.json"),
     )
     .unwrap();
     let run = |args: &[&str]| {

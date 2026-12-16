@@ -1,6 +1,6 @@
 # Files で教材を読む
 
-[架空の教材](examples/garden.study.md)を Files から文書タブに開くと、左に原文、右に講義が表示されます。「目次」で節を選び、右側で講義・訳文・注記を切り替えます。収録されていない訳文や注記のタブは表示されません。「出典と権利」で教材名、出典、権利情報を展開できます。出典に URL があれば「サイトを開く ↗」からブラウザーで開けます。
+[架空の教材](../tests/fixtures/study-reader/garden.study.md)を Files から文書タブに開くと、左に原文、右に講義が表示されます。「目次」で節を選び、右側で講義・訳文・注記を切り替えます。収録されていない訳文や注記のタブは表示されません。「出典と権利」で教材名、出典、権利情報を展開できます。出典に URL があれば「サイトを開く ↗」からブラウザーで開けます。
 
 - PDF が指定されている節では、左ペインの「原文」「PDF」で切り替えられます。PDF を開けない場合は左ペインに案内と収録された原文を表示します。
 - 「出典ページを表示」で、節や図に対応するページを開きます。引用が指定されており、そのページのテキストから見つかれば、引用を強調して表示位置を合わせます。画像だけのページや引用を照合できないページでは、指定ページを表示します。PDF 注釈の保存先と SyncTeX の操作は通常の PDF ビューアーと共通です。
@@ -27,7 +27,10 @@ UTF-8 の `*.study.md` に `fuzukue-study` のフェンスを 1 つだけ置き�
 Linux では [画面撮影手順](headless.md) に従い、次のコマンドで横並びと縦並びを確認できます。
 
 ```sh
-FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --rich-document-reader-corpus tests/fixtures/study-reader /tmp/study-reader
+fixture=$(mktemp -d)
+cp tests/fixtures/study-reader/garden-pdf.study.md "$fixture/"
+cargo run --locked -p fuzukue-reading --bin reading-companion -- slides export tests/fixtures/study-reader/pages.slides.json --out "$fixture/source.pdf"
+FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --rich-document-reader-corpus "$fixture" /tmp/study-reader
 ```
 
 macOS の GUI セッションでは、次の機能を有効にしたビルドで GPUI の Metal ウィンドウを撮影できます。通常の接続・設定読み込みの前に架空の教材だけで起動し、両ペインの配置後に新規 PNG を出力して終了します。

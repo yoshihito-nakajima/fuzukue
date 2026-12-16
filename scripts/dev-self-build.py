@@ -45,6 +45,14 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def previous_version(state):
+    # Older supervisors could save two builds of one commit. Their IDs
+    # and hashes cannot tell us which different commit ran before them.
+    previous = state.get("previous")
+    if previous and previous["commit"] != (state.get("current") or {}).get("commit"):
+        return previous
+
+
 def private_file(path):
     try:
         info = path.lstat()
@@ -54,14 +62,6 @@ def private_file(path):
             and not info.st_mode & 0o022 and info.st_nlink == 1,
             f"Expected a private Dev file: {path}")
     return True
-
-
-def previous_version(state):
-    # Older supervisors could save two builds of one commit. Their IDs
-    # and hashes cannot tell us which different commit ran before them.
-    previous = state.get("previous")
-    if previous and previous["commit"] != (state.get("current") or {}).get("commit"):
-        return previous
 
 
 def output(*args, **kw):

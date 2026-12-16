@@ -4,7 +4,7 @@ use gpui_kit::px;
 use serde_json::Value;
 use std::fs;
 
-const TIDE: &str = include_str!("../../../../../fuzukue-reading/examples/tide.study.md");
+const TIDE: &str = include_str!("../../../../../fuzukue-reading/tests/fixtures/tide.study.md");
 const GARDEN: &str =
     include_str!("../../../../../../tests/fixtures/study-reader/garden-pdf.study.md");
 

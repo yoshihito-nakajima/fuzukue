@@ -1292,7 +1292,7 @@ mod tests {
     use crate::document_content::{Content, DocumentFile};
     use fuzukue_server_protocol::{DocumentLocator, DocumentSnapshot};
 
-    const FIXTURE: &str = include_str!("../../../../../docs/examples/garden.study.md");
+    const FIXTURE: &str = include_str!("../../../../../tests/fixtures/study-reader/garden.study.md");
     const PDF_FIXTURE: &str = include_str!("../../../../../tests/fixtures/study-reader/garden-pdf.study.md");
 
     #[test]
@@ -1430,8 +1430,9 @@ mod tests {
                         )
                     });
                     child.update(cx, |child, cx| {
-                        let bytes =
-                            include_bytes!("../../../../../tests/fixtures/study-reader/source.pdf").to_vec();
+                        let bytes = fuzukue_reading::deck_export::pdf(include_str!(
+                            "../../../../../tests/fixtures/study-reader/pages.slides.json"
+                        )).unwrap();
                         child.receive_content(
                             Ok(Content::Pdf {
                                 revision: format!("{:x}", Sha256::digest(&bytes)),

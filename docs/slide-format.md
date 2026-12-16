@@ -1,6 +1,6 @@
 # 編集用スライド v1
 
-正本は UTF-8 の `*.slides.json`。例は[架空の潮位観測](../crates/fuzukue-reading/examples/tide.slides.json)。原稿と出力は個人用として扱う。JSON と Beamer のコメントには、発表画面に現れないノート、出典、利用条件、画像の元バイト列、追加のメタデータも含まれる。トリミングした領域の外側も残る。配布には別途、権利と内容の確認が必要になる。
+正本は UTF-8 の `*.slides.json`。例は[架空の潮位観測](../crates/fuzukue-reading/tests/fixtures/tide.slides.json)。原稿と出力は個人用として扱う。JSON と Beamer のコメントには、発表画面に現れないノート、出典、利用条件、画像の元バイト列、追加のメタデータも含まれる。トリミングした領域の外側も残る。配布には別途、権利と内容の確認が必要になる。
 
 ## 読み書きと編集
 

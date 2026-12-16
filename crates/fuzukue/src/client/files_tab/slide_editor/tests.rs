@@ -4,8 +4,8 @@ use gpui_kit::point;
 use std::fs;
 use Action::*;
 
-const TIDE: &[u8] = include_bytes!("../../../../../fuzukue-reading/examples/tide.slides.json");
-const STUDY: &[u8] = include_bytes!("../../../../../fuzukue-reading/examples/tide.study.md");
+const TIDE: &[u8] = include_bytes!("../../../../../fuzukue-reading/tests/fixtures/tide.slides.json");
+const STUDY: &[u8] = include_bytes!("../../../../../fuzukue-reading/tests/fixtures/tide.study.md");
 
 fn sample() -> Result<Model> {
     Model::new(storage::import("test.slides.json", TIDE.into())?, false)

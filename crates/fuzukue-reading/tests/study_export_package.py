@@ -26,4 +26,3 @@ with ZipFile("lecture.pptx") as deck:
     board = deck.read("ppt/slides/slide2.xml")
     assert b'prst="rightArrow"' in board and b'<a:t>Native text</a:t>' in board
     assert b"<p:sp>" in board and b'<a:pPr algn="ctr">' in board
-

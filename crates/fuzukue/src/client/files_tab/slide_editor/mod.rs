@@ -501,7 +501,7 @@ pub(crate) fn capture(png: std::path::PathBuf) -> Result<()> {
     let mut loaded = Loaded::new(
         storage::import(
             "tide.slides.json",
-            include_bytes!("../../../../../fuzukue-reading/examples/tide.slides.json").to_vec(),
+            include_bytes!("../../../../../fuzukue-reading/tests/fixtures/tide.slides.json").to_vec(),
         )?,
         None,
     )?;

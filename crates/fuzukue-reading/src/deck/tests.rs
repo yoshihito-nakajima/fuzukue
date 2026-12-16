@@ -2,7 +2,7 @@ use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::json;
 
-const TIDE: &str = include_str!("../../examples/tide.slides.json");
+const TIDE: &str = include_str!("../../tests/fixtures/tide.slides.json");
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
@@ -399,7 +399,7 @@ fn deck_image_bounds_and_jpeg_deduplication() -> Result<()> {
 
 #[test]
 fn deck_long_source_fits_or_reports_a_limit() -> Result<()> {
-    let sample = include_str!("../../examples/tide.study.md");
+    let sample = include_str!("../../tests/fixtures/tide.study.md");
     let title = "架空の青波観測所・実習記録";
     let long = "観測記録".repeat(21);
     let deck = from_study(&sample.replace(title, &long))?;

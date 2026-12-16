@@ -1,6 +1,6 @@
 # Files のスライド編集
 
-「ファイル」で **＋ 新規スライド** を選ぶと、空の 16:9 スライドが開きます。左右のペインで別の資料を編集できます。例には架空の [潮位の資料](../crates/fuzukue-reading/examples/tide.slides.json) を使えます。
+「ファイル」で **＋ 新規スライド** を選ぶと、空の 16:9 スライドが開きます。左右のペインで別の資料を編集できます。例には架空の [潮位の資料](../crates/fuzukue-reading/tests/fixtures/tide.slides.json) を使えます。
 
 ## 開く・保存する
 
