@@ -8,7 +8,7 @@ use super::*;
 use crate::translation::yaml::{self, Event};
 
 mod adapters;
-pub use adapters::validate_response;
+pub use adapters::{parse_search_ids, project_summaries, validate_response};
 
 const HIT_LIMIT: usize = 40_000;
 

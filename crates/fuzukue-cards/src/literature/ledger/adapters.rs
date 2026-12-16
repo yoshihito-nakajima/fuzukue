@@ -3,6 +3,7 @@
 use super::*;
 
 mod citations;
+pub use citations::{parse_search_ids, project_summaries};
 
 const BATCH_LIMIT: usize = 2_000;
 
@@ -120,13 +121,17 @@ fn hits<'a>(provider: &str, value: &'a Json) -> Result<Hits<'a>> {
     })
 }
 
-/// Validate a newly fetched response against exactly the offline import rules.
-/// Reject ambiguous keys before any normalization or writing occurs.
-pub fn validate_response(root: &Path, provider: &str, raw: &str) -> Result<usize> {
+fn response(root: &Path, raw: &str) -> Result<Json> {
     ensure!(raw.len() <= input::FILE_LIMIT, "response too large");
+    let value = serde_json::from_str(raw)?;
+    // Reject duplicate keys before projecting any fields or publishing.
     Input::new(root)?.parse_yaml(raw)?;
-    let value: Json = serde_json::from_str(raw)?;
-    Ok(hits(provider, &value)?.ids.len())
+    Ok(value)
+}
+
+/// Validate a newly fetched response against exactly the offline import rules.
+pub fn validate_response(root: &Path, provider: &str, raw: &str) -> Result<usize> {
+    Ok(hits(provider, &response(root, raw)?)?.ids.len())
 }
 
 pub(super) fn import(

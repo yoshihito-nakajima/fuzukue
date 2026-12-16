@@ -4,7 +4,7 @@ pub mod cli;
 mod format;
 mod input;
 mod ledger;
-pub use ledger::validate_response;
+pub use ledger::{parse_search_ids, project_summaries, validate_response};
 mod lookup;
 mod review;
 pub mod index;
@@ -167,8 +167,17 @@ impl Harness {
         Self::load_input(&mut Input::new(root)?, &BTreeMap::new())
     }
 
-    fn load_input(input: &mut Input<'_>, approved: &BTreeMap<String, String>) -> Result<Self> {
-        let config: toml::Value = toml::from_str(&input.read(Path::new("harness.toml"))?)
+    /// Validate only the explicit destination for a standalone download.
+    /// Downloading has no dependency on existing cards, reviews or search ledgers.
+    pub fn fetch_fingerprint(root: &Path) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let text = Input::new(root)?.read(Path::new("harness.toml"))?;
+        Self::parse_config(&text)?;
+        Ok(Sha256::digest(text.as_bytes()).into())
+    }
+
+    fn parse_config(text: &str) -> Result<(toml::Value, Schema)> {
+        let config: toml::Value = toml::from_str(text)
             .context("harness.toml: invalid TOML")?;
         let schema = config
             .get("schema")
@@ -177,6 +186,11 @@ impl Harness {
             .transpose()
             .context("harness.toml: invalid schema")?
             .unwrap_or_default();
+        Ok((config, schema))
+    }
+
+    fn load_input(input: &mut Input<'_>, approved: &BTreeMap<String, String>) -> Result<Self> {
+        let (config, schema) = Self::parse_config(&input.read(Path::new("harness.toml"))?)?;
         let mut seen = BTreeMap::new();
         let sources = read_cards(input, "src", &mut seen)?;
         let claims = read_cards(input, "pool/claims", &mut seen)?;

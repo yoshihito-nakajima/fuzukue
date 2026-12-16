@@ -58,6 +58,15 @@ Use `paper CLAIM...` to print a local HTML reading in the requested order (1–1
 
 The packaged CLI supports an optional single page of bibliography metadata. Preview with `fuzukue-server research-harness literature --root Corpus fetch crossref --query "Pythagorean theorem" --limit 5 --out sample`. This shows counts and the destination without sending the query. Only for a user-authorized public query, append `--online` to request one page from [Crossref](https://www.crossref.org/documentation/retrieve-metadata/rest-api/) or choose `openalex` for [OpenAlex](https://help.openalex.org/api/authentication/). The command uses no credentials, follows no redirects, limits the response to 4 MiB and 1–100 works, and creates `sample.json` once. Treat incoming data as untrusted. If access is unavailable, import a separately obtained response. Inspect metadata and terms before a separate import. No background fetch or automatic retry.
 
+For [NCBI bibliographic metadata](https://www.ncbi.nlm.nih.gov/books/NBK25499/), preview a public search or a list of 1–100 distinct numeric IDs. The PMC search adds the legacy open access filter. An explicit ID list can also use the PMC prefix and skips search. Never pass private selections to an online service.
+
+```sh
+fuzukue-server research-harness literature --root Corpus fetch pubmed --query "lunar geometry" --limit 5 --out geometry
+fuzukue-server research-harness literature --root Corpus fetch pmc --ids PMC12,PMC34 --out examples
+```
+
+Only after authorization for that selection, add `--online`. A search sends at most two requests, one ESearch and one ESummary. A list sends one ESummary. Keep requests serial. The file records the provider and selected citation fields in request order. Import with the matching provider. Inconsistent IDs, a changed destination, or an existing output stop the operation. Fetch validates the corpus configuration and leaves the ledger untouched. Use a separate import after review.
+
 
 Use `search QUERY [--limit N]` to find local claims, records, sources and saved searches. Matching is case-insensitive and literal. IDs rank above titles, selected metadata and body matches. The response includes the total and up to 20 rows by default (1–200). Open only selected results with `show ID`. The result omits raw queries and bodies. Keep IDs and titles local too.
 
@@ -96,7 +105,7 @@ fuzukue-server research-harness literature --root Corpus import optics inbox/req
 fuzukue-server research-harness literature --root Corpus import curves inbox/request.yaml --pmc inbox/summary.json
 ```
 
-For ESummary, preserve the order of `result.uids`. Identifiers prefer `PMID:number` and use `PMC:number` if no PMID is recorded. Only citation metadata enters the ledger. These two adapters take local files only. Do not infer a license or permission to reuse a paper from its identifier.
+For ESummary, preserve the order of `result.uids`. Identifiers prefer `PMID:number` and use `PMC:number` if no PMID is recorded. Only citation metadata enters the ledger. Import always reads a saved file, including the projected output of `fetch`. Do not infer a license or permission to reuse a paper from its identifier.
 
 To apply a reviewed set in one write, run `screen night --batch inbox/choices.yaml`. Use a mapping from listed IDs to `include`, `exclude` or an object with a decision and optional reason. For example:
 

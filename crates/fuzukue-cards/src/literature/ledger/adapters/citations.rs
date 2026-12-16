@@ -87,7 +87,18 @@ fn citation(uid: &str, row: &Json, pmc_source: bool) -> Result<(String, Json)> {
     Ok((key, fields))
 }
 
+fn check_provider(value: &Json, provider: &str) -> Result<()> {
+    ensure!(
+        value
+            .get("fuzukue_provider")
+            .is_none_or(|p| p == provider.trim_start_matches('-')),
+        "saved citation provider mismatch"
+    );
+    Ok(())
+}
+
 pub(super) fn summaries<'a>(provider: &str, value: &'a Json) -> Result<Hits<'a>> {
+    check_provider(value, provider)?;
     let pmc_source = provider == "--pmc";
     let result = &value["result"];
     let uids = result["uids"]
@@ -117,4 +128,91 @@ pub(super) fn summaries<'a>(provider: &str, value: &'a Json) -> Result<Hits<'a>>
         // A summary page does not establish a search-wide total.
         total: &Json::Null,
     })
+}
+
+/// Use only a bounded numeric ID list for a follow-up request. Never follow
+/// links, query translations or pagination instructions supplied in the reply.
+pub fn parse_search_ids(root: &Path, raw: &str, limit: usize) -> Result<Vec<String>> {
+    let value = response(root, raw)?;
+    let result = &value["esearchresult"];
+    ensure!(
+        value.get("error").is_none()
+            && result.get("error").is_none()
+            && result.get("errorlist").is_none(),
+        "search service error"
+    );
+    let ids = result["idlist"].as_array().context("missing search IDs")?;
+    ensure!(
+        (1..=limit.min(100)).contains(&ids.len()),
+        "empty or oversized search"
+    );
+    let mut seen = BTreeSet::new();
+    ids.iter()
+        .map(|id| {
+            let id = number(id.as_str().context("invalid UID")?)?;
+            ensure!(seen.insert(id), "duplicate UID");
+            Ok(id.to_owned())
+        })
+        .collect()
+}
+
+/// Project bibliographic fields only, preserving request order and the offline
+/// ESummary format. Neither article content nor search terms belong in the file.
+pub fn project_summaries(
+    root: &Path,
+    provider: &str,
+    raw: &str,
+    expected: &[String],
+) -> Result<Vec<u8>> {
+    ensure!(
+        matches!(provider, "--pubmed" | "--pmc"),
+        "invalid citation provider"
+    );
+    let value = response(root, raw)?;
+    check_provider(&value, provider)?;
+    let rows = &value["result"];
+    let uids = rows["uids"].as_array().context("missing UID list")?;
+    ensure!(
+        (1..=100).contains(&expected.len())
+            && uids.len() == expected.len()
+            && value.get("error").is_none()
+            && rows.get("error").is_none(),
+        "incomplete response"
+    );
+    let mut requested = expected.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    for uid in uids {
+        ensure!(
+            requested.remove(uid.as_str().context("invalid UID")?),
+            "unexpected UID"
+        );
+    }
+    let mut result = json!({"uids":expected});
+    let mut seen = BTreeSet::new();
+    for uid in expected {
+        let row = &rows[uid];
+        ensure!(
+            row["uid"].as_str() == Some(uid.as_str()),
+            "missing or inconsistent UID"
+        );
+        let (key, fields) = citation(number(uid)?, row, provider == "--pmc")?;
+        ensure!(seen.insert(key), "duplicate search hit");
+        let mut articleids = Vec::new();
+        for idtype in ["pmid", "pmcid", "doi"] {
+            if let Some(id) = fields[idtype].as_str() {
+                articleids.push(json!({"idtype":idtype, "value":id}));
+            }
+        }
+        result[uid] = json!({
+            "uid":uid, "title":fields["title"], "source":fields["journal"],
+            "pubdate":row["pubdate"], "authors":fields["authors"], "articleids":articleids,
+        });
+    }
+    let bytes = serde_json::to_vec(
+        &json!({"fuzukue_provider":provider.trim_start_matches('-'),"result":result}),
+    )?;
+    ensure!(
+        bytes.len() <= input::FILE_LIMIT,
+        "projected response too large"
+    );
+    Ok(bytes)
 }

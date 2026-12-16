@@ -140,3 +140,20 @@ fn incomplete_or_ambiguous_citations_never_publish_a_partial_search() {
         assert!(!root.join("search/moon-ids.txt").exists());
     }
 }
+
+#[test]
+fn fetched_pmc_without_pmid_cannot_be_imported_as_pubmed() {
+    let temp = fixture();
+    let root = temp.path().canonicalize().unwrap();
+    let data = json!({"result":{"uids":["19"],"19":{"uid":"19","title":"Geometry"}}});
+    let file = fuzukue_cards::literature::project_summaries(
+        &root, "--pmc", &data.to_string(), &["19".to_owned()],
+    ).unwrap();
+    fs::write(root.join("saved.json"), file).unwrap();
+    let wrong = call(&root, &import("--pubmed"));
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("provider mismatch"));
+    assert!(!root.join("search/moon-ids.txt").exists());
+    run(&root, &import("--pmc"));
+    assert_eq!(fs::read_to_string(root.join("search/moon-ids.txt")).unwrap(), "PMC:19\n");
+}
