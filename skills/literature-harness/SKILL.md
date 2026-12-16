@@ -29,6 +29,25 @@ The YAML allocation estimates are capped at 128 MiB per document and 512 MiB acr
 
 Review entries contain `result` and `basis` under the claim ID. The basis contains the claim hash and its direct dependencies. Local record, search and claim fingerprints can resolve `ext` links. Missing or unsupported links produce diagnostics and prevent an existing review from counting as current. A new claim remains unread until it has a stored review. Classification and review status are independent.
 
+## Illustrated terms and primary classifications
+
+Use `sketch --check` to inspect all local stencils and term sketches. Use `sketch TERM` for inline SVG or `sketch TERM --html` for a standalone glossary illustration. Put an illustration in the front matter of `pool/terms/TERM.md`.
+
+```yaml
+id: midpoint
+title: Midpoint
+sketch:
+  size: [320, 100]
+  caption: Two equal segments
+  parts:
+    - {kind: line, at: [30, 60], to: [290, 60]}
+    - {kind: dot, at: [160, 60], label: M}
+```
+
+The renderer accepts rect, round, ellipse, line, wave, spiral, dot, arrow, brace and text. Reuse a named group of parts from `pool/stencils.yaml` with `{stencil: NAME, at: [x, y], scale: 1}`. Use plain labels and hexadecimal colors. A shared term directory set by `[terms].shared` must be under the corpus root. Local terms and stencil names take precedence. Drawings do not establish evidence.
+
+Set `[primary_classification].file` in `harness.toml` to a local YAML file with `label`, an `overview` diagram ID, `diagrams` and `items`. Supply one row for each ID in `pool/items.yaml`. Each row has `item`, `product`, `category`, `locator`, an HTTPS `url` and optional `overview` node. A `detail: [MAP, NODE]` must belong to a region whose `kind_of` is that overview node. `check` validates this registry. Use `classification --summary` for counts and `classification` for the complete register. The summary and `sketch --check` can share one `read-batch`. `classification --map ID --html` shows the map with a count toggle and linked source list. An unplaced entry stays in that list. The viewer starts offline. Opening a source link contacts an external site.
+
 ## Reading and expression
 
 Use `paper CLAIM...` to print a local HTML reading in the requested order (1–100 distinct claims). Expand the evidence panel to see recorded IDs and review status. The body is escaped text. Use `wording --corpus examples` to compare claim text against local UTF-8 text examples under the selected corpus. The optional `pool/wording.yaml` (or configured `reader.wording`) can specify a relative `dir`, a `corpus` list of sources and an `avoid` list of `word` and `instead` pairs. The report flags missing attribution fields. Review the short lists of distinctive words and phrases before editing.
@@ -68,12 +87,16 @@ secretaire research-harness literature --root Corpus screen moon doi:two include
 secretaire research-harness literature --root Corpus record moon doi:two inbox/record.yaml
 ```
 
-For an existing local OpenAlex or Crossref search response, use a descriptor with `src`, `date` and `query` only. Set the source card’s license and terms URL before import. Choose the adapter for the saved JSON file. It reads up to 2,000 works from one response, stores bibliographic metadata and creates a new search entry with an ID list. It does not fetch articles, run live queries or infer screening decisions. Existing entries cannot be overwritten.
+For a saved OpenAlex or Crossref response or a local PubMed or PMC ESummary JSON document, use a descriptor with `src`, `date` and `query` only. Set the source card’s license and terms URL before import. Choose the adapter for the saved JSON file. It reads up to 2,000 works from one response, stores bibliographic metadata and creates a new search entry with an ID list. It does not fetch articles, run live queries or infer screening decisions. Existing entries cannot be overwritten.
 
 ```sh
 secretaire research-harness literature --root Corpus import night inbox/request.yaml --openalex inbox/works.json
 secretaire research-harness literature --root Corpus import stars inbox/request.yaml --crossref inbox/response.json
+secretaire research-harness literature --root Corpus import optics inbox/request.yaml --pubmed inbox/summary.json
+secretaire research-harness literature --root Corpus import curves inbox/request.yaml --pmc inbox/summary.json
 ```
+
+For ESummary, preserve the order of `result.uids`. Identifiers prefer `PMID:number` and use `PMC:number` if no PMID is recorded. Only citation metadata enters the ledger. These two adapters take local files only. Do not infer a license or permission to reuse a paper from its identifier.
 
 To apply a reviewed set in one write, run `screen night --batch inbox/choices.yaml`. Use a mapping from listed IDs to `include`, `exclude` or an object with a decision and optional reason. For example:
 

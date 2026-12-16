@@ -95,6 +95,9 @@ pub(super) fn maps(input: &mut Input<'_>) -> Result<Vec<Document>> {
                     "jump": field(region, &["jump"])?,
                 }),
             )?;
+            if let Some(parent)=region.get("kind_of").and_then(Value::as_str){
+                regions.last_mut().unwrap()["kind_of"]=json!(parent);
+            }
         }
         maps.push((rank, Document {
             id: id.into(), title: fallback(&title, id).into(),

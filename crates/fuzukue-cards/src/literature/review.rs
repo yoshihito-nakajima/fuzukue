@@ -15,6 +15,8 @@ pub(super) const COMMANDS: &[&str] = &[
     "search",
     "diagram",
     "paper",
+    "sketch",
+    "classification",
     "wording",
     "search-diff",
     "review-input",
@@ -41,9 +43,27 @@ pub(super) fn run(root: &Path, explicit: bool, command: &str, args: &[String]) -
     if writing {
         input.snapshot = Some(input::Snapshot::default());
     }
+    // These views only depend on their own input files, never the ledger.
+    // Avoid parsing potentially thousands of unrelated records and reviews.
+    if matches!(command, "sketch" | "classification") {
+        let config: toml::Value = toml::from_str(&input.read(Path::new("harness.toml"))?)
+            .context("harness.toml: invalid TOML")?;
+        let report = if command == "sketch" {
+            index::reading::sketch::render(&mut input, &config, args)?
+        } else {
+            index::reading::registry::run(&mut input, &config, args)?
+        };
+        println!("{report}");
+        return Ok(true);
+    }
     let h = Harness::load_input(&mut input, &BTreeMap::new())?;
     let result = match (command, args) {
-        ("check", []) => json!({"summary":h.summary(),"diagnostics":h.diagnostics}),
+        ("check", []) => {
+            if h.config.get("primary_classification").is_some() {
+                index::reading::registry::validate(&mut input, &h.config)?;
+            }
+            json!({"summary":h.summary(),"diagnostics":h.diagnostics})
+        }
         ("fingerprints", []) => json!(h.fingerprints),
         ("queue", []) => queue(&h)?,
         ("search", [query]) => lookup::search(&h, query, 20)?,

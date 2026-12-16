@@ -690,3 +690,190 @@ demo:
     );
     reject(base, &["wording", "--corpus", "../examples"]);
 }
+
+#[test]
+fn term_sketch_expands_geometry_only_and_bounds_work() {
+    let temp = corpus();
+    let base = temp.path();
+    put(base, "Library/harness.toml", "[terms]\nshared = 'shared'\n");
+    put(
+        base,
+        "Library/shared/stencils.yaml",
+        "box: [{kind: rect, w: 28, h: 16, at: [0, 4]}]\n",
+    );
+    put(
+        base,
+        "Library/pool/stencils.yaml",
+        r#"lamp:
+  label_at: [0, 26]
+  parts:
+    - {stencil: box, at: [2, 3]}
+    - {kind: dot, at: [0, 4], fill: '#c68b33'}
+"#,
+    );
+    let card = r#"---
+id: lamp
+title: 'Lamp & desk'
+sketch:
+  size: [460, 150]
+  caption: '<script>unsafe()</script>'
+  parts:
+    - {stencil: lamp, at: [36, 50], scale: 1.5, label: 'A < B'}
+    - {kind: arrow, at: [72, 50], to: [136, 50], dashed: true}
+    - {kind: round, at: [180, 50], label: Desk}
+    - {kind: ellipse, at: [300, 50], label: Chair}
+    - {kind: text, at: [12, 20], label: 'Room', anchor: start}
+    - {kind: line, at: [12, 98], to: [432, 98]}
+    - {kind: wave, at: [144, 115], len: 86}
+    - {kind: spiral, at: [265, 115], len: 96, turns: 4}
+    - {kind: brace, at: [150, 133]}
+---
+body excluded
+"#;
+    let path = "Library/pool/terms/lamp.md";
+    put(base, path, card);
+    assert_eq!(
+        run(base, &["sketch", "--check"]),
+        json!({"sketches":1,"stencils":2})
+    );
+    let output = cli(base)
+        .args(["sketch", "lamp", "--html"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("Lamp &amp; desk")
+            && text.contains("scale(1.5)")
+            && text.contains("A &lt; B")
+    );
+    assert!(
+        text.contains("&lt;script&gt;")
+            && !text.contains("<script>")
+            && !text.contains("body excluded")
+    );
+    for bad in [
+        "{kind: image}",
+        "{kind: spiral, turns: 1000000}",
+        "{kind: line}",
+        "{kind: dot, fill: 'url(https://example.invalid/)'}",
+        "{kind: text, anchor: 'end&quot;'}",
+        "{kind: dot, at: [.inf, 0]}",
+        "{stencil: unknown}",
+    ] {
+        put(
+            base,
+            path,
+            &format!("---\nid: lamp\nsketch: {{parts: [{bad}]}}\n---\n"),
+        );
+        reject(base, &["sketch", "lamp"]);
+    }
+    put(base, path, card);
+    put(
+        base,
+        "Library/shared/stencils.yaml",
+        "box: [{stencil: lamp}]\n",
+    );
+    reject(base, &["sketch", "--check"]);
+    put(
+        base,
+        "Library/harness.toml",
+        "[terms]\nshared = '../other'\n",
+    );
+    reject(base, &["sketch", "lamp"]);
+}
+
+#[test]
+fn classification_requires_exact_coverage_and_bound_detail_regions() {
+    let temp = corpus();
+    let base = temp.path();
+    put(
+        base,
+        "Library/harness.toml",
+        "[primary_classification]\nfile = 'pool/index.yaml'\n",
+    );
+    put(base, "Library/pool/items.yaml", "- id: lamp\n- id: chair\n");
+    put(
+        base,
+        "Library/diagram/maps.yaml",
+        r#"overview:
+  title: Library
+  nodes:
+    furniture: {label: Furniture}
+    lamps: {label: Lamps}
+  edges: []
+study:
+  title: Reading room
+  regions: [{id: room, kind_of: lamps}]
+  nodes:
+    desk: {label: Desk, region: room}
+  edges: []
+"#,
+    );
+    let registry = r#"label: Equipment
+overview: overview
+diagrams: [overview, study]
+items:
+  - {item: lamp, product: 'Lamp & bulb', category: Light, locator: 'p. 2', url: 'https://example.invalid/info?a=1&b=2', overview: lamps, detail: [study, desk]}
+  - {item: chair, product: '<seat>', category: Furniture, locator: 'p. 3', url: 'https://example.invalid/2'}
+"#;
+    let path = "Library/pool/index.yaml";
+    put(base, path, registry);
+    assert_eq!(run(base, &["classification"])["count"], 2);
+    // Neither local view needs to consume or validate unrelated search data.
+    put(base, "Library/search/broken.yaml", "[");
+    assert_eq!(
+        run(base, &["classification", "--summary"]),
+        json!({"items":2,"unplaced":1,"diagrams":2})
+    );
+    assert_eq!(run(base, &["sketch", "--check"])["sketches"], 0);
+    reject(base, &["check"]);
+    fs::remove_file(base.join("Library/search/broken.yaml")).unwrap();
+    run(base, &["check"]);
+    assert_eq!(
+        run(base, &["classification", "--map", "study"])["marks"][0]["at"],
+        "desk"
+    );
+    assert_eq!(
+        run(base, &["classification", "--map", "overview"])["marks"][0]["at"],
+        "lamps"
+    );
+    let out = cli(base)
+        .args(["classification", "--map", "overview", "--html"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let html = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        html.contains("href=\"#item0\"")
+            && html.contains("&lt;seat&gt;")
+            && html.contains("Lamp &amp; bulb")
+            && html.contains("a=1&amp;b=2")
+    );
+    assert_eq!(fs::read_to_string(base.join(path)).unwrap(), registry);
+    for (from, to) in [
+        ("item: chair", "item: lamp"),
+        ("overview: lamps", "overview: furniture"),
+        ("study, desk", "study, absent"),
+        ("https://", "javascript:"),
+        ("https://", "https://bad@"),
+        ("p. 2", ""),
+        ("overview, study", "overview, other"),
+    ] {
+        put(base, path, &registry.replace(from, to));
+        reject(base, &["classification"]);
+        reject(base, &["check"]);
+    }
+    put(base, path, registry);
+    put(
+        base,
+        "Library/pool/items.yaml",
+        "- id: lamp\n- id: chair\n- id: missing\n",
+    );
+    reject(base, &["classification"]);
+    put(
+        base,
+        "Library/harness.toml",
+        "[primary_classification]\nfile = '../other.yaml'\n",
+    );
+    reject(base, &["classification"]);
+}

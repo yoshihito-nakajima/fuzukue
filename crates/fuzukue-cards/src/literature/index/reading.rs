@@ -1,6 +1,8 @@
 //! Offline presentation. Source documents are untrusted; text is always a
 //! text node, and anchors and SVG coordinates are generated locally.
 use super::*;
+pub(in crate::literature) mod registry;
+pub(in crate::literature) mod sketch;
 use std::{collections::VecDeque, fmt::Write as _};
 
 const STYLE: &str = r#"<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
@@ -123,6 +125,15 @@ pub(in crate::literature) fn view(
     options: &[String],
 ) -> Result<String> {
     let maps = navigation::maps(input)?;
+    render_view(&maps, name, options, None)
+}
+
+fn render_view(
+    maps: &[navigation::Document],
+    name: &str,
+    options: &[String],
+    registry: Option<&registry::Registry>,
+) -> Result<String> {
     let map = maps.iter().find(|m| m.id == name).context("unknown map")?;
     let nodes = map.data["nodes"].as_array().unwrap();
     let edges = map.data["edges"].as_array().unwrap();
@@ -173,7 +184,7 @@ pub(in crate::literature) fn view(
             // Never infer facts from labels. Return pointers to declarations
             // on identical directed endpoints for human inspection.
             let mut refs = BTreeMap::new();
-            for doc in &maps {
+            for doc in maps {
                 for (i, e) in doc.data["edges"].as_array().unwrap().iter().enumerate() {
                     if declared(e) {
                         let list = refs
@@ -333,6 +344,9 @@ pub(in crate::literature) fn view(
             table.push_str("</ul></details>");
         }
     }
+    let badges = registry
+        .map(|table| table.markers(name))
+        .unwrap_or_default();
     for (id, i) in ids {
         let (x, y) = positions[i];
         let label = labels.get(id).copied().unwrap_or(id);
@@ -352,8 +366,27 @@ pub(in crate::literature) fn view(
             esc(label),
             esc(&short)
         )?;
+        if let Some(list) = badges.get(id) {
+            write!(
+                svg,
+                r##"<a class="primary" href="#item{}"><title>分類を表示</title><circle cx="{}" cy="{}" r="14" fill="#00695a"/><text x="{}" y="{}" font-size="12" fill="white" text-anchor="middle">{}</text></a>"##,
+                list[0],
+                x + 83.,
+                y - 24.,
+                x + 83.,
+                y - 20.,
+                list.len()
+            )?;
+        }
     }
     svg.push_str("</svg>");
+    if let Some(reg) = registry {
+        return Ok(format!(
+            r#"{}<style>#marks:not(:checked)~figure .primary{{display:none}}summary{{overflow-wrap:anywhere}}</style><input type="checkbox" id="marks" checked> <label for="marks">主分類の件数を表示</label><figure>{svg}</figure>{}<h2>参照関係</h2>{table}</body></html>"#,
+            page(&map.title, "文献マップ"),
+            reg.list(Some(name))?
+        ));
+    }
     if html {
         Ok(format!(
             "{}<figure>{svg}</figure><h2>参照関係</h2>{table}</body></html>",
