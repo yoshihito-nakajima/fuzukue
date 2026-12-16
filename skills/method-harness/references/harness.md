@@ -370,6 +370,10 @@ topics:
   Check the estimate: [definition, estimate]
 ```
 
+Lecture aliases include `§7`, `第7節`, `定理7.2`, `定理7.2の証明`, `式(7.1)`, equation captions and the reading, term and English name in each `terms` triple. Section numbers follow `textbook.start`. Card numbers follow item order. Explicitly labelled equations count separately in reading order within each section. For routes with `textbook.paper`, use registered IDs or titles. The planner cannot infer the original paper's numbering. Check `target.focus` and the owning card IDs before sharing a plan.
+
+Use a project-relative path such as `left/src/sum.rs:12-14` when two source directories contain the same file. A path must identify one source before checking line numbers. To identify a single line in overlapping steps, use `[[code:line-STEP_ID-12]]` or `line-STEP_ID-12`. Endpoints must be nonblank and covered by the step's 行別解説 or 擬似コード if present. A step without either uses its declared span. Suggestions are based on metadata. Planning checks the selected source on disk.
+
 The route order includes prerequisites from included routes. Ambiguous selections and missing required cards stop the plan. For the default `--mode standard`, a selected claim brings in directly linked steps through `realizes`. Mode `summary` starts from the target alone. Mode `detailed` also follows references and explicit card mentions. Mode `implementation` requires a directly linked step. All modes follow `requires` and include the claim behind a selected step. The optional positive `--max-cards N` sets `over_limit` if exceeded and never truncates the reading.
 
 The `method-route-selection-v1` plan lists the reasons for selection, omitted cards, evidence locations and the digest of each selected code span. Check `plan_id` again after edits. It identifies this native selection only. It does not certify a typeset parent, publish TeX or HTML, refresh reviews, or validate an external lecture's publication receipt. Inspect the parent and reconcile evidence before sharing any excerpt.

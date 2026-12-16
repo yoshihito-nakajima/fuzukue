@@ -1,5 +1,6 @@
 //! Selection and review planning. Publication revalidates the selection.
 mod rounds;
+mod targets;
 use super::{hash, json_tokens, reader, sequence, Args, Json, ID};
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
@@ -218,13 +219,11 @@ pub(super) fn selection(
     ensure!(limit != Some(0), "expected a positive --max-cards");
     ensure!(root.errors.is_empty(), "invalid or ambiguous Method cards");
     let routes = reader::ordered_routes(root, route)?;
-    let mut candidates = Vec::new();
+    let mut candidates = targets::Search::new(query, suggest);
     let mut order = Vec::<&str>::new();
     let mut revisions = BTreeMap::new();
     let mut seen = BTreeSet::new();
-    let equation = regex::Regex::new(r"\\label\{(eq:[a-z][a-z0-9-]*)\}")?;
-    let line = regex::Regex::new(r"^(.+):([0-9]+)(?:-([0-9]+))?$")?;
-    let mut position = 0;
+    let mut position = 0u64;
     for (name, data) in routes {
         let rel = format!("route/{name}/route.yaml");
         revisions.insert(rel.clone(), digest(&local(path, &rel)?)?);
@@ -234,8 +233,13 @@ pub(super) fn selection(
             ensure!(prerequisites.is_file() && prerequisites.metadata()?.len() <= 1024 * 1024, "invalid or oversized prerequisites");
             revisions.insert(relative, digest(&prerequisites)?);
         }
+        let numbered = data["textbook"].get("paper").is_none();
+        if let Some(start) = data["textbook"].get("start") {
+            position = start.as_u64().and_then(|n| n.checked_sub(1)).context("invalid textbook start")?;
+        }
         for section in sequence(&data["sections"]) {
-            position += 1;
+            position = position.checked_add(1).context("section number overflow")?;
+            let mut eqno = 0;
             let mut ids = Vec::new();
             for item in sequence(&section["items"]) {
                 let id = item
@@ -251,44 +255,9 @@ pub(super) fn selection(
                     continue;
                 }
                 order.push(id);
-                let title = card.text("title", id);
-                candidates.push(json!({"kind":"card","focus":id,"ids":[id],"label":title}));
-                let mut labels = BTreeSet::new();
-                for (heading, text) in &card.sections {
-                    if matches!(heading.as_str(), "証明" | "Proof") {
-                        candidates.push(json!({"kind":"proof","focus":format!("proof:{id}"),"ids":[id],"label":format!("{title}の証明")}));
-                    }
-                    for m in equation.captures_iter(text) {
-                        ensure!(labels.insert(m[1].to_owned()), "duplicate equation in {id}");
-                    }
-                }
-                for key in card.refs("equations").into_iter().chain(card.refs("book_displays")) {
-                    ensure!(ID.is_match(key), "invalid equation name in {id}");
-                    labels.insert(format!("eq:{key}"));
-                }
-                for key in labels {
-                    candidates.push(json!({"kind":"equation","focus":key,"ids":[id],"label":key}));
-                }
-                let code = card.get("code");
-                if let (Some(file), Some(q)) = (code["file"].as_str(), line.captures(query)) {
-                    let start = q[2].parse::<u64>()?;
-                    let end = q
-                        .get(3)
-                        .map(|n| n.as_str().parse::<u64>())
-                        .transpose()?
-                        .unwrap_or(start);
-                    if file == &q[1]
-                        && start > 0
-                        && start <= end
-                        && code["lines"][0].as_u64().is_some_and(|x| x <= start)
-                        && code["lines"][1].as_u64().is_some_and(|x| x >= end)
-                    {
-                        candidates.push(json!({"kind":"code","focus":query,"ids":[id],"label":title,"file":file,"lines":[start,end]}));
-                    }
-                }
+                candidates.card(card, id, numbered.then_some(position), ids.len(), &mut eqno)?;
             }
-            let title = section["title"].as_str().unwrap_or("");
-            candidates.push(json!({"kind":"section","focus":section["id"].as_str().map(|s|format!("sec:{s}")).unwrap_or_else(||format!("§{position}")),"label":title,"ids":ids}));
+            candidates.section(section, position, &ids, numbered);
         }
     }
     let relative = format!("route/{route}/excerpts.yaml");
@@ -315,33 +284,14 @@ pub(super) fn selection(
                     .iter()
                     .filter(|id| values.iter().any(|item| item.as_str() == Some(**id)))
                     .collect::<Vec<_>>();
-                candidates.push(json!({"kind":"topic","focus":label,"label":label,"ids":ids}));
+                candidates.add(json!({"kind":"topic","focus":label,"label":label,"ids":ids}), vec![]);
             }
         }
     }
+    let target = candidates.finish(root, &order, query)?;
     if suggest {
-        let term = query.to_lowercase();
-        return Ok(Json::Array(
-            candidates
-                .into_iter()
-                .filter(|t| {
-                    ["focus", "label"]
-                        .iter()
-                        .any(|k| t[*k].as_str().unwrap_or("").to_lowercase().contains(&term))
-                })
-                .take(8)
-                .collect(),
-        ));
+        return Ok(target);
     }
-    let mut selected: Vec<_> = candidates.iter().filter(|t| t["focus"] == query).collect();
-    if selected.is_empty() {
-        selected = candidates.iter().filter(|t| t["label"] == query).collect();
-    }
-    ensure!(
-        selected.len() == 1,
-        "missing or ambiguous excerpt target; inspect --suggest"
-    );
-    let target = selected[0];
     let seeds = target["ids"]
         .as_array()
         .context("invalid target")?
@@ -430,6 +380,13 @@ pub(super) fn selection(
             ensure!(file.is_file() && file.metadata()?.len() <= 16 * 1024 * 1024, "missing or oversized code file");
             let lines = super::check::code_lines(root, card)?.map_err(anyhow::Error::msg)?;
             ensure!(lines.path == file, "inconsistent implementation path");
+            if target["kind"] == "code" && seeds.contains(*id) {
+                for n in target["lines"].as_array().context("missing code range")? {
+                    let index = n.as_u64().and_then(|n| n.checked_sub(lines.first as u64))
+                        .and_then(|i| usize::try_from(i).ok()).context("invalid code line")?;
+                    ensure!(lines.lines.get(index).is_some_and(|s| !s.trim().is_empty()), "blank code endpoint");
+                }
+            }
             revisions.insert(
                 src.path.strip_prefix(path)?.to_string_lossy().into_owned(),
                 digest(&src.path)?,

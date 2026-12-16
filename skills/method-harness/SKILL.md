@@ -13,7 +13,7 @@ m status --route "$route"
 m check --route "$route"
 ```
 
-For a focused reading, resolve a goal on the selected route. Inspect the candidates before planning. Keep the full route and its reviews unchanged.
+For a focused reading, resolve a goal on the selected route. A lecture label such as `定理7.2の証明`, an equation caption, or a code anchor such as `line-step-a-12` can identify a target. Check the suggested IDs and use a specific address if a name is ambiguous. Keep the full route and its reviews unchanged.
 
 ```sh
 m excerpt --route "$route" --target "$query" --suggest

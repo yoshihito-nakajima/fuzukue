@@ -204,3 +204,145 @@ fn pending_round_pins_original_units_outputs_and_independent_reviews() {
     pending(false);
     assert!(root.join("job/accepted/paper/inspect.json").is_file());
 }
+
+#[test]
+fn legacy_lecture_names_resolve_to_replayable_addresses_in_reading_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    put(root, "harness.toml", "[reader]\n");
+    let route = "textbook: {start: 7}\nsections:\n- id: sum\n  title: 級数\n  items: [base, bound]\n- id: next\n  title: 次章\n  items: [trick]\n";
+    put(root, "route/main/route.yaml", route);
+    put(
+        root,
+        "pool/demo/base.md",
+        r#"---
+id: base
+kind: claim
+form: definition
+title: 和
+terms: [[わ, 合計, Sum]]
+equations: {a: 下界, z: 上界}
+---
+## 補足
+$$x>0 \label{eq:a}$$
+## 内容
+$$x<1 \label{eq:z}$$
+"#,
+    );
+    put(
+        root,
+        "pool/demo/bound.md",
+        "---\nid: bound\nkind: claim\nform: theorem\ntitle: 収束\n---\n## 証明\nProof.\n",
+    );
+    put(root, "pool/demo/trick.md", "---\nid: trick\nkind: claim\nform: example\ntitle: 合計\nterms: [[べーす, 基礎, base]]\nequations: {c: 上界}\n---\n## 内容\n$$x=2 \\label{eq:c}$$\n");
+    let query = |q, flag, ok| {
+        method(
+            root,
+            &["excerpt", "--route", "main", "--target", q, flag],
+            ok,
+        )
+    };
+    for (alias, address) in [
+        ("[[§ ７]]", "sec:sum"),
+        ("第7小節", "sec:sum"),
+        ("8下位節", "sec:next"),
+        ("講義 定義 7.1", "base"),
+        ("わ", "base"),
+        ("ＳＵＭ", "base"),
+        ("定理７．２（収束）", "bound"),
+        ("定理 7.2 の証明", "proof:bound"),
+        ("講義の式（７．１）", "eq:z"),
+        ("下界", "eq:a"),
+        ("(7.2)", "eq:a"),
+        ("式(8.1)", "eq:c"),
+    ] {
+        let plan = query(alias, "--plan", true);
+        assert_eq!(plan["target"]["focus"], address, "{alias}");
+        assert_eq!(plan, query(address, "--plan", true));
+    }
+    for alias in ["合計", "上界"] {
+        query(alias, "--plan", false);
+        assert_eq!(query(alias, "--suggest", true).as_array().unwrap().len(), 2);
+    }
+    put(
+        root,
+        "route/main/route.yaml",
+        &route.replace("start: 7", "start: 7, paper: source"),
+    );
+    query("定理7.2", "--plan", false);
+    query("式(7.2)", "--plan", false);
+    query("proof:bound", "--plan", true);
+}
+
+#[test]
+fn code_selectors_disambiguate_sources_before_lines_and_validate_endpoints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    put(root, "harness.toml", "[reader]\n");
+    put(
+        root,
+        "route/main/route.yaml",
+        "sections:\n- items: [step-a, step-b, step-c]\n",
+    );
+    for src in ["left", "right"] {
+        put(
+            root,
+            &format!("src/{src}.md"),
+            &format!("---\nid: {src}\nkind: source\ncode_root: {src}\n---\n"),
+        );
+        put(root, &format!("{src}/src/sum.rs"), "a\nb\n\nd\ne\nf\n");
+    }
+    for (id, src, first, last, notes) in [
+        (
+            "step-a",
+            "left",
+            1,
+            5,
+            "## 擬似コード\n1-4 | Initialize\n5 | End",
+        ),
+        (
+            "step-b",
+            "right",
+            4,
+            6,
+            "## 行別解説\n計算 | Add | [[base]]\n4 | First\n6 | Last",
+        ),
+        ("step-c", "left", 2, 2, ""),
+    ] {
+        put(root, &format!("pool/demo/{id}.md"), &format!("---\nid: {id}\nkind: step\ncode: {{src: {src}, file: src/sum.rs, lines: [{first}, {last}]}}\n---\n{notes}\n"));
+    }
+    let query = |q, flag, ok| {
+        method(
+            root,
+            &["excerpt", "--route", "main", "--target", q, flag],
+            ok,
+        )
+    };
+    for bad in [
+        "sum.rs:1",
+        "src/sum.rs:1",
+        "left/src/sum.rs:1-5",
+        "left/src/sum.rs:2",
+        "right/src/sum.rs:5",
+        "line-step-b-5",
+        "line-step-a-3",
+        "line-step-a-6",
+        "left/src/sum.rs:3",
+        "right/src/sum.rs:6-4",
+        "../left/src/sum.rs:4",
+        "LEFT/src/sum.rs:4",
+    ] {
+        query(bad, "--plan", false);
+    }
+    let plan = query("[[code:line-step-a-2]]", "--plan", true);
+    assert_eq!(plan["target"]["ids"], json!(["step-a"]));
+    assert_eq!(plan["target"]["lines"], json!([2, 2]));
+    assert_eq!(plan, query("line-step-a-2", "--plan", true));
+    let plan = query("./left/src/sum.rs： 4 – 5", "--plan", true);
+    assert_eq!(plan["target"]["file"], "src/sum.rs");
+    assert_eq!(plan, query("left/src/sum.rs:4-5", "--plan", true));
+    assert_eq!(
+        query("sum.rs", "--suggest", true).as_array().unwrap().len(),
+        3
+    );
+}
