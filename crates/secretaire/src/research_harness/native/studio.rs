@@ -7,18 +7,18 @@ use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use axum::{
+    Json, Router,
     extract::{DefaultBodyLimit, Request, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
@@ -169,14 +169,21 @@ async fn protect(State(session): State<Arc<Session>>, req: Request, next: Next) 
         return StatusCode::FORBIDDEN.into_response();
     }
     let mut response = next.run(req).await;
-    for (k,v) in [
-        ("cache-control","no-store"),
-        ("referrer-policy","no-referrer"),
-        ("x-content-type-options","nosniff"),
-        ("x-frame-options","DENY"),
-        ("cross-origin-resource-policy","same-origin"),
-        ("content-security-policy","default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
-    ] { response.headers_mut().insert(k, axum::http::HeaderValue::from_static(v)); }
+    for (k, v) in [
+        ("cache-control", "no-store"),
+        ("referrer-policy", "no-referrer"),
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("cross-origin-resource-policy", "same-origin"),
+        (
+            "content-security-policy",
+            "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ),
+    ] {
+        response
+            .headers_mut()
+            .insert(k, axum::http::HeaderValue::from_static(v));
+    }
     response
 }
 
@@ -206,7 +213,27 @@ enum Action {
         #[serde(default)]
         target: String,
         point: Option<[f64; 2]>,
+        image: Option<usize>,
+        #[serde(default)]
+        kind: String,
     },
+    SlideNote {
+        id: String,
+        revision: String,
+        note: String,
+        op: ReviewOp,
+        text: Option<String>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReviewOp {
+    Edit,
+    Resolve,
+    Reopen,
+    Delete,
+    Restore,
 }
 
 async fn request(State(s): State<Arc<Session>>, Json(action): Json<Action>) -> Response {

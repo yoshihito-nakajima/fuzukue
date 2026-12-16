@@ -6,12 +6,14 @@ use regex::Regex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs;
+mod notes;
 
 #[derive(Serialize)]
 struct Frame {
     id: String,
     version: String,
     targets: Vec<String>,
+    images: usize,
 }
 
 #[derive(Serialize)]
@@ -20,6 +22,9 @@ struct Snapshot {
     revision: String,
     frames: Vec<Frame>,
     html: String,
+    comments: Vec<Value>,
+    #[serde(skip)]
+    archive: String,
 }
 
 fn snapshot(root: &Path, config: &str) -> Result<Snapshot> {
@@ -29,6 +34,7 @@ fn snapshot(root: &Path, config: &str) -> Result<Snapshot> {
     let anchors = fs::read(checked(root, &path)?)
         .context("run slide check --html and review the anchors first")?;
     let versions: Value = serde_json::from_slice(&anchors)?;
+    let before = notes::read(root, config, false)?.revision;
     // preview will only write to a fresh .html file inside the workspace.
     // Drop the isolated copy before replying, including on errors.
     let tmp = tempfile::Builder::new()
@@ -56,6 +62,11 @@ fn snapshot(root: &Path, config: &str) -> Result<Snapshot> {
         anchors == fs::read(checked(root, &path)?)?,
         "EDIT-CONFLICT: slide anchors changed during preview"
     );
+    let archive = notes::read(root, config, true)?;
+    ensure!(
+        before == archive.revision,
+        "EDIT-CONFLICT: comments changed during preview"
+    );
     // Only recognize markers emitted by the native renderer. Its allowlist
     // removes source attributes, structural wrappers and authored links.
     let articles = Regex::new(r#"(?s)<article id="([a-z0-9-]+)">(.*?)</article>"#)?;
@@ -75,6 +86,7 @@ fn snapshot(root: &Path, config: &str) -> Result<Snapshot> {
             id: id.to_owned(),
             version: version.to_owned(),
             targets,
+            images: article[2].matches("<img ").count(),
         });
     }
     ensure!(!frames.is_empty(), "no reviewed HTML slides");
@@ -83,12 +95,19 @@ fn snapshot(root: &Path, config: &str) -> Result<Snapshot> {
         Sha256::new()
             .chain_update(&anchors)
             .chain_update(b"\0")
+            .chain_update(archive.revision.as_bytes())
             .chain_update(html.as_bytes())
             .finalize()
     );
     Ok(Snapshot {
         family: "slide",
         revision,
+        comments: archive
+            .notes
+            .into_iter()
+            .filter(|note| frames.iter().any(|frame| note["slide"] == frame.id))
+            .collect(),
+        archive: archive.revision,
         frames,
         html,
     })
@@ -98,21 +117,13 @@ pub(super) fn review(root: &Path, config: &str, action: Action) -> Result<Value>
     if matches!(action, Action::Open) {
         return Ok(serde_json::to_value(snapshot(root, config)?)?);
     }
-    let Action::Note {
-        id,
-        revision,
-        text,
-        quote,
-        target,
-        point,
-    } = action
-    else {
-        bail!("slide sources are read-only")
+    let (id, revision) = match &action {
+        Action::Note { id, revision, .. } | Action::SlideNote { id, revision, .. } => {
+            (id.clone(), revision.clone())
+        }
+        _ => bail!("slide sources are read-only"),
     };
-    ensure!(
-        point.is_none_or(|xy| xy.iter().all(|n| (0.0..=1.0).contains(n))),
-        "invalid figure coordinates"
-    );
+    let _lock = notes::lock(root, config)?;
     let current = snapshot(root, config)?;
     ensure!(
         revision == current.revision,
@@ -123,6 +134,31 @@ pub(super) fn review(root: &Path, config: &str, action: Action) -> Result<Value>
         .iter()
         .find(|f| f.id == id)
         .context("unknown slide")?;
+    if let Action::SlideNote { note, op, text, .. } = action {
+        return notes::change(root, config, &current, &id, &note, op, text);
+    }
+    let Action::Note {
+        text,
+        quote,
+        target,
+        point,
+        image,
+        kind,
+        ..
+    } = action
+    else {
+        unreachable!()
+    };
+    ensure!(
+        point.is_none_or(|xy| xy.iter().all(|n| (0.0..=1.0).contains(n)))
+            && image.is_none_or(|n| point.is_some() && n < frame.images),
+        "invalid figure coordinates"
+    );
+    ensure!(
+        matches!(kind.as_str(), "" | "text" | "tex")
+            && (kind.is_empty() || !quote.trim().is_empty()),
+        "invalid quote kind"
+    );
     ensure!(
         target.is_empty() || frame.targets.contains(&target),
         "unknown slide target"
@@ -134,29 +170,8 @@ pub(super) fn review(root: &Path, config: &str, action: Action) -> Result<Value>
         // A static snapshot has no legacy DOM signature. Keep the review
         // digest separate so old viewers recheck targets conservatively.
         "signature":"","studio_revision":revision,"state":"open",
-        "kind":if quote.is_empty(){""}else{"text"},"quote":quote,"point":point,
-        "created":now,"updated":now,"text":text.trim()
+        "kind":if quote.is_empty(){""}else if kind=="tex"{"tex"}else{"text"},"quote":quote,
+        "point":point,"image":image,"created":now,"updated":now,"text":text.trim()
     });
-    let data = serde_json::to_vec_pretty(&note)?;
-    ensure!(data.len() <= 65536, "comment record too large");
-    let sub = Path::new(config)
-        .with_file_name("reviews")
-        .join("html-comments");
-    let directory = checked(root, &sub)?;
-    fs::create_dir_all(&directory)?;
-    let directory = checked(root, &sub)?;
-    let mut total = data.len() as u64;
-    for entry in fs::read_dir(&directory)? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|e| e == "json") {
-            total += checked(root, path.strip_prefix(root)?)?.metadata()?.len();
-        }
-    }
-    ensure!(total <= 8 * 1024 * 1024, "comment archive too large");
-    let relative = sub.join(format!("{note_id}.json"));
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    file.write_all(&data)?;
-    file.as_file().sync_all()?;
-    file.persist_noclobber(checked(root, &relative)?)?;
-    Ok(json!({"path":relative}))
+    notes::save(root, config, &current, note, None)
 }

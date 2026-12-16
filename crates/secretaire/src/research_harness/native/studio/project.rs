@@ -155,6 +155,7 @@ pub(super) fn writing(root: &Path, ids: &[String], action: Action) -> Result<Val
             };
             writing_cli(root, args, Some(content))
         }
+        Action::SlideNote { .. } => bail!("slide operation requires a slide session"),
         Action::Note {
             id,
             revision,
@@ -162,10 +163,12 @@ pub(super) fn writing(root: &Path, ids: &[String], action: Action) -> Result<Val
             quote,
             target,
             point,
+            image,
+            kind,
         } => {
             card(&id)?;
             ensure!(
-                target.is_empty() && point.is_none(),
+                target.is_empty() && point.is_none() && image.is_none() && kind.is_empty(),
                 "unexpected slide coordinates"
             );
             let inspected = writing_cli(root, &["inspect", &id], None)?;

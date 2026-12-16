@@ -1,5 +1,5 @@
 //! Exercise the real loopback boundary against disposable, synthetic projects.
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -92,7 +92,7 @@ impl Studio {
     }
 }
 
-const SOURCE:&str="---\r\nid: toy\r\nkind: definition\r\nstatus: stated\r\nx: 1 # keep\r\n---\r\n## Statement\r\nA synthetic set.\r\n";
+const SOURCE: &str = "---\r\nid: toy\r\nkind: definition\r\nstatus: stated\r\nx: 1 # keep\r\n---\r\n## Statement\r\nA synthetic set.\r\n";
 const CARD: &str = "cards/def/toy.md";
 
 #[test]
@@ -160,9 +160,11 @@ fn only_the_launch_session_can_preview_and_save_selected_cards() {
     let a = s.api(note.clone(), 200);
     let b = s.api(note, 200);
     assert_ne!(a["path"], b["path"]);
-    assert!(fs::read_to_string(root.join(a["path"].as_str().unwrap()))
-        .unwrap()
-        .contains("A comment"));
+    assert!(
+        fs::read_to_string(root.join(a["path"].as_str().unwrap()))
+            .unwrap()
+            .contains("A comment")
+    );
     assert_eq!(
         fs::read_to_string(root.join("reviews/prior.md")).unwrap(),
         "Private"
@@ -205,10 +207,18 @@ fn slide_preview_and_comments_are_bound_to_the_checked_snapshot() {
     let mut note = json!({"action":"note","id":"z","revision":page["revision"],"target":"missing","text":"<script>private</script>","point":[0.25,0.5]});
     s.api(note.clone(), 422);
     note["target"] = "eq".into();
+    note["image"] = 0.into();
+    s.api(note.clone(), 422); // No image in this frame.
+    note["image"] = Value::Null;
+    note["kind"] = "tex".into();
+    note["quote"] = "x^2".into();
     let response = s.api(note.clone(), 200);
     assert!(root.join(response["path"].as_str().unwrap()).is_file());
     s.api(note.clone(), 409);
     let updated = s.api(json!({"action":"open"}), 200);
+    assert_eq!(updated["comments"][0]["kind"], "tex");
+    assert_eq!(updated["comments"][0]["quote"], "x^2");
+    assert_eq!(updated["comments"].as_array().unwrap().len(), 1);
     let html = updated["html"].as_str().unwrap();
     assert!(
         html.contains("25.0%")
@@ -222,12 +232,171 @@ fn slide_preview_and_comments_are_bound_to_the_checked_snapshot() {
     assert_eq!(
         fs::read_dir(root.join("talk/reviews/html-comments"))
             .unwrap()
+            .filter(|e| e
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "json"))
             .count(),
         2
     );
-    assert!(!fs::read_dir(root).unwrap().any(|entry| entry
+    assert!(!fs::read_dir(root).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".studio-")
+    }));
+}
+
+#[test]
+fn studio_edits_legacy_comments_preserves_unknown_fields_and_detects_conflicting_versions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let cfg = "talk/slide-harness.toml";
+    put(&root, cfg, "plan='PLAN.md'\n[html]\nslides='html'\n");
+    put(
+        &root,
+        "talk/PLAN.md",
+        "- **1. Start**\n  - **Slide ID**: \x60intro\x60\n  - **Structural**: Opening\n- **2. Next**\n  - **Slide ID**: \x60last\x60\n  - **Structural**: Closing\n",
+    );
+    put(
+        &root,
+        "talk/html/intro.html",
+        r#"<div data-target="eq" data-math>x^2</div>"#,
+    );
+    put(&root, "talk/html/last.html", "<p>End</p>");
+    let setup = cli()
+        .args(["slide", "--root"])
+        .arg(&root)
+        .args(["anchor", cfg, "--all", "--html"])
+        .output()
+        .unwrap();
+    assert!(setup.status.success(), "{setup:?}");
+    let id = "0123456789abcdef0123456789abcdef";
+    let sub = "talk/reviews/html-comments";
+    let file = format!("{sub}/{id}.json");
+    let original = json!({"id":id,"slide":"intro","version":"a1234567890abcde",
+        "kind":"tex","quote":"x^2","state":"open","text":"check this",
+        "created":"yesterday","updated":"yesterday","signature":"7".repeat(64),
+        "target":"eq","point":null,"future":{ "data":[1,2] }});
+    put(&root, &file, &original.to_string());
+    let s = Studio::start(&root, "slide", &[cfg]);
+    let open = || s.api(json!({"action":"open"}), 200);
+    let read = || serde_json::from_slice::<Value>(&fs::read(root.join(&file)).unwrap()).unwrap();
+    let mut edit = json!({"action":"slide_note","revision":open()["revision"],"id":"intro","note":id,"op":"edit","text":"Look again."});
+    let mut wrong = edit.clone();
+    wrong["id"] = "last".into();
+    s.api(wrong, 422);
+    let mut bad = edit.clone();
+    bad["note"] = "../../PLAN".into();
+    s.api(bad, 422);
+    let mut blank = edit.clone();
+    blank["text"] = "   ".into();
+    s.api(blank, 422);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join(sub).join(".lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    s.api(edit.clone(), 409);
+    drop(lock);
+    assert_eq!(read(), original);
+    let mut concurrent = original.clone();
+    concurrent["updated"] = "new time".into();
+    let raw = format!("{}\n", concurrent);
+    put(&root, &file, &raw);
+    s.api(edit.clone(), 409); // timestamp changed, rendered HTML is identical.
+    assert_eq!(fs::read_to_string(root.join(&file)).unwrap(), raw);
+    edit["revision"] = open()["revision"].clone();
+    s.api(edit.clone(), 200);
+    s.api(edit.clone(), 409);
+    let edited = read();
+    assert_eq!(edited["text"], "Look again.");
+    assert_ne!(edited["updated"], "new time");
+    for key in [
+        "future",
+        "id",
+        "signature",
+        "version",
+        "quote",
+        "kind",
+        "target",
+        "created",
+    ] {
+        assert_eq!(edited[key], original[key]);
+    }
+    let versions = root.join(sub).join(".history").join(id);
+    let before = fs::read_dir(&versions)
         .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .starts_with(".studio-")));
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read_to_string(before).unwrap(), raw);
+    let transition = |op: &str, expected: &str| {
+        let req = json!({"action":"slide_note","revision":open()["revision"],"id":"intro","note":id,"op":op});
+        assert_eq!(s.api(req, 200)["state"], expected);
+        assert_eq!(read()["state"], expected);
+    };
+    transition("resolve", "resolved");
+    edit["revision"] = open()["revision"].clone();
+    s.api(edit, 422);
+    transition("delete", "deleted");
+    let hidden = open();
+    assert_eq!(hidden["comments"][0]["state"], "deleted");
+    assert!(!hidden["html"].as_str().unwrap().contains("Look again."));
+    transition("restore", "resolved");
+    assert!(read().get("previous").is_none());
+    transition("reopen", "open");
+    transition("delete", "deleted");
+    transition("restore", "open");
+    assert!(open()["html"].as_str().unwrap().contains("Look again."));
+    assert_eq!(fs::read_dir(versions).unwrap().count(), 7);
+}
+
+#[cfg(unix)]
+#[test]
+fn slide_studio_rejects_redirected_comments_and_history() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let cfg = "talk/slide-harness.toml";
+    put(&root, cfg, "plan='PLAN.md'\n[html]\nslides='html'\n");
+    put(
+        &root,
+        "talk/PLAN.md",
+        "- **1. Start**\n  - **Slide ID**: \x60z\x60\n  - **Structural**: Opening\n",
+    );
+    put(&root, "talk/html/z.html", "<p>Test</p>");
+    let setup = cli()
+        .args(["slide", "--root"])
+        .arg(&root)
+        .args(["anchor", cfg, "--all", "--html"])
+        .output()
+        .unwrap();
+    assert!(setup.status.success(), "{setup:?}");
+    let s = Studio::start(&root, "slide", &[cfg]);
+    let read = || s.api(json!({"action":"open"}), 200);
+    let saved = s.api(
+        json!({"action":"note","id":"z","revision":read()["revision"],"text":"safe"}),
+        200,
+    );
+    let row = read();
+    let file = root.join(saved["path"].as_str().unwrap());
+    let original = fs::read(&file).unwrap();
+    let history = file.parent().unwrap().join(".history");
+    let unrelated = root.join("unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    symlink(&unrelated, &history).unwrap();
+    s.api(json!({"action":"slide_note","id":"z","note":row["comments"][0]["id"],"op":"resolve","revision":row["revision"]}),422);
+    assert_eq!(fs::read(&file).unwrap(), original);
+    assert_eq!(fs::read_dir(&unrelated).unwrap().count(), 0);
+    let other = unrelated.join("other.json");
+    fs::rename(&file, &other).unwrap();
+    symlink(&other, &file).unwrap();
+    s.api(json!({"action":"open"}), 422);
+    assert_eq!(fs::read(other).unwrap(), original);
 }

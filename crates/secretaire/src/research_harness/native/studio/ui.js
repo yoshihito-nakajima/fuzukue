@@ -5,9 +5,10 @@ history.replaceState(null, '', '/');
 const $ = id => document.getElementById(id);
 const page = $('page'), source = $('source'), picker = $('item');
 let project, card, header, saved, ending, reviewed, timer, point, slide, pending = false;
+let editingNote, imageIndex, quoteKind = '';
 const writing = () => project?.family === 'writing';
 const dirty = () => writing() && !!card && source.value !== saved;
-const hasNote = () => !!($('text').value || $('quote').value || point);
+const hasNote = () => !!(editingNote || $('text').value || $('quote').value || point);
 
 function state(message, error = false) {
   $('state').dataset.error = String(error);
@@ -18,10 +19,13 @@ function options(select, values) {
 }
 function controls() {
   for (const id of ['item','reload','preview','add','target','text','quote','selection']) $(id).disabled = pending;
+  for (const id of ['single','cancelEdit']) $(id).disabled = pending;
+  for (const id of ['quote','target','removePoint','selection']) $(id).disabled = pending || !!editingNote;
+  for (const button of $('history').querySelectorAll('button')) button.disabled = pending || hasNote();
   $('previous').disabled = pending || picker.selectedIndex <= 0;
   $('next').disabled = pending || picker.selectedIndex === picker.length - 1;
   $('save').disabled = pending || !dirty() || source.value !== reviewed;
-  $('add').disabled = pending || dirty() || !$('text').value.trim();
+  $('add').disabled = pending || dirty() || !$('text').value.trim() || $('text').value.trim() === editingNote?.text;
   $('showNotes').disabled = pending || dirty();
 }
 async function api(payload) {
@@ -47,12 +51,24 @@ async function task(work, editing = false) {
   finally { pending = false; source.readOnly = false; controls(); }
 }
 function revision(hash) { $('revision').textContent = '版 ' + hash.slice(0, 12); }
-function position(xy) {
+function position(xy, index) {
   point = xy;
+  imageIndex = index;
+  const doc = page.contentDocument;
+  doc?.querySelector('.draft-pin')?.remove();
+  if (xy && index != null && !editingNote) {
+    const frame = doc?.getElementById(slide);
+    pin(frame?.querySelectorAll('.figure')[index], xy);
+  }
   $('coordinates').hidden = !point;
   $('position').textContent = point ? '画像内の位置 ' + point.map(n => (100*n).toFixed(1)+'%').join(' / ') : '';
 }
 function clearNote() {
+  editingNote = undefined;
+  quoteKind = '';
+  $('noteTitle').textContent = 'コメントを追加';
+  $('cancelEdit').hidden = true;
+  $('add').textContent = '新規コメントを保存';
   $('quote').value = $('text').value = '';
   position(null);
 }
@@ -62,9 +78,11 @@ function selectSlide(id, scroll = true) {
   slide = id;
   picker.value = id;
   options($('target'), ['', ...frame.targets]);
+  displaySlides();
+  historyFor(frame);
   revision(frame.version);
   $('counter').textContent = (picker.selectedIndex+1)+' / '+picker.length;
-  $('noteHint').textContent = id + ' のコメント。画像をクリックすると位置を記録できます。';
+  $('noteHint').textContent = id + ' のコメント。画像をクリックして位置を指定、数式をクリックして原式を引用できます。';
   if (scroll) page.contentDocument?.getElementById(id)?.scrollIntoView({block:'start'});
   controls();
 }
@@ -78,10 +96,159 @@ function selectFromFrame(element) {
   if (picker.value !== article.id) selectSlide(article.id, false);
   return true;
 }
+function displaySlides() {
+  for (const frame of page.contentDocument?.querySelectorAll('article') || []) {
+    frame.hidden = $('single').checked && frame.id !== slide;
+  }
+}
+$('single').onchange = () => {
+  displaySlides();
+  page.contentDocument?.getElementById(slide)?.scrollIntoView();
+};
+function navigate(event) {
+  if (pending || writing() || !project || event.defaultPrevented || event.ctrlKey || event.altKey ||
+      event.metaKey || event.shiftKey || event.target.closest?.('button,input,textarea,select,[contenteditable]')) return;
+  if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+    event.preventDefault();
+    $(event.key === 'ArrowRight' ? 'next' : 'previous').click();
+  }
+}
+document.addEventListener('keydown',navigate);
+
+function editComment(note) {
+  editingNote = note;
+  $('noteTitle').textContent = 'コメントを編集';
+  $('cancelEdit').hidden = false;
+  $('add').textContent = '変更を保存';
+  $('text').value = note.text;
+  $('quote').value = note.quote || '';
+  $('target').value = note.target || '';
+  position(note.point, note.image);
+  $('path').textContent = '';
+  $('notes').scrollTop = 0;
+  controls();
+  $('text').focus();
+  state('コメント本文のみ変更できます。');
+}
+$('cancelEdit').onclick = () => {
+  clearNote();
+  $('target').selectedIndex = 0;
+  state('編集を取り消しました。');
+  controls();
+};
+
+async function changeComment(id, note, op, text) {
+  const receipt = await api({action:'slide_note', id, revision:project.revision, note:note.id, op, text});
+  clearNote();
+  $('path').textContent = '保存先　'+receipt.path;
+  await open(id);
+  state({edit:'変更を保存しました。',resolve:'解決済みにしました。',reopen:'未解決に戻しました。',
+    delete:'削除しました。履歴から復元できます。',restore:'削除前の状態に戻しました。'}[op]);
+}
+function historyFor(frame) {
+  const history = $('history');
+  history.replaceChildren();
+  const comments = project.comments.filter(n => n.slide === frame.id);
+  history.hidden = !comments.length;
+  const heading = document.createElement('h2');
+  heading.textContent = 'コメント履歴　' + comments.filter(n=>n.state==='open').length + '件が未解決';
+  history.append(heading);
+  comments.forEach((note,i) => {
+    const row = document.createElement('div');
+    row.className = 'record';
+    row.id = 'note-' + note.id;
+    row.dataset.state = note.state;
+    row.tabIndex = -1;
+    const label = document.createElement('small');
+    const status = {open:'未解決',resolved:'解決済み',deleted:'削除済み'}[note.state];
+    const stale = note.version !== frame.version || (note.target && !frame.targets.includes(note.target));
+    label.textContent = (i+1) + '　' + status + (note.target ? ' · ' + note.target : '') + (stale ? ' · 版を再確認' : '');
+    const message = document.createElement('p');
+    message.textContent = note.text;
+    const buttons = document.createElement('div');
+    buttons.className = 'actions';
+    const action = (op,name) => {
+      const button = document.createElement('button');
+      button.textContent = name;
+      button.dataset.op = op;
+      button.onclick = () => {
+        if (pending || hasNote()) return;
+        if (op === 'edit') return editComment(note);
+        if (op === 'delete' && !confirm('このコメントを削除済みにしますか？ 履歴から復元できます。')) return;
+        task(() => changeComment(frame.id, note, op));
+      };
+      buttons.append(button);
+    };
+    if (note.state === 'open') { action('edit','編集'); action('resolve','解決済みにする'); }
+    if (note.state === 'resolved') action('reopen','未解決に戻す');
+    if (note.state === 'deleted') action('restore','復元');
+    else action('delete','削除');
+    row.append(label,message,buttons);
+    history.append(row);
+  });
+}
+
+// Only the checked, script-free preview is accessible here. Use its generated
+// target markers and MathML annotations. Never read the project's live DOM.
+function chooseTarget(element) {
+  for (let node = element; node && node.tagName !== 'ARTICLE'; node = node.parentElement) {
+    const marker = node.previousElementSibling;
+    if (marker?.matches('span.target') && marker.id.startsWith(slide+'.')) {
+      $('target').value = marker.id.slice(slide.length+1);
+      return;
+    }
+  }
+}
+function pin(container, xy, note, number) {
+  if (!container) return;
+  const marker = container.ownerDocument.createElement(note ? 'button' : 'span');
+  marker.className = note ? 'note-pin' : 'draft-pin';
+  marker.textContent = note ? number : '＋';
+  marker.style.left = (xy[0]*100)+'%';
+  marker.style.top = (xy[1]*100)+'%';
+  if (note) {
+    marker.setAttribute('aria-label','コメント '+number);
+    marker.onclick = () => {
+      if (pending || !selectFromFrame(marker)) return;
+      $('note-'+note.id)?.focus();
+    };
+  }
+  container.append(marker);
+}
+function decorate(doc) {
+  const style = doc.createElement('style');
+  style.textContent = [
+    '.figure{display:inline-block;position:relative;max-width:100%;vertical-align:middle}',
+    '.figure img{display:block;cursor:crosshair}math,.tex-source{cursor:pointer}',
+    '.note-pin,.draft-pin{position:absolute;transform:translate(-50%,-50%);border:2px solid #fff;border-radius:50%;height:28px;min-width:28px;padding:0 4px;display:grid;place-items:center;background:#126458;color:white;font:600 14px system-ui;box-sizing:border-box;cursor:pointer;box-shadow:0 1px 6px #14232455}',
+    '.draft-pin{background:#ad5007;pointer-events:none}'
+  ].join('');
+  doc.head.append(style);
+  for (const article of doc.querySelectorAll('article')) {
+    const wrappers = [...article.querySelectorAll('img')].map(img => {
+      const wrap = doc.createElement('span');
+      wrap.className = 'figure';
+      img.replaceWith(wrap);
+      wrap.append(img);
+      return wrap;
+    });
+    const frame = project.frames.find(f => f.id === article.id);
+    project.comments.filter(n=>n.slide===article.id).forEach((note,i) => {
+      if (note.state !== 'open' || note.version !== frame?.version || !note.point) return;
+      if (Number.isInteger(note.image)) pin(wrappers[note.image],note.point,note,i+1);
+      else if (wrappers.length === 1) pin(wrappers[0],note.point,note,i+1);
+    });
+  }
+}
 page.addEventListener('load', () => {
   const doc = page.contentDocument;
   if (!doc || !project) return;
-  if (!writing()) selectSlide(picker.value);
+  if (!writing()) {
+    decorate(doc);
+    doc.addEventListener('keydown',navigate);
+    if (!hasNote()) selectSlide(picker.value);
+    else displaySlides();
+  }
   doc.addEventListener('click', event => {
     const link = event.target.closest('a');
     if (link) {
@@ -93,10 +260,26 @@ page.addEventListener('load', () => {
       else if (writing() && project.ids.includes(href.slice(1))) move(href.slice(1));
       return;
     }
-    if (pending || writing() || !selectFromFrame(event.target)) return;
+    if (pending || writing() || editingNote || !selectFromFrame(event.target)) return;
+    const formula = event.target.closest('math,.tex-source');
+    if (formula) {
+      const tex = formula.matches('math') ? formula.querySelector('annotation')?.textContent : formula.textContent;
+      if (!tex || tex.length > 2400) { state('引用する原式は2,400文字以内にしてください。',true); return; }
+      chooseTarget(formula);
+      position(null);
+      $('quote').value = tex;
+      quoteKind = 'tex';
+      controls();
+      state('TeX の原式を引用しました。');
+    }
     if (event.target.tagName === 'IMG') {
       const rect = event.target.getBoundingClientRect();
-      if (rect.width && rect.height) position([(event.clientX-rect.left)/rect.width,(event.clientY-rect.top)/rect.height]);
+      if (rect.width && rect.height) {
+        chooseTarget(event.target.parentElement);
+        const images = [...event.target.closest('article').querySelectorAll('img')];
+        position([(event.clientX-rect.left)/rect.width,(event.clientY-rect.top)/rect.height],images.indexOf(event.target));
+        controls();
+      }
     }
   });
 });
@@ -204,7 +387,7 @@ async function open(selected) {
   $('title').textContent = writing() ? '原稿の編集' : 'スライドの校閲';
   $('workspace').classList.toggle('slide',!writing());
   $('editor').hidden = $('showNotes').hidden = !writing();
-  $('targetLabel').hidden = $('notes').hidden = writing();
+  $('singleLabel').hidden = $('targetLabel').hidden = $('notes').hidden = writing();
   $('closeNotes').hidden = !writing();
   $('workspace').hidden = $('toolbar').hidden = false;
   $('previewTitle').textContent = writing() ? 'プレビュー' : 'スライドと校閲履歴';
@@ -236,19 +419,29 @@ $('next').onclick = () => move(picker.options[picker.selectedIndex+1]?.value);
 $('reload').onclick = () => move(picker.value,true);
 $('showNotes').onclick = () => {$('notes').hidden=false;};
 $('closeNotes').onclick = () => {$('notes').hidden=true;};
-$('removePoint').onclick = () => position(null);
+$('removePoint').onclick = () => { position(null); controls(); };
+$('quote').oninput = () => { quoteKind=''; controls(); };
 $('text').oninput = controls;
 $('selection').onclick = () => {
   const selection = page.contentWindow?.getSelection();
   if (!selection || !selection.toString().trim()) { state('プレビュー内の文章を選択してください。',true); return; }
-  if (!writing() && !selectFromFrame(selection.anchorNode.parentElement)) return;
+  if (!writing()) {
+    const anchor = selection.anchorNode.parentElement;
+    if (anchor.closest('article') !== selection.focusNode.parentElement.closest('article') || !selectFromFrame(anchor)) {
+      state('同じスライドの中から選択してください。',true); return;
+    }
+    chooseTarget(anchor);
+  }
+  quoteKind = '';
   $('quote').value = selection.toString().slice(0,2400);
+  controls();
   state('引用に反映しました。');
 };
 $('add').onclick = () => task(async () => {
   if (dirty()) return;
   const id = picker.value;
-  const response = await api({action:'note', id, revision:writing() ? card.revision : project.revision,
+  if (editingNote) return changeComment(id, editingNote, 'edit', $('text').value);
+  const response = await api({action:'note', image:imageIndex, kind:quoteKind, id, revision:writing() ? card.revision : project.revision,
     text:$('text').value, quote:$('quote').value, target:writing() ? '' : $('target').value, point:point || null});
   clearNote();
   $('path').textContent = '保存先　'+response.path;
