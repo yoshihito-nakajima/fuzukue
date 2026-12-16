@@ -174,6 +174,18 @@ fn conversational_ending_check() {
 }
 
 #[test]
+fn delegated_job_results_have_distinct_localized_labels() {
+    let mut all_labels = BTreeSet::new();
+    for locale in [Locale::JAPANESE, Locale::supported("en").unwrap()] {
+        for status in ["completed", "undelivered", "unreported", "cancelled", "stale", "failed"] {
+            let label = locale.text(&format!("fuzukue-client-delegation-{status}"));
+            assert_ne!(label, "�");
+            assert!(all_labels.insert(label), "Repeated job result label {label}");
+        }
+    }
+}
+
+#[test]
 fn catalogs_parse_and_match_code_and_each_other() {
     let mut reference = None;
     let mut referenced_messages = BTreeSet::new();
@@ -268,6 +280,17 @@ fn catalogs_parse_and_match_code_and_each_other() {
             usage.translation_keys.insert(key.clone());
             usage.strings.insert(key);
         }
+    }
+    // SlideEditor::label builds the keys of these controls and messages.
+    for suffix in [
+        "arrow", "bold", "bottom", "cancel", "center", "copy", "crop", "delete", "draft",
+        "front", "highlight", "image", "ime", "ink", "layers", "leave", "left", "link", "math",
+        "middle", "missing", "name", "note", "open", "raw", "remove", "replace", "reset",
+        "rotate-arrow", "saved", "selection", "source", "title", "top", "warning",
+    ] {
+        let key = format!("slides-{suffix}");
+        usage.translation_keys.insert(key.clone());
+        usage.strings.insert(key);
     }
     let missing: Vec<_> = usage
         .translation_keys
@@ -423,6 +446,7 @@ fn ui_source_has_no_new_japanese_literals() {
                 | ("client/rich_document/citations/tests/editor.rs", "復習に適した間隔は、テストまでの期間によって変わる。") // Synthetic claim in the citation shot.
                 | ("client/shot/arrows.rs", "あ") // IME preedit fixture.
                 | ("client/shot/chat_links.rs", "[図 1.png](file://{path}/%E5%9B%B3%201.png)") // Multibyte filename fixture.
+                | ("client/shot/files.rs", "架空の観測記録  ·  Field notes") // Synthetic multilingual deck title.
                 | ("client/shot/tabs.rs", "# Generated draft\n\n猫のメモ\n") // Multibyte edit fixture.
                 | ("thread_info.rs", "情報欄からの見直し依頼") // Planner input.
                 | ("math/glyphs.rs", "KaTeX フォントを登録できない: {error:#}") // Diagnostic log.
@@ -449,6 +473,33 @@ fn project_labels_use_localized_copy() {
         let locale = Locale::supported(tag).unwrap();
         assert_eq!(locale.format("fuzukue-client-project-job-on", &args), expected_job);
         assert_eq!(locale.text("fuzukue-client-project-result"), expected_result);
+    }
+}
+
+#[test]
+fn slide_review_distinguishes_pasted_images_from_optional_pdf_backgrounds() {
+    let mut args = FluentArgs::new();
+    args.set("count", 3);
+    args.set("images", 2);
+    args.set("pages", 1);
+    for (tag, summary, omit, include) in [
+        (
+            "ja",
+            "全 3 枚・貼り付け画像 2 点・PDF 背景 1 点",
+            "PDF 画像なし",
+            "全 PDF 画像を含める",
+        ),
+        (
+            "en",
+            "Slides to export (3) · Pasted images (2) · Available PDF backgrounds (1)",
+            "Omit PDF images",
+            "Include all PDF images",
+        ),
+    ] {
+        let locale = Locale::supported(tag).unwrap();
+        assert_eq!(locale.format("fuzukue-client-slides-summary", &args), summary);
+        assert_eq!(locale.text("fuzukue-client-slides-excluded"), omit);
+        assert_eq!(locale.text("fuzukue-client-slides-included"), include);
     }
 }
 

@@ -200,6 +200,17 @@ fn until<T>(mut check: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+#[cfg(unix)]
+async fn wait_for_core_release(management: &Path) {
+    // The dispatcher and connection tasks can still hold the core after shutdown.
+    // Keep the runtime free to finish dropping them before reopening the store.
+    let store = management.to_owned();
+    tokio::task::spawn_blocking(move || wait_for_store_release(&store).unlock())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 fn wait_for_store_release(management: &Path) -> fs::File {
     let lock = fs::OpenOptions::new()
         .read(true)
@@ -1372,6 +1383,8 @@ fn recovering_core(
     path: &Path,
     backend: impl WorkspaceBackend,
 ) -> (ToryoCore, mpsc::Receiver<Started>) {
+    // A pending dispatch can keep the previous core alive between recovery attempts.
+    wait_for_store_release(path).unlock().unwrap();
     let (send, receive) = mpsc::channel();
     let core = ToryoCore::with_components(
         path,
@@ -1528,6 +1541,7 @@ fn restart_preserves_receipts_and_results_and_quarantines_uncertain_work() {
     drop(service);
 
     // Represent a queued pin captured before repository-local Git config was excluded.
+    let lock = wait_for_store_release(&management);
     let legacy_input = job_dir(&management, &legacy.id).join("input/.gitconfig");
     fs::write(&legacy_input, "synthetic-legacy-credential").unwrap();
     let state_path = management.join("state.json");
@@ -1538,6 +1552,7 @@ fn restart_preserves_receipts_and_results_and_quarantines_uncertain_work() {
         .unwrap()
         .remove("input_policy");
     fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    lock.unlock().unwrap();
 
     for backend in [RestartBackend::FailCleanup, RestartBackend::LeaveWork] {
         let (service, events) = recovering_core(&management, backend);

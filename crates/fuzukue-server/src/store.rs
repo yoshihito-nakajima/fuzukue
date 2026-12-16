@@ -406,6 +406,7 @@ impl Store {
              WHERE outcome IS NULL OR json_extract(remote, '$.integration_retry') = 1;",
         )?;
         compaction::init(&tx)?;
+        jobs::inputs::init(&tx)?;
         tx.commit()?;
         Ok(Self(Mutex::new(conn), tokio::sync::broadcast::channel(64).0, Mutex::default(),
             tokio::sync::broadcast::channel(64).0))

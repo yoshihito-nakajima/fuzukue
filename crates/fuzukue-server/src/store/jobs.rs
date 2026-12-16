@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use toryo_core::AgentOutcome;
 
 mod compact;
+pub(super) mod inputs;
 mod orchestration;
 
 #[derive(Deserialize)]
@@ -180,6 +181,8 @@ pub(crate) struct JobStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     overlap_warning: Option<String>,
     prompts: Vec<WorkerPrompt>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    inputs: Vec<inputs::Input>,
     implementation: Option<String>,
     worker_tests: Option<String>,
     integration: Option<Value>,
@@ -390,8 +393,8 @@ impl Store {
                 ensure!(turn.source() == "user" && turn.permission_mode != super::PermissionMode::Plan,
                     "New TODOs require a direct user request outside plan mode");
                 ensure!(start && spec.get("closes").is_none() && spec.get("refs").is_none()
-                    && spec.get("after").is_none() && spec["allow_duplicate"] != true,
-                    "new_todo requires independent work without existing links");
+                    && spec["allow_duplicate"] != true,
+                    "new_todo requires a non-draft job without existing links or allow_duplicate");
                 let (id, inserted) = todo.provision(tx, thread)?;
                 todo_id = Some(id);
                 existing = !inserted;
@@ -517,7 +520,8 @@ impl Store {
                     None
                 };
                 let worker_tests = view.as_ref().and_then(|state| state["worker_tests"].as_str()).map(str::to_owned);
-                Ok(JobStatus { job_id, workspace, instruction, status, cancellation_reason, prompts, handoff, followups,
+                let inputs = if id.is_some() { inputs::list(conn, &job_id)? } else { Vec::new() };
+                Ok(JobStatus { job_id, workspace, instruction, status, cancellation_reason, prompts, handoff, followups, inputs,
                     after: serde_json::from_str(&after)?, blocked_by: serde_json::from_str(&blocked)?, overlap_warning,
                     implementation, worker_tests, integration: view,
                 })
@@ -878,46 +882,6 @@ impl Store {
         self.3.subscribe()
     }
 
-    pub(crate) fn message_worker(&self, thread: &str, id: &str, text: &str) -> Result<()> {
-        self.write(|tx| {
-            let origin = live_origin(tx, thread)?;
-            ensure!(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM worker_jobs WHERE thread_id = ?1 AND id = ?2 AND outcome IS NULL AND cancelled = 0
-                    AND NOT coalesce(json_extract(remote, '$.input_closed'), 0)
-                    AND json_extract(remote, '$.integration') IS NULL
-                    AND json_extract(remote, '$.publication_report') IS NULL)",
-                params![thread, id], |row| row.get::<_, bool>(0),
-            )?, "No job accepting instructions with that ID in this thread");
-            tx.execute(
-                "INSERT INTO worker_messages(job_id, origin, text) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(job_id, origin, text) DO NOTHING",
-                params![id, origin, text],
-            )?;
-            Ok(())
-        })?;
-        let _ = self.3.send(id.to_owned());
-        Ok(())
-    }
-
-    pub(crate) fn next_worker_message(&self, id: &str) -> Result<Option<(i64, String)>> {
-        self.read(|conn| Ok(conn.query_row(
-            "SELECT id, text FROM worker_messages WHERE job_id = ?1 AND sent = 0 ORDER BY id LIMIT 1",
-            [id], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?))
-    }
-
-    // Commit transport acceptance and the input ID together. A restart before
-    // this transaction reuses the same request key, never a second instruction.
-    pub(crate) fn worker_message_sent(&self, job: &WorkerJob, id: i64, remote: &str) -> Result<()> {
-        self.write(|tx| {
-            ensure!(tx.execute("UPDATE worker_messages SET sent = 1 WHERE id = ?1 AND job_id = ?2 AND sent = 0",
-                params![id, job.id])? == 1, "Unexpected worker message receipt");
-            ensure!(tx.execute("UPDATE worker_jobs SET remote = ?2 WHERE id = ?1 AND outcome IS NULL",
-                params![job.id, remote])? == 1, "Worker job already finished");
-            Ok(())
-        })
-    }
-
     pub(crate) fn checkpoint_worker(
         &self,
         job: &WorkerJob,
@@ -1098,14 +1062,26 @@ impl Store {
         resolve_conflict: bool,
     ) -> Result<bool> {
         self.write(|tx| {
-            let remote: Option<String> = tx.query_row(
-                "SELECT remote FROM worker_jobs WHERE id = ?1", [&job.id], |row| row.get(0),
+            let (remote, cancelled): (Option<String>, bool) = tx.query_row(
+                "SELECT remote, cancelled FROM worker_jobs WHERE id = ?1", [&job.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             let remote = remote.as_deref()
                 .map(serde_json::from_str::<Value>)
                 .transpose()?;
             let reported_outcome = remote.as_ref()
                 .and_then(|checkpoint| checkpoint["reported_outcome"].as_str());
+            // Cancellation may have raced an already queued success. Never
+            // release children or close a TODO for a superseded instruction.
+            let input_issue = inputs::unresolved(tx, &job.id)?;
+            let status = match (status, reported_outcome) {
+                ("completed", _) if cancelled => "cancelled",
+                ("completed", Some("cancelled")) => "cancelled",
+                ("completed", Some("failed")) => "failed",
+                ("completed", Some("unreported")) => "unreported",
+                ("completed", _) => input_issue.unwrap_or(status),
+                _ => status,
+            };
             let completed_duration_ms = remote.as_ref()
                 .and_then(|remote| remote["overview"]["started_at_ms"].as_i64())
                 .map(|started| crate::jobs::overview::now_ms().saturating_sub(started).max(0));
@@ -1177,7 +1153,8 @@ impl Store {
                 Some(_) => false,
                 None => status == "completed" || snapshot.is_some(), // legacy checkpoints
             };
-            let current = !user_cancelled && cancellation_reason.is_none() && !matches!(status, "cancelled" | "interrupted")
+            let current = !user_cancelled && cancellation_reason.is_none() && input_issue.is_none()
+                && !matches!(status, "cancelled" | "interrupted" | "stale" | "undelivered" | "unreported")
                 && followups.is_none() && !outcome.is_some_and(|o| o.kind == AgentOutcome::Blocked);
             let may_close_todos = current && successful_result;
             let completed_todos = todos::finish_worker_links(tx, &job.id, may_close_todos, &evidence)?;
@@ -1210,6 +1187,9 @@ impl Store {
                 title: spec["instruction"].as_str().and_then(|instruction| job.title(instruction)),
                 model: remote.as_ref().and_then(|checkpoint| checkpoint["input"]["model"].as_str()).map(str::to_owned),
             })?;
+            if let Some(issue) = input_issue {
+                text.push_str(&format!("\n\nWorker input {issue}. Review inputs in job_status before any further action."));
+            }
             if reported_outcome.is_none() {
                 text.push_str("\n\nWorker outcome: unreported. The worker did not report an outcome.");
             }
@@ -1584,6 +1564,10 @@ fn notify(
         }
     }
     if worker_outcome.is_some() {
+        let inputs = inputs::list(tx, &job.id)?;
+        if !inputs.is_empty() {
+            event["inputs"] = serde_json::to_value(inputs)?;
+        }
         let integration: Option<String> = tx.query_row(
             "SELECT json_extract(remote, '$.integration') FROM worker_jobs WHERE id = ?1",
             [&job.id], |row| row.get(0),

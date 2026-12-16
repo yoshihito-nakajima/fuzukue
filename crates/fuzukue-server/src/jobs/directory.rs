@@ -536,15 +536,15 @@ fn offline_directory_job_requires_a_direct_local_turn_and_current_generation() -
     let job = db.active_workers()?.pop().unwrap();
     let remote: super::Remote = serde_json::from_str(job.remote.as_deref().unwrap())?;
     assert!(!remote.submission_cancelled(&db, &job)?);
-    assert!(matches!(serde_json::from_value(remote.submission(false))?,
+    assert!(matches!(serde_json::from_value(remote.submission(None))?,
         toryo_core::local::AgentCall::SubmitDirectoryJob { directory, .. } if directory == decision.scope));
-    let mut development = remote.submission(false);
+    let mut development = remote.submission(None);
     development["test"] = json!({"argv":["test"], "timeout":1000});
     assert!(serde_json::from_value::<toryo_core::local::AgentCall>(development).is_err());
     db.set_permission_mode(&thread, PermissionMode::Confirm)?;
     db.set_permission_mode(&thread, PermissionMode::AllowAll)?;
     assert!(remote.submission_cancelled(&db, &job)?);
-    assert_eq!(remote.submission(true)["op"], "reconcile_submission");
-    assert!(remote.submission(true).get("directory").is_none());
+    assert_eq!(remote.submission(Some(true))["op"], "reconcile_submission");
+    assert!(remote.submission(Some(true)).get("directory").is_none());
     Ok(())
 }

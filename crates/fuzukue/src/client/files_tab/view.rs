@@ -120,17 +120,19 @@ impl gpui_kit::Render for FilesTab {
             .child(bounds)
             .child(toolbar)
             .children(breadcrumbs)
-            .child(self.slide_actions(cx))
-            .children(self.slide_error.clone().map(|error| div().px_2().text_sm().child(error)))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .track_focus(&self.focus)
-                    .on_key_down(cx.listener(Self::row_key))
-                    .child(content),
-            )
+            .when(!matches!(self.preview, Some((_, Preview::Reader(_)))), |root| {
+                root.child(self.slide_actions(cx))
+                    .children(self.slide_error.clone().map(|error| div().px_2().text_sm().child(error)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .track_focus(&self.focus)
+                            .on_key_down(cx.listener(Self::row_key))
+                            .child(content),
+                    )
+            })
             .children(preview)
             .into_any_element()
     }
@@ -187,7 +189,7 @@ impl FilesTab {
                     .icon(IconName::Redo)
                     .tooltip(refresh)
                     .accessibility_label(refresh)
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
             )
             .child(
                 touch_button(pane.id("close"))
@@ -195,11 +197,7 @@ impl FilesTab {
                     .icon(IconName::Close)
                     .tooltip(close)
                     .accessibility_label(close)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let _ = this
-                            .client
-                            .update(cx, |client, cx| client.close_files(pane, window, cx));
-                    })),
+                    .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
             )
     }
 
@@ -578,13 +576,18 @@ impl FilesTab {
             .into_any_element()
     }
 
-    fn preview(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    fn preview(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (file, preview) = self.preview.as_ref()?;
         let label = self.locale.text(match self.pane.other() {
             Pane::Main => "fuzukue-client-files-preview-main",
             Pane::Right => "fuzukue-client-files-preview-right",
         });
         let body = match preview {
+            Preview::Reader(reader) => {
+                let reader = reader.clone();
+                reader.update(cx, |reader, _| reader.layout(self.width, self.view.font.clone()));
+                reader.into_any_element()
+            }
             Preview::Text(text) => self
                 .font()
                 .styled(
@@ -643,7 +646,9 @@ impl FilesTab {
                                 .child(file.name.clone()),
                         )
                         .children(file.file.as_ref()
-                            .filter(|file| super::super::method::is_source(&file.locator.relative_path))
+                            .filter(|file| super::super::method::is_source(&file.locator.relative_path)
+                                || matches!(preview, Preview::Reader(_))
+                                    && matches!(file.media(), super::Media::Pdf))
                             .map(|file| {
                                 let id = file.id.clone();
                                 let label = self.locale.text("fuzukue-client-files-open-in-tab");
@@ -656,6 +661,25 @@ impl FilesTab {
                                         });
                                     }))
                             }))
+                        .when(matches!(preview, Preview::Reader(_)), |row| row.child(
+                            touch_button(self.pane.id("slides"))
+                                .ghost()
+                                .child(self.locale.text("fuzukue-client-slides"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some((_, Preview::Reader(reader))) = &this.preview {
+                                        reader.update(cx, |reader, cx| reader.toggle_slides(cx));
+                                    }
+                                })),
+                        ).child(
+                            touch_button(self.pane.id("reading-toggle"))
+                                .ghost()
+                                .child(self.locale.text("fuzukue-client-reading-toggle"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some((_, Preview::Reader(reader))) = &this.preview {
+                                        reader.update(cx, |reader, cx| reader.toggle(cx));
+                                    }
+                                })),
+                        ))
                         .when(!self.reference_only, |header| header.child(
                             touch_button(self.pane.id("preview-other"))
                                 .ghost()
@@ -672,13 +696,13 @@ impl FilesTab {
                                 .icon(IconName::Close)
                                 .accessibility_label(self.locale.text("fuzukue-client-close"))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.reference_only {
-                                        this.reference_only = false;
-                                        let _ = this.client.update(cx, |client, cx| client.close_files(this.pane, window, cx));
-                                    }
                                     this.preview = None;
                                     this.preview_task = None;
-                                    this.focus.focus(window, cx);
+                                    if std::mem::take(&mut this.reference_only) {
+                                        this.request_close(window, cx);
+                                    } else {
+                                        this.focus.focus(window, cx);
+                                    }
                                     cx.notify();
                                 })),
                         ),

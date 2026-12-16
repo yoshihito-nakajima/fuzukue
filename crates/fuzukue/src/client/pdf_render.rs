@@ -45,6 +45,7 @@ fn pdf_mactex_build_profiles() {
         font_config::select(explicit, os, profile, root, tmp.path())
     };
     assert_eq!(choose(None, "macos", "release", active).unwrap(), None);
+    assert_eq!(choose(None, "macos", "mac-dev", active).unwrap(), choose(None, "macos", "debug", active).unwrap());
     assert_eq!(choose(None, "linux", "debug", active).unwrap(), None);
     assert!(choose(Some(tmp.path().into()), "macos", "debug", active).is_err());
 

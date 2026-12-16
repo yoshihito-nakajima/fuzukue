@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::Duration;
 
 mod launch;
+mod toolchain;
 #[cfg(test)]
 mod directory_tests;
 pub(crate) use launch::stop_agent_group;
@@ -110,12 +111,14 @@ fn profile_args(rules: String, parameters: Vec<OsString>) -> Vec<OsString> {
 /// runner to reap and must keep SIGCHLD auto-reaping disabled.
 #[derive(Debug)]
 pub struct MacosSeatbeltRunner {
+    cargo: toolchain::Cargo,
     unavailable: Option<String>,
 }
 
 impl Default for MacosSeatbeltRunner {
     fn default() -> Self {
         Self {
+            cargo: toolchain::Cargo::configured(),
             unavailable: probe(profile(None, None, IpAccess::Off), launch::Start::Handshake)
                 .err()
                 .map(|report| {
@@ -169,6 +172,11 @@ impl Runner for MacosSeatbeltRunner {
     }
 
     fn configured_test_start_error(&self, program: &str) -> Option<String> {
+        match self.cargo.resolve(program) {
+            Ok(Some(_)) => return None,
+            Err(message) => return Some(message.into()),
+            Ok(None) => {}
+        }
         // Only bare names use the fixed, absolute system PATH. A job script
         // may still change while the request waits for a shared build slot.
         (!program.contains('/') && !test_executable_exists(program, Path::new("/")))
@@ -206,17 +214,25 @@ impl MacosSeatbeltRunner {
         if context.stop.reason().is_some() {
             return RunOutcome::Stopped { started: false };
         }
+        let mut rust_bin = None;
         if configured_test {
             let Some(program) = context.command.argv.first() else {
                 return RunOutcome::StartFailed;
             };
-            if !test_executable_exists(program, context.cwd) {
+            match self.cargo.resolve(program) {
+                Ok(bin) => rust_bin = bin,
+                Err(message) => {
+                    let _ = fs::write(context.stderr, message);
+                    return RunOutcome::StartFailed;
+                }
+            }
+            if rust_bin.is_none() && !test_executable_exists(program, context.cwd) {
                 let _ = fs::write(context.stderr, missing_test_executable(program));
                 return RunOutcome::StartFailed;
             }
         }
 
-        run(&context, output, offline_cache).unwrap_or(RunOutcome::StartFailed)
+        run(&context, output, offline_cache, rust_bin).unwrap_or(RunOutcome::StartFailed)
     }
 
     fn control_reports(&self, mode: Mode, ip_access: IpAccess) -> Vec<ControlReport> {
@@ -340,7 +356,7 @@ fn configured_test_reports_a_command_missing_from_the_job_path() {
         stderr: &stderr,
         stop: &StopToken::default(),
     };
-    let runner = MacosSeatbeltRunner { unavailable: None };
+    let runner = MacosSeatbeltRunner { unavailable: None, cargo: Default::default() };
     assert!(runner.configured_test_start_error("sh").is_none());
     assert!(
         runner
@@ -448,9 +464,10 @@ fn run(
     context: &RunContext<'_>,
     output: Option<&Path>,
     offline_cache: Option<&Path>,
+    rust_bin: Option<&Path>,
 ) -> io::Result<RunOutcome> {
     fs::DirBuilder::new().mode(0o700).create(context.scratch)?;
-    let outcome = run_in_sandbox(context, output, offline_cache);
+    let outcome = run_in_sandbox(context, output, offline_cache, rust_bin);
     if matches!(outcome, Ok(RunOutcome::Unknown { .. })) {
         return outcome;
     }
@@ -468,6 +485,7 @@ fn run_in_sandbox(
     context: &RunContext<'_>,
     output: Option<&Path>,
     offline_cache: Option<&Path>,
+    rust_bin: Option<&Path>,
 ) -> io::Result<RunOutcome> {
     let work = context.working_tree.canonicalize()?;
     let scratch = context.scratch.canonicalize()?;
@@ -500,6 +518,18 @@ fn run_in_sandbox(
             }
         }
     }
+    // Keep the system PATH and the private Cargo home. Only the direct
+    // configured invocation gets the three paths from the trusted install.
+    let mut pinned;
+    let argv = if let Some(bin) = rust_bin {
+        pinned = context.command.argv.clone();
+        pinned[0] = bin.join("cargo").into_os_string().into_string().map_err(|_| io::ErrorKind::InvalidInput)?;
+        env.push(("RUSTC", bin.join("rustc").into_os_string()));
+        env.push(("RUSTDOC", bin.join("rustdoc").into_os_string()));
+        &pinned
+    } else {
+        &context.command.argv
+    };
     let rules = profile_with_output(
         (context.command.mode == Mode::Writable).then_some(work.as_path()),
         Some(&scratch),
@@ -517,7 +547,7 @@ fn run_in_sandbox(
         launch::Start::Handshake,
         &env,
         launch::Launch {
-            argv: &context.command.argv,
+            argv,
             cwd: &cwd,
             scratch: &scratch,
             output: [&stdout_write, &stderr_write],

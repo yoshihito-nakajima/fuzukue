@@ -73,7 +73,7 @@ pub fn select(
         }
         return Ok(Some(dir));
     }
-    if !cfg!(target_os = "macos") || target_os != "macos" || profile != "debug" {
+    if !cfg!(target_os = "macos") || target_os != "macos" || !matches!(profile, "debug" | "mac-dev") {
         return Ok(None);
     }
     for root in tex_roots(active, texlive) {

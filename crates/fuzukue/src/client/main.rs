@@ -50,6 +50,7 @@ mod fonts;
 mod github;
 mod memo;
 mod preferences;
+mod reading;
 mod replay;
 mod rich_document;
 #[allow(dead_code)] // The reader integration is still being developed.
@@ -716,7 +717,7 @@ impl Client {
                                     }
                                     if this.right_area == Some(RightArea::History)
                                         && matches!(&event.body, EventBody::WorkerStatus { status, .. }
-                                            if matches!(status.as_str(), "completed" | "failed" | "cancelled"))
+                                            if matches!(status.as_str(), "completed" | "failed" | "cancelled" | "unreported" | "undelivered" | "stale"))
                                     {
                                         this.load_commits(true, cx);
                                     }
@@ -1543,6 +1544,13 @@ impl Client {
                 let action = self.composer_action(draft, cx);
                 let stopping = action == ComposerAction::Stop;
                 let sending = action == ComposerAction::Sending;
+                let turn = self.transcript.as_ref().and_then(Transcript::turn_cursor);
+                // GPUI must not reuse the pressed button across actions or turns.
+                let action_scope = if stopping {
+                    ("composer-stop", turn.unwrap_or_default())
+                } else {
+                    ("composer-send", 0)
+                };
                 let stop = self.transcript.as_ref().and_then(|t| t.stop_request(id));
                 let enabled = if stopping {
                     stop.is_some() && self.stream_error.is_none() && !draft.action_pending
@@ -1655,7 +1663,7 @@ impl Client {
                                             }),
                                     ),
                             )
-                            .child(
+                            .child(div().id(action_scope).child(
                                 touch_button(if stopping { "stop" } else { "send" })
                                     .icon(if stopping { IconName::Square } else { IconName::ArrowUp })
                                     .tooltip(label)
@@ -1670,7 +1678,10 @@ impl Client {
                                         }
                                         // Ignore the second click of a just-acknowledged Send.
                                         // Also recheck the draft and retain the rendered turn's cursor.
-                                        if event.click_count() > 1 || this.selected.as_ref() != Some(&thread) {
+                                        if !event.standard_click() || event.click_count() != 1
+                                            || this.selected.as_ref() != Some(&thread)
+                                            || this.transcript.as_ref().and_then(Transcript::turn_cursor) != turn
+                                        {
                                             return;
                                         }
                                         let draft = &this.drafts[&thread];
@@ -1694,7 +1705,7 @@ impl Client {
                                             });
                                         }))
                                     }),
-                            ),
+                            )),
                     )
             }))
     }

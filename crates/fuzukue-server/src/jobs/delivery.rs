@@ -153,7 +153,9 @@ mod tests {
             if state != "unsent" {
                 worker
                     .track_instruction("remote", &json!({"accepted":{"job":"remote","input":2}}))?;
-                db.worker_message_sent(&job, message, &serde_json::to_string(&worker)?)?;
+                db.reserve_input(&id, "fix", "instruction", Some(message))?;
+                db.input_reply(&id, "fix", Some(2), None)?;
+                db.checkpoint_worker(&job, Some(&serde_json::to_string(&worker)?), &[])?;
             }
             drop(db);
             let db = Store::open(&path)?;
@@ -163,6 +165,16 @@ mod tests {
                 worker = serde_json::from_str(saved)?;
                 assert!(worker.missing_instructions());
                 worker.input_delivery(&id, 2, &json!({"state":state}));
+                if state == "delivered" || state == "undelivered" {
+                    let delivery = if state == "undelivered" {
+                        json!({"state":state, "reason":"Worker closed"})
+                    } else {
+                        json!({"state":state})
+                    };
+                    db.reconcile_inputs(&id, &json!({"input_receipts":{"2":{
+                        "request":"fix", "delivery":delivery, "outcome":"succeeded"
+                    }}}))?;
+                }
             }
             worker.input_closed = true;
             db.checkpoint_worker(&job, Some(&serde_json::to_string(&worker)?), &[])?;

@@ -32,7 +32,7 @@ fn exercise_directory_job(dispatch: bool) -> anyhow::Result<()> {
         ToryoCore::with_runtime(
             temp.path().join("state"),
             Arc::new(CopyBackend),
-            Arc::new(MacosSeatbeltRunner { unavailable }),
+            Arc::new(MacosSeatbeltRunner { unavailable, cargo: Default::default() }),
             Retention::default(),
             CodexAdapter::new(&executable),
             ClaudeAdapter::default(),

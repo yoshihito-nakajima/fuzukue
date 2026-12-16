@@ -95,6 +95,10 @@ impl Runner {
         self.wait_visible(cx, "files-right-preview-text").await?;
         self.capture(cx, "literature-original.png")?;
         self.click(cx, "files-right-preview-close")?;
+        self.wait(cx, "close the literature reference pane", |client| {
+            client.files_panes.right().is_none() && client.right_area.is_none()
+        }).await?;
+        self.assert_visible(cx, "literature-reference", false)?;
         self.verify_passage_workflow(cx).await?;
         self.click(cx, "literature-evidence")?;
         self.click(cx, "literature-search")?;

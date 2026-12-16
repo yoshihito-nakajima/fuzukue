@@ -258,6 +258,15 @@ pub struct AgentProgress {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AgentInputStatus {
+    pub request: RequestId,
+    pub delivery: InputDelivery,
+    /// Only present after this exact command finished successfully and reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<WorkerOutcomeKind>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AgentStatus {
     pub job: Job,
     pub cursor: EventCursor,
@@ -266,6 +275,8 @@ pub struct AgentStatus {
     pub running_permissions: Option<AgentPermissionRevision>,
     pub questions: Vec<AgentQuestion>,
     pub inputs: BTreeMap<AgentInputId, InputDelivery>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub input_receipts: BTreeMap<AgentInputId, AgentInputStatus>,
     /// Current durable reports for this job attempt.
     #[serde(default, skip_serializing_if = "WorkerReports::is_empty")]
     pub worker_reports: WorkerReports,
@@ -279,6 +290,8 @@ pub struct AgentResult {
     /// The accepted request, including its requested speed for every command.
     pub requested: AgentRequest,
     pub commands: Vec<AgentCommandResult>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub input_receipts: BTreeMap<AgentInputId, AgentInputStatus>,
     /// Actual outcome from the job's configured test endpoint.
     #[serde(default)]
     pub configured_test: Option<Box<BuildReport>>,
@@ -334,6 +347,8 @@ pub(crate) struct AgentEntry {
     /// Wake only this job's current turn. The durable queue is authoritative.
     #[serde(skip)]
     steer_ready: Arc<tokio::sync::Notify>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    input_receipts: BTreeMap<AgentInputId, AgentInputStatus>,
     pub(crate) questions: BTreeMap<AgentInputId, AgentQuestion>,
     pub(crate) events: history::History,
     last_state: Option<(JobState, Option<SlotRef>)>,
@@ -370,6 +385,7 @@ impl AgentEntry {
             sequence: 0,
             inputs: BTreeMap::new(),
             steer_ready: Arc::default(),
+            input_receipts: BTreeMap::new(),
             questions: BTreeMap::new(),
             events: vec![AgentEvent::State {
                 state: JobState::Queued,
@@ -403,6 +419,9 @@ impl AgentEntry {
 
     fn delivery(&mut self, input: AgentInputId, delivery: InputDelivery) {
         self.inputs.get_mut(&input).expect("accepted input").1 = delivery.clone();
+        if let Some(receipt) = self.input_receipts.get_mut(&input) {
+            receipt.delivery = delivery.clone();
+        }
         self.events.push(AgentEvent::Input { input, delivery });
     }
 
@@ -973,7 +992,13 @@ impl ToryoCore {
         }
         let wake = matches!(input, AgentInput::Steer { .. }).then(|| current.steer_ready.clone());
         let mut state = runtime.state.clone();
-        let id = agent_mut(&mut state, job).accept(input);
+        let saved = agent_mut(&mut state, job);
+        let id = saved.accept(input);
+        saved.input_receipts.insert(id, AgentInputStatus {
+            request: request.clone(),
+            delivery: InputDelivery::Accepted,
+            outcome: None,
+        });
         let accepted = Accepted::AgentInput(AgentInputReceipt {
             job: job.clone(),
             input: id,
@@ -1052,6 +1077,7 @@ impl ToryoCore {
             running_permissions: saved.active.map(|(_, permissions)| permissions),
             questions: saved.questions.values().cloned().collect(),
             worker_reports: entry.worker_reports(),
+            input_receipts: saved.input_receipts.clone(),
             inputs: saved
                 .inputs
                 .iter()
@@ -1082,6 +1108,7 @@ impl ToryoCore {
             },
             outcome: Some(AgentOutcome::from_job(result)),
             requested: saved.request.clone(),
+            input_receipts: saved.input_receipts.clone(),
             commands: saved.commands.clone(),
             configured_test: saved.configured_test.clone(),
             result_bundle: runtime.state.integrations.values().find(|item| item.job == *job)
@@ -1204,7 +1231,8 @@ impl AgentRun<'_> {
         let job = &self.entry.job.id;
         let mut state = runtime.state.clone();
         let workspace = state.workspaces[&self.entry.job.ws].clone();
-        let saved = agent_mut(&mut state, job);
+        let entry = state.jobs.get_mut(job).expect("running agent job");
+        let saved = entry.agent.as_mut().expect("agent job");
         let mut continue_job = self.stop.reason().is_none();
         if let Some(result) = previous {
             let reason = result.reason.as_deref().unwrap_or("command ended");
@@ -1218,10 +1246,19 @@ impl AgentRun<'_> {
             }
             saved.close_questions(reason);
             continue_job &= result.end == JobEnd::Exit(0);
+            if result.end == JobEnd::Exit(0) {
+                if let Some(receipt) = saved.input_receipts.get_mut(&result.command) {
+                    receipt.outcome = entry.worker_reports.outcome_kind();
+                }
+            }
             saved.complete(result);
         }
         let command = if let (true, Some((id, text))) = (continue_job, saved.next_instruction()) {
             let mut text = text.to_owned();
+            if id.0 != 1 {
+                entry.worker_reports.begin_followup();
+                saved.configured_test = None;
+            }
             if id.0 == 1 && !saved.request.attachments.is_empty() {
                 let files: Vec<_> = self.attachments().into_iter().map(|(file, path)| {
                     serde_json::json!({"name":file.name, "media_type":file.media_type, "path":path})

@@ -72,7 +72,11 @@ impl Runner {
         self.assert_visible(cx, "send", true)?;
         self.assert_visible(cx, "stop", false)?;
         self.assert_visible(cx, "turn-task-3", true)?;
-        self.update(cx, |_, window, _| check_chat_status_layout(window, true))??;
+        self.assert_visible(cx, "stop-turn", false)?;
+        let send_size = self.update(cx, |_, window, _| {
+            check_chat_status_layout(window, true)?;
+            Ok::<_, anyhow::Error>(window.shot_element_bounds("send").unwrap().size)
+        })??;
         self.capture(cx, "desk-activity.png")?;
         self.update(cx, |view, window, cx| {
             let mut work = view.open_work.clone();
@@ -96,6 +100,10 @@ impl Runner {
             Ok::<_, anyhow::Error>(())
         })??;
         self.wait_visible(cx, "followup-cancel-1").await?;
+        self.update(cx, |_, window, _| {
+            ensure!(window.shot_element_bounds("stop").context("Expected Stop after delivery")?.size == send_size);
+            Ok::<_, anyhow::Error>(())
+        })??;
         self.capture(cx, "desk-followups.png")?;
         self.click(cx, "followup-edit-0")?;
         self.wait_visible(cx, "followup-save").await?;

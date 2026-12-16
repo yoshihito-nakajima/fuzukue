@@ -23,7 +23,11 @@ def bridge(root):
     def emit(kind, value=None):
         print(json.dumps({"type": kind, "value": value}), flush=True)
 
-    emit("authenticated")
+    # Advertise a clean preflight so warnings do not start extra desk turns during the fixture.
+    hello = dict(protocol_current=3, protocol_min=1, protocol_max=3, capabilities=["integration_preflight"])
+    print(json.dumps({"type": "authenticated", "hello": hello}), flush=True)
+    assert json.loads(sys.stdin.readline())["op"] == "hello"
+    emit("hello_ack", dict(hello, version=3, enabled_capabilities=hello["capabilities"]))
     frame = json.loads(sys.stdin.readline())
     if frame["op"] == "owner_command":
         assert frame["command"]["op"] == "observe_workspace"
@@ -32,6 +36,16 @@ def bridge(root):
 
     call = frame["call"]
     op = call["op"]
+    if op == "integration_preflight":
+        emit("integration_preflight")
+        return
+    if op == "check_settings":
+        assert call["model"] == "fixture-consult" and call["fast"] is True
+        assert call["effort"] in ("high", "low")
+        (root / ("checked-fast-" + call["effort"])).touch()
+        # The remote CLI remaps the low-effort model. Auto must fall back to standard.
+        emit("agent_model", call["model"] if call["effort"] == "high" else "remote-other")
+        return
     if op == "set_workspace_slots":
         emit("workspace_slots_set")
         return
@@ -65,7 +79,11 @@ def bridge(root):
 
         job = call["job"]
         task = db.execute("SELECT task FROM jobs WHERE id = ?", (job,)).fetchone()[0]
+        db.execute("CREATE TABLE IF NOT EXISTS inputs(id INTEGER PRIMARY KEY, job TEXT, request TEXT UNIQUE)")
         if op == "input":
+            cursor = db.execute("INSERT INTO inputs(job, request) VALUES (?, ?)", (job, call["request"]))
+            input_id = cursor.lastrowid
+            db.commit()
             value = call["input"]
             if value["type"] == "instruction":
                 assert value.get("steer") is True
@@ -82,7 +100,7 @@ def bridge(root):
                 db.commit()
             else:
                 raise AssertionError("Unexpected worker input")
-            emit("agent_input", {})
+            emit("agent_input", {"id": call["request"], "accepted": {"job": job, "input": input_id}})
             return
         if op == "cancel":
             db.execute("UPDATE jobs SET cancelled = 1 WHERE id = ?", (job,))
@@ -93,10 +111,18 @@ def bridge(root):
         def status():
             return db.execute("SELECT cancelled, response FROM jobs WHERE id = ?", (job,)).fetchone()
 
+        if op == "status":
+            emit("agent_status", {"job": {"id": job, "state": "Running"}})
+            return
         if op == "result":
             cancelled, _ = status()
+            receipts = {str(i): {"request": key, "delivery": {"state": "delivered"}, "outcome": "no_change"}
+                        for i, key in db.execute("SELECT id, request FROM inputs WHERE job = ?", (job,))}
+            outcome = "cancelled" if cancelled else "no_change"
             emit("agent_result", {"job": {"job": job, "changed": task == "TEST_GATE",
-                                          "end": "Cancelled" if cancelled else {"Exit": 0}}})
+                                          "worker_reports": {"outcome": {"outcome": outcome}},
+                                          "end": "Cancelled" if cancelled else {"Exit": 0}},
+                                  "input_receipts": receipts})
             return
         if op != "events":
             raise AssertionError("Unexpected bridge operation")
@@ -189,6 +215,9 @@ def run(args):
         ]) + " 2>>" + shlex.quote(str(home / "desk-fixture.log")) + "\n")
         fixture.chmod(0o700)
         env["FUZUKUE_SERVER_CODEX"] = str(fixture)
+        env["FUZUKUE_MAIL_CONFIG"] = str(home / "mail.toml")
+        env["CODEX_HOME"] = str(home / "fixture-codex-home")
+        env["CLAUDE_CONFIG_DIR"] = str(home / "fixture-claude-home")
         (home / "AGENTS.md").write_text("RESIDENT-FIXTURE\n")
     if args.bridge is None:
         executable = Path(__file__).resolve()
@@ -307,7 +336,7 @@ timeout = 10000
                 "PLAN_JOB": [delegated["model"], delegated["effort"], True],
                 "TEST_GATE": [delegated["model"], delegated["effort"], False],
             }))
-        ask("delegate", "Fixture delegate WAIT_ALPHA,WAIT_BETA",
+        ask("delegate", "Fixture delegate WAIT_ALPHA,WAIT_BETA ASAP",
             "Call the delegate tool twice now. Use exactly WAIT_ALPHA as the first instruction "
             "and exactly WAIT_BETA as the second. These are running-job fixtures. "
             "Give a short acknowledgment and end your turn.")
@@ -367,6 +396,8 @@ timeout = 10000
         assert any(e["type"] == "reply_delta" for e in events[event["cursor"]:])
         result = request(address, op="get_result", thread_id=thread, result_id=alpha)["result"]
         assert result["job"]["job"] == alpha
+        [receipt] = result["input_receipts"].values()
+        assert receipt["delivery"]["state"] == "delivered" and receipt["outcome"] == "no_change"
 
         if mock_desk:
             ask("local-edit", "Fixture delegate LOCAL_EDIT\n急がないので節約して", "")

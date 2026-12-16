@@ -10,6 +10,7 @@
 scripts/shot.sh --check-deps
 scripts/shot.sh tests/shots/chat.json
 scripts/shot.sh tests/shots/file-browser-tree.json
+scripts/shot.sh tests/shots/files-reading.json
 scripts/shot.sh tests/shots/open-document.json
 scripts/shot.sh tests/shots/citations.json
 scripts/shot.sh tests/shots/sidebar.json
@@ -72,6 +73,11 @@ HTTP と HTTPS は隔離した PATH の `xdg-open` に渡った引数を検査�
 全体設定で UI フォントを 14 px、編集用フォントを 18 px に変更して `global-font-settings.png` に、メインペインを 20 px、右ペインを 12 px に設定した一覧とプレビューを `files-font-override.png` に保存します。
 
 標準のクライアントシナリオでは、送信直後の表示を `fuzukue-client-thinking-before-reply.png` に、狭幅で作業中・未着手・完了の手順と承認待ちのワーカーを同時に表示した例を `fuzukue-client-thinking-tasks-narrow.png` に保存します。後者は架空の進捗スナップショットを使い、作業の行が入力欄や操作ボタンの領域にはみ出さないことを確認します。
+[原文と対訳の閲覧](files-reading.md) は、同じ検証内で架空の PDF と読解データを開きます。
+用語の展開を `files-reading-glossary.png`、節からの移動を `files-reading-section.png`、
+青いマーカーとメモの再表示を `files-reading-restored.png` に保存します。
+テキストの原文から段落を選びメモを保存した画面が `files-reading-text.png`、狭い画面での上下表示が `files-reading-narrow.png` です。
+`scripts/shot.sh tests/shots/files-reading.json` でこの 5 枚を選択できます。
 
 `bash scripts/shot.sh --fuzukue-client <出力先>` は、GitHub のフィクスチャで編集可能な不具合報告を `fuzukue-client-github-report-preview.png` に、会話に紐づけた Issue と返信欄を `fuzukue-client-github-issue-thread.png` に撮影します。新着 Issue の受信設定、受信箱、転送前の確認画面は、それぞれ `fuzukue-client-github-intake.png`、`fuzukue-client-github-inbox.png`、`fuzukue-client-github-review.png` に保存します。
 
@@ -180,6 +186,8 @@ sudo apt install git xvfb xauth x11-utils imagemagick python3 libvulkan1 mesa-vu
 - クリック、キー入力、イベント待ち、表示幅とテーマの変更、状態の検査は [クライアントの撮影コード](../crates/fuzukue/src/client/shot.rs) にあります。新しい画面を追加するには、対応する操作後に状態を検査し、`self.capture(cx, "名前.png")?` を追加して、その名前を JSON で選択します。
 - 同じ検証から複数の画像を選択できます。検証が失敗した場合や、指定の画像が今回の実行で作成されなかった場合は失敗します。以前の画像を成功判定には使いません。
 
+`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh tests/shots/agent-models.json` で、役割別の Fast 設定を確認できます。全体設定で選べない理由を `fast-unavailable.png` に、チャットでモデルを自動選択にしたときの 3 択を `fast-menu.png` に、「おまかせ」の保存後を `fast-auto.png` に撮影します。最後に継承へ戻します。
+
 `chat.json` は会話への投稿、承認待ちの下書きのライト・ダーク表示、拒否後の下書きの保持を確認します。`file-browser-tree.json` は 1280 px と 640 px で入れ子のファイルを表示します。`sidebar.json` は会話タブのメニュー、ピン留め、ホバー、マウスとタッチによる幅変更を確認します。`self-update.json` は開発版の更新通知、保留、失敗、切り戻しを模擬します。HNO3 の開発版メニューで、戻り先の SHA がある状態を `dev-head-previous.png`、別のコミットがなく切り戻せない状態を `dev-head-no-previous.png` に保存します。実際の更新は行いません。
 
 ## Linux の差と Windows で確認する項目
@@ -233,3 +241,7 @@ Windows へのサインイン時にサーバーを起動できます。初期値
 Windows 実機では、標準ユーザーでタスクの登録と解除、ログオン直後のサーバー起動、
 ウィンドウを閉じた後のジョブ継続、サーバー PID を維持した再接続、
 更新後の接続までを確認してください。
+
+## ファイルのスライド編集と書き出し前の確認
+
+`bash scripts/shot.sh tests/shots/files-reading.json` は、保存したマーカーの再表示後にスライドへの取り込みも検査します。選択画面（`files-slides-select.png`）、図形の移動と塗りの取り消し（`files-slides-edit.png`）、PDF 画像を除いた初期状態（`files-slides-review.png`）と含めた状態（`files-slides-background.png`）を確認してください。書き出しの確認を開き直すと再び画像が除かれます。狭いペインで訳文だけを取り込んだ状態は `files-slides-narrow.png` で確認できます。Windows 実機では保存先ダイアログとクリップボードの画像、PowerPoint でのテキスト・画像の編集、背景の固定とフォントの置き換えも確認してください。

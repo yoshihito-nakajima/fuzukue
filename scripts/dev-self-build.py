@@ -937,6 +937,7 @@ class Developer:
         if self.platform == "darwin":
             env.setdefault("MACOSX_DEPLOYMENT_TARGET", "15.0")
             env["FUZUKUE_SERVER_BUILD_ID"] = sha
+            env["FUZUKUE_DEV_VERIFIED_FONTS"] = "1"
         # Transfer the pristine tracked tree locally before either Cargo build
         # can generate files. Windows never needs a second Git checkout.
         if self.windows:
@@ -1225,6 +1226,8 @@ class Developer:
                 proc = start([folder / name, *args], stdout=stream, stderr=stream,
                              stdin=sp.PIPE if handoff else None,
                              cwd=folder, env=dict(env, PATH=os.pathsep.join(service_path),
+                                                  **({"TORYO_DEV_PINNED_CARGO": "1"}
+                                                     if self.platform == "darwin" and name == "toryo-server" else {}),
                                                   **({"FUZUKUE_DEV_RELAY": "1"} if handoff else {}),
                                                   **({"FUZUKUE_DEV_IDLE": str(run / (name + ".probe"))}
                                                      if self.windows else {}),

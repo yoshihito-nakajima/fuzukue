@@ -692,6 +692,7 @@ pub struct PdfView {
     show_diagnostics: bool,
     /// Handler behind the failure pane's "Open in system viewer" button.
     on_open_external: Option<OpenExternalFn>,
+    external_links_enabled: bool,
     /// `(width, height)` in points per page — drives page-slot sizing.
     dims: Vec<(f32, f32)>,
     /// Per-page render state; only pages near the viewport hold a bitmap.
@@ -801,7 +802,7 @@ pub struct PdfView {
     flash_gen: u64,
     /// A reveal requested before the document finished loading; applied once it does.
     #[cfg(feature = "markup")]
-    pending_reveal: Option<usize>,
+    pending_reveal: Option<(usize, Option<u64>)>,
     /// Whether the find-in-PDF bar is open. (`search` feature.)
     #[cfg(feature = "search")]
     search_open: bool,
@@ -927,6 +928,7 @@ impl PdfView {
             diagnostic_context: String::new(),
             show_diagnostics: false,
             on_open_external: None,
+            external_links_enabled: true,
             dims: Vec::new(),
             pages: Vec::new(),
             scroll: ScrollHandle::new(),
@@ -1061,8 +1063,8 @@ impl PdfView {
         cx.notify();
         // A note→PDF jump that arrived before the document loaded: apply it now.
         #[cfg(feature = "markup")]
-        if let Some(p) = self.pending_reveal.take() {
-            self.reveal_highlight(p, cx);
+        if let Some((page, id)) = self.pending_reveal.take() {
+            self.reveal_target(page, id, cx);
         }
     }
 
@@ -1152,9 +1154,19 @@ impl PdfView {
         self.page_screen_bounds(field.page, nrect)
     }
 
+    /// Share the parsed source for a background render without view overlays.
+    pub fn loaded_document(&self) -> Option<Arc<Document>> {
+        self.pdf.clone()
+    }
+
     pub fn loaded_bytes(&self) -> Option<&[u8]> {
         self.pdf.as_ref()?;
         self.bytes.as_deref().map(Vec::as_slice)
+    }
+
+    /// Number of pages after a successful load.
+    pub fn page_count(&self) -> usize {
+        self.dims.len()
     }
 
     pub fn page_ready(&self, page: usize) -> bool {
@@ -1401,6 +1413,12 @@ impl PdfView {
         self.on_open_external = Some(f);
     }
 
+    /// Hosts with offline documents can keep internal jumps and omit URI links.
+    pub fn set_external_links_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.external_links_enabled = enabled;
+        cx.notify();
+    }
+
     /// Set the highlights to draw — the host derives these from its own store (e.g.
     /// the markdown blocks that link this PDF). Pages with highlights extract their
     /// text layer lazily as they scroll into view, then each quote is located and
@@ -1535,9 +1553,23 @@ impl PdfView {
     /// flash the page's highlights so the eye finds them. (`markup` feature.)
     #[cfg(feature = "markup")]
     pub fn reveal_highlight(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.reveal_target(page, None, cx);
+    }
+
+    /// Jump to the selected annotation, even when it shares a page with others.
+    #[cfg(feature = "markup")]
+    pub fn reveal_highlight_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(h) = self.highlights.iter().find(|h| h.id == id) {
+            self.reveal_target(h.page, Some(id), cx);
+        }
+    }
+
+    #[cfg(feature = "markup")]
+    fn reveal_target(&mut self, page: usize, id: Option<u64>, cx: &mut Context<Self>) {
+        self.pending_reveal = None;
         if self.dims.is_empty() {
             // The document is still loading; apply the jump once it's measured.
-            self.pending_reveal = Some(page);
+            self.pending_reveal = Some((page, id));
             return;
         }
         let page = page.min(self.dims.len() - 1);
@@ -1549,18 +1581,29 @@ impl PdfView {
         } else {
             page_top_y(&self.dims, pw, page)
         };
+        // An explicit annotation jump takes precedence over an automatic
+        // reference reveal on the same page. References are not clickable.
         let reference = self.reference_highlight.as_ref()
-            .filter(|h| self.reference_reveal && h.page == page);
-        if let Some(TextSlot::Ready(pt)) = self.page_text.get(&page)
-            && let Some(h) = reference.or_else(|| self.highlights.iter().find(|h| h.page == page))
-            && let Some(r) = pt.locate(&h.quote, h.occurrence).first()
-        {
-            let disp_h = display_height(self.dims[page], pw);
-            y = (page_top_y(&self.dims, pw, page) + r.y * disp_h - 48.0).max(0.0);
+            .filter(|h| id.is_none() && self.reference_reveal && h.page == page);
+        let revealing_reference = reference.is_some();
+        if let Some(h) = reference.or_else(|| self.highlights.iter().find(|h| {
+            h.page == page && id.is_none_or(|id| h.id == id)
+        })) {
+            let rect = h.region.or_else(|| match self.page_text.get(&page) {
+                Some(TextSlot::Ready(pt)) => pt.locate(&h.quote, h.occurrence).first().copied(),
+                _ => None,
+            });
+            if let Some(r) = rect {
+                let disp_h = display_height(self.dims[page], pw);
+                y = (page_top_y(&self.dims, pw, page) + r.y * disp_h - 48.0).max(y);
+            } else if id.is_some() && matches!(self.page_text.get(&page), None | Some(TextSlot::Loading)) {
+                self.pending_reveal = Some((page, id));
+                self.ensure_page_text(page, cx);
+            }
         }
         self.scroll.set_offset(point(px(0.0), px(-y)));
         // Flash, then clear after a beat (unless a newer reveal supersedes this one).
-        if reference.is_some() {
+        if revealing_reference {
             cx.notify();
             return;
         }
@@ -1885,6 +1928,9 @@ impl PdfView {
                         None => TextSlot::Failed,
                     },
                 );
+                if let Some((pending, id)) = this.pending_reveal && pending == page {
+                    this.reveal_target(page, id, cx);
+                }
                 this.emit_text_selection(cx);
                 cx.notify();
                 // If a search is running and this was the last page to extract, fold in
@@ -1999,6 +2045,30 @@ impl PdfView {
             create(page, selection.quote, selection.occurrence, self.active_color_name(), window, cx);
         }
         cx.notify();
+    }
+
+    /// Resolve a single-page copy selection using the same occurrence
+    /// calculation as the pen, including word and line selection gestures.
+    #[cfg(feature = "markup")]
+    pub fn selected_highlight(&self) -> Option<(usize, Selection)> {
+        let span = self.text_sel?;
+        let page = span.start.page;
+        if page != span.end.page {
+            return None;
+        }
+        let TextSlot::Ready(text) = self.page_text.get(&page)? else {
+            return None;
+        };
+        Some((page, text.select_kind(span.start.point, span.end.point, span.kind)?))
+    }
+
+    #[cfg(feature = "markup")]
+    pub fn clear_text_selection(&mut self, cx: &mut Context<Self>) {
+        self.selection_release = None;
+        if self.text_sel.take().is_some() {
+            cx.emit(PdfEvent::SelectionCleared);
+            cx.notify();
+        }
     }
 
     #[cfg(feature = "markup")]
@@ -2732,6 +2802,9 @@ impl PdfView {
             let mut slot = slot;
             if let Some(links) = self.links.get(i) {
                 for (li, link) in links.iter().enumerate() {
+                    if !self.external_links_enabled && matches!(link.target, LinkTarget::Uri(_)) {
+                        continue;
+                    }
                     let target = link.target.clone();
                     slot = slot.child(
                         div()
