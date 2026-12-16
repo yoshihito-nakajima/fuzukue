@@ -68,6 +68,18 @@ Use these commands for trusted sources after the author requests a PDF. A build 
 - Unresolved references, engine failures and invalid PDFs prevent publication. After all targets pass, the command publishes TeX and HTML when needed, then PDFs alongside their TeX targets. Each file has an individual revision check. Concurrent external writes or an interrupted publication may require recovery. Resolve any conflict with the author before rebuilding. Keep earlier unstamped PDFs, annotated copies and shared HTML indexes separate.
 - Verification compares the current cards, configuration, TeX and HTML output stamps, regenerated TeX, recorded local TeX inputs, PDF SHA-256 and page counts. It reports each PDF and card warnings as JSON. A mismatch returns failure. This check does not attest to system packages, fonts, unrecorded external dependencies, typography, mathematical correctness or reviewer approval. Inspect the final pages separately.
 
+### Repeat PDF builds
+
+When the author needs updated PDFs and the external inputs are stable, run:
+
+```sh
+"$SECRETAIRE" research-harness writing --root "$harness" build --typeset pdflatex --incremental
+```
+
+The command checks all targets before publishing. It leaves a verified target and its stamp untouched and prints `reused, 0 passes`. A change to a recorded local input rebuilds only the targets that read it. A change to a card or another shared source invalidates the entire deck. An edited or untracked PDF blocks the batch. No auxiliary files or duplicate PDFs are kept between builds.
+
+Reuse requires current TeX and HTML outputs, a matching PDF fingerprint and page count, and a stamp covering the source, rendered TeX, local inputs, selected engine executable and search paths. Only pdfLaTeX can reuse a PDF. Older stamps, LuaLaTeX, XeLaTeX, separate bibliography tools and DVI conversion require fresh typesetting because their input records may be incomplete. For changed system fonts, packages, external data, newly added optional files, newly shadowed files or time-dependent content, omit `--incremental` to force a full rebuild. The option requires `--typeset ENGINE`. It never starts the configured `pdf_command`.
+
 ## Build the writing preview
 
 Use `fuzukue-server research-harness writing build --no-pdf` with an existing author-led harness or create one with `init`. The build checks the cards before writing TeX, a card viewer and the reading page. It records input fingerprints so `check` can report `OUTDATED` after edits. Native fuzukue decks use `build_paper` for manuscript production.

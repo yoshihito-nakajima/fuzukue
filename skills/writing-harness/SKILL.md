@@ -30,6 +30,6 @@ The hook also accepts the successful `save-edit` JSON directly. It checks the sa
 
 For a trusted local deck, use an explicit `--root DIR` and `watch --no-pdf` for foreground TeX and HTML refresh. It groups rapid edits, protects hand-edited outputs, runs no PDF builder and exits on harness configuration changes. One active watcher per deck is enough. Check the changed settings before restarting. Stop it with Ctrl+C. Keep PDF builds explicit.
 
-For a requested PDF of a trusted manuscript, use `build --typeset pdflatex` for the included English preamble or `build --typeset uplatex` for Japanese. This path ignores custom builder commands. After a successful build, use `build --verify-pdf` to check the saved outputs without running TeX again. See [checked PDF builds](references/outputs-and-editor.md#checked-pdf-builds).
+For a requested PDF of a trusted manuscript, use `build --typeset pdflatex` for the included English preamble or `build --typeset uplatex` for Japanese. This path ignores custom builder commands. With pdfLaTeX add `--incremental` for repeat builds with stable fonts, packages and external inputs. Use `build --verify-pdf` for read-only checks without TeX. See [checked PDF builds](references/outputs-and-editor.md#checked-pdf-builds).
 
 `fingerprints` returns a JSON mapping of fact card IDs to statement and proof digests. Save it to a new local file and supply it explicitly to the Literature export when checking authored anchors. Refresh this file after editing the cited facts.

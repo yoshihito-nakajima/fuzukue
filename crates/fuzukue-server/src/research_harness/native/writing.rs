@@ -143,6 +143,16 @@ impl Harness {
         let path = directory.join(format!("{}.json", hash(output)));
         let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
         serde_json::to_writer(&mut temporary, stamp)?;
+        if let Some(outputs) = &self.hook_outputs {
+            editor::scoped(&self.root, path.strip_prefix(&self.root)?)?;
+            match outputs.get(&path).context("unexpected build stamp")? {
+                Some(previous) => ensure!(&hash(fs::read(&path)?) == previous, "stamp changed during build"),
+                None => {
+                    temporary.persist_noclobber(&path).with_context(|| format!("write {}", path.display()))?;
+                    return Ok(());
+                }
+            }
+        }
         temporary.persist(&path).with_context(|| format!("write {}", path.display()))?;
         Ok(())
     }
@@ -364,7 +374,7 @@ pub(super) fn spec(command: &str) -> Option<Spec> {
         "init" => Spec::new("DIR", 1, 1, &[], &[]),
         "check" => Spec::new("[--json]", 0, 0, &[], &["--json"]),
         "render" => Spec::new("[--sections N] [--out NAME]", 0, 0, &["--sections", "--out"], &[]),
-        "build" => Spec::new("[--no-pdf | --typeset ENGINE | --verify-pdf]", 0, 0, &["--typeset"], &["--no-pdf", "--verify-pdf"]),
+        "build" => Spec::new("[--no-pdf | --typeset ENGINE [--incremental] | --verify-pdf]", 0, 0, &["--typeset"], &["--no-pdf", "--verify-pdf", "--incremental"]),
         "watch" => Spec::new("--no-pdf [--once]", 0, 0, &[], &["--no-pdf", "--once"]),
         "hook" => Spec::new("--no-pdf", 0, 0, &[], &["--no-pdf"]),
         "anchor" => Spec::new("ID [--revision SHA256]", 1, 1, &["--revision"], &[]),
@@ -402,10 +412,12 @@ pub(super) fn run(command: &str, root: Option<&Path>, args: &Args<'_>) -> Result
             "use an explicit --root and watch --no-pdf for a trusted writing project");
         return hook::watch(root, args.flags.contains("--once"));
     }
+    let incremental = args.flags.contains("--incremental");
+    ensure!(!incremental || args.get("--typeset").is_some(), "--incremental requires --typeset ENGINE");
     if command == "build" && (args.get("--typeset").is_some() || args.flags.contains("--verify-pdf")) {
         ensure!(!args.flags.contains("--no-pdf") && !(args.get("--typeset").is_some() && args.flags.contains("--verify-pdf")),
             "choose only one of --no-pdf, --typeset ENGINE and --verify-pdf");
-        return typeset::run(root.context("use an explicit --root for a trusted writing project")?, args.get("--typeset"));
+        return typeset::run(root.context("use an explicit --root for a trusted writing project")?, args.get("--typeset"), incremental);
     }
     let h = Harness::load(root)?;
     if command == "terms" {

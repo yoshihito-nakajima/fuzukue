@@ -189,14 +189,18 @@ pub(super) fn snapshot(h: &Harness, source: &str) -> Result<(bool, Outputs)> {
     }
     let mut current = true;
     for (key, path) in outputs {
+        let stamp = editor::scoped(&stamps, Path::new(&format!("{}.json", hash(&key))))?;
+        let data = stamp.try_exists()?.then(|| fs::read(&stamp)).transpose()?;
+        // Typesetting may take several passes. Detect an external change to
+        // an output's ownership record even when its content stayed the same.
+        baseline.insert(stamp, data.as_ref().map(hash));
         if !path.try_exists()? {
             baseline.insert(path, None);
             current = false;
             continue;
         }
-        let stamp = editor::scoped(&stamps, Path::new(&format!("{}.json", hash(&key))))?;
         let stamp: Value = serde_json::from_slice(
-            &fs::read(stamp).context("untracked output, review before manual build")?,
+            data.as_deref().context("untracked output, review before manual build")?,
         )?;
         ensure!(
             stamp["output"] == key && stamp["digest"] == hash(fs::read(&path)?),

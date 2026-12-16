@@ -582,6 +582,13 @@ fn save_receipt_and_watch_share_safe_output_ownership() {
 fn checked_typesetting_requires_one_explicit_engine_and_protects_existing_outputs() {
     let f = Fixture::new();
     for flags in [
+        &["build", "--incremental"][..],
+        &["build", "--verify-pdf", "--incremental"],
+        &["build", "--no-pdf", "--incremental"],
+    ] {
+        rejected(f.run(flags, ""), "--incremental requires --typeset");
+    }
+    for flags in [
         &["build", "--typeset", "pdflatex", "--no-pdf"][..],
         &["build", "--typeset", "pdflatex", "--verify-pdf"],
         &["build", "--verify-pdf", "--no-pdf"],
@@ -623,6 +630,10 @@ fn checked_typesetting_verifies_each_output_and_local_input_without_a_builder() 
     let verify = ["build", "--verify-pdf"];
     let result = f.run(&build, "");
     assert!(result.status.success(), "{result:?}");
+    let incremental = ["build", "--typeset", "pdflatex", "--incremental"];
+    let hit = f.run(&incremental, "");
+    assert!(hit.status.success(), "{hit:?}");
+    assert_eq!(String::from_utf8_lossy(&hit.stdout).matches("reused, 0 passes").count(), 2);
     let report = response(f.run(&verify, ""), 0);
     assert_eq!(report["verified"].as_array().unwrap().len(), 2);
     for (i, name) in ["full", "intro"].iter().enumerate() {
@@ -639,10 +650,12 @@ fn checked_typesetting_verifies_each_output_and_local_input_without_a_builder() 
     f.write("note.tex", "A revised note.\n");
     rejected(f.run(&verify, ""), "local TeX input changed");
     f.write("note.tex", "\\undefinedTeXCommand\n");
+    rejected(f.run(&incremental, ""), "pdflatex failed");
     rejected(f.run(&build, ""), "pdflatex failed");
     assert_eq!(fs::read(f.root.join("paper/full.pdf")).unwrap(), saved);
     f.write("note.tex", "Independently edited note.\n");
     f.write("paper/intro.pdf", "annotations by hand");
+    rejected(f.run(&incremental, ""), "PDF edited");
     rejected(f.run(&verify, ""), "PDF edited");
     rejected(f.run(&build, ""), "PDF edited");
     assert_eq!(f.read("paper/intro.pdf"), "annotations by hand");
@@ -713,4 +726,106 @@ fn checked_typesetting_preserves_ownership_and_validates_all_destinations_before
     );
     assert_eq!(f.read("paper/last.pdf"), "annotated");
     assert_eq!(paths.map(|p| fs::read(f.root.join(p)).unwrap()), unchanged);
+}
+
+#[test]
+fn incremental_typesetting_reuses_only_tracked_targets_and_guards_the_whole_batch() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let f = Fixture::new();
+    f.write("harness.toml", "[build]\ntex=[{out='intro.tex', sections=1}, 'full.tex']\npdf_command=['must-never-run']\n");
+    f.write("structure.yaml", "sections:\n- title: Introduction\n  items: [toy, prose]\n- title: Later\n  items: [use-toy]\n");
+    f.write("intro.txt", "opening");
+    f.write("full.txt", "extra");
+
+    // Produce a real single-page PDF without depending on a TeX installation.
+    let mut pdf = "%PDF-1.4\n".to_string();
+    let mut xref = String::from("xref\n0 4\n0000000000 65535 f \n");
+    for (i, obj) in [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 40] /Resources << >> >>",
+    ].iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.push_str(&format!("{} 0 obj\n{obj}\nendobj\n", i+1));
+    }
+    pdf.push_str(&format!("{xref}trailer\n<< /Root 1 0 R /Size 4 >>\nstartxref\n{}\n%%EOF\n", pdf.len()));
+    f.write("blank.pdf", &pdf);
+    let tools = tempfile::tempdir().unwrap();
+    let script = r#"#!/bin/sh
+set -eu
+for arg in "$@"; do
+  case "$arg" in -output-directory=*) out=${arg#*=} ;; esac
+done
+target=intro
+if /usr/bin/grep -q Later "$out/draft.tex"; then target=full; fi
+echo "$target" >> runs
+echo "INPUT ./$target.txt" > "$out/draft.fls"
+if ! test -e incomplete; then echo "INPUT $out/draft.tex" >> "$out/draft.fls"; fi
+: > "$out/draft.log"
+/bin/cp blank.pdf "$out/draft.pdf"
+if test -e race; then
+  printf 'edited' > "$RACE_PATH"
+fi
+"#;
+    let engine = tools.path().join("pdflatex");
+    fs::write(&engine, script).unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+    let stamp = format!("paper/.build-stamps/{:x}.json", Sha256::digest(b"typeset:intro.tex"));
+    let run = |incremental: bool| {
+        let mut args = vec!["build", "--typeset", "pdflatex"];
+        if incremental {
+            args.push("--incremental");
+        }
+        let mut command = f.command(&args);
+        command.env("PATH", tools.path()).env("RACE_PATH", &stamp);
+        start(command, b"").wait_with_output().unwrap()
+    };
+    let check = |incremental, expected| {
+        f.write("runs", "");
+        let output = run(incremental);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(f.read("runs"), expected, "{output:?}");
+    };
+    let both = "intro\nfull\n";
+    check(true, both);
+    let untouched = || ["paper/intro.pdf", &stamp, "paper/intro.tex", "html/index.html"]
+        .map(|name| fs::metadata(f.root.join(name)).unwrap().ino());
+    let baseline = untouched();
+    check(true, "");
+    f.write("full.txt", "other");
+    check(true, "full\n");
+    fs::remove_file(f.root.join("paper/full.pdf")).unwrap();
+    check(true, "full\n");
+    assert_eq!(untouched(), baseline);
+
+    // A stamp missing a dependency must never create a false hit.
+    let mut edited: Value = serde_json::from_str(&f.read(&stamp)).unwrap();
+    edited["inputs"] = json!({});
+    f.write(&stamp, &edited.to_string());
+    check(true, "intro\n");
+    // A changed engine at the same path and a changed source both invalidate reuse.
+    fs::write(&engine, format!("{script}\n# another version\n")).unwrap();
+    check(true, both);
+    f.write("style.toml", "# new style\n");
+    check(true, both);
+    check(false, both);
+    check(true, "");
+
+    // A partial recorder with no main input is never sufficient for reuse.
+    f.write("incomplete", "yes");
+    check(false, both);
+    check(true, both);
+    fs::remove_file(f.root.join("incomplete")).unwrap();
+    check(true, both);
+    check(true, "");
+
+    // An edit to the reused target's stamp during the second compilation
+    // cancels publication of the whole batch, including the fresh full PDF.
+    let full = f.root.join("paper/full.pdf");
+    let old = fs::metadata(&full).unwrap().ino();
+    f.write("race", "yes");
+    f.write("full.txt", "one more change");
+    rejected(run(true), "outputs changed during typesetting");
+    assert_eq!(f.read(&stamp), "edited");
+    assert_eq!(fs::metadata(&full).unwrap().ino(), old);
 }

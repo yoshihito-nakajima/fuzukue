@@ -1,13 +1,13 @@
 //! Explicit typesetting of a trusted Writing deck. The hook, editor and
 //! watcher never enter this path. Never interpret a builder from the deck.
-use super::{Harness, build, check, editor, hash, hook, html, render, structure::Structure};
-use anyhow::{Context, Result, bail, ensure};
+use super::{build, check, editor, hash, hook, html, render, structure::Structure, Harness};
+use anyhow::{bail, ensure, Context, Result};
 use fuzukue_cards::{
     latex_book::Engine,
     tex_build::{self, DirectBuild},
 };
 use hayro_syntax::Pdf;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -34,23 +34,69 @@ fn bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn pdf_info(data: Vec<u8>) -> Result<(String, usize)> {
-    let digest = hash(&data);
+fn pdf_pages(data: Vec<u8>) -> Result<usize> {
     let pdf = Pdf::new(data).map_err(|_| anyhow::anyhow!("invalid or locked typeset PDF"))?;
     let count = pdf.pages().len();
     ensure!(
         (1..=20_000).contains(&count),
         "invalid typeset PDF page count"
     );
-    Ok((digest, count))
+    Ok(count)
 }
 
 // A blank PATH must never resolve tools in the project or working directory.
-fn invoke(root: &Path, mut command: Command) -> Result<()> {
-    let paths = tex_build::search_paths(env::var_os("PATH").as_deref())
+fn tool_paths(root: &Path) -> Vec<PathBuf> {
+    tex_build::search_paths(env::var_os("PATH").as_deref())
         .into_iter()
         .filter(|p| p.is_absolute() && p.canonicalize().is_ok_and(|dir| !dir.starts_with(root)))
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+// Resolve the same external engine as invoke, without running a probe. An
+// unreadable or ambiguous installation may still build, but cannot be reused.
+fn engine_identity(root: &Path, engine: Engine) -> Option<Vec<u8>> {
+    use std::os::unix::fs::PermissionsExt;
+    // Lua I/O and the XeTeX/DVI drivers can open files outside the recorder.
+    if !matches!(engine, Engine::PdfLaTeX) {
+        return None;
+    }
+    let paths = tool_paths(root);
+    let program = paths
+        .iter()
+        .map(|dir| dir.join(tex_build::engine_program(engine)))
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })?;
+    let file = program.canonicalize().ok()?;
+    if file.starts_with(root) {
+        return None;
+    }
+    // Stream even large engines through the accelerated implementation in
+    // debug builds. Retain only the 32-byte digest for the current batch.
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    for item in [
+        file.as_os_str(),
+        env::join_paths(paths).ok()?.as_os_str(),
+        env::var_os("TEXINPUTS").unwrap_or_default().as_os_str(),
+    ] {
+        digest.update(item.as_encoded_bytes());
+        digest.update(&[0]);
+    }
+    let mut reader = fs::File::open(file).ok()?.take(MAX_FILE + 1);
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let n = reader.read(&mut buffer).ok()?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buffer[..n]);
+    }
+    (reader.limit() > 0).then(|| digest.finish().as_ref().to_vec())
+}
+
+fn invoke(root: &Path, mut command: Command) -> Result<()> {
+    let paths = tool_paths(root);
     ensure!(!paths.is_empty(), "no external TeX tool directories");
     let program = command.get_program().to_string_lossy().into_owned();
     let mut log = tempfile::tempfile()?;
@@ -87,13 +133,15 @@ type Inputs = BTreeMap<PathBuf, String>;
 
 // Account for local figures and included files beyond the configured sources.
 // System packages and fonts are local build environment, not manuscript files.
-fn dependencies(root: &Path, recorder: &Path) -> Result<Inputs> {
+fn dependencies(root: &Path, recorder: &Path) -> Result<(Inputs, bool)> {
     let mut inputs = Inputs::new();
+    let mut recorded = false;
     for line in String::from_utf8(bytes(recorder)?)?.lines() {
         let Some(name) = line.strip_prefix("INPUT ") else {
             continue;
         };
         let path = root.join(name);
+        recorded |= path == recorder.with_extension("tex");
         let Ok(relative) = path.strip_prefix(root) else {
             continue;
         };
@@ -107,7 +155,7 @@ fn dependencies(root: &Path, recorder: &Path) -> Result<Inputs> {
             inputs.insert(relative, hash(bytes(&file)?));
         }
     }
-    Ok(inputs)
+    Ok((inputs, recorded))
 }
 
 fn recheck(root: &Path, inputs: &Inputs, outputs: &hook::Outputs) -> Result<()> {
@@ -138,6 +186,7 @@ struct Compiled {
     pages: usize,
     inputs: Inputs,
     passes: usize,
+    tracked: bool,
 }
 
 fn compile(root: &Path, engine: Engine, tex: &str) -> Result<Compiled> {
@@ -148,12 +197,17 @@ fn compile(root: &Path, engine: Engine, tex: &str) -> Result<Compiled> {
     let mut build = DirectBuild::new(engine, root, &staged, &out)?;
     let mut passes = 0;
     let mut inputs = Inputs::new();
+    // The engine recorder does not see every file read by helper programs.
+    // When an optional input is absent it leaves no recorder entry.
+    let mut tracked = !tex.contains(r"\IfFileExists") && !tex.contains(r"\InputIfFileExists");
     loop {
         invoke(root, build.engine_command())?;
         passes += 1;
         let data = bytes(&out.join("draft.log"))?;
         let log = String::from_utf8_lossy(&data);
-        for (file, digest) in dependencies(root, &out.join("draft.fls"))? {
+        let (pass_inputs, recorded) = dependencies(root, &out.join("draft.fls"))?;
+        tracked &= recorded;
+        for (file, digest) in pass_inputs {
             if let Some(previous) = inputs.get(&file) {
                 ensure!(
                     previous == &digest,
@@ -165,6 +219,7 @@ fn compile(root: &Path, engine: Engine, tex: &str) -> Result<Compiled> {
             }
         }
         if let Some(command) = build.bibliography_command(&log)? {
+            tracked = false;
             invoke(root, command)?;
         }
         if !build.should_rerun(&log) {
@@ -185,10 +240,13 @@ fn compile(root: &Path, engine: Engine, tex: &str) -> Result<Compiled> {
         }
     }
     if let Some(converter) = build.converter_command() {
+        tracked = false;
         invoke(root, converter)?;
     }
     let pdf = out.join("draft.pdf");
-    let (digest, pages) = pdf_info(bytes(&pdf)?)?;
+    let data = bytes(&pdf)?;
+    let digest = hash(&data);
+    let pages = pdf_pages(data)?;
     Ok(Compiled {
         _stage: stage,
         pdf,
@@ -196,6 +254,7 @@ fn compile(root: &Path, engine: Engine, tex: &str) -> Result<Compiled> {
         pages,
         inputs,
         passes,
+        tracked,
     })
 }
 
@@ -205,10 +264,51 @@ struct Target {
     pdf: PathBuf,
     key: String,
     sections: Option<i64>,
-    prior: Option<Value>,
+    stamp: PathBuf,
+    prior: Option<(Value, usize)>,
 }
 
-pub(super) fn run(root: &Path, engine: Option<&str>) -> Result<i32> {
+// Bind the complete dependency list to the engine and the checked stamp. A
+// legacy stamp can establish ownership, but never certifies a cache hit.
+fn receipt(record: &Value, identity: &[u8]) -> String {
+    hash(
+        json!([
+            "writing-typeset-v1",
+            identity,
+            record["engine"],
+            record["source"],
+            record["tex"],
+            record["digest"],
+            record["pages"],
+            record["inputs"],
+            record["output"],
+            record["path"]
+        ])
+        .to_string(),
+    )
+}
+
+impl Target {
+    fn reusable(&self, source: &str, engine: Engine, identity: &[u8]) -> Option<Inputs> {
+        let (record, pages) = self.prior.as_ref()?;
+        if record["source"] != source
+            || record["engine"] != engine.name()
+            || record["tex"] != hash(&self.text)
+            || record["pages"] != *pages
+            || record["receipt"] != receipt(record, identity)
+        {
+            return None;
+        }
+        serde_json::from_value(record["inputs"].clone()).ok()
+    }
+}
+
+enum Prepared {
+    Reused(Inputs),
+    Built(Compiled),
+}
+
+pub(super) fn run(root: &Path, engine: Option<&str>, incremental: bool) -> Result<i32> {
     let engine = engine
         .map(|name| {
             tex_build::engine_hint(name)
@@ -269,20 +369,30 @@ pub(super) fn run(root: &Path, engine: Option<&str>) -> Result<i32> {
             &paper,
             Path::new(&format!(".build-stamps/{}.json", hash(&key))),
         )?;
-        let prior = if pdf.try_exists()? {
-            let record: Value = serde_json::from_slice(
-                &fs::read(stamp).context("untracked PDF, review before typesetting")?,
-            )?;
-            let digest = hash(bytes(&pdf)?);
+        let record: Option<Value> = if stamp.try_exists()? {
+            let data = bytes(&stamp)?;
+            let record: Value = serde_json::from_slice(&data)?;
             ensure!(
                 record["output"] == key
-                    && record["ok"] == true
-                    && record["digest"] == digest
                     && record["path"].as_str() == pdf.strip_prefix(&root)?.to_str(),
                 "PDF edited or untracked: {name}"
             );
-            outputs.insert(pdf.clone(), Some(digest));
+            outputs.insert(stamp.clone(), Some(hash(data)));
             Some(record)
+        } else {
+            outputs.insert(stamp.clone(), None);
+            None
+        };
+        let prior = if pdf.try_exists()? {
+            let record = record.context("untracked PDF, review before typesetting")?;
+            let data = bytes(&pdf)?;
+            let digest = hash(&data);
+            ensure!(
+                record["ok"] == true && record["digest"] == digest,
+                "PDF edited or untracked: {name}"
+            );
+            outputs.insert(pdf.clone(), Some(digest));
+            Some((record, pdf_pages(data)?))
         } else {
             outputs.insert(pdf.clone(), None);
             None
@@ -299,6 +409,7 @@ pub(super) fn run(root: &Path, engine: Option<&str>) -> Result<i32> {
             pdf,
             key,
             sections,
+            stamp,
             prior,
         });
     }
@@ -309,12 +420,10 @@ pub(super) fn run(root: &Path, engine: Option<&str>) -> Result<i32> {
     let Some(engine) = engine else {
         let mut verified = Vec::new();
         for target in targets {
-            let record = target.prior.context("missing typeset PDF")?;
-            let (digest, pages) = pdf_info(bytes(&target.pdf)?)?;
+            let (record, pages) = target.prior.context("missing typeset PDF")?;
             ensure!(
                 record["source"] == source
                     && record["tex"] == hash(&target.text)
-                    && record["digest"] == digest
                     && record["pages"] == pages,
                 "outdated PDF: {}",
                 target.key
@@ -324,7 +433,7 @@ pub(super) fn run(root: &Path, engine: Option<&str>) -> Result<i32> {
                 &serde_json::from_value(record["inputs"].clone())?,
                 &outputs,
             )?;
-            verified.push(json!({"path":record["path"],"engine":record["engine"],"pages":pages,"sha256":digest}));
+            verified.push(json!({"path":record["path"],"engine":record["engine"],"pages":pages,"sha256":record["digest"]}));
         }
         ensure!(h.source_hash()? == source, "writing inputs changed, retry");
         println!(
@@ -333,20 +442,39 @@ pub(super) fn run(root: &Path, engine: Option<&str>) -> Result<i32> {
         );
         return Ok(0);
     };
-    // Stage every target before publishing any of them.
-    let compiled = targets
-        .iter()
-        .map(|t| compile(&root, engine, &t.text))
-        .collect::<Result<Vec<_>>>()?;
-    for result in &compiled {
-        recheck(&root, &result.inputs, &outputs)?;
+    let identity = engine_identity(&root, engine);
+    // Stage every miss before publishing. A cached target may change while a
+    // sibling is running TeX, so it remains part of the final batch checks.
+    let mut prepared = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let hit = identity
+            .as_deref()
+            .filter(|_| incremental && current)
+            .and_then(|id| target.reusable(&source, engine, id))
+            .filter(|inputs| recheck(&root, inputs, &outputs).is_ok());
+        prepared.push(match hit {
+            Some(inputs) => Prepared::Reused(inputs),
+            None => Prepared::Built(compile(&root, engine, &target.text)?),
+        });
+    }
+    // A previously checked input can change even when every target hits.
+    ensure!(
+        identity == engine_identity(&root, engine),
+        "TeX engine changed during typesetting"
+    );
+    for item in &prepared {
+        let inputs = match item {
+            Prepared::Reused(inputs) => inputs,
+            Prepared::Built(result) => &result.inputs,
+        };
+        recheck(&root, inputs, &outputs)?;
     }
     ensure!(h.source_hash()? == source, "writing inputs changed, retry");
     let (_, mut latest) = hook::snapshot(&h, &source)?;
     // Recheck the entire set before publishing the first TeX, HTML or PDF.
     // Per-file publication checks still guard changes after this point.
-    for target in &targets {
-        let path = editor::scoped(&root, target.pdf.strip_prefix(&root)?)?;
+    for path in targets.iter().flat_map(|t| [&t.pdf, &t.stamp]) {
+        let path = editor::scoped(&root, path.strip_prefix(&root)?)?;
         let digest = if path.try_exists()? {
             Some(hash(bytes(&path)?))
         } else {
@@ -368,13 +496,20 @@ pub(super) fn run(root: &Path, engine: Option<&str>) -> Result<i32> {
         html::viewer(&h, &cards, Vec::new(), Some(&structure), &source)?;
         html::reader(&h, &cards, &structure, &source)?;
     }
-    for (t, result) in targets.into_iter().zip(compiled) {
+    for (t, item) in targets.into_iter().zip(prepared) {
+        let Prepared::Built(result) = item else {
+            println!("{}: reused, 0 passes", t.key);
+            continue;
+        };
         let data = bytes(&result.pdf)?;
         ensure!(hash(&data) == result.digest, "staged PDF changed");
         hook::publish(&h, h.hook_outputs.as_ref().unwrap(), &t.pdf, &data, &source)?;
-        let record = json!({"output":t.key,"path":t.pdf.strip_prefix(&root)?,"ok":true,"source":source,
+        let mut record = json!({"output":t.key,"path":t.pdf.strip_prefix(&root)?,"ok":true,"source":source,
             "tex":hash(t.text),"digest":result.digest,"pages":result.pages,"inputs":result.inputs,
             "engine":engine.name(),"time":chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()});
+        if let Some(id) = identity.as_deref().filter(|_| result.tracked) {
+            record["receipt"] = Value::String(receipt(&record, id));
+        }
         h.save_stamp(&t.key, &record)?;
         println!(
             "{}: {} pages, {} passes, {}",
