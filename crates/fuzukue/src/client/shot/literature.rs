@@ -9,6 +9,60 @@ use crate::document_content::{write_document, DocumentFile};
 use crate::wire;
 
 impl Runner {
+    pub(super) async fn verify_literature_workflow(
+        &self,
+        root: &std::path::Path,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let corpus = root.join("Lantern");
+        let collection = corpus.join("collections/library");
+        self.wait_visible(cx, "literature-workflows").await?;
+        self.click(cx, "literature-workflows")?;
+        self.wait_visible(cx, "literature-refresh").await?;
+        self.click(cx, "recipe-template-reading")?;
+        self.click(cx, "recipe-name")?;
+        self.paste_editor(cx, "library")?;
+        self.click(cx, "recipe-create")?;
+        self.wait_visible(cx, "recipe-preview").await?;
+        ensure!(corpus.join("workflows/library.toml").is_file());
+        self.click(cx, "recipe-preview")?;
+        self.wait_visible(cx, "recipe-save").await?;
+        ensure!(!collection.exists(), "A preview created a collection");
+        self.capture(cx, "literature-workflow.png")?;
+        self.click(cx, "recipe-save")?;
+        self.wait_visible(cx, "recipe-open").await?;
+        let files = std::fs::read_dir(&collection)?
+            .collect::<std::io::Result<Vec<_>>>()?;
+        ensure!(files.len() == 1);
+        let contents = std::fs::read_to_string(files[0].path())?;
+        ensure!(contents.contains("reader") && contents.contains("survey"));
+        self.capture(cx, "literature-workflow-saved.png")?;
+        self.click(cx, "recipe-history")?;
+        self.wait_visible(cx, "recipe-run-0").await?;
+        self.click(cx, "recipe-diff-0")?;
+        self.wait_visible(cx, "recipe-diff").await?;
+        self.capture(cx, "literature-workflow-diff.png")?;
+        // Simulate a saved edit to this fixture's recipe. Inspect the grouped
+        // consultation without ever submitting a model request.
+        std::fs::write(
+            corpus.join("workflows/library.toml"),
+            "version=1\n[[steps]]\nid='read'\nop='select'\nids=['lit:reader']\n\
+             [[steps]]\nid='pick'\nop='review'\nfrom='read'\ntask='読書会の参考資料を選ぶ'\n",
+        )?;
+        self.click(cx, "recipe-preview")?;
+        self.wait_visible(cx, "recipe-advice").await?;
+        self.assert_visible(cx, "recipe-save", false)?;
+        self.click(cx, "recipe-advice")?;
+        self.wait_visible(cx, "recipe-send-advice").await?;
+        self.capture(cx, "literature-workflow-choice.png")?;
+        self.click(cx, "recipe-advice")?;
+        self.click(cx, "recipe-pick-0-0")?;
+        self.click(cx, "recipe-decide-0")?;
+        self.wait_visible(cx, "recipe-save").await?;
+        ensure!(std::fs::read_dir(collection)?.count() == 1);
+        Ok(())
+    }
+
     pub(super) async fn verify_literature(&self, cx: &mut AsyncApp) -> Result<()> {
         self.update(cx, |_, window, _| {
             window.resize(gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(960.)))

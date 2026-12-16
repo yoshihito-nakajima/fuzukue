@@ -122,7 +122,10 @@ impl Runner {
         self.verify_method(&root, address, &thread, cx).await?;
         self.verify_evidence_round_trip(address, cx).await?;
         self.verify_selected_review(&root, address, &thread, cx)
-            .await
+            .await?;
+        self.open_research_document(address, &root.join("Lantern.fuzukue-literature.json"), cx)
+            .await?;
+        self.verify_literature_workflow(&root, cx).await
     }
 
     async fn verify_method(

@@ -1,6 +1,7 @@
 mod navigation;
 mod evidence;
 mod workflow;
+mod recipes;
 
 use super::passage::{selected_text, Passage, Purpose, Selection};
 
@@ -59,6 +60,7 @@ pub(crate) struct Literature {
     reference_task: Option<Task<()>>,
     reference_failed: bool,
     workflow: workflow::Workflow,
+    recipes: recipes::Recipes,
     navigation: navigation::Navigation,
     evidence: evidence::EvidenceView,
 }
@@ -108,6 +110,7 @@ impl Literature {
             reference_task: None,
             reference_failed: false,
             workflow: workflow::Workflow::default(),
+            recipes: recipes::Recipes::new(locale, window, cx),
             navigation: navigation::Navigation::default(),
             evidence: evidence::EvidenceView::default(),
         };
@@ -127,6 +130,10 @@ impl Literature {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.recipes.busy() {
+            return;
+        }
+        self.recipes.reset();
         self.workflow.clear_selection();
         self.navigation = navigation::Navigation::default();
         self.evidence.reset();
@@ -918,10 +925,12 @@ impl gpui_kit::Render for Literature {
                     .font_semibold()
                     .child(title.to_owned()),
             )
-            .child(
-                self.button("literature-refresh", "fuzukue-client-refresh")
-                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
-            );
+            .child(h_flex().gap_1()
+                .children(self.recipe_toggle(cx))
+                .children((!self.recipes.busy()).then(|| {
+                    self.button("literature-refresh", "fuzukue-client-refresh")
+                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                })));
         v_flex()
             .id("literature-tab")
             .relative()
@@ -938,12 +947,13 @@ impl gpui_kit::Render for Literature {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(header)
-                    .children(matches!(self.manifest, Load::Ready(_)).then(|| {
+                    .children((!self.recipes.visible && matches!(self.manifest, Load::Ready(_))).then(|| {
                         Input::new(&self.input)
                             .id("literature-search")
                             .aria_label(self.locale.text("literature-search"))
                     }))
                     .children(match &self.manifest {
+                        Load::Ready(_) if self.recipes.visible => None,
                         Load::Ready((_, index)) => Some(v_flex()
                             .child(self.filters(index, cx))
                             .children((!index.evidence.is_empty()).then(|| self.evidence_toggle(cx)))
@@ -968,10 +978,13 @@ impl gpui_kit::Render for Literature {
                         .min_h_0()
                         .min_w_0()
                         .when(!wide, |layout| layout.flex_col())
-                        .when(self.evidence.visible, |layout| {
+                        .when(self.recipes.visible, |layout| {
+                            layout.child(self.recipe_panel(index, cx))
+                        })
+                        .when(!self.recipes.visible && self.evidence.visible, |layout| {
                             layout.child(self.evidence_panel(location, index, cx))
                         })
-                        .when(!self.evidence.visible, |layout| {
+                        .when(!self.recipes.visible && !self.evidence.visible, |layout| {
                             layout.child(self.rows(index, wide, cx))
                                 .child(self.navigation_panel(index, cx)
                                     .unwrap_or_else(|| self.selection(location, index, cx)))

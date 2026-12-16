@@ -1,5 +1,7 @@
 # Offline literature in Fuzukue Dev
 
+See [reusable local reading workflows](literature-workflows.md) for named selections, cross-library plans, review and version comparisons.
+
 Run the bundled Rust exporter on the Toryo host that can read the corpus. Give
 the corpus a directory of its own, such as `Lantern`. Select it with a path
 relative to the working directory or an absolute path without symlinks.
