@@ -103,6 +103,7 @@ pub fn from_beamer_with_resolver(
         };
         let mut reader = Frame {
             slide: &mut slide,
+            line: Line::default(),
             source: String::new(),
             count: &mut count,
             image_bytes: &mut image_bytes,
@@ -130,6 +131,7 @@ pub fn from_beamer_with_resolver(
     if !pending.trim().is_empty() {
         Frame {
             slide: last,
+            line: Line::default(),
             source: String::new(),
             count: &mut count,
             image_bytes: &mut image_bytes,
@@ -355,6 +357,7 @@ fn attribution(comment: &str) -> String {
 type Resolver<'a> = dyn FnMut(&str) -> Result<Option<Vec<u8>>> + 'a;
 struct Frame<'a> {
     slide: &'a mut Slide,
+    line: Line,
     source: String,
     count: &'a mut usize,
     image_bytes: &'a mut usize,
@@ -362,6 +365,12 @@ struct Frame<'a> {
 }
 impl Frame<'_> {
     fn add(&mut self, kind: &str, text: &str) -> Result<&mut Item> {
+        self.push(kind, text, false)
+    }
+    fn inline(&mut self, kind: &str, text: &str) -> Result<&mut Item> {
+        self.push(kind, text, true)
+    }
+    fn push(&mut self, kind: &str, text: &str, inline: bool) -> Result<&mut Item> {
         *self.count += 1;
         ensure!(
             *self.count <= MAX_ITEMS && self.slide.items.len() < 1024,
@@ -374,12 +383,26 @@ impl Frame<'_> {
         let mut item = Item::new(
             format!("i{}", self.slide.items.len() + 1),
             kind,
-            [0., 0., 1., 1.],
+            [MARGIN, 0., BODY_WIDTH, 1.],
         );
         item.text = text.into();
         item.source = self.source.clone();
+        if inline && !text.contains('\n') && (kind != "math" || write::math(text)) {
+            self.line.place(&mut item);
+        } else {
+            self.line = Line::default();
+        }
         self.slide.items.push(item);
         Ok(self.slide.items.last_mut().unwrap())
+    }
+    fn inline_math(&mut self, bullet: &mut String, text: &str) -> Result<()> {
+        if !bullet.is_empty() {
+            self.inline("text", bullet.trim_end())?;
+            self.line.space = bullet.ends_with(' ');
+            bullet.clear();
+        }
+        self.inline("math", text)?;
+        Ok(())
     }
     fn raw(&mut self, text: &str) -> Result<()> {
         let item = self.add("raw", text)?;
@@ -420,10 +443,21 @@ impl Frame<'_> {
     fn read(&mut self, mut s: &str, title: &str) -> Result<()> {
         let mut lists: Vec<Option<usize>> = Vec::new();
         let mut bullet = String::new();
-        while !s.trim_start().is_empty() {
-            s = s.trim_start();
+        while !s.is_empty() {
+            let trimmed = s.trim_start();
+            let space = &s[..s.len() - trimmed.len()];
+            if space.matches('\n').count() >= 2 {
+                self.line = Line::default();
+            } else if !space.is_empty() {
+                self.line.space = true;
+            }
+            s = trimmed;
+            if s.is_empty() {
+                break;
+            }
             let start = s;
             if s.starts_with('%') {
+                self.line = Line::default();
                 let comment = &line(&mut s)[1..];
                 if let Some(id) = comment.strip_prefix("slide-id:") {
                     self.source = id.to_owned();
@@ -439,12 +473,18 @@ impl Frame<'_> {
             if s.starts_with('$') {
                 let delimiter = if s.starts_with("$$") { "$$" } else { "$" };
                 s = &s[delimiter.len()..];
-                self.add("math", until(&mut s, delimiter)?)?;
+                let math = until(&mut s, delimiter)?;
+                if delimiter == "$" {
+                    self.inline_math(&mut bullet, math)?;
+                } else {
+                    self.add("math", math)?;
+                }
                 continue;
             }
             let text = body_text(&mut s);
             if !text.is_empty() {
-                self.add("text", &format!("{bullet}{}", text.trim()))?;
+                self.inline("text", &format!("{bullet}{}", text.trim()))?;
+                self.line.space = text.ends_with(char::is_whitespace);
                 bullet.clear();
                 continue;
             }
@@ -458,6 +498,7 @@ impl Frame<'_> {
                     item.font_size = 36.;
                 }
                 "frametitle" | "framesubtitle" | "section" | "subsection" | "paragraph" => {
+                    self.line = Line::default();
                     optional(&mut s)?;
                     let text = arg(&mut s)?;
                     if unsupported(text) {
@@ -473,6 +514,7 @@ impl Frame<'_> {
                 }
                 "note" => note(&mut s, self.slide)?,
                 "begin" => {
+                    self.line = Line::default();
                     let env = arg(&mut s)?;
                     match env {
                         "itemize" | "enumerate" | "description" => {
@@ -497,11 +539,14 @@ impl Frame<'_> {
                     }
                 }
                 "end" => {
+                    self.line = Line::default();
                     if matches!(arg(&mut s)?, "itemize" | "enumerate" | "description") {
+                        bullet.clear();
                         lists.pop();
                     }
                 }
                 "item" => {
+                    self.line = Line::default();
                     group(&mut s, '<', '>')?;
                     bullet = if let Some(label) = group(&mut s, '[', ']')? {
                         format!("{label} ")
@@ -522,7 +567,8 @@ impl Frame<'_> {
                     let label = if cmd == "href" { arg(&mut s)? } else { url };
                     let link = plain(url);
                     if valid_link(&link) && !unsupported(label) {
-                        self.add("text", &format!("{bullet}{}", plain(label)))?.link = link;
+                        self.inline("text", &format!("{bullet}{}", plain(label)))?
+                            .link = link;
                     } else {
                         self.raw(&start[..start.len() - s.len()])?;
                     }
@@ -535,7 +581,12 @@ impl Frame<'_> {
                     if unsupported(label) {
                         self.raw(&start[..start.len() - s.len()])?;
                     } else {
-                        let item = self.add("text", &format!("{bullet}{}", plain(label)))?;
+                        let text = format!("{bullet}{}", plain(label));
+                        let item = if cmd == "caption" {
+                            self.add("text", &text)?
+                        } else {
+                            self.inline("text", &text)?
+                        };
                         item.bold = matches!(cmd, "textbf" | "alert") || label.contains(r"\textbf");
                         item.extra.insert("format".into(), json!(cmd));
                         if matches!(cmd, "alert") || color == "red" {
@@ -547,13 +598,13 @@ impl Frame<'_> {
                     }
                     bullet.clear();
                 }
-                "(" | "[" => {
-                    self.add(
-                        "math",
-                        until(&mut s, if cmd == "(" { r"\)" } else { r"\]" })?,
-                    )?;
+                "(" => self.inline_math(&mut bullet, until(&mut s, r"\)")?)?,
+                "[" => {
+                    self.add("math", until(&mut s, r"\]")?)?;
                 }
-                "\\" | "par" | "centering" | "pause" | "smallskip" | "medskip" | "bigskip" => (),
+                "\\" | "par" | "centering" | "pause" | "smallskip" | "medskip" | "bigskip" => {
+                    self.line = Line::default();
+                }
                 _ => {
                     arguments(&mut s)?;
                     self.raw(&start[..start.len() - s.len()])?;
@@ -564,17 +615,83 @@ impl Frame<'_> {
     }
 }
 
+const MARGIN: f64 = 32.;
+const BODY_WIDTH: f64 = WIDTH - 2. * MARGIN;
+
+// Only inline runs advance this cursor. A block, a new list item or a hard
+// break resets it. No parser state is stored in the editable document.
+#[derive(Default)]
+struct Line {
+    right: f64,
+    space: bool,
+}
+
+impl Line {
+    fn place(&mut self, item: &mut Item) {
+        let em = item.font_size;
+        let gap = if self.space { 0.3 * em } else { 0. };
+        item.w = (run_width(&item.text, item.kind == "math") * em).min(BODY_WIDTH);
+        if self.right > 0. && self.right + gap + item.w <= WIDTH - MARGIN {
+            item.x = self.right + gap;
+        }
+        self.right = item.x + item.w;
+        self.space = false;
+    }
+}
+
+// Approximate em widths without loading fonts or expanding TeX. Count a math
+// control word once, leave room for operator glue and use smaller scripts.
+fn run_width(text: &str, math: bool) -> f64 {
+    let mut chars = text.chars().peekable();
+    let mut width = 0.15;
+    let mut script = false;
+    while let Some(c) = chars.next() {
+        let advance = match c {
+            '\\' if math => {
+                while chars.peek().is_some_and(char::is_ascii_alphabetic) {
+                    chars.next();
+                }
+                0.9
+            }
+            '_' | '^' if math => {
+                script = true;
+                continue;
+            }
+            '{' | '}' | ' ' if math => continue,
+            '=' | '<' | '>' | '+' | '-' if math => 1.35,
+            ' ' | '.' | ',' | ':' | ';' | 'i' | 'l' | '!' => 0.33,
+            'm' | 'w' | 'M' | 'W' => 0.95,
+            _ if c.is_ascii_uppercase() => 0.78,
+            _ if c.is_ascii() => 0.6,
+            _ => 1.,
+        };
+        width += if script { 0.75 * advance } else { advance };
+        script = false;
+    }
+    width
+}
+
 fn layout(slide: &mut Slide) {
     let first = usize::from(slide.items.first().is_some_and(|i| i.id == "heading"));
     let top = if first == 0 { 24. } else { 74. };
-    let row = (HEIGHT - top - 18.) / (slide.items.len() - first).max(1) as f64;
-    for (index, item) in slide.items[first..].iter_mut().enumerate() {
-        item.x = 32.;
-        item.y = top + index as f64 * row;
-        item.w = WIDTH - 64.;
-        item.h = row * 0.95;
+    let body = &mut slide.items[first..];
+    let rows = body.iter().filter(|i| i.x == MARGIN).count();
+    let row = (HEIGHT - top - 18.) / rows.max(1) as f64;
+    let mut y = top;
+    let mut height = 0.;
+    for item in body {
+        if item.x == MARGIN {
+            y += height;
+            height = if item.w == BODY_WIDTH || item.kind == "image" {
+                row
+            } else {
+                row.min(2. * item.font_size)
+            };
+        }
+        item.y = y;
+        item.h = height * 0.95;
         if item.kind == "image" {
-            item.w = item.h.min(WIDTH - 64.);
+            item.w = item.h.min(BODY_WIDTH);
         }
         item.font_size = item.font_size.min((row * 0.7).max(1.));
     }

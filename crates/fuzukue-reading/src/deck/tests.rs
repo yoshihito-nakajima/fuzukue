@@ -90,6 +90,106 @@ $a^2$ \[\frac{1}{2}\]
     Ok(())
 }
 
+fn assert_inline(items: &[Item]) {
+    for pair in items.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        assert_eq!((a.y, a.h, a.font_size), (b.y, b.h, b.font_size));
+        let gap = b.x - (a.x + a.w);
+        assert!((0.0..=a.font_size * 0.5).contains(&gap));
+        assert!(b.x + b.w <= WIDTH - 32.);
+    }
+}
+
+#[test]
+fn deck_beamer_tide_sentences_share_a_baseline() -> Result<()> {
+    let deck = from_beamer(
+        r"\begin{frame}[fragile]{潮位を比べる}
+% source: tide.tex:2-5
+\begin{itemize}\item 東の観測点と西の観測点を比べる。\item \textbf{基準の時刻}をそろえる。\end{itemize}
+\end{frame}
+\begin{frame}観測値の差を $\Delta h=h_1-h_2$ とおく。\end{frame}
+\note{比較のメモ}",
+    )?;
+    assert_eq!(deck.slides.len(), 2);
+    let list = &deck.slides[0].items;
+    assert_eq!(list.len(), 4);
+    assert_eq!(list[0].text, "潮位を比べる");
+    assert_eq!(list[1].text, "・東の観測点と西の観測点を比べる。");
+    assert_eq!(list[2].text, "・基準の時刻");
+    assert_eq!(list[3].text, "をそろえる。");
+    assert!(list[2].bold && !list[3].bold);
+    assert_eq!(list[2].extra["format"], "textbf");
+    assert!(list[1..].iter().all(|i| i.source == "tide.tex:2-5"));
+    assert_eq!(list[1].x, list[2].x);
+    assert!(list[1].y + list[1].h <= list[2].y);
+    assert_inline(&list[2..]);
+    let runs = &deck.slides[1].items;
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[1].kind, "math");
+    assert_eq!(runs[1].text, r"\Delta h=h_1-h_2");
+    assert_inline(runs);
+    assert!(runs[1].w < 8. * runs[1].font_size);
+    assert!(runs.windows(2).all(|p| p[1].x > p[0].x + p[0].w));
+    assert_eq!(deck.slides[1].notes, "比較のメモ");
+    let tex = to_beamer(&deck)?;
+    assert!(tex.contains(r"\(\Delta h=h_1-h_2\)"));
+    assert!(!tex.contains("未変換"));
+    assert_eq!(from_beamer(&tex)?, deck);
+    Ok(())
+}
+
+#[test]
+fn deck_beamer_inline_attributes_and_block_boundaries() -> Result<()> {
+    let deck = from_beamer(
+        r"\frame{\begin{enumerate}\item $x$と\textbf{値}\href{https://example.org/t?a=1\&b=2}{一覧}を
+見る。\item 次\(y\)\end{enumerate}本文\\改行\par 段落\[z\]続き$$w$$末尾\unknown{x}後}",
+    )?;
+    let items = &deck.slides[0].items;
+    assert_eq!(items[0].text, "1.");
+    assert_eq!(items[1].kind, "math");
+    assert!(items[3].bold);
+    assert_eq!(items[4].link, "https://example.org/t?a=1&b=2");
+    assert_eq!(items[6].text, "見る。");
+    assert_inline(&items[..7]);
+    assert_eq!(items[7].text, "2. 次");
+    assert!(items[7].y > items[6].y);
+    assert_inline(&items[7..9]);
+    assert!(items[8..].windows(2).all(|p| p[1].y > p[0].y));
+    let tex = to_beamer(&deck)?;
+    assert!(tex.contains(r"\href{https://example.org/t?a=1\&b=2}{一覧}"));
+    assert!(tex.contains("未変換") && !tex.contains(r"\unknown"));
+    assert_eq!(from_beamer(&tex)?, deck);
+    Ok(())
+}
+
+#[test]
+fn deck_beamer_wraps_between_runs_and_respects_paragraphs() -> Result<()> {
+    let input = format!(
+        "\\frame{{{}\\textbf{{折り返し}}後半\n\n次}}",
+        "波".repeat(43)
+    );
+    let deck = from_beamer(&input)?;
+    let items = &deck.slides[0].items;
+    assert!(items[1].y > items[0].y);
+    assert_inline(&items[1..3]);
+    assert!(items[3].y > items[2].y);
+    Ok(())
+}
+
+#[test]
+fn deck_beamer_greek_is_an_exact_allowlist() -> Result<()> {
+    let deck = from_beamer(
+        r"\frame{$\Gamma\Delta\Theta\Lambda\Xi\Pi\Sigma\Upsilon\Phi\Psi\Omega$
+$\epsilon\varepsilon\zeta\eta\vartheta\iota\kappa\nu\xi\varpi\rho\varrho\varsigma\tau\upsilon\phi\varphi\chi\psi\omega$
+$\Deltainput{bad}$ $\Delta\input{bad}$}",
+    )?;
+    let tex = to_beamer(&deck)?;
+    assert_eq!(tex.matches("未変換").count(), 2);
+    assert!(tex.contains(r"\Gamma\Delta") && tex.contains(r"\psi\omega"));
+    assert!(!tex.contains(r"\Deltainput") && !tex.contains(r"\input"));
+    Ok(())
+}
+
 #[test]
 fn deck_resolver_crop_and_sidecars() -> Result<()> {
     let input = r"\begin{frame}\includegraphics[width=.5\linewidth]{fig/a.png}
@@ -113,7 +213,7 @@ fn deck_resolver_crop_and_sidecars() -> Result<()> {
     assert!(
         !file.contains('/')
             && bundle.tex.contains(file)
-            && bundle.tex.contains(r"\includegraphics[")
+            && bundle.tex.contains(r"\includegraphics[bb=0 0 1 1,width=")
     );
     assert_eq!(from_beamer(&bundle.tex)?, d);
     assert!(to_beamer(&d)?.contains("画像未添付"));
@@ -262,9 +362,9 @@ fn deck_image_bounds_and_jpeg_deduplication() -> Result<()> {
     assert!(assets::embed(&vec![0; MAX_IMAGE + 1]).is_err());
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(
-        &[0, 128, 255],
-        1,
-        1,
+        &[0, 128, 255].repeat(6),
+        3,
+        2,
         image::ExtendedColorType::Rgb8,
     )?;
     let deck = from_beamer_with_resolver(
@@ -274,6 +374,13 @@ fn deck_image_bounds_and_jpeg_deduplication() -> Result<()> {
     let bundle = to_beamer_with_assets(&deck)?;
     assert_eq!(bundle.assets.len(), 1);
     assert!(bundle.assets.keys().next().unwrap().ends_with(".jpg"));
+    assert_eq!(
+        bundle
+            .tex
+            .matches(r"\includegraphics[bb=0 0 3 2,width=")
+            .count(),
+        2
+    );
     assert_eq!(from_beamer(&bundle.tex)?, deck);
     Ok(())
 }
