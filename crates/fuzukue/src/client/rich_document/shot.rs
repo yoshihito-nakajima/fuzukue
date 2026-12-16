@@ -440,13 +440,36 @@ impl Runner {
         Ok(())
     }
 
+    async fn capture_study_frame(&self, cx: &mut AsyncApp, target: &std::path::Path) -> Result<()> {
+        // Layout changes can be observed before X11 presents the corresponding
+        // frame. Let the event loop finish resize and paint before invoking import.
+        let (send, ready) = smol::channel::bounded(1);
+        cx.update_window(self.handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.present_if_needed();
+            window.on_next_frame(move |window, cx| {
+                window.draw(cx).clear(cx);
+                window.present_if_needed();
+                window.on_next_frame(move |_, _| {
+                    let _ = send.try_send(());
+                });
+            });
+        })?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while ready.try_recv().is_err() {
+            ensure!(std::time::Instant::now() < deadline, "No study frame for {}", target.display());
+            smol::Timer::after(Duration::from_millis(10)).await;
+        }
+        capture(cx, self.handle, target)
+    }
+
     async fn capture_study_pdf(&self, cx: &mut AsyncApp, stem: &str) -> Result<()> {
         cx.update_window(self.handle, |_, window, _| window.resize(size(px(1440.), px(900.))))?;
         click(cx, self.handle, "study-follow")?;
         click(cx, self.handle, "study-contents")?;
         click(cx, self.handle, "study-section-1")?;
         self.wait_study_page(cx, 1, true).await?;
-        capture(cx, self.handle, &self.output.join(format!("{stem}-pdf-wide.png")))?;
+        self.capture_study_frame(cx, &self.output.join(format!("{stem}-pdf-wide.png"))).await?;
 
         cx.update_window(self.handle, |_, _, cx| {
             let pdf = self.view.read(cx).shot_study_pdf(cx).context("Missing native PDF pane")?;
@@ -466,7 +489,7 @@ impl Runner {
 
         cx.update_window(self.handle, |_, window, _| window.resize(size(px(420.), px(900.))))?;
         self.wait_study_page(cx, 0, false).await?;
-        capture(cx, self.handle, &self.output.join(format!("{stem}-pdf-narrow.png")))?;
+        self.capture_study_frame(cx, &self.output.join(format!("{stem}-pdf-narrow.png"))).await?;
         click(cx, self.handle, "study-contents")?;
         click(cx, self.handle, "study-section-2")?;
         cx.update_window(self.handle, |_, window, cx| {
@@ -474,7 +497,7 @@ impl Runner {
             ensure!(window.shot_element_bounds("study-pdf-unavailable").is_some(), "Missing PDF fallback");
             Ok::<_, anyhow::Error>(())
         })??;
-        capture(cx, self.handle, &self.output.join(format!("{stem}-pdf-missing.png")))?;
+        self.capture_study_frame(cx, &self.output.join(format!("{stem}-pdf-missing.png"))).await?;
         Ok(())
     }
 
@@ -483,20 +506,20 @@ impl Runner {
         click(cx, self.handle, "study-mode-edit")?;
         click(cx, self.handle, "document-create")?;
         click(cx, self.handle, "document-compare")?;
-        capture(cx, self.handle, &self.output.join("document-missing.png"))?;
+        self.capture_study_frame(cx, &self.output.join("document-missing.png")).await?;
         click(cx, self.handle, "slides-read-previous")?;
         self.wait_study_page(cx, 1, false).await?;
-        capture(cx, self.handle, &self.output.join("document-compare-narrow.png"))?;
+        self.capture_study_frame(cx, &self.output.join("document-compare-narrow.png")).await?;
         cx.update_window(self.handle, |_, w, _| w.resize(size(px(1440.), px(900.))))?;
         self.wait_study_page(cx, 1, false).await?;
         click(cx, self.handle, "slides-mode-edit")?;
         click(cx, self.handle, "slides-rect")?;
-        capture(cx, self.handle, &self.output.join("document-edit.png"))?;
+        self.capture_study_frame(cx, &self.output.join("document-edit.png")).await?;
         click(cx, self.handle, "slides-mode-read")?;
-        capture(cx, self.handle, &self.output.join("document-material.png"))?;
+        self.capture_study_frame(cx, &self.output.join("document-material.png")).await?;
         click(cx, self.handle, "document-compare")?;
         self.wait_study_page(cx, 1, false).await?;
-        capture(cx, self.handle, &self.output.join("document-compare.png"))?;
+        self.capture_study_frame(cx, &self.output.join("document-compare.png")).await?;
         Ok(())
     }
 
