@@ -17,7 +17,7 @@ pub(super) const USAGE: &str = "Usage: secretaire research-harness <command>\n\
     \x20 guide <family> [references/NAME.md]\n\
     \x20 export-skills <new-dir>\n\
     \x20 cards <workspace> <deck>\n\
-    \x20 book [--root WORKSPACE] <structure|excerpt|course-structure|save|set-owner|sync|plan-lesson|preflight|compare-readers|split-reader|check-truth-tables|check-fitch|fitch-labels|split-html|reader-progress|import-tex|verify-import>\n\
+    \x20 book [--root WORKSPACE] <structure|excerpt|course-structure|save|set-owner|sync|plan-lesson|preflight|compare-readers|split-reader|check-truth-tables|check-fitch|fitch-labels|split-html|reader-progress|import-tex|verify-import|view-truth-rows|review-exposure|omission-evidence|review-ledger|plan-review-batches|trial-check|audit-density|estimate-walk|check-lesson-links|locator-audit|extract-reader>\n\
     \x20 literature [--root DIR] <status|check|compare --json|ledger|import|screen|record|queue|show|search|diagram|search-diff|review-input|record-review|impact|closure|fingerprints|export>\n\
     \x20 slide [--root WORKSPACE] <check|anchor|export|map|preview>\n\
     \x20 method [--root DIR] <init|check|status|anchor|set-status|run|html|reader|textbook|list|show|search|new|excerpt|rounds|closure|impact|graph|fingerprints>\n\

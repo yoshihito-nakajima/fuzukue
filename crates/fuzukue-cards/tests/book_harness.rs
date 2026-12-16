@@ -1344,3 +1344,482 @@ fn tex_mirror_rejects_unsafe_ids_bad_ranges_and_incomplete_sources() {
     assert!(!cli(root, &base).status.success());
     assert!(!root.join("result").exists());
 }
+
+fn review_fixture() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    for dir in ["old/route/r/map", "old/pool/math", "old/src"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(
+        root.join("old/route/r/route.yaml"),
+        "sections:\n- id: first\n  title: Start\n  items: [def, claim, answer]\n",
+    )
+    .unwrap();
+    let source = "sources: [{src: src, loc: '§2 印刷 4–5 頁、PDF 8–9 頁'}]";
+    for (id,fields,body) in [
+        ("def","kind: A1\nsearched: {term: foo}","## 定義\nThis is a concept."),
+        ("claim","kind: A2\nrequires: [def]\nsearched: {term: bar}\nstatus: drafted\nreviews: [{kind: math, result: pass, fp: abcd1234}]","## 結論\nA claim."),
+        ("answer","kind: A3\nproves: claim\nowner: true\nrequires: [def]","## 段階\nBy definition [by: def]."),
+    ]{
+        fs::write(root.join(format!("old/pool/math/{id}.md")),format!("---\nid: {id}\n{fields}\n{source}\n---\n{body}\n")).unwrap();
+    }
+    fs::write(
+        root.join("old/src/src.md"),
+        "---\nid: src\nkind: C1\nedition: first\nsha256: abcd\n---\n## 書誌\nBook\n",
+    )
+    .unwrap();
+    fs::write(root.join("old/route/r/map/map.md"),format!("---\nid: map\nkind: C2\nscope_audit: OUT\nadoption: not-adopted\nmaps_to: [{{card: claim, diff: fixed}}]\n{source}\n---\n## 原著との差\nNew.\n")).unwrap();
+    fs::write(root.join("source.txt"),"A very different description of the material appearing in this book, with no shared words.").unwrap();
+    fs::write(root.join("math.txt"), "answer claim def").unwrap();
+    fs::write(root.join("mapping.txt"), "map").unwrap();
+    tmp
+}
+
+#[test]
+fn review_batches_bind_context_and_owner_without_granting_credit() {
+    let tmp = review_fixture();
+    let root = tmp.path();
+    let base = [
+        "book",
+        "plan-review-batches",
+        "old",
+        "--route",
+        "r",
+        "--cards-file",
+        "math.txt",
+        "--role",
+        "math",
+        "--limits",
+        "2",
+        "4096",
+        "--out",
+        "packets",
+    ];
+    let report = json(root, &base);
+    assert_eq!(report["suggested_limit"], 4096);
+    assert_eq!(report["trials"][0]["fits"], false);
+    assert_eq!(report["trials"][1]["counts"], serde_json::json!([3]));
+    let cards = root.join("packets/packet-01/cards.md");
+    let body = fs::read_to_string(&cards).unwrap();
+    assert!(!body.contains("status:") && !body.contains("reviews:") && !body.contains("searched:"));
+    assert!(body.find("REVIEW def").unwrap() < body.find("REVIEW claim").unwrap());
+    let ledger = [
+        "book",
+        "review-ledger",
+        "old",
+        "--route",
+        "r",
+        "--input",
+        "packets",
+        "--cards-file",
+        "math.txt",
+    ];
+    let before = snapshot(root);
+    let result = json(root, &ledger);
+    assert_eq!(result["approval_granted"], false);
+    assert_eq!(result["history"]["claim"]["other_fingerprint"], 1);
+    let exposure = json(
+        root,
+        &["book", "review-exposure", "packets", "--changed", "answer"],
+    );
+    assert_eq!(exposure["affected"], 2);
+    assert!(!cli(
+        root,
+        &["book", "review-exposure", "packets", "--changed", "absent"]
+    )
+    .status
+    .success());
+    let trial = [
+        "book",
+        "trial-check",
+        "old",
+        "--route",
+        "r",
+        "--source-id",
+        "src",
+        "--source-text",
+        "source.txt",
+        "--review-input",
+        "packets",
+    ];
+    let evidence = json(root, &trial);
+    assert!(evidence["manual"].as_array().unwrap().len() >= 5);
+    assert!(!cli(root, &base).status.success());
+    assert_eq!(snapshot(root), before);
+    let proof = root.join("old/pool/math/answer.md");
+    fs::write(
+        &proof,
+        fs::read_to_string(&proof)
+            .unwrap()
+            .replace("By definition", "Changed"),
+    )
+    .unwrap();
+    let mismatch = cli(root, &ledger);
+    assert!(!mismatch.status.success());
+    let changed: Value = serde_json::from_slice(&mismatch.stdout).unwrap();
+    assert!(changed["changed"]["claim"].is_array());
+    assert!(changed["changed"]["answer"].is_array());
+    fs::write(cards, "tamper").unwrap();
+    assert!(!cli(root, &["book", "review-exposure", "packets"])
+        .status
+        .success());
+}
+
+#[test]
+fn output_reviews_pin_omissions_and_reject_stale_copies() {
+    let tmp = review_fixture();
+    let root = tmp.path();
+    json(
+        root,
+        &[
+            "book",
+            "plan-review-batches",
+            "old",
+            "--route",
+            "r",
+            "--cards-file",
+            "mapping.txt",
+            "--role",
+            "source",
+            "--limits",
+            "4096",
+            "--out",
+            "output",
+        ],
+    );
+    let check = [
+        "book",
+        "review-ledger",
+        "old",
+        "--route",
+        "r",
+        "--input",
+        "output",
+    ];
+    assert_eq!(json(root, &check)["checked"], 1);
+    fs::create_dir(root.join("share")).unwrap();
+    let raw = "---\nid: replacement\n---\n## 本文\nTest\n";
+    fs::write(root.join("share/replacement.md"), raw).unwrap();
+    fs::write(
+        root.join("pairs.txt"),
+        format!("replacement {:x}\n", Sha256::digest(raw.as_bytes())),
+    )
+    .unwrap();
+    fs::write(root.join("plan.json"), r#"{"map":["replacement"]}"#).unwrap();
+    let args = [
+        "book",
+        "omission-evidence",
+        "output/packet-01",
+        "--share",
+        "share",
+        "--pairs",
+        "pairs.txt",
+        "--plan",
+        "plan.json",
+        "--out",
+        "supplement",
+    ];
+    assert_eq!(json(root, &args)["excerpts"], 1);
+    assert_eq!(
+        fs::read_to_string(root.join("supplement/replacement.md")).unwrap(),
+        raw
+    );
+    assert!(!cli(root, &args).status.success());
+    fs::write(root.join("share/replacement.md"), "different").unwrap();
+    assert!(!cli(root, &[&args[..10], &["changed"]].concat())
+        .status
+        .success());
+    assert!(!root.join("changed").exists());
+    fs::write(root.join("output/packet-01/anchors.md"), "tamper").unwrap();
+    assert!(!cli(root, &check).status.success());
+}
+
+#[test]
+fn old_truth_packet_round_trips_complete_rows_and_rejects_changes() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let raw =
+        "Intro\n\\mathrm{T} & \\mathrm{F} & \\mathrm{T} \\\\\n\\mathrm{F} & \\mathrm{F}\nLast";
+    fs::write(root.join("cards.md"), raw).unwrap();
+    fs::write(
+        root.join("manifest.json"),
+        serde_json::json!({"cards_sha256":format!("{:x}",Sha256::digest(raw))}).to_string(),
+    )
+    .unwrap();
+    let cmd = ["book", "view-truth-rows", "."];
+    let compact = String::from_utf8(ok(root, &cmd)).unwrap();
+    assert!(compact.ends_with("Intro\n§TF§TFT \\\\\n§TF§FF\nLast"));
+    fs::write(root.join("cards.md"), "new").unwrap();
+    assert!(!cli(root, &cmd).status.success());
+}
+
+#[test]
+fn locators_hold_ambiguous_notes_and_density_requires_exact_placement() {
+    let tmp = review_fixture();
+    let root = tmp.path();
+    let card = root.join("old/pool/math/claim.md");
+    fs::write(
+        &card,
+        fs::read_to_string(&card).unwrap().replace(
+            "§2 印刷 4–5 頁、PDF 8–9 頁",
+            "printed pp. 4–5 / PDF 8–9 (appendix)",
+        ),
+    )
+    .unwrap();
+    let report = json(root, &["book", "locator-audit", "old", "--route", "r"]);
+    assert_eq!(report["counts"]["paired"], 2);
+    assert_eq!(report["counts"]["held"], 1);
+    assert_eq!(report["counts"]["unique"], 2);
+    assert!(report["locators"]
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|item| item["annotated_candidates"][0]["start"] == 4));
+    fs::write(root.join("checks.json"),serde_json::json!({"reading_plan":[{"number":1,"title":"First","focus":["claim"],"placed":["def","claim","answer"],"exercises":[]}]}).to_string()).unwrap();
+    let aux="\\newlabel{card:def}{{1}{1}}\n\\newlabel{card:claim}{{2}{4}}\n\\newlabel{card:answer}{{3}{8}}\n";
+    fs::write(root.join("test.aux"), aux).unwrap();
+    let args = [
+        "book",
+        "audit-density",
+        "old",
+        "--route",
+        "r",
+        "--edition",
+        ".",
+        "--aux",
+        "test.aux",
+    ];
+    assert_eq!(json(root, &args)["sections"][0]["inspect"], true);
+    fs::write(
+        root.join("test.aux"),
+        aux.replace("card:claim", "card:other"),
+    )
+    .unwrap();
+    assert!(!cli(root, &args).status.success());
+}
+
+#[test]
+fn duration_forecast_needs_comparable_checked_walks_and_timezone() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    for (key, time) in [("a", 10), ("b", 20), ("c", 40)] {
+        let walked = [1366, 1024, 768, 430, 390, 360, 320]
+            .map(|width| (width.to_string(), 5))
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        let receipt = serde_json::json!({"html_sha256":key.repeat(64),"state":"checked","html":{"cards":7,"links":6,"urls":["external"],"walked":walked},"seconds":time});
+        fs::write(root.join(key), receipt.to_string()).unwrap();
+    }
+    let args = [
+        "book",
+        "estimate-walk",
+        "a",
+        "b",
+        "c",
+        "--deadline",
+        "2024-03-01T00:00:15+09:00",
+    ];
+    let report = json(root, &args);
+    assert_eq!(report["seconds"]["typical"], 30.);
+    assert_eq!(
+        report["start_by_high_estimate"],
+        "2024-02-29T23:59:35+09:00"
+    );
+    assert!(!cli(root, &["book", "estimate-walk", "a", "b", "b"])
+        .status
+        .success());
+    assert!(!cli(
+        root,
+        &[
+            "book",
+            "estimate-walk",
+            "a",
+            "b",
+            "c",
+            "--deadline",
+            "2024-01-01T00:00:00"
+        ]
+    )
+    .status
+    .success());
+}
+
+fn linked_pdf(lesson: bool, links: usize) -> Vec<u8> {
+    let refs = (0..links)
+        .map(|i| format!("{} 0 R", i + 4))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let names = if lesson {
+        ""
+    } else {
+        " /Names << /Dests << /Names [(dest) [3 0 R /Fit]] >> >>"
+    };
+    let mut bodies=vec![format!("<< /Type /Catalog /Pages 2 0 R{names} >>"),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_owned(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Annots [{refs}] >>")];
+    for _ in 0..links {
+        bodies.push("<< /Type /Annot /Subtype /Link /Rect [20 10 40 90] /A << /S /GoToR /F (../parent/book.pdf) /D (dest) >> >>".to_owned());
+    }
+    let mut result = String::from("%PDF-1.4\n");
+    let mut xref = String::from("0000000000 65535 f \n");
+    let count = bodies.len() + 1;
+    for (i, body) in bodies.iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n \n", result.len()));
+        result.push_str(&format!("{} 0 obj\n{body}\nendobj\n", i + 1));
+    }
+    let offset = result.len();
+    result.push_str(&format!("xref\n0 {count}\n{xref}trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{offset}\n%%EOF\n"));
+    result.into_bytes()
+}
+
+#[test]
+fn lesson_audit_requires_one_remote_pdf_annotation_per_html_occurrence() {
+    if !Command::new("qpdf")
+        .arg("--version")
+        .output()
+        .is_ok_and(|r| r.status.success())
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    for dir in ["parent", "lesson"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    let parent_html = "<h2 id='x'>X</h2>";
+    let pdf = linked_pdf(false, 0);
+    fs::write(root.join("parent/index.html"), parent_html).unwrap();
+    fs::write(root.join("parent/book.pdf"), &pdf).unwrap();
+    fs::write(
+        root.join("lesson/index.html"),
+        "<a href='../parent/index.html#x'>claim</a>".repeat(2),
+    )
+    .unwrap();
+    fs::write(root.join("lesson/book.pdf"), linked_pdf(true, 2)).unwrap();
+    let proof = serde_json::json!({"state":"checked","html_sha256":format!("{:x}",Sha256::digest(parent_html)),"pdf_sha256":format!("{:x}",Sha256::digest(&pdf))});
+    fs::write(root.join("proof.json"), proof.to_string()).unwrap();
+    fs::write(
+        root.join("targets.json"),
+        r#"{"x":{"anchor":"x","destination":"dest","page":1}}"#,
+    )
+    .unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_fuzukue-cards"))
+            .arg("--root")
+            .arg(root)
+            .args([
+                "book",
+                "check-lesson-links",
+                "lesson",
+                "parent",
+                "proof.json",
+                "targets.json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let result = run();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["repeated"], 1);
+    fs::write(root.join("lesson/book.pdf"), linked_pdf(true, 1)).unwrap();
+    assert!(!run().status.success());
+}
+
+#[test]
+fn checked_excerpt_is_a_closed_draft_and_refuses_modified_joined_cards() {
+    let tmp = review_fixture();
+    let root = tmp.path();
+    let hash = |s: &[u8]| format!("{:x}", Sha256::digest(s));
+    for dir in ["bundle", "parent/final", "parent/checked/reader"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::rename(root.join("old"), root.join("bundle/book")).unwrap();
+    let inventory = snapshot(&root.join("bundle/book"))
+        .into_iter()
+        .map(|(key, data)| (key.to_str().unwrap().replace('\\', "/"), hash(&data)))
+        .collect::<BTreeMap<_, _>>();
+    let mut join = serde_json::json!({"schema":1,"name":"r","lists":{},"editions":{},"files":hash(&serde_json::to_vec(&inventory).unwrap())});
+    for file in ["math.txt", "source.txt", "text.txt"] {
+        fs::write(root.join("bundle").join(file), "cards").unwrap();
+        join["lists"][file] = hash(b"cards").into();
+    }
+    join["sha256"] = hash(&serde_json::to_vec(&join).unwrap()).into();
+    fs::write(root.join("bundle/join.json"), join.to_string()).unwrap();
+    for file in [
+        "final/index.html",
+        "final/main.tex",
+        "checked/reader/index.html",
+        "checked/reader/book.pdf",
+    ] {
+        fs::write(root.join("parent").join(file), b"fixed").unwrap();
+    }
+    let edition = "d".repeat(64);
+    let stamp = hash(b"fixed");
+    let proof = serde_json::json!({"edition":edition,"state":"checked","html_sha256":stamp,"pdf_sha256":stamp});
+    let plan = serde_json::json!([{"id":"first","title":"Start","focus":["claim"],"placed":["def","claim","answer"],"exercises":[]}]);
+    let checks = serde_json::json!({"sha256":edition,"state":"checked","files":{"index.html":stamp,"main.tex":stamp},"reading_plan":plan});
+    let refs = serde_json::json!({"reading_plan":plan,"step_references":{"rows":{"answer":[["def"]]}},"works":{"src":{"title":"Book"}}});
+    for (path, value) in [
+        ("final/checks.json", checks),
+        ("checked/proof.json", proof),
+        ("references.json", refs),
+    ] {
+        fs::write(root.join("parent").join(path), value.to_string()).unwrap();
+    }
+    let args = [
+        "book",
+        "extract-reader",
+        "parent",
+        "--bundle",
+        "bundle",
+        "--expected",
+        &edition,
+        "--section",
+        "first",
+        "--focus-only",
+        "--out",
+        "draft",
+    ];
+    let data = json(root, &args);
+    assert_eq!(data["total"], 3);
+    assert_eq!(data["state"], "draft");
+    let claim = fs::read_to_string(root.join("draft/book/pool/excerpt/claim.md")).unwrap();
+    assert!(!claim.contains("reviews:"));
+    assert!(fs::read_to_string(root.join("draft/book/src/src.md"))
+        .unwrap()
+        .contains("## 書誌"));
+    assert!(
+        fs::read_to_string(root.join("draft/book/route/excerpt/map/map.md"))
+            .unwrap()
+            .contains("## 原著との差")
+    );
+    assert!(
+        fs::read_to_string(root.join("draft/book/route/excerpt/route.yaml"))
+            .unwrap()
+            .contains("proof: omit")
+    );
+    json(
+        root,
+        &["book", "structure", "draft/book", "--route", "excerpt"],
+    );
+    assert!(!cli(root, &args).status.success());
+    let path = root.join("parent/final/checks.json");
+    let saved = fs::read_to_string(&path).unwrap();
+    let mut swapped: Value = serde_json::from_str(&saved).unwrap();
+    swapped["reading_plan"][0]["placed"] = serde_json::json!(["claim", "def", "answer"]);
+    fs::write(&path, swapped.to_string()).unwrap();
+    assert!(!cli(root, &[&args[..7], &["--catalog"]].concat())
+        .status
+        .success());
+    fs::write(&path, saved).unwrap();
+    fs::write(root.join("bundle/book/pool/math/def.md"), "changed").unwrap();
+    assert!(!cli(root, &[&args[..7], &["--catalog"]].concat())
+        .status
+        .success());
+}

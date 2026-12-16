@@ -1,5 +1,6 @@
 //! Local Book exports and revision-checked updates of imported Markdown pool cards.
 
+mod audit;
 mod distribute;
 mod fitch;
 mod legacy;
@@ -42,6 +43,17 @@ fuzukue-cards [--root WORKSPACE] book fitch-labels <freeze|expand> FILE [--out F
 fuzukue-cards [--root WORKSPACE] book split-html FILE --expected SHA256 --out DIR
 fuzukue-cards [--root WORKSPACE] book import-tex FILE --route SLUG --area AREA [--lines START-END]... [--owner ROUTE] [--map FILE] [--out NEW_BOOK]
 fuzukue-cards [--root WORKSPACE] book verify-import BOOK --route SLUG --tex FILE [--lines START-END]...
+fuzukue-cards [--root WORKSPACE] book view-truth-rows PACKET
+fuzukue-cards [--root WORKSPACE] book review-exposure INPUT [--changed ID...]
+fuzukue-cards [--root WORKSPACE] book omission-evidence PACKET --share DIR --pairs FILE --plan JSON --out NEW_DIR
+fuzukue-cards [--root WORKSPACE] book review-ledger BOOK --route SLUG --input INPUT [--cards-file FILE]
+fuzukue-cards [--root WORKSPACE] book plan-review-batches BOOK --route SLUG --cards-file FILE --role math|source --limits N... [--dispatch-limit N] [--out NEW_DIR]
+fuzukue-cards [--root WORKSPACE] book trial-check BOOK --route SLUG --source-id ID --source-text PATH [--source-text PATH]... [--review-input DIR]
+fuzukue-cards [--root WORKSPACE] book audit-density BOOK --route SLUG --edition DIR --aux FILE
+fuzukue-cards [--root WORKSPACE] book locator-audit BOOK --route SLUG [--source-plan JSON] [--out FILE]
+fuzukue-cards [--root WORKSPACE] book estimate-walk PREVIEW.json CHECKED.json CHECKED.json... [--deadline RFC3339]
+fuzukue-cards [--root WORKSPACE] book check-lesson-links LESSON PARENT PROOF.json TARGETS.json
+fuzukue-cards [--root WORKSPACE] book extract-reader PARENT --bundle DIR --expected SHA256 (--catalog | --section ID | --plan JSON) [--out NEW_DIR]
 fuzukue-cards [--root WORKSPACE] book reader-progress <book> --route SLUG --expected SHA256 --works FILE [--prior REPORT SHA256]... [--out FILE]
 fuzukue-cards [--root WORKSPACE] book course-structure <lecture> [--out FILE]";
 
@@ -55,6 +67,9 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
         bail!("{USAGE}")
     };
     let workspace = workspace.canonicalize()?;
+    if let Some(result) = audit::standalone(&workspace, command, deck, options) {
+        return result;
+    }
     if command == "import-tex" {
         tex::import(&workspace, deck, options)?;
         return Ok(true);
@@ -94,6 +109,11 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
                         | "split-reader"
                         | "reader-progress"
                         | "verify-import"
+                        | "review-ledger"
+                        | "trial-check"
+                        | "plan-review-batches"
+                        | "audit-density"
+                        | "locator-audit"
                         | "check-fitch"
                         | "check-truth-tables"
                 ) =>
@@ -106,6 +126,22 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
         _ => (None, options),
     };
     match (command.as_str(), options) {
+        (
+            "review-ledger"
+            | "trial-check"
+            | "plan-review-batches"
+            | "audit-density"
+            | "locator-audit",
+            _,
+        ) => {
+            return audit::route_check(
+                &workspace,
+                &deck,
+                route.as_ref().context("expected --route SLUG")?,
+                command,
+                options,
+            );
+        }
         ("verify-import", [flag, file, rest @ ..]) if flag == "--tex" => {
             return tex::verify(
                 &workspace,
