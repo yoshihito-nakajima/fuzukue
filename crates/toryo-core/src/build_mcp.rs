@@ -26,12 +26,90 @@ evidence list of {kind, id} references, or an empty list when no evidence is ava
 struct BuildTool {
     // Cloned by every request for one job attempt. Other jobs keep their
     // independent build slots and candidate verification is never skipped.
-    running: Arc<tokio::sync::Mutex<()>>,
+    running: Arc<tokio::sync::Mutex<Option<TestReceipt>>>,
     inner: Arc<Inner>,
     entry: JobEntry,
     test: TestSpec,
     stop: StopToken,
     allow_network: bool,
+}
+
+/// One acknowledgement per worker turn. Retrying a lost response refers to
+/// the original execution, never a new assessment of external dependencies.
+#[derive(Debug)]
+struct TestReceipt {
+    id: String,
+    attempt: (AgentInputId, AgentPermissionRevision),
+    test: TestSpec,
+    digest: [u8; 32],
+    execution: WorkspaceExecution,
+    environment: [u8; 32],
+    started: Time,
+    finished: Time,
+}
+
+// Only the runner's path/toolchain selectors enter the digest. Never store
+// credentials, inherited environment strings or the command's output here.
+fn test_environment() -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for key in [
+        "PATH",
+        "HOME",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "TORYO_RUST_TOOLCHAIN",
+        "TORYO_LEAN_TOOLCHAIN",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            let bytes = value.as_encoded_bytes();
+            hash.update(key);
+            hash.update(bytes.len().to_le_bytes());
+            hash.update(bytes);
+        }
+    }
+    hash.finalize().into()
+}
+
+impl BuildTool {
+    fn attempt(&self) -> Option<(AgentInputId, AgentPermissionRevision)> {
+        let runtime = self.inner.lock().ok()?;
+        let job = &self.entry.job;
+        let saved = runtime.state.job(&job.actor, &job.id).ok()?;
+        let agent = saved.agent.as_ref()?;
+        if !cfg!(unix)
+            || self.allow_network
+            || self.stop.reason().is_some()
+            || saved.job.state != JobState::Running
+            || saved.job.input != job.input
+            || agent.shared_test.as_ref() != Some(&self.test)
+        {
+            return None;
+        }
+        agent
+            .current_test_attempt()
+            .filter(|(_, grant)| !grant.permissions.allow_network)
+    }
+}
+
+impl TestReceipt {
+    fn matches(&self, tool: &BuildTool, id: &str, work: &std::path::Path) -> bool {
+        self.id == id
+            && self.test == tool.test
+            && self.environment == test_environment()
+            && Some(self.attempt) == tool.attempt()
+            && tool
+                .inner
+                .runner
+                .configured_test_start_error(&self.test.argv[0])
+                .is_none()
+            && build_copies::worker_digest(work).is_ok_and(|digest| digest == self.digest)
+            && tool
+                .inner
+                .test_execution(&tool.entry, &tool.test, &tool.stop)
+                .is_ok_and(|execution| execution == self.execution)
+            && Some(self.attempt) == tool.attempt()
+    }
 }
 
 #[derive(Clone)]
@@ -131,9 +209,13 @@ fn tool_catalog(test: Option<&TestSpec>) -> Vec<Value> {
         tools.push(json!({"name":"run_tests",
             "description":format!(
                 "Run the owner-selected tests on a copy of this job's current files in the shared build environment. \
-                 Command timeout is {} ms, excluding the build queue and source copy.", test.timeout
+                 Command timeout is {} ms, excluding the build queue and source copy. \
+                 Use a unique request_id to retry a lost response for the same offline check. \
+                 Omit it or change it to force a fresh run, including after any environment change.", test.timeout
             ),
-            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}}));
+            "inputSchema":{"type":"object","properties":{
+                "request_id":{"type":"string","minLength":1,"maxLength":128}
+            },"additionalProperties":false}}));
     }
     tools
 }
@@ -144,11 +226,21 @@ fn run_tests_discloses_the_pinned_timeout_without_an_override() {
         argv: vec!["check".into()],
         timeout: 600,
     };
-    assert!(!tool_catalog(None).iter().any(|tool| tool["name"] == "run_tests"));
+    assert!(!tool_catalog(None)
+        .iter()
+        .any(|tool| tool["name"] == "run_tests"));
     let tools = tool_catalog(Some(&test));
-    let tool = tools.iter().find(|tool| tool["name"] == "run_tests").unwrap();
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "run_tests")
+        .unwrap();
     assert!(tool["description"].as_str().unwrap().contains("600 ms"));
-    assert_eq!(tool["inputSchema"]["properties"], json!({}));
+    assert_eq!(
+        tool["inputSchema"]["properties"],
+        json!({
+            "request_id":{"type":"string","minLength":1,"maxLength":128}
+        })
+    );
     assert_eq!(tool["inputSchema"]["additionalProperties"], false);
 }
 
@@ -192,23 +284,30 @@ async fn handle(
             json!({"content":[{"type":"text","text":content.to_string()}],"isError":failed})
         }
         (Some("tools/call"), Some("run_tests")) if tools.build.is_some() => {
-            run_tests(tools.build.expect("run_tests is enabled")).await
+            let request = input["params"]["arguments"].as_object()
+                .filter(|args| args.len() == 1)
+                .and_then(|args| args.get("request_id"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty() && id.chars().count() <= 128)
+                .map(str::to_owned);
+            run_tests(tools.build.expect("run_tests is enabled"), request).await
         }
         _ => return Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unknown MCP operation"}})).into_response(),
     };
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
 }
 
-fn admit_test(running: Arc<tokio::sync::Mutex<()>>) -> Result<tokio::sync::OwnedMutexGuard<()>, Value> {
-    // A second call could see different files. Never reuse a pass from the
-    // first one, or enqueue another copy while the first call still runs.
+fn admit_test(
+    running: Arc<tokio::sync::Mutex<Option<TestReceipt>>>,
+) -> Result<tokio::sync::OwnedMutexGuard<Option<TestReceipt>>, Value> {
+    // Do not enqueue another copy while the first call is running.
     running.try_lock_owned().map_err(|_| json!({"isError":true, "content":[{"type":"text","text":
         "Tests are already running for this job. Wait for that result. If files changed, run tests again afterwards."}]}))
 }
 
 #[test]
 fn duplicate_test_skips_only_the_same_inflight_job() {
-    let running: Arc<tokio::sync::Mutex<()>> = Arc::default();
+    let running: Arc<tokio::sync::Mutex<Option<TestReceipt>>> = Arc::default();
     let guard = admit_test(running.clone()).unwrap();
     let duplicate = admit_test(running.clone()).unwrap_err();
     assert_eq!(duplicate["isError"], true);
@@ -217,7 +316,97 @@ fn duplicate_test_skips_only_the_same_inflight_job() {
     assert!(admit_test(running).is_ok());
 }
 
-async fn run_tests(tool: BuildTool) -> Value {
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn run_tests_retries_one_success_only_for_the_same_offline_attempt() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (core, mut entry, mut test, _) = shared_build::timeout_tests::setup(&root);
+    test.argv[0] = "receipt".into();
+    let request: AgentRequest = serde_json::from_value(json!({
+        "workspace":entry.job.ws, "snapshot":entry.job.input.id, "adapter":"codex",
+        "model":"ordinary", "instruction":"fixture", "permissions":{"mode":"Writable"}
+    }))
+    .unwrap();
+    let mut agent = agent::AgentEntry::new(request.clone(), request.model.clone());
+    agent.shared_test = Some(test.clone());
+    agent.active = Some((
+        AgentInputId(1),
+        AgentPermissionRevision {
+            revision: 1,
+            permissions: request.permissions,
+        },
+    ));
+    entry.agent = Some(agent);
+    core.inner
+        .lock()
+        .unwrap()
+        .state
+        .jobs
+        .insert(entry.job.id.clone(), entry.clone());
+    let dir = core.inner.store.job(&entry);
+    let work = dir.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let source = work.join("source");
+    fs::write(&source, "pass").unwrap();
+    let tool = BuildTool {
+        running: Arc::default(),
+        inner: core.inner.clone(),
+        entry,
+        test,
+        stop: StopToken::default(),
+        allow_network: false,
+    };
+    let count = || fs::read_dir(dir.join("tests")).unwrap().count();
+    let retry = || run_tests(tool.clone(), Some("same".into()));
+    assert_eq!(retry().await["isError"], false);
+    let repeated = retry().await;
+    assert_eq!(repeated["isError"], false);
+    let message = repeated["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(message).unwrap()["reused"],
+        true
+    );
+    assert!(!message.contains("private output"));
+    assert_eq!(count(), 1);
+
+    {
+        let mut guard = tool.running.lock().await;
+        let receipt = guard.as_mut().unwrap();
+        assert!(!receipt.matches(&tool, "other", &work));
+        receipt.environment[0] ^= 1;
+        assert!(!receipt.matches(&tool, "same", &work));
+        receipt.environment[0] ^= 1;
+        receipt.attempt.1.revision += 1;
+        assert!(!receipt.matches(&tool, "same", &work));
+        receipt.attempt.1.revision -= 1;
+        let mut changed = tool.clone();
+        changed.test.timeout += 1;
+        assert!(!receipt.matches(&changed, "same", &work));
+        let dependency = work.join("Cargo.lock");
+        fs::write(&dependency, "changed dependency").unwrap();
+        assert!(!receipt.matches(&tool, "same", &work));
+        fs::remove_file(dependency).unwrap();
+        assert!(receipt.matches(&tool, "same", &work));
+    }
+
+    fs::write(&source, "fail").unwrap();
+    assert_eq!(retry().await["isError"], true);
+    assert_eq!(retry().await["isError"], true);
+    assert_eq!(count(), 3);
+    fs::write(&source, "pass").unwrap();
+    assert_eq!(retry().await["isError"], false);
+    assert_eq!(run_tests(tool.clone(), None).await["isError"], false);
+    assert_eq!(count(), 5);
+    assert_eq!(retry().await["isError"], false);
+    tool.stop.request(StopReason::Cancel);
+    assert_eq!(retry().await["isError"], true);
+    assert_eq!(count(), 6);
+    core.shutdown().unwrap();
+}
+
+async fn run_tests(tool: BuildTool, request: Option<String>) -> Value {
     let guard = match admit_test(tool.running.clone()) {
         Ok(guard) => guard,
         Err(message) => return message,
@@ -226,28 +415,74 @@ async fn run_tests(tool: BuildTool) -> Value {
     let job = tool.entry.job.id.clone();
     let task = tokio::task::spawn_blocking(move || {
         // A disconnected client must not release the slot mid-build.
-        let _guard = guard;
+        let mut guard = guard;
         let dir = tool.inner.store.job(&tool.entry);
-        let report = tool.inner.test_tree(
-            &tool.entry,
-            &dir.join("work"),
-            &dir.join("tests"),
-            &tool.test,
-            &tool.stop,
-            tool.allow_network,
-        ).map(|(report, _copy)| report);
+        let work = dir.join("work");
+        if let (Some(id), Some(receipt)) = (&request, guard.as_ref()) {
+            if receipt.matches(&tool, id, &work) {
+                return Ok((
+                    false,
+                    json!({
+                        "passed":true, "outcome":"Exit(0)", "reused":true,
+                        "started":receipt.started, "finished":receipt.finished
+                    })
+                    .to_string(),
+                ));
+            }
+        }
+        *guard = None;
+        let attempt = request
+            .as_ref()
+            .and_then(|_| tool.attempt())
+            .map(|a| (a, test_environment()));
+        let mut next = None;
+        let report = tool
+            .inner
+            .test_tree(
+                &tool.entry,
+                &work,
+                &dir.join("tests"),
+                &tool.test,
+                &tool.stop,
+                tool.allow_network,
+            )
+            .map(|(report, copy)| {
+                if let (true, Some(id), Some((attempt, environment)), Some(copy)) =
+                    (report.passed, request, attempt, copy)
+                {
+                    if !copy.execution.policy.allow_network
+                        && !copy.execution.policy.allow_local_connections
+                    {
+                        next = Some(TestReceipt {
+                            id,
+                            attempt,
+                            environment,
+                            test: tool.test.clone(),
+                            digest: copy.digest,
+                            execution: copy.execution,
+                            started: report.started,
+                            finished: report.finished,
+                        });
+                    }
+                }
+                report
+            });
         let result = match &report {
             Ok(report) => (!report.passed, json!(report).to_string()),
             Err(error) => (true, error.to_string()),
         };
-        tool.inner.record_configured_test(&tool.entry.job.id, report.ok())?;
+        tool.inner
+            .record_configured_test(&tool.entry.job.id, report.ok())?;
+        *guard = next;
         Ok::<_, Error>(result)
-    }).await;
+    })
+    .await;
     let (failed, message) = match task {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => (true, error.to_string()),
         Err(error) => {
-            let _ = tokio::task::spawn_blocking(move || inner.record_configured_test(&job, None)).await;
+            let _ =
+                tokio::task::spawn_blocking(move || inner.record_configured_test(&job, None)).await;
             (true, error.to_string())
         }
     };

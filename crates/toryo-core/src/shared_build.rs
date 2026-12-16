@@ -89,6 +89,12 @@ pub struct BuildReport {
     pub stderr: String,
 }
 
+pub(crate) struct TestedCopy<'a> {
+    _copy: build_copies::BuildCopy<'a>,
+    pub(crate) digest: [u8; 32],
+    pub(crate) execution: WorkspaceExecution,
+}
+
 impl Inner {
     pub(crate) fn windows_test_capabilities(
         &self,
@@ -211,15 +217,12 @@ impl Inner {
         }
     }
 
-    pub(crate) fn test_tree(
+    pub(crate) fn test_execution(
         &self,
         entry: &JobEntry,
-        source: &Path,
-        logs: &Path,
         test: &TestSpec,
         stop: &StopToken,
-        allow_network: bool,
-    ) -> Result<(BuildReport, Option<build_copies::BuildCopy<'_>>), Error> {
+    ) -> Result<WorkspaceExecution, Error> {
         test.validate()?;
         let runtime = self.lock()?;
         let workspace = runtime.state.workspace(&entry.job.actor, &entry.job.ws)?;
@@ -231,7 +234,19 @@ impl Inner {
         {
             return Err(Error::WorkspaceClosed);
         }
-        drop(runtime);
+        Ok(execution)
+    }
+
+    pub(crate) fn test_tree(
+        &self,
+        entry: &JobEntry,
+        source: &Path,
+        logs: &Path,
+        test: &TestSpec,
+        stop: &StopToken,
+        allow_network: bool,
+    ) -> Result<(BuildReport, Option<TestedCopy<'_>>), Error> {
+        let execution = self.test_execution(entry, test, stop)?;
         let started = now();
         let began = Instant::now();
         fs::create_dir_all(logs)?;
@@ -277,7 +292,7 @@ impl Inner {
         let admitted = Instant::now();
         let work = copy.path.join("work");
         copy_sources(source, Path::new(""), &work)?;
-        copy.record_source(&work)?;
+        let digest = copy.record_source(&work)?;
         let source_copy_ms = millis(admitted.elapsed());
         let output = copy.path.join("output");
         fs::create_dir(&output)?;
@@ -307,7 +322,7 @@ impl Inner {
         }
         let queue_ms = millis(admitted.duration_since(queued));
         let report = save(outcome, queue_ms, source_copy_ms, elapsed)?;
-        Ok((report, Some(copy)))
+        Ok((report, Some(TestedCopy { _copy: copy, digest, execution })))
     }
 }
 
@@ -349,4 +364,4 @@ fn preview(path: &Path) -> Result<String, Error> {
 }
 
 #[cfg(all(test, unix))]
-mod timeout_tests;
+pub(crate) mod timeout_tests;

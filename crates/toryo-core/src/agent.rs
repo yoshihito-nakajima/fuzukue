@@ -343,6 +343,10 @@ pub(crate) struct AgentEntry {
 }
 
 impl AgentEntry {
+    pub(crate) fn current_test_attempt(&self) -> Option<(AgentInputId, AgentPermissionRevision)> {
+        self.active.filter(|(_, grant)| *grant == self.permissions)
+    }
+
     pub(crate) fn test_network(&self) -> bool {
         self.permissions.permissions.allow_network
     }

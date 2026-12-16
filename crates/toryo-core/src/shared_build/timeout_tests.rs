@@ -39,6 +39,13 @@ impl Runner for Probe {
         assert!(!context.allow_network && !context.allow_local_connections);
         assert_eq!(target, self.cache.join("target"));
         assert!(build_cache::clear(target).is_err(), "target must be leased");
+        if context.command.argv[0] == "receipt" {
+            let source = context.working_tree.join("source");
+            let failed = fs::read_to_string(&source).unwrap() == "fail";
+            fs::write(source, "test edit").unwrap();
+            fs::write(context.stdout, "private output").unwrap();
+            return (RunOutcome::Exit(i32::from(failed)), None);
+        }
         let home = fs::read_link(output.join("cargo-home")).unwrap();
         assert_eq!(home, self.cache.join("cargo"));
         assert!(!context.working_tree.join("target").exists());
@@ -67,7 +74,7 @@ impl Runner for Probe {
     }
 }
 
-fn setup(root: &Path) -> (ToryoCore, JobEntry, TestSpec, PathBuf) {
+pub(crate) fn setup(root: &Path) -> (ToryoCore, JobEntry, TestSpec, PathBuf) {
     let repo = root.join("repo");
     fs::create_dir(&repo).unwrap();
     let management = root.join("management");
