@@ -464,6 +464,15 @@ fn read_batch_reuses_the_cli_and_refuses_mutations_before_the_first_read() {
         "literature", "--root", "lit", "classification", "--summary",
     ]);
     assert!(small.contains("\"sketches\":0") && small.contains("\"unplaced\":0"));
+    put(&root, "lit/pool/claims/arc.md", "---\nid: arc\ntitle: Arc length\n---\n");
+    ok(&root, &["literature", "--root", "lit", "export"]);
+    ok(&root, &["literature", "--root", "lit", "workflow", "init", "read"]);
+    let recipes = ok(&root, &[
+        "read-batch", "literature", "--root", "lit", "workflow", "list", "::",
+        "literature", "--root", "lit", "workflow", "plan", "read",
+    ]);
+    assert!(recipes.contains("main/lit:arc") && recipes.contains("confirmation"));
+    assert!(!root.join("lit/collections").exists());
     for extra in [
         &["writing", "--root", "paper", "graph"][..],
         &["writing", "--root", "paper", "build"],
@@ -471,6 +480,10 @@ fn read_batch_reuses_the_cli_and_refuses_mutations_before_the_first_read() {
         &["method", "--root", "method", "show", "x", "--out", "bad"],
         &["slide", "--root", ".", "check", "a", "--pdf", "a.pdf"],
         &["literature", "--root", "lit", "export", "--watch"],
+        &["literature", "--root", "lit", "workflow", "init", "other"],
+        &["literature", "--root", "lit", "workflow", "decide", "read"],
+        &["literature", "--root", "lit", "workflow", "save", "read"],
+        &["literature", "--root", "lit", "workflow", "plan", "read", "--also", "b=Book"],
         &["literature", "--root", "lit", "classification", "--html"],
         &["literature", "--root", "lit", "sketch", "large", "--html"],
         &["read-batch", "--root", "paper", "status"],

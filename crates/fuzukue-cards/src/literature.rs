@@ -7,6 +7,7 @@ mod ledger;
 pub use ledger::{parse_search_ids, project_summaries, validate_response};
 mod lookup;
 mod review;
+mod workflow;
 pub mod index;
 
 use std::collections::{BTreeMap, BTreeSet};

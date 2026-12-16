@@ -30,6 +30,14 @@ pub(super) fn read_batch(args: &[OsString]) -> Result<i32> {
             ) => true,
             ("literature", "grounding") => !rest.is_empty(),
             ("literature", "excerpt") => matches!(rest, []|["show",_]),
+            // Sibling indexes require explicit selection outside a read batch.
+            ("literature", "workflow") => match rest {
+                ["list"] => true,
+                ["plan", name] => {
+                    !name.is_empty() && !name.starts_with('-') && !name.contains(['/', '\\'])
+                }
+                _ => false,
+            },
             ("literature", "comments") => rest.is_empty(),
             ("literature", "sketch") => matches!(rest, ["--check"]),
             ("literature", "classification") => matches!(rest, ["--summary"]),

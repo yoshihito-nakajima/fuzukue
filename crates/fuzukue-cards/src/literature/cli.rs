@@ -13,6 +13,10 @@ pub fn run_with_resolver(
     resolver: Option<super::index::FingerprintResolver>,
 ) -> Result<bool> {
     if let [export, options @ ..] = args {
+        if export == "workflow" {
+            anyhow::ensure!(root_selected, "literature workflow requires an explicit --root");
+            return super::workflow::run(root, options);
+        }
         if super::review::COMMANDS.contains(&export.as_str()) {
             return super::review::run(root, root_selected, export, options);
         }
@@ -30,7 +34,7 @@ pub fn run_with_resolver(
     let json = match args {
         [status] if status == "status" => false,
         [compare, flag] if compare == "compare" && flag == "--json" => true,
-        _ => bail!("usage: fuzukue-cards [--root DIR] literature (status | check | compare --json | comments [--read NAME.md | --save FILE] | excerpt [show ID | create ID [ITEM...] | add|drop ID --expected SHA256 ITEM...] | grounding CLAIM... | queue | show ID | search QUERY [--limit N] | diagram CLAIM... | diagram --map ID [--audit|--svg|--html|--search TEXT|--suggest] | paper CLAIM... | sketch --check | sketch TERM [--html] | classification [--summary | [--map ID] [--html]] | wording [--corpus DIR] | fingerprints | impact ID | closure ID | search-diff SEARCH FILE | review-input --out DIR | record-review --manifest FILE --report FILE | ledger [SEARCH] --json | import SEARCH FILE [--openalex FILE | --crossref FILE | --pubmed FILE | --pmc FILE] | screen SEARCH --batch FILE | screen SEARCH HIT include|exclude [REASON] | record SEARCH HIT FILE | export [--watch])"),
+        _ => bail!("usage: fuzukue-cards [--root DIR] literature (workflow init|list|plan|decide|save|history | status | check | compare --json | comments [--read NAME.md | --save FILE] | excerpt [show ID | create ID [ITEM...] | add|drop ID --expected SHA256 ITEM...] | grounding CLAIM... | queue | show ID | search QUERY [--limit N] | diagram CLAIM... | diagram --map ID [--audit|--svg|--html|--search TEXT|--suggest] | paper CLAIM... | sketch --check | sketch TERM [--html] | classification [--summary | [--map ID] [--html]] | wording [--corpus DIR] | fingerprints | impact ID | closure ID | search-diff SEARCH FILE | review-input --out DIR | record-review --manifest FILE --report FILE | ledger [SEARCH] --json | import SEARCH FILE [--openalex FILE | --crossref FILE | --pubmed FILE | --pmc FILE] | screen SEARCH --batch FILE | screen SEARCH HIT include|exclude [REASON] | record SEARCH HIT FILE | export [--watch])"),
     };
     let harness = super::Harness::load(root)?;
     if json {

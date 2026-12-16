@@ -181,7 +181,7 @@ impl Exporter {
         }
         let namespace = &self.options.namespace;
         let harness = Harness::load_input(&mut local, &imports.approved)?;
-        let (data, mut edition) =
+        let (mut data, mut edition) =
             project_manifest(&harness, &mut local, namespace, &imports, name)?;
         let local = local.snapshot.take().unwrap();
         let external = external.snapshot.take().unwrap();
@@ -200,7 +200,7 @@ impl Exporter {
             Ok(())
         };
 
-        let mut bytes = encode(&data, CATALOG_LIMIT).context(MANIFEST_OVERFLOW)?;
+        let mut bytes = encode_manifest(&mut data).context(MANIFEST_OVERFLOW)?;
         let old_generation = previous.as_ref().map(Previous::generation);
         let old_folder =
             old_generation.map(|generation| base.join(format!("{name}.literature-{generation}")));
@@ -354,6 +354,42 @@ impl Exporter {
     }
 }
 
+// Preserve small v1 manifests as-is. Starting at 75% of the limit, omit only
+// fields whose missing value decodes identically in the v1 reader. Keep
+// the in-memory manifest in sync for the next unchanged-export comparison.
+fn encode_manifest(data: &mut Json) -> Result<Vec<u8>> {
+    let original = encode(data, CATALOG_LIMIT);
+    if original
+        .as_ref()
+        .is_ok_and(|bytes| bytes.len() < CATALOG_LIMIT * 3 / 4)
+    {
+        return original;
+    }
+    let mut removed = false;
+    for entry in data["entries"].as_array_mut().unwrap() {
+        let fields = entry.as_object_mut().unwrap();
+        if fields.get("search").and_then(Json::as_str) == Some("") {
+            fields.remove("search");
+            removed = true;
+        }
+        if fields.get("review").is_some_and(Json::is_null) {
+            fields.remove("review");
+            removed = true;
+        }
+    }
+    for node in data["evidence"].as_array_mut().unwrap() {
+        if node.get("path").is_some_and(Json::is_null) {
+            node.as_object_mut().unwrap().remove("path");
+            removed = true;
+        }
+    }
+    if !removed {
+        return original;
+    }
+    drop(original);
+    encode(data, CATALOG_LIMIT)
+}
+
 fn project_manifest(
     harness: &Harness,
     local: &mut Input<'_>,
@@ -403,6 +439,44 @@ struct Previous {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v1_compaction_recovers_a_near_miss_without_dropping_data() {
+        let mut manifest = json!({
+            "format": FORMAT, "version": 1, "generation": PLACEHOLDER, "title": "Atlas",
+            "entries": [
+                {"id": "a", "kind": "claim", "title": "Reading", "class": "single", "review": null, "search": ""},
+                {"id": "b", "kind": "claim", "title": "Other", "class": "gap", "review": "stale", "search": "Japanese 検索"},
+            ],
+            "evidence": [
+                {"id": "lit:a", "kind": "claim", "entry": 0, "review": "unread"},
+                {"id": "lit:b", "kind": "claim", "entry": 1, "review": "stale"},
+                {"id": "method:c", "kind": "method", "title": "Method", "path": null},
+            ],
+        });
+        let small = encode(&manifest, CATALOG_LIMIT).unwrap();
+        assert_eq!(encode_manifest(&mut manifest).unwrap(), small);
+        manifest["title"] = json!("x".repeat(CATALOG_LIMIT - small.len() + 6));
+        assert!(encode(&manifest, CATALOG_LIMIT).is_err());
+        let mut expected = manifest.clone();
+        let bytes = encode_manifest(&mut manifest).unwrap();
+        assert!(bytes.len() < CATALOG_LIMIT);
+        assert_eq!(serde_json::from_slice::<Json>(&bytes).unwrap(), manifest);
+        expected["entries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("search");
+        expected["entries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("review");
+        expected["evidence"][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("path");
+        assert_eq!(manifest, expected);
+        assert_eq!(encode_manifest(&mut manifest).unwrap(), bytes);
+    }
 
     #[test]
     fn large_manifest_fits_with_all_entry_and_evidence_summaries() {

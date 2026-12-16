@@ -83,6 +83,9 @@ printf 'name = "Smoke corpus"\n' > "$stage/corpus/harness.toml"
     "$exe" research-harness literature --root corpus excerpt show geometry
     "$exe" research-harness literature --root corpus grounding example
     "$exe" research-harness literature --root corpus export
+    "$exe" research-harness literature --root corpus workflow init weekly
+    reading=$("$exe" research-harness literature --root corpus workflow plan weekly)
+    [[ $reading == *'"main/lit:example"'* && $reading == *'"blocked":false'* && ! -e corpus/collections ]]
     "$exe" research-harness literature --root corpus search example --limit 1
     "$exe" research-harness literature --root corpus diagram example
     "$exe" research-harness literature --root corpus export --method test=method --writing paper=writing --native-fingerprints

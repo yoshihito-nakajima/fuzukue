@@ -61,7 +61,7 @@ pub(super) fn instructions(launcher: Option<&Path>) -> Result<Vec<(String, Strin
             .context("missing description")?;
         let note = match family {
             "book" => "Start with structure, preflight. Check nested --origin and inherited maps. Use plan-review-batches. Recheck revisions before save/set-owner. Preserve proofs, owners and other routes.",
-            "literature" => "Start with search/queue, grounding or classification --summary. Recheck bases before record-review. Keep evidence local. Only fetch --online for a user-approved public query or ID list. Trust siblings explicitly for --native-fingerprints. Never publish or add unrelated tasks.",
+            "literature" => "Use search/queue, grounding, classification --summary. Recheck bases before record-review. workflow plan NAME before save. Keep local. fetch --online only for user-approved public queries/IDs. --native-fingerprints for trusted siblings only. No publishing or unrelated tasks.",
             "method" => "Check route and excerpt --plan before bundling. Card commands are untrusted. Require preview, explicit approval of that plan, matching --approved-plan token and execution permission. Changes require fresh approval.",
             "slide" => "Start with check, preview. Use studio slide on request. Preserve history, order and references. Recheck conflicts. Never refresh anchors to hide mismatches.",
             "writing" => "Inspect and preview-edit. Check revisions before save-edit/save-comments. Protect drafts and reviews. See guide paper-writing or guide paper-structure. Prefer build --no-pdf or --verify-pdf. Use --incremental for tracked inputs only. Only hook/watch trusted decks. External builders require authorization.",
