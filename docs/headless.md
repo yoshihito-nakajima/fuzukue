@@ -245,3 +245,52 @@ Windows 実機では、標準ユーザーでタスクの登録と解除、ログ
 ## ファイルのスライド編集と書き出し前の確認
 
 `bash scripts/shot.sh tests/shots/files-reading.json` は、保存したマーカーの再表示後にスライドへの取り込みも検査します。選択画面（`files-slides-select.png`）、図形の移動と塗りの取り消し（`files-slides-edit.png`）、PDF 画像を除いた初期状態（`files-slides-review.png`）と含めた状態（`files-slides-background.png`）を確認してください。書き出しの確認を開き直すと再び画像が除かれます。狭いペインで訳文だけを取り込んだ状態は `files-slides-narrow.png` で確認できます。Windows 実機では保存先ダイアログとクリップボードの画像、PowerPoint でのテキスト・画像の編集、背景の固定とフォントの置き換えも確認してください。
+
+## PDF・資料・比較・編集・発表の連携
+
+macOS の GUI セッションで、合成した PDF と架空の教材だけを使います。リポジトリのルートで次のコマンドを実行します。初回のビルドとテストにはオフラインで利用できる依存関係が必要です。
+
+```sh
+toolchain="$HOME/.rustup/toolchains/1.98.1-aarch64-apple-darwin/bin"
+export PATH="$toolchain:$PATH"
+"$toolchain/cargo" test --locked --offline --manifest-path crates/fuzukue/Cargo.toml \
+  --features study-window-check --bin fuzukue-client -- document_modes
+output=$(mktemp -d)
+for lang in ja en; do
+  for mode in pdf material compare edit present return missing; do
+    FUZUKUE_HARNESS_LANG="$lang" FUZUKUE_SHOT_DOCUMENT_MODES="$mode" \
+      "$toolchain/cargo" run --locked --offline --manifest-path crates/fuzukue/Cargo.toml \
+      --features study-window-check --bin fuzukue-client -- \
+      --study-window-check "$output/$lang-$mode.png"
+  done
+  for mode in compare edit missing; do
+    FUZUKUE_HARNESS_LANG="$lang" FUZUKUE_SHOT_DOCUMENT_MODES="$mode" \
+      FUZUKUE_SHOT_DOCUMENT_NARROW=1 \
+      "$toolchain/cargo" run --locked --offline --manifest-path crates/fuzukue/Cargo.toml \
+      --features study-window-check --bin fuzukue-client -- \
+      --study-window-check "$output/$lang-$mode-narrow.png"
+  done
+done
+printf '%s\n' "$output"
+```
+
+各回で同じ教材を開き、編集を選んで個人用スライドを作り、説明欄とノートを変更します。`present` は比較から開いた全画面の発表ウィンドウ、`return` はそこで Esc を押した後の比較画面です。`missing` は出典 PDF がない第 3 講、狭幅は 420 px です。出力先は未使用の PNG 名に限ります。通常のクライアント設定、サーバー、実際の資料は使いません。従来の `FUZUKUE_STUDY_CHECK` と `FUZUKUE_SHOT_SLIDES` は連携撮影を指定しない場合に使えます。
+
+Linux は既存の教材コーパス検証に連携操作を追加できます。
+
+```sh
+bash scripts/shot.sh --check-deps
+fixture=$(mktemp -d)
+output=$(mktemp -d)
+cp tests/fixtures/study-reader/garden-pdf.study.md "$fixture/"
+cargo run --locked --offline -p fuzukue-reading --bin reading-companion -- \
+  slides export tests/fixtures/study-reader/pages.slides.json --out "$fixture/source.pdf"
+for lang in ja en; do
+  CARGO_NET_OFFLINE=true FUZUKUE_HARNESS_LANG="$lang" FUZUKUE_SHOT_DOCUMENT_MODES=compare \
+    bash scripts/shot.sh --rich-document-reader-corpus "$fixture" "$output/$lang"
+done
+```
+
+各言語のディレクトリに `document-missing.png`、`document-compare-narrow.png`、`document-edit.png`、`document-material.png`、`document-compare.png` を追加します。PDF の引用とページ、編集で挿入した図形、狭幅での上下配置とボタンの折り返しを目視で確認します。
+
+Windows 実機では 100%、150%、200% で同じ操作を行います。Files と OS の選択画面でのキャンセル、未指定・欠落時の案内、別端末での原稿と保存先の分離、ペンとタッチでのページ選択、ズーム後の引用・注釈と SyncTeX、IME 変換中の移動抑止と入力復帰を確認します。複数モニターと最大化・全画面で、発表中にノートと操作列が出ないこと、Esc 後の比較・選択・下書き、別名保存後の再読込、競合時の保護と終了確認も確認します。

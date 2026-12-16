@@ -97,7 +97,7 @@ impl FilesPanes {
 
     pub(super) fn slide_busy(&self, cx: &gpui_kit::App) -> bool {
         [self.main(), self.right()].into_iter().flatten().any(|tab| {
-            tab.read(cx).slides.as_ref().is_some_and(|s| s.read(cx).busy)
+            tab.read(cx).slide_view.as_ref().is_some_and(|s| s.read(cx).deck_busy(cx))
         })
     }
 
@@ -228,7 +228,9 @@ impl Client {
                 tab.preview = None;
                 cx.notify();
             }
-            tab.focus.focus(window, cx);
+            let focus = tab.slide_view.as_ref().and_then(|v| v.read(cx).tab_focus(cx))
+                .unwrap_or_else(|| tab.focus.clone());
+            focus.focus(window, cx);
         });
         cx.notify();
     }
@@ -239,7 +241,7 @@ impl Client {
             Pane::Right => self.files_panes.right(),
         };
         if let Some(workspace) = tab.and_then(|tab| tab.read(cx).slides.clone()) {
-            if workspace.read(cx).protected() {
+            if workspace.read(cx).protected() || workspace.read(cx).mode() == slide_editor::Mode::Present {
                 workspace.update(cx, |editor, cx| editor.exit(window, cx));
                 return;
             }
@@ -318,6 +320,7 @@ pub(super) struct FilesTab {
     row_scroll: UniformListScrollHandle,
     preview_scroll: ScrollHandle,
     slides: Option<Entity<slide_editor::Workspace>>,
+    slide_view: Option<Entity<super::rich_document::Viewer>>,
     slide_task: Option<Task<()>>,
     slide_error: Option<String>,
 }
@@ -364,6 +367,7 @@ impl FilesTab {
             row_scroll: UniformListScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
             slides: None,
+            slide_view: None,
             slide_task: None,
             slide_error: None,
         };

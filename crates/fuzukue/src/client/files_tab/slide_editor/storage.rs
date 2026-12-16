@@ -64,7 +64,7 @@ fn check_path(path: &Path) -> Result<&str> {
     Ok(name)
 }
 
-fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(super) fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     check_path(path)?;
     let meta = path.symlink_metadata()?;
     ensure!(
@@ -179,6 +179,7 @@ fn pdf(bytes: Vec<u8>) -> Result<Deck> {
         item.source = format!("PDF · p. {}", index + 1);
         item.extra.insert("pdf_background".into(), true.into());
         let mut slide = Slide::new(format!("p{}", index + 1), &item.source);
+        slide.extra.insert("pdf_page".into(), (index + 1).into());
         slide.items.push(item);
         out.slides.push(slide);
     }

@@ -49,13 +49,13 @@ pub(super) struct Tab {
 impl Tab {
     pub(super) fn has_unsaved_changes(&self, cx: &Context<Client>) -> bool {
         self.memo.as_ref().is_some_and(|memo| memo.dirty(cx))
-            || self.viewer.as_ref().is_some_and(|viewer| viewer.read(cx).has_unsaved_changes(cx))
+            || self.viewer.as_ref().is_some_and(|viewer| viewer.read(cx).has_unsaved_changes(cx) || viewer.read(cx).deck_protected(cx))
             || self.literature.as_ref().is_some_and(|view| view.read(cx).passage_draft_pending(cx))
     }
 
     pub(super) fn is_saving(&self, cx: &Context<Client>) -> bool {
         self.memo.as_ref().is_some_and(|memo| memo.saving)
-            || self.viewer.as_ref().is_some_and(|viewer| viewer.read(cx).saving())
+            || self.viewer.as_ref().is_some_and(|viewer| viewer.read(cx).saving() || viewer.read(cx).deck_busy(cx))
             || self.literature.as_ref().is_some_and(|view| view.read(cx).passage_busy())
     }
 }

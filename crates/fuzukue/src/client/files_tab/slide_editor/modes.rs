@@ -11,7 +11,7 @@ pub(crate) enum Mode {
 impl Mode {
     pub(super) const ALL: [Self; 3] = [Self::Read, Self::Edit, Self::Present];
 
-    pub(super) fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Self::Read => "slides-mode-read",
             Self::Edit => "slides-mode-edit",
@@ -29,7 +29,6 @@ impl Mode {
 
 impl Workspace {
     /// A host supplies the strip when embedding and owns the choice of visible pane.
-    #[allow(dead_code)] // Used by the study workspace integration.
     pub(crate) fn embedded(
         deck: Deck,
         locale: Locale,
@@ -38,8 +37,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Entity<Self>> {
-        let loaded = Loaded::new(deck, None)?;
-        let workspace = cx.new(|cx| {
+        let workspace = Self::embed_loaded(Loaded::new(deck, None)?, locale, mode, section, cx);
+        if mode == Mode::Present {
+            workspace.update(cx, |workspace, cx| workspace.set_mode(mode, window, cx));
+        }
+        Ok(workspace)
+    }
+
+    // Preserve a local deck's revision and the off-thread image cache.
+    pub(crate) fn embed_loaded(
+        loaded: Loaded,
+        locale: Locale,
+        mode: Mode,
+        section: Option<&str>,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        cx.new(|cx| {
             let mut workspace = Self::new(loaded, locale, cx);
             workspace.embedded = true;
             workspace.focus_on_open = false;
@@ -48,11 +61,7 @@ impl Workspace {
                 workspace.model.page = page;
             }
             workspace
-        });
-        if mode == Mode::Present {
-            workspace.update(cx, |workspace, cx| workspace.set_mode(mode, window, cx));
-        }
-        Ok(workspace)
+        })
     }
 
     pub(crate) fn mode(&self) -> Mode {
@@ -136,6 +145,16 @@ impl Workspace {
         true
     }
 
+    pub(crate) fn tab_focus(&self, cx: &App) -> FocusHandle {
+        use gpui_kit::Focusable as _;
+        if self.mode() == Mode::Edit {
+            if let Some((_, input)) = &self.field {
+                return input.read(cx).focus_handle(cx);
+            }
+        }
+        self.focus.clone()
+    }
+
     pub(super) fn restore_focus(&self, window: &mut Window, cx: &mut App) {
         if self.mode == Mode::Edit {
             if let Some((_, input)) = &self.field {
@@ -155,6 +174,49 @@ impl Workspace {
             .filter(|id| !id.is_empty())
     }
 
+    pub(crate) fn busy(&self) -> bool {
+        self.busy
+    }
+
+    fn source_page(slide: &Slide) -> Option<usize> {
+        let page = slide
+            .extra
+            .get("study")
+            .and_then(|s| s.get("page"))
+            .or_else(|| slide.extra.get("pdf_page"))
+            .and_then(|p| p.as_u64())
+            .and_then(|p| usize::try_from(p).ok())
+            .or_else(|| {
+                // Older raster imports used a stable pN slide ID.
+                slide
+                    .items
+                    .iter()
+                    .any(model::background)
+                    .then(|| slide.id.strip_prefix('p')?.parse().ok())
+                    .flatten()
+            })?;
+        page.checked_sub(1)
+    }
+
+    pub(crate) fn pdf_page(&self) -> Option<usize> {
+        Self::source_page(self.model.slide())
+    }
+
+    pub(crate) fn follow_pdf(&mut self, page: usize, cx: &mut Context<Self>) {
+        if self.mode() != Mode::Read || self.pdf_page() == Some(page) {
+            return;
+        }
+        if let Some(index) = self
+            .model
+            .deck()
+            .slides
+            .iter()
+            .position(|s| Self::source_page(s) == Some(page))
+        {
+            self.visit(index, cx);
+        }
+    }
+
     pub(crate) fn current_section(&self) -> Option<&str> {
         Self::slide_section(self.model.slide())
     }
@@ -168,7 +230,6 @@ impl Workspace {
     }
 
     /// Keep the current page within a section, or jump to the first matching slide.
-    #[allow(dead_code)] // Used by the study workspace integration.
     pub(crate) fn go_to_section(
         &mut self,
         id: &str,

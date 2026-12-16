@@ -682,7 +682,7 @@ literature-recipe-missing = Unresolved links
 
 # Files · private slide editor
 slides-new = ＋ New slides
-slides-mode-read = Read
+slides-mode-read = Material
 slides-mode-edit = Edit
 slides-mode-present = Present
 slides-read-previous = Previous slide
@@ -844,3 +844,16 @@ fuzukue-client-slides-import-error = Could not read this page or frame structure
 fuzukue-client-slides-paste-error = Copy a bitmap up to 4096 × 4096 pixels first.
 fuzukue-client-slides-saved = Export complete.
 fuzukue-client-slides-export-error = Export failed. Check the new name, available fonts and disk space.
+document-modes-open = Open document modes
+document-modes-study = Study text
+document-modes-slides = Slides
+document-modes-close = Close slides
+document-modes-pick-material = Choose a slide deck (.slides.json) or study (.study.md), or create private slides with this PDF as image backgrounds.
+document-modes-pick-deck = Choose an editable deck (.slides.json) or create private slides from this study.
+document-modes-pick-pdf = Choose the PDF to display with these slides.
+document-modes-files = Choose in Files…
+document-modes-local = Choose on this device…
+document-modes-create-pdf = Create slides from PDF
+document-modes-error = Could not connect the documents.
+document-modes-pdf-title = Choose PDF
+document-modes-material-title = Choose material

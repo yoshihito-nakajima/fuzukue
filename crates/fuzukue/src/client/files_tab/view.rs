@@ -34,7 +34,7 @@ impl gpui_kit::Render for FilesTab {
             return v_flex().id("literature-reference").size_full().min_h_0()
                 .children(self.preview(cx)).into_any_element();
         }
-        if let Some(editor) = &self.slides {
+        if let Some(editor) = &self.slide_view {
             return editor.clone().into_any_element();
         }
         let bounds = self.measure_width(cx);

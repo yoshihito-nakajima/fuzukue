@@ -13,7 +13,11 @@ pub(super) fn configure(mut state: State) -> State {
     {
         return state;
     }
-    let case = std::env::var("FUZUKUE_STUDY_CHECK").unwrap_or_default();
+    let case = match std::env::var("FUZUKUE_SHOT_DOCUMENT_MODES").as_deref() {
+        Ok("missing") => "missing".into(),
+        Ok(_) => "compare-pdf".into(),
+        Err(_) => std::env::var("FUZUKUE_STUDY_CHECK").unwrap_or_default(),
+    };
     match case.as_str() {
         "material" => state.progress.mode = Mode::Material,
         "pdf" | "missing" => state.progress.mode = Mode::Pdf,

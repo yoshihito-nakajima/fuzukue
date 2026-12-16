@@ -195,7 +195,7 @@ impl Workspace {
         self.button(name, self.label(name), tool, cx)
     }
 
-    fn strip_button(
+    pub(crate) fn strip_button(
         id: &'static str,
         label: &'static str,
         text: &'static str,

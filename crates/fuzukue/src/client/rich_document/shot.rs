@@ -431,6 +431,9 @@ impl Runner {
 
             if stem == "garden-pdf.study" {
                 self.capture_study_pdf(cx, stem).await?;
+                if std::env::var_os("FUZUKUE_SHOT_DOCUMENT_MODES").is_some() {
+                    self.capture_document_modes(cx).await?;
+                }
             }
             ensure!(fs::read(&path)? == source, "Reader modified {stem}");
         }
@@ -472,6 +475,28 @@ impl Runner {
             Ok::<_, anyhow::Error>(())
         })??;
         capture(cx, self.handle, &self.output.join(format!("{stem}-pdf-missing.png")))?;
+        Ok(())
+    }
+
+    async fn capture_document_modes(&self, cx: &mut AsyncApp) -> Result<()> {
+        // Continue from the missing section in the existing synthetic corpus.
+        click(cx, self.handle, "study-mode-edit")?;
+        click(cx, self.handle, "document-create")?;
+        click(cx, self.handle, "document-compare")?;
+        capture(cx, self.handle, &self.output.join("document-missing.png"))?;
+        click(cx, self.handle, "slides-read-previous")?;
+        self.wait_study_page(cx, 1, false).await?;
+        capture(cx, self.handle, &self.output.join("document-compare-narrow.png"))?;
+        cx.update_window(self.handle, |_, w, _| w.resize(size(px(1440.), px(900.))))?;
+        self.wait_study_page(cx, 1, false).await?;
+        click(cx, self.handle, "slides-mode-edit")?;
+        click(cx, self.handle, "slides-rect")?;
+        capture(cx, self.handle, &self.output.join("document-edit.png"))?;
+        click(cx, self.handle, "slides-mode-read")?;
+        capture(cx, self.handle, &self.output.join("document-material.png"))?;
+        click(cx, self.handle, "document-compare")?;
+        self.wait_study_page(cx, 1, false).await?;
+        capture(cx, self.handle, &self.output.join("document-compare.png"))?;
         Ok(())
     }
 

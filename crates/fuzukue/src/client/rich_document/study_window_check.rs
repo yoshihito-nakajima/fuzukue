@@ -11,6 +11,10 @@ pub(crate) fn run(png: PathBuf) -> Result<()> {
         png.extension().is_some_and(|e| e == "png") && !png.try_exists()?,
         "Choose a new .png path"
     );
+    #[cfg(feature = "study-window-check")]
+    if let Some(mode) = std::env::var_os("FUZUKUE_SHOT_DOCUMENT_MODES") {
+        return super::study::document_modes::capture(png, mode.to_string_lossy().into_owned());
+    }
     if std::env::var_os("FUZUKUE_SHOT_SLIDES").is_some() {
         return crate::files_tab::slide_editor::capture(png);
     }
@@ -22,15 +26,44 @@ pub(crate) fn run(png: PathBuf) -> Result<()> {
         viewer.study.is_some(),
         "Fixture did not open in the study reader"
     );
-    capture(png, |_| viewer, |viewer, window| {
-        viewer.study.as_ref().is_some_and(|s| s.panes_ready(viewer.reader_wide(window)))
-    })
+    capture(
+        png,
+        |_| viewer,
+        |viewer, window| {
+            viewer
+                .study
+                .as_ref()
+                .is_some_and(|s| s.panes_ready(viewer.reader_wide(window)))
+        },
+    )
 }
 
 pub(crate) fn capture<V: gpui_kit::Render + 'static>(
     png: PathBuf,
     build: impl FnOnce(&mut gpui_kit::Context<V>) -> V + 'static,
     ready: fn(&V, &mut gpui_kit::Window) -> bool,
+) -> Result<()> {
+    capture_flow(png, build, move |view, window, cx| {
+        Ok(if ready(view.read(cx), window) {
+            Frame::Here
+        } else {
+            Frame::Wait
+        })
+    })
+}
+
+pub(super) enum Frame {
+    Wait,
+    Here,
+    #[cfg(feature = "study-window-check")]
+    Stage(gpui_kit::AnyWindowHandle),
+}
+
+pub(super) fn capture_flow<V: gpui_kit::Render + 'static>(
+    png: PathBuf,
+    build: impl FnOnce(&mut gpui_kit::Context<V>) -> V + 'static,
+    mut step: impl FnMut(&gpui_kit::Entity<V>, &mut gpui_kit::Window, &mut gpui_kit::App) -> Result<Frame>
+        + 'static,
 ) -> Result<()> {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(30));
@@ -64,13 +97,15 @@ pub(crate) fn capture<V: gpui_kit::Render + 'static>(
                             .await;
                         let image = cx.update(|cx| {
                             handle.update(cx, |_, window, cx| {
-                                let viewer = view.read(cx);
-                                if !ready(viewer, window) {
-                                    return Ok(None);
+                                let frame = match step(&view, window, cx)? {
+                                    Frame::Wait => return Ok(None),
+                                    Frame::Here => window.render_to_image(),
+                                    #[cfg(feature = "study-window-check")]
+                                    Frame::Stage(stage) => {
+                                        stage.update(cx, |_, stage, _| stage.render_to_image())?
+                                    }
                                 }
-                                let frame = window
-                                    .render_to_image()
-                                    .context("Read the Metal study frame")?;
+                                .context("Read the Metal study frame")?;
                                 Ok::<_, anyhow::Error>(Some(frame))
                             })
                         })??;
