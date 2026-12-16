@@ -3,7 +3,7 @@
 use anyhow::{ensure, Result};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
-use toryo_core::{ActorId, Mode, PageArgs, RequestId, RunSettings, ToryoCore, WorkspaceState};
+use toryo_core::{ActorId, Mode, RequestId, RunSettings, ToryoCore, WorkspaceState};
 
 pub(super) fn run(state: &Path, checkout: &Path, previous: Option<&str>) -> Result<()> {
     ensure!(
@@ -28,28 +28,13 @@ fn setup(
     let actor = ActorId::from("developer");
     let request = || RequestId(format!("dev-{:032x}", rand::random::<u128>()));
     let checkout = checkout.canonicalize()?;
-    let mut after = None;
-    let project = loop {
-        let page = core.list_workspaces(
-            &actor,
-            PageArgs {
-                after,
-                limit: 32.try_into()?,
-            },
-        )?;
-        if let Some(project) = page.items.into_iter().find(|w| {
-            w.root == checkout && !w.settings.allow_network && !w.settings.allow_local_connections
-        }) {
-            break project;
+    let project = match core.offline_checkout_for_setup(&actor, &checkout, previous)? {
+        Some(project) => project,
+        None => {
+            // A new registration is closed and confers no execution rights.
+            core.register_workspace(&actor, &request(), &checkout, RunSettings::default())?
+                .accepted
         }
-        let Some(next) = page.next else {
-            // The installer has already selected this trusted checkout. A
-            // closed workspace confers no execution rights.
-            break core
-                .register_workspace(&actor, &request(), &checkout, RunSettings::default())?
-                .accepted;
-        };
-        after = Some(next);
     };
     let id = &project.id;
     let executions = [
@@ -137,6 +122,48 @@ mod tests {
         fn run(&self, _: RunContext<'_>) -> RunOutcome {
             panic!("setup must never run jobs")
         }
+    }
+
+    #[test]
+    fn setup_never_reuses_approval_when_a_path_points_to_another_checkout() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("checkout");
+        let init = || -> Result<()> {
+            ensure!(std::process::Command::new("git")
+                .args(["init", "-q"]).arg(&repo).status()?.success());
+            Ok(())
+        };
+        init()?;
+        let core = ToryoCore::with_components(
+            tmp.path().join("state"), Arc::new(CopyBackend), Arc::new(Fixture), Retention::default(),
+        )?;
+        let actor = ActorId::from("developer");
+        let original = setup(&core, &repo, None, |_, _| Ok(true))?.unwrap();
+        std::fs::rename(&repo, tmp.path().join("first"))?;
+        init()?;
+        assert!(core.offline_checkout_for_setup(&actor, &repo, Some(&original))?.is_none());
+
+        // The owner already used the new folder as a per-request directory.
+        let current = match core.open_directory(&actor, &repo, false, None) {
+            Err(toryo_core::Error::WorkspaceApprovalRequired(id)) => id,
+            Ok(ws) => {
+                core.close_workspace(&actor, &"close".into(), &ws.id)?;
+                ws.id
+            }
+            Err(e) => return Err(e.into()),
+        };
+        assert_ne!(current.0, original);
+        let declined = setup(&core, &repo, Some(&original), |_, modes| {
+            assert!(modes.iter().all(|e| e.policy.workspace == current && !e.approved));
+            Ok(false)
+        })?;
+        assert!(declined.is_none());
+        assert_eq!(setup(&core, &repo, Some(&original), |_, _| Ok(true))?, Some(current.0.clone()));
+        assert_eq!(setup(&core, &repo, Some(&current.0), |_, _| panic!("repeat approval"))?,
+                   Some(current.0));
+        assert!(core.get_workspace(&actor, &original.as_str().into()).is_ok());
+        core.shutdown()?;
+        Ok(())
     }
 
     #[test]

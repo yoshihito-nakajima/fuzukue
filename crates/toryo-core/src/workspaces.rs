@@ -205,6 +205,30 @@ impl ToryoCore {
         }
     }
 
+    /// Resolve an existing offline checkout for interactive Dev setup.
+    /// A path can be reused after replacing a checkout or remounting a disk.
+    /// Never carry a grant across identities or alter any saved job records.
+    pub fn offline_checkout_for_setup(
+        &self,
+        actor: &ActorId,
+        checkout: &Path,
+        previous: Option<&str>,
+    ) -> Result<Option<Workspace>, Error> {
+        let (root, identity) = git::identify(checkout)?;
+        let runtime = self.inner.lock()?;
+        let matches = runtime.state.workspaces.values().filter(|entry| {
+            let project = &entry.workspace;
+            &entry.owner == actor
+                && project.root == root
+                && entry.identity == identity
+                && !project.settings.allow_network
+                && !project.settings.allow_local_connections
+        });
+        Ok(matches
+            .min_by_key(|entry| previous != Some(entry.workspace.id.0.as_str()))
+            .map(|entry| entry.workspace.clone()))
+    }
+
     /// Look up a workspace owned by the actor.
     pub fn get_workspace(
         &self,
