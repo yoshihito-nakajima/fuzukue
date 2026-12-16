@@ -273,3 +273,360 @@ fn inhibitor_find_empty_routes_and_invalid_arguments() {
             .success());
     }
 }
+
+const QUERY: &[&str] = &["--drug", "Demo41", "--target", "Demo Kinase"];
+
+#[test]
+fn inhibitor_find_ranks_exact_listings_before_route_limits() {
+    let dir = corpus();
+    let root = dir.path().join("Library");
+    put(&root, "src/source.md", "---\nid: source\n---\n");
+    put(
+        &root,
+        "pool/records/sample.yaml",
+        r#"
+- id: a
+  src: source
+  drug: Demo41
+  pmid: 1234
+  doi: 10.0000/a-b.extra
+- id: b
+  src: source
+  drug: Demo41
+  doi: 10.0000/ab
+- id: c
+  src: source
+  drug: Demo41
+  pmid: 123
+  doi: https://doi.org/10.0000/A-B
+  target: Demo Kinase
+  process: differentiation
+  assay: RNA-seq
+  observation: Differentially expressed genes
+  loc: {table: S1, file: private.txt}
+- id: d
+  src: source
+  drug: Demo41
+  pubmed: 'PMID:456'
+"#,
+    );
+    let flags = [
+        "--background",
+        "PMID:123",
+        "--background",
+        "pmid:123",
+        "--citation",
+        "PMID:123",
+        "--citation",
+        "DOI:10.0000/a-B",
+        "--citation",
+        "PMID:456",
+    ];
+    let result = run(dir.path(), &[QUERY, &flags].concat());
+    assert_eq!(ids(&result, 1), ["c", "d", "a", "b"]);
+    let rows = &result["routes"][1]["candidates"];
+    assert_eq!(
+        rows[0]["tocris_matches"],
+        json!({
+            "PMID:123":["background","citations"], "DOI:10.0000/a-b":["citations"]
+        })
+    );
+    assert_eq!(
+        rows[0]["leads"],
+        json!({"expression":["assay"],"deg":["observation"],"supplement":["locations"]})
+    );
+    assert_eq!(rows[2]["tocris_matches"], json!({}));
+    assert_eq!(rows[3]["tocris_matches"], json!({}));
+    assert_eq!(result["tocris_missing"], json!([]));
+    assert!(!result.to_string().contains("private"));
+    let limited = run(dir.path(), &[QUERY, &flags, &["--limit", "1"]].concat());
+    assert_eq!(ids(&limited, 1), ["c"]);
+    assert_eq!(ids(&limited, 2), ["c"]);
+    assert_eq!(limited["routes"][1]["total"], 4);
+    assert_eq!(
+        limited["tocris_references"]["PMID:123"]["keyword_candidates"],
+        1
+    );
+    assert_eq!(limited["tocris_references"]["PMID:123"]["capped"], 0);
+    assert_eq!(limited["tocris_references"]["PMID:456"]["capped"], 1);
+    assert_eq!(limited["tocris_missing"], json!([]));
+}
+
+#[test]
+fn inhibitor_find_bibliography_outside_routes_includes_bare_ids_and_tracks_absence() {
+    let dir = corpus();
+    let root = dir.path().join("Library");
+    put(&root,"src/overview.md","---\nid: overview\npmid: 333\ntitle: Broad kinase survey\n---\nTranscriptomics in Supplementary Table 2.\n");
+    put(
+        &root,
+        "search/list.yaml",
+        r#"
+query: Demo41 Demo Kinase differentiation DEG Supplement PMID:666
+ids_file: search/hits.txt
+hits:
+  'PMID:111': {title: Broad kinase study}
+  'PMID:222': {title: Other study, query: Demo41 RNA-seq}
+  'PMID:777': {title: "Review citing PMID:666"}
+decisions:
+  'PMID:111': exclude
+"#,
+    );
+    put(
+        &root,
+        "search/hits.txt",
+        "DOI:10.0000/Bare\nDOI:10.0000/Bare\nPMID:111\nPMID:222\n",
+    );
+    let flags = [
+        "--background",
+        "PMID:111",
+        "--citation",
+        "PMID:222",
+        "--background",
+        "PMID:333",
+        "--citation",
+        "DOI:10.0000/bare",
+        "--citation",
+        "PMID:666",
+    ];
+    let result = run(dir.path(), &[QUERY, &flags].concat());
+    assert_eq!(result["routes"].as_array().unwrap().len(), 4);
+    for i in 0..4 {
+        assert!(ids(&result, i).is_empty());
+    }
+    assert_eq!(result["tocris_missing"], json!(["PMID:666"]));
+    let leads = &result["bibliographic_leads"];
+    assert_eq!(leads["total"], 4);
+    let rows = leads["candidates"].as_array().unwrap();
+    assert!(rows
+        .iter()
+        .all(|r| r["candidate_only"] == true && r["matched"] == json!({})));
+    assert_eq!(
+        rows[0]["leads"],
+        json!({"expression":["body"],"supplement":["body"]})
+    );
+    assert_eq!(rows[1]["id"], "PMID:222");
+    assert_eq!(rows[1]["leads"], json!({}));
+    assert_eq!(rows[2]["id"], "DOI:10.0000/Bare");
+    assert_eq!(rows[3]["screening"], "excluded");
+    let limited = run(dir.path(), &[QUERY, &flags, &["--limit", "1"]].concat());
+    assert_eq!(limited["bibliographic_leads"]["returned"], 1);
+    assert_eq!(limited["bibliographic_leads"]["truncated"], true);
+    let refs = &limited["tocris_references"];
+    assert_eq!(refs["PMID:111"]["excluded"], 1);
+    assert_eq!(refs["PMID:111"]["capped"], 1);
+    assert_eq!(refs["PMID:222"]["keyword_candidates"], 0);
+    assert_eq!(refs["PMID:222"]["bibliographic_only"], 1);
+    assert_eq!(refs["PMID:222"]["capped"], 1);
+    assert_eq!(refs["PMID:333"]["capped"], 0);
+    assert_eq!(limited["tocris_missing"], json!(["PMID:666"]));
+}
+
+#[test]
+fn inhibitor_find_keeps_screening_and_leads_local_to_each_hit() {
+    let dir = corpus();
+    let root = dir.path().join("Library");
+    put(
+        &root,
+        "search/a.yaml",
+        r#"
+query: Demo41 DEGs transcriptome Supplementary
+hits:
+  "PMID:11": {title: Demo41}
+  "PMID:12": {title: Demo41}
+  "PMID:13": {title: Demo41}
+decisions:
+  "PMID:11": exclude
+  "PMID:12": include
+ids_file: search/inline.txt
+"#,
+    );
+    put(
+        &root,
+        "search/inline.txt",
+        r#"{"id":"PMID:12","decisions":"exclude","title":"Demo41"}
+"#,
+    );
+    put(
+        &root,
+        "search/b.yaml",
+        r#"
+hits:
+  "PMID:11": {title: Demo41, abstract: "発現変動遺伝子と補足表"}
+decisions:
+  "PMID:11": include
+"#,
+    );
+    let flags = ["--citation", "PMID:11", "--background", "PMID:12"];
+    let result = run(dir.path(), &[QUERY, &flags].concat());
+    assert_eq!(
+        ids(&result, 1),
+        ["PMID:11", "PMID:13", "PMID:12", "PMID:11"]
+    );
+    let rows = &result["routes"][1]["candidates"];
+    assert_eq!(rows[0]["screening"], "included");
+    assert_eq!(rows[0]["search_id"], "b");
+    assert_eq!(
+        rows[0]["leads"],
+        json!({"deg":["abstract"],"supplement":["abstract"]})
+    );
+    assert_eq!(rows[1]["leads"], json!({}));
+    assert_eq!(rows[2]["screening"], "conflicting");
+    assert_eq!(rows[3]["screening"], "excluded");
+    assert_eq!(rows[3]["search_id"], "a");
+    assert_eq!(rows[3]["leads"], json!({}));
+    assert_eq!(result["tocris_references"]["PMID:11"]["excluded"], 1);
+    let limited = run(dir.path(), &[QUERY, &flags, &["--limit", "2"]].concat());
+    assert_eq!(ids(&limited, 1), ["PMID:11", "PMID:13"]);
+    assert_eq!(limited["tocris_references"]["PMID:12"]["conflicting"], 1);
+}
+
+#[test]
+fn inhibitor_find_does_not_splice_record_evidence() {
+    let dir = corpus();
+    let root = dir.path().join("Library");
+    put(
+        &root,
+        "src/paper.md",
+        "---\nid: paper\ndoi: 10.0000/listed\n---\nRNA-seq DEGs Supplementary Table 1.\n",
+    );
+    put(&root, "src/other.md", "---\nid: other\npmid: 55\n---\n");
+    put(&root, "src/catalogue.md", "---\nid: catalogue\n---\n");
+    put(
+        &root,
+        "pool/claims/mixed.md",
+        "---\nid: mixed\ncontext: [experiment, separate]\n---\nDemo41 Demo Kinase Gene2.\n",
+    );
+    put(
+        &root,
+        "pool/records/demo.yaml",
+        r#"
+- id: experiment
+  src: paper
+  drug: Demo41
+  assay: mRNA
+- id: separate
+  src: other
+- id: own
+  src: paper
+  pmid: 99
+  drug: Demo41
+- id: vendor
+  src: catalogue
+  value: {text: "Demo41 gene expression DEGs", keys: [RNA-seq, Supplementary]}
+  description: "Demo41 DEGs"
+  loc: {file: "private/DEGs.txt"}
+"#,
+    );
+    let result = run(
+        dir.path(),
+        &[
+            QUERY,
+            &[
+                "--gene",
+                "Gene2",
+                "--citation",
+                "DOI:10.0000/listed",
+                "--background",
+                "PMID:55",
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(ids(&result, 1), ["experiment", "own", "vendor", "mixed"]);
+    assert_eq!(ids(&result, 3), ["mixed"]);
+    let rows = result["routes"][1]["candidates"].as_array().unwrap();
+    assert_eq!(rows[0]["leads"], json!({"expression":["assay"]}));
+    assert_eq!(
+        rows[0]["tocris_matches"],
+        json!({"DOI:10.0000/listed":["citations"]})
+    );
+    for row in &rows[1..] {
+        assert_eq!(row["tocris_matches"], json!({}));
+        assert_eq!(row["leads"], json!({}));
+        assert_eq!(row["candidate_only"], true);
+    }
+}
+
+#[test]
+fn inhibitor_find_rejects_malformed_and_bounds_product_references() {
+    let dir = corpus();
+    let empty = run(dir.path(), &[QUERY, &["--background", "PMID:123"]].concat());
+    assert_eq!(empty["tocris_missing"], json!(["PMID:123"]));
+    assert_eq!(empty["bibliographic_leads"]["total"], 0);
+    for bad in [
+        "",
+        "123",
+        "PMID:0",
+        "PMID:001",
+        "PMID:12a",
+        "PMID:12 3",
+        "PMID:123:4",
+        "DOI:123",
+        "DOI:10.xxxx/y",
+        "DOI:10.0000/",
+        "DOI:10.0000/a b",
+        "DOI:10.0000/a?query",
+        "DOI:https://doi.org/10.0000/test",
+        "PMC:321",
+    ] {
+        assert!(
+            !cli(dir.path(), true)
+                .args(QUERY)
+                .args(["--citation", bad])
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "{bad}"
+        );
+    }
+    assert!(!cli(dir.path(), true)
+        .args(QUERY)
+        .args(["--background", "PMID:12"].repeat(129))
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
+#[test]
+fn inhibitor_find_does_not_promote_malformed_local_ids_or_vendor_claims() {
+    let dir = corpus();
+    let root = dir.path().join("Library");
+    put(&root, "src/vendor.md", "---\nid: vendor\nkind: manufacturer\ntitle: Demo41\n---\nDEGs and RNA-seq in Supplementary Table S2.\n");
+    put(
+        &root,
+        "search/mixed.yaml",
+        r#"
+hits:
+  'PMID:PMID:42': {title: Demo41}
+  'PMID:420': {title: Demo41, doi: '10.0000/a?foo'}
+  'unrelated': {title: 'Demo41 DOI:10.0000/a PMID:42', pmid: 'PMID:42x'}
+  'doi:10.0000/Other': {title: 'Demo41', abstract: 'gene expression', loc: {table: S1}}
+  'PMID:77': {title: 'Demo41', target: 'Gene2', gene: 'Gene2'}
+"#,
+    );
+    let flags = [
+        "--background",
+        "PMID:42",
+        "--citation",
+        "DOI:10.0000/a",
+        "--citation",
+        "DOI:10.0000/other",
+    ];
+    let result = run(dir.path(), &[QUERY, &flags].concat());
+    assert_eq!(
+        result["tocris_missing"],
+        json!(["DOI:10.0000/a", "PMID:42"])
+    );
+    let rows = result["routes"][1]["candidates"].as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0]["id"], "doi:10.0000/Other");
+    assert_eq!(
+        rows[0]["leads"],
+        json!({"expression":["abstract"],"supplement":["locations"]})
+    );
+    assert!(rows[1..]
+        .iter()
+        .all(|r| r["leads"] == json!({}) && r["tocris_matches"] == json!({})));
+}

@@ -2,8 +2,8 @@
 use super::*;
 use regex::RegexSet;
 
-const USAGE: &str =
-    "expected inhibitor-find --drug TEXT [--alias TEXT]... --target TEXT [--gene TEXT]... [--limit N]";
+const USAGE: &str = "expected inhibitor-find --drug TEXT [--alias TEXT]... --target TEXT \
+    [--gene TEXT]... [--background ID]... [--citation ID]... [--limit N] (ID: PMID:123 or DOI:10.0000/example)";
 const DIFFERENTIATION: &[&str] = &[
     "differentiation",
     "differentiate",
@@ -24,21 +24,110 @@ const MUSCLE: &[&str] = &[
     "筋管",
 ];
 
+#[derive(Default, Serialize)]
+struct Listing {
+    sections: BTreeSet<&'static str>,
+    keyword_candidates: usize,
+    bibliographic_only: usize,
+    excluded: usize,
+    conflicting: usize,
+    unknown: usize,
+    capped: usize,
+}
+
+type Listings = BTreeMap<String, Listing>;
+const MAX_REFERENCES: usize = 128;
+const MAX_SEARCH_OPTIONS: usize = 67;
+
+// Bibliographic identifiers never go through the compound name tokenizer.
+fn pmid(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let digits = match raw.split_once(':') {
+        Some((prefix, digits)) if prefix.eq_ignore_ascii_case("pmid") => digits,
+        _ => raw,
+    };
+    ((1..=20).contains(&digits.len())
+        && !digits.starts_with('0')
+        && digits.bytes().all(|b| b.is_ascii_digit()))
+    .then(|| format!("PMID:{digits}"))
+}
+
+fn doi(raw: &str) -> Option<String> {
+    if raw.len() > 540 {
+        return None;
+    }
+    static DOI: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^10\.[0-9]{4,9}/[-._;()/:a-z0-9]+$").unwrap());
+    let raw = raw.trim().to_ascii_lowercase();
+    let id = [
+        "doi:",
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "http://dx.doi.org/",
+    ]
+    .into_iter()
+    .find_map(|prefix| raw.strip_prefix(prefix))
+    .unwrap_or(&raw);
+    (DOI.is_match(id)
+        && id
+            .split_once('/')?
+            .1
+            .bytes()
+            .any(|b| b.is_ascii_alphanumeric()))
+    .then(|| format!("DOI:{id}"))
+}
+
+fn listed_id(value: &str) -> Option<String> {
+    let (prefix, raw) = value.split_once(':')?;
+    if prefix.eq_ignore_ascii_case("pmid") && raw.bytes().all(|b| b.is_ascii_digit()) {
+        pmid(raw)
+    } else if prefix.eq_ignore_ascii_case("doi") && raw.starts_with("10.") {
+        doi(raw)
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 struct Options<'a> {
     drug: &'a str,
     aliases: Vec<&'a str>,
     target: &'a str,
     genes: Vec<&'a str>,
+    listings: Listings,
     limit: Option<usize>,
 }
 
 impl<'a> Options<'a> {
     fn parse(args: &'a [String]) -> Result<Self> {
-        ensure!(args.len() % 2 == 0 && args.len() <= 134, "{USAGE}");
+        ensure!(
+            args.len() % 2 == 0 && args.len() / 2 <= MAX_SEARCH_OPTIONS + MAX_REFERENCES,
+            "{USAGE}"
+        );
         let mut opts = Self::default();
+        let mut references = 0;
         for pair in args.chunks_exact(2) {
             let (flag, value) = (pair[0].as_str(), pair[1].trim());
+            if matches!(flag, "--background" | "--citation") {
+                references += 1;
+                ensure!(
+                    references <= MAX_REFERENCES && value.len() <= 516,
+                    "{USAGE}"
+                );
+                let id = listed_id(value).context(USAGE)?;
+                let section = if flag == "--background" {
+                    "background"
+                } else {
+                    "citations"
+                };
+                opts.listings
+                    .entry(id)
+                    .or_default()
+                    .sections
+                    .insert(section);
+                continue;
+            }
             ensure!(
                 !value.starts_with('-')
                     && value.len() <= 128
@@ -59,7 +148,12 @@ impl<'a> Options<'a> {
                 _ => bail!("{USAGE}"),
             }
         }
-        ensure!(!opts.drug.is_empty() && !opts.target.is_empty(), "{USAGE}");
+        ensure!(
+            args.len() / 2 - references <= MAX_SEARCH_OPTIONS
+                && !opts.drug.is_empty()
+                && !opts.target.is_empty(),
+            "{USAGE}"
+        );
         Ok(opts)
     }
 }
@@ -275,7 +369,7 @@ struct Route {
     label: &'static str,
     hint: &'static str,
     total: usize,
-    candidates: Vec<Json>,
+    ranked: [Vec<(usize, Json)>; 3],
 }
 
 impl Route {
@@ -285,51 +379,167 @@ impl Route {
             label,
             hint,
             total: 0,
-            candidates: Vec::new(),
+            ranked: Default::default(),
         }
     }
 
-    fn json(self) -> Json {
+    fn json(self, limit: usize, returned: &mut BTreeSet<usize>, listings: &mut Listings) -> Json {
+        let candidates: Vec<_> = self
+            .ranked
+            .into_iter()
+            .flatten()
+            .take(limit)
+            .map(|(index, row)| {
+                // Count an entry once even when several routes return it.
+                if returned.insert(index) {
+                    for id in row["tocris_matches"].as_object().unwrap().keys() {
+                        listings.get_mut(id).unwrap().capped -= 1;
+                    }
+                }
+                row
+            })
+            .collect();
         json!({
             "id": self.id, "label": self.label, "total": self.total,
-            "returned": self.candidates.len(), "truncated": self.total > self.candidates.len(),
-            "candidates": self.candidates,
+            "returned": candidates.len(), "truncated": self.total > candidates.len(),
+            "candidates": candidates,
             "next_search_hint": (self.total == 0).then_some(self.hint),
         })
     }
 }
 
-fn push(routes: &mut [Route; 4], reasons: Reasons<'_>, limit: usize, row: impl FnOnce() -> Json) {
-    let compound = reasons.contains_key(&Role::Compound);
-    let target = reasons.contains_key(&Role::Target);
-    let differentiation = reasons.contains_key(&Role::Differentiation);
-    let muscle = reasons.contains_key(&Role::Muscle);
-    let selected = [
-        compound && differentiation && muscle,
-        compound && !(differentiation && muscle),
-        target && differentiation,
-        target && reasons.contains_key(&Role::Gene),
-    ];
-    let mut displayed = [false; 4];
-    for ((route, selected), display) in routes.iter_mut().zip(selected).zip(&mut displayed) {
-        if selected {
-            route.total += 1;
-            *display = route.candidates.len() < limit;
-        }
+struct Discovery {
+    routes: [Route; 4],
+    limit: usize,
+    listings: Listings,
+    bibliography: Route,
+    index: usize,
+}
+
+impl Discovery {
+    fn json(mut self) -> Json {
+        let mut returned = BTreeSet::new();
+        let mut render = |route: Route| route.json(self.limit, &mut returned, &mut self.listings);
+        let routes = self.routes.map(&mut render);
+        let bibliography = render(self.bibliography);
+        let missing: Vec<_> = self
+            .listings
+            .iter()
+            .filter(|(_, entry)| entry.keyword_candidates + entry.bibliographic_only == 0)
+            .map(|(id, _)| id)
+            .collect();
+        json!({
+            "version": 1, "limit_per_route": self.limit, "routes": routes,
+            "bibliographic_leads": bibliography, "tocris_references": self.listings,
+            "tocris_missing": missing,
+        })
     }
-    if displayed.contains(&true) {
-        let mut result = row();
-        result["matched"] = json!(reasons);
-        result["candidate_only"] = json!(true);
-        for (route, display) in routes.iter_mut().zip(displayed) {
-            if display {
-                route.candidates.push(result.clone());
+
+    fn push<'a>(
+        &mut self,
+        reasons: Reasons<'_>,
+        screening: Option<&str>,
+        citation: impl FnOnce() -> Citation<'a>,
+        row: impl FnOnce() -> Json,
+    ) {
+        let compound = reasons.contains_key(&Role::Compound);
+        let target = reasons.contains_key(&Role::Target);
+        let differentiation = reasons.contains_key(&Role::Differentiation);
+        let muscle = reasons.contains_key(&Role::Muscle);
+        let selected = [
+            compound && differentiation && muscle,
+            compound && !(differentiation && muscle),
+            target && differentiation,
+            target && reasons.contains_key(&Role::Gene),
+        ];
+        let keyword_match = selected.contains(&true);
+
+        // Count all matches, even after a route fills. Keep only bounded prefixes
+        // of each stable priority group, and skip rendering rows beyond the cap.
+        let mut matches = BTreeMap::new();
+        let citation = LazyLock::new(citation);
+        if !self.listings.is_empty() {
+            let pmid_id = match &citation.pmid {
+                Some(Json::Number(n)) => pmid(&n.to_string()),
+                Some(Json::String(s)) => pmid(s),
+                _ => None,
+            };
+            let doi_id = citation.doi.and_then(doi);
+            for id in [pmid_id, doi_id].into_iter().flatten() {
+                if let Some(entry) = self.listings.get_mut(&id) {
+                    if keyword_match {
+                        entry.keyword_candidates += 1;
+                    } else {
+                        entry.bibliographic_only += 1;
+                    }
+                    match screening {
+                        Some("excluded") => entry.excluded += 1,
+                        Some("conflicting") => entry.conflicting += 1,
+                        Some("unknown") => entry.unknown += 1,
+                        _ => {}
+                    }
+                    entry.capped += 1;
+                    matches.insert(id, entry.sections.clone());
+                }
+            }
+        }
+        if !keyword_match && matches.is_empty() {
+            return;
+        }
+        let rank = if self.listings.is_empty() {
+            1 // Preserve the original order without product references.
+        } else if matches!(screening, Some("excluded" | "conflicting" | "unknown")) {
+            2
+        } else if matches.is_empty() {
+            1
+        } else {
+            0
+        };
+        self.index += 1;
+        let result = LazyLock::new(|| {
+            let mut result = row();
+            result["citation"] = json!(&*citation);
+            result["tocris_matches"] = json!(matches);
+            result["matched"] = json!(reasons);
+            result["candidate_only"] = json!(true);
+            result
+        });
+        for (route, include) in self
+            .routes
+            .iter_mut()
+            .zip(selected)
+            .chain([(&mut self.bibliography, !keyword_match)])
+        {
+            if include {
+                route.total += 1;
+                if route.ranked[..=rank].iter().map(Vec::len).sum::<usize>() < self.limit {
+                    route.ranked[rank].push((self.index, result.clone()));
+                }
             }
         }
     }
 }
 
-fn citation(fields: &Mapping, id: Option<&str>, fallback: Option<&Mapping>) -> Json {
+#[derive(Serialize)]
+struct Citation<'a> {
+    title: Option<&'a str>,
+    pmid: Option<Json>,
+    doi: Option<&'a str>,
+}
+
+fn citation<'a>(
+    fields: &'a Mapping,
+    id: Option<&'a str>,
+    fallback: Option<&'a Mapping>,
+) -> Citation<'a> {
+    // A linked source can supply a missing bibliography, but must not add a
+    // second paper's identifiers to an entry with its own bibliography.
+    let fallback = fallback.filter(|_| {
+        id.is_some()
+            || !["pmid", "pubmed", "doi"]
+                .iter()
+                .any(|key| fields.get(*key).is_some_and(|v| !v.is_null()))
+    });
     let field = |key| {
         fields
             .get(key)
@@ -339,14 +549,27 @@ fn citation(fields: &Mapping, id: Option<&str>, fallback: Option<&Mapping>) -> J
     let pmid = field("pmid")
         .or_else(|| field("pubmed"))
         .and_then(scalar)
-        .or_else(|| Some(json!(id?.strip_prefix("PMID:")?)));
+        .or_else(|| {
+            let (prefix, digits) = id?.split_once(':')?;
+            (prefix.eq_ignore_ascii_case("pmid") && digits.bytes().all(|c| c.is_ascii_digit()))
+                .then(|| json!(digits))
+        });
     let doi = string(field("doi")).or_else(|| {
         let id = id?;
-        id.strip_prefix("doi:")
-            .or_else(|| id.strip_prefix("https://doi.org/"))
-            .or_else(|| id.starts_with("10.").then_some(id))
+        doi(id)?;
+        Some(
+            id.split_once(':')
+                .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("doi"))
+                .map(|(_, key)| key)
+                .or_else(|| id.strip_prefix("https://doi.org/"))
+                .unwrap_or(id),
+        )
     });
-    json!({"title": string(field("title")), "pmid": pmid, "doi": doi})
+    Citation {
+        title: string(field("title")),
+        pmid,
+        doi,
+    }
 }
 
 fn scalar(value: &Value) -> Option<Json> {
@@ -371,6 +594,8 @@ fn locator(value: &Value) -> Option<Json> {
                 "figure",
                 "panel",
                 "table",
+                "supplement",
+                "supplementary",
                 "page",
                 "section",
                 "paragraph",
@@ -386,14 +611,117 @@ fn locator(value: &Value) -> Option<Json> {
     }
 }
 
-fn locations(fields: &Mapping) -> Json {
+fn locations(fields: &Mapping, inline: Option<&Mapping>) -> Json {
     let mut out = serde_json::Map::new();
-    for key in ["loc", "location", "fig", "figure", "panel"] {
-        if let Some(value) = fields.get(key).and_then(locator) {
+    for key in [
+        "loc",
+        "location",
+        "fig",
+        "figure",
+        "panel",
+        "table",
+        "supplement",
+        "supplementary",
+    ] {
+        if let Some(value) = fields
+            .get(key)
+            .or_else(|| inline?.get(key))
+            .and_then(locator)
+        {
             out.insert(key.into(), value);
         }
     }
     Json::Object(out)
+}
+
+fn scan_location(value: &Json, key: &str, scan: &mut impl FnMut(&str)) {
+    match value {
+        Json::Object(fields) => {
+            for (key, value) in fields {
+                scan_location(value, key, scan);
+            }
+        }
+        Json::Array(values) => {
+            for value in values {
+                scan_location(value, key, scan);
+            }
+        }
+        Json::String(text) => scan(&format!("{key} {text}")),
+        Json::Number(_) => scan(key),
+        _ => {}
+    }
+}
+
+// These are pointers to fields to read, never findings. Do not follow a
+// citation, a search query, derived keywords or a product description.
+fn leads(fields: &Mapping, inline: Option<&Mapping>, body: &str, locations: &Json) -> Json {
+    let vendor = |row: &Mapping| {
+        ["kind", "type", "provenance"]
+            .iter()
+            .filter_map(|key| string(row.get(*key)))
+            .any(|tag| {
+                matches!(
+                    tag.to_ascii_lowercase().as_str(),
+                    "vendor"
+                        | "manufacturer"
+                        | "catalogue"
+                        | "catalog"
+                        | "product"
+                        | "product_description"
+                )
+            })
+    };
+    if vendor(fields) || inline.is_some_and(vendor) {
+        return json!({});
+    }
+    static PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
+        RegexSet::new([
+            r"(?i)\b(?:gene expression|expression profil(?:e|es|ing)|mrna|(?:sc|sn)?rna ?seq(?:uencing)?|transcriptom(?:e|es|ic|ics)|rt ?qpcr|qpcr|microarrays?)\b|遺伝子発現|発現量|トランスクリプトーム",
+            r"(?i)\b(?:degs?|differential(?:ly expressed genes?| (?:gene )?expression))\b|発現変動遺伝子|差次的発現",
+            r"(?i)\b(?:supplementary|supplemental|supplements?|suppl?|supporting information|(?:fig(?:ure)?\.?|table|data(?:set)?) ?s[0-9]+[a-z]?)\b|補足(?:資料|図|表|データ)|付表",
+        ]).unwrap()
+    });
+    let mut pointers: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    let mut scan = |key, text: &str| {
+        for index in PATTERNS.matches(&normalize(text)) {
+            let label = ["expression", "deg", "supplement"][index];
+            pointers.entry(label).or_default().insert(key);
+        }
+    };
+    scan("body", body);
+    for row in std::iter::once(fields).chain(inline) {
+        for scope in [
+            Some(row),
+            row.get("about").and_then(Value::as_mapping),
+            row.get("scope").and_then(Value::as_mapping),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for key in [
+                "title",
+                "abstract",
+                "text",
+                "about",
+                "assay",
+                "endpoint",
+                "methods",
+                "observation",
+                "observations",
+                "outcome",
+                "finding",
+                "results",
+                "summary",
+                "legend",
+            ] {
+                for text in text_values(scope.get(key)) {
+                    scan(key, text);
+                }
+            }
+        }
+    }
+    scan_location(locations, "", &mut |text| scan("locations", text));
+    json!(pointers)
 }
 
 fn screening(value: Option<&Value>) -> &'static str {
@@ -405,7 +733,9 @@ fn screening(value: Option<&Value>) -> &'static str {
     }
 }
 
-fn ledger_candidates(h: &Harness, matcher: &Matcher<'_>, routes: &mut [Route; 4], limit: usize) {
+fn ledger_candidates(h: &Harness, matcher: &Matcher<'_>, discovery: &mut Discovery) {
+    let requested: BTreeSet<_> = discovery.listings.keys().cloned().collect();
+    let empty = Mapping::new();
     for (search_id, search) in &h.searches {
         let metadata = search.fields.get("hits").and_then(Value::as_mapping);
         let decisions = search.fields.get("decisions").and_then(Value::as_mapping);
@@ -414,34 +744,42 @@ fn ledger_candidates(h: &Harness, matcher: &Matcher<'_>, routes: &mut [Route; 4]
             let saved = metadata
                 .and_then(|rows| rows.get(id))
                 .and_then(Value::as_mapping);
-            let Some(primary) = saved.or(inline) else {
-                return;
-            };
+            let primary = saved.or(inline).unwrap_or(&empty);
             let mut reasons = Reasons::new();
             matcher.fields(primary, &mut reasons);
             if let Some(inline) = inline.filter(|_| saved.is_some()) {
                 matcher.fields(inline, &mut reasons);
             }
-            if reasons.is_empty() || !seen.insert(id.to_owned()) {
+            if (requested.is_empty() && reasons.is_empty()) || !seen.insert(id.to_owned()) {
                 return;
             }
-            let choice = decisions.and_then(|rows| rows.get(id));
-            let inline_choice = inline
-                .and_then(|row| row.get("decisions"))
-                .or_else(|| saved.and_then(|row| row.get("decisions")));
-            let state = match (choice, inline_choice) {
+            let mut choices = [
+                decisions.and_then(|rows| rows.get(id)),
+                inline.and_then(|row| row.get("decisions")),
+                saved.and_then(|row| row.get("decisions")),
+            ]
+            .into_iter()
+            .flatten();
+            let state = match (choices.next(), choices.next()) {
                 (Some(_), Some(_)) => "conflicting",
-                _ => screening(choice.or(inline_choice)),
+                (choice, _) => screening(choice),
             };
-            push(routes, reasons, limit, || {
-                json!({
-                    "kind": "ledger_hit", "id": id, "search_id": search_id,
-                    "search_source_id": string(search.fields.get("src")),
-                    "screening": state, "citation": citation(primary, Some(id), inline),
-                    "locations": locations(primary),
-                })
-            });
+            discovery.push(
+                reasons,
+                Some(state),
+                || citation(primary, Some(id), inline),
+                || {
+                    let locations = locations(primary, inline);
+                    json!({
+                        "kind": "ledger_hit", "id": id, "search_id": search_id,
+                        "search_source_id": string(search.fields.get("src")),
+                        "screening": state, "leads": leads(primary, inline, "", &locations),
+                        "locations": locations,
+                    })
+                },
+            );
         };
+        let mut bare = BTreeSet::new();
         if let Some(raw) = ledger::ids(h, search) {
             // Use the canonical ledger line separators for inline hit metadata.
             for line in raw.split([
@@ -457,6 +795,13 @@ fn ledger_candidates(h: &Harness, matcher: &Matcher<'_>, routes: &mut [Route; 4]
                             _ => {}
                         }
                     }
+                } else if !requested.is_empty()
+                    && line.len() <= 540
+                    && listed_id(line)
+                        .or_else(|| doi(line))
+                        .is_some_and(|id| requested.contains(&id))
+                {
+                    bare.insert(line);
                 }
             }
         }
@@ -464,6 +809,7 @@ fn ledger_candidates(h: &Harness, matcher: &Matcher<'_>, routes: &mut [Route; 4]
             .into_iter()
             .flat_map(Mapping::keys)
             .filter_map(Value::as_str)
+            .chain(bare)
         {
             visit(id, None);
         }
@@ -531,7 +877,7 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<Json> {
     } else {
         "Check the target with each distinct gene symbol and its full name in local records."
     };
-    let mut routes = [
+    let routes = [
         Route::new("same_compound_muscle_differentiation", "Same compound + muscle differentiation",
             "Check compound names with myogenesis, skeletal muscle differentiation or myoblast differentiation."),
         Route::new("same_compound_other_systems", "Same compound in other systems",
@@ -540,6 +886,17 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<Json> {
             "Check target synonyms with differentiation, lineage or maturation terms."),
         Route::new("target_differentiation_gene", "Target + differentiation-related gene", gene_hint),
     ];
+    let mut discovery = Discovery {
+        routes,
+        limit,
+        listings: opts.listings,
+        index: 0,
+        bibliography: Route::new(
+            "bibliographic_only",
+            "Listed references outside the keyword routes",
+            "Check the supplied identifiers and the four keyword routes.",
+        ),
+    };
     let mut visit = |kind,
                      id: &str,
                      fields: &Mapping,
@@ -569,18 +926,26 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<Json> {
         if !item_ids.is_empty() {
             reasons.entry(Role::Compound).or_default().insert(opts.drug);
         }
-        push(&mut routes, reasons, limit, || {
-            let source = source_ids
-                .first()
-                .filter(|_| source_ids.len() == 1)
-                .and_then(|id| h.sources.get(*id))
-                .map(|card| &card.metadata.fields);
-            json!({
-                "kind": kind, "id": id, "source_ids": source_ids, "record_ids": record_ids,
-                "item_ids": item_ids,
-                "citation": citation(fields, None, source), "locations": locations(fields),
-            })
-        });
+        discovery.push(
+            reasons,
+            None,
+            || {
+                let source = source_ids
+                    .first()
+                    .filter(|_| source_ids.len() == 1)
+                    .and_then(|id| h.sources.get(*id))
+                    .map(|card| &card.metadata.fields);
+                citation(fields, None, source)
+            },
+            || {
+                let locations = locations(fields, None);
+                json!({
+                    "kind": kind, "id": id, "source_ids": source_ids, "record_ids": record_ids,
+                    "item_ids": item_ids,
+                    "leads": leads(fields, None, body, &locations), "locations": locations,
+                })
+            },
+        );
     };
     // Stable record IDs preserve different experiments from the same paper.
     for (id, record) in &h.records {
@@ -623,9 +988,6 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<Json> {
             record_ids,
         );
     }
-    ledger_candidates(&h, &matcher, &mut routes, limit);
-    Ok(json!({
-        "version": 1, "limit_per_route": limit,
-        "routes": routes.into_iter().map(Route::json).collect::<Vec<_>>(),
-    }))
+    ledger_candidates(&h, &matcher, &mut discovery);
+    Ok(discovery.json())
 }
