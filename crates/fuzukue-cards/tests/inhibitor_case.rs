@@ -437,6 +437,94 @@ fn second_paper(value: &mut Value) {
 }
 
 #[test]
+fn inhibitor_case_bibliographic_leads_in_overview_and_report() {
+    let root = case_root();
+    let mut value = lecture();
+    value["sources"].as_array_mut().unwrap().truncate(1);
+    value["product"]["claims"][0]["related_evidence"] = json!([]);
+    value["report"] = json!({});
+    for (role, id, kind, product, page, verified) in [
+        (
+            "background",
+            "bg",
+            "primary",
+            "虚構阻害剤 Z",
+            "https://www.tocris.com/products/fake",
+            true,
+        ),
+        (
+            "citation",
+            "foreign",
+            "primary",
+            "別薬",
+            "https://www.tocris.com/products/fake",
+            true,
+        ),
+        (
+            "citation",
+            "spoof",
+            "primary",
+            "虚構阻害剤 Z",
+            "https://www.tocris.com.example.invalid/products/fake",
+            true,
+        ),
+        (
+            "citation",
+            "unchecked",
+            "primary",
+            "虚構阻害剤 Z",
+            "https://www.tocris.com/products/fake",
+            false,
+        ),
+        (
+            "basic",
+            "basic",
+            "secondary",
+            "虚構阻害剤 Z",
+            "https://www.tocris.com/products/fake",
+            true,
+        ),
+    ] {
+        value["sources"].as_array_mut().unwrap().push(json!({
+            "id": id, "role": role, "kind": kind, "title": "架空の候補",
+            "authors": ["架空 著者リ"], "year": 2002, "pmid": "12345", "doi": "10.1234/lead",
+            "url": "https://example.invalid/lead", "provenance": "検索記録ロ",
+            "rights": "restricted", "rights_note": "RESTRICTED_NOTE_OUTSIDE_OVERVIEW",
+            "tocris": {"product": product, "page": page, "locator": format!("項目 {id}"), "verified": verified}
+        }));
+    }
+    put(root.path(), &value);
+    let planned = plan(root.path());
+    assert!(planned["selection"]["primary"].is_null());
+    let saved = study(&save(root.path(), &planned));
+    for (stage, kind) in [(2, "一次研究"), (3, "一次研究"), (4, "二次資料")] {
+        let body = saved["sections"][stage]["lecture"].as_str().unwrap();
+        for text in [
+            kind,
+            "架空 著者リ（2002）",
+            "PMID 12345",
+            "DOI 10.1234/lead",
+            "https://example.invalid/lead",
+            "由来：検索記録ロ",
+            "書誌候補",
+            "根拠箇所は未登録",
+        ] {
+            assert!(body.contains(text), "stage {stage}: {text}");
+        }
+        assert_eq!(body.contains("Tocris 掲載（確認済み）"), stage == 2);
+        assert!(!body.contains("RESTRICTED_NOTE_OUTSIDE_OVERVIEW"));
+    }
+    let bg = saved["sections"][2]["lecture"].as_str().unwrap();
+    assert!(bg.contains("Background References／項目 bg"));
+    let citations = saved["sections"][3]["lecture"].as_str().unwrap();
+    assert!(citations.contains("別製品の記録"));
+    assert_eq!(citations.matches("Tocris 掲載（未確認）").count(), 2);
+    let report = saved["sections"][7]["lecture"].as_str().unwrap();
+    assert!(report.contains("書誌候補と確認状況は 02（Background）・03（Citations）"));
+    assert!(!report.contains("参考資料（先行実験の候補）"));
+}
+
+#[test]
 fn inhibitor_case_selected_lecture_and_auditable_report() {
     let root = case_root();
     let value = lecture();
@@ -476,6 +564,26 @@ fn inhibitor_case_selected_lecture_and_auditable_report() {
         );
     }
     assert!(section["translation"].as_str().unwrap().contains("\n\n"));
+    let (brief, audit) = data["sections"][7]["lecture"]
+        .as_str()
+        .unwrap()
+        .split_once("\n\n今回の処置")
+        .unwrap();
+    for phrase in [
+        "芽由来細胞に虚構阻害剤 Z",
+        "12 分前",
+        "PMID 000000000／Figure イ パネル A",
+        "+30 分",
+        "条件は一致",
+        "Q 活性が低かった［use-z］。",
+        "下流の架空信号が小さかった［signal］。",
+        "標的活性の変化が下流応答の原因かは確かめられません。",
+        "架空芽 X の mRNA は減少すると予想します［message、rna］。",
+    ] {
+        assert!(brief.contains(phrase), "{phrase}");
+    }
+    assert!(audit.contains("判定の境界：確認した範囲に記載なし"));
+    assert!(!audit.contains("cutoffs") && !audit.contains("は方向は"));
     let report = fs::read_to_string(out.join(STAGES[7]).join("README.md")).unwrap();
     for phrase in [
         "PMID 000000000",
@@ -580,6 +688,10 @@ fn inhibitor_case_no_cross_paper_or_experiment_or_group_splice() {
         let planned = plan(root.path());
         assert_eq!(planned["readiness"]["mrna"], false, "{mode}");
         let data = study(&save(root.path(), &planned));
+        let report = data["sections"][7]["lecture"].as_str().unwrap();
+        let (brief, _) = report.split_once("\n\n今回の処置").unwrap();
+        assert!(brief.contains("「転写 → mRNA 量」を今回に結びつける根拠が不足"));
+        assert!(!brief.contains("減少すると予想"));
         for n in [6, 7] {
             let body = data["sections"][n]["lecture"].as_str().unwrap();
             assert!(!body.contains("FOREIGN_DRAFT"), "{mode}");
@@ -629,6 +741,9 @@ fn inhibitor_case_timing_difference_is_readable_but_not_transferable() {
     assert_eq!(held["readiness"]["mrna"], false);
     let data = study(&save(root.path(), &held));
     let report = data["sections"][7]["lecture"].as_str().unwrap();
+    let (brief, _) = report.split_once("\n\n今回の処置").unwrap();
+    assert!(brief.contains("添加時刻（今回 -20 分／文献 -12 分）"));
+    assert!(brief.contains("今回と条件が一致する比較での根拠が必要"));
     assert!(report.contains("8 分早く") && report.contains("mRNA：方向の判断を保留"));
     assert!(!report.contains("今回も少なく"));
 }
