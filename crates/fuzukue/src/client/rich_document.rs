@@ -8,6 +8,7 @@ mod reader;
 mod remote;
 #[cfg(all(target_os = "linux", feature = "headless-shot"))]
 pub(super) mod shot;
+mod study;
 mod synctex_navigation;
 mod tex;
 mod workspace;
@@ -112,6 +113,7 @@ pub(super) struct Viewer {
     read_only: bool,
     rename_pending: bool,
     document: Document,
+    study: Option<study::State>,
     tex_preview: Option<tex::Preview>,
     tex_task: Option<Task<()>>,
     tex_files: HashMap<String, std::sync::Arc<tex::Input>>,
@@ -164,6 +166,7 @@ impl Viewer {
         let document = Document::parse(source);
         let opened_details = reader::default_open(&document);
         Self {
+            study: study::State::open(&path, &document.source, None),
             path,
             horizontal_inset,
             workspace: None,
@@ -349,6 +352,7 @@ impl Viewer {
 
     fn update_document(&mut self, source: String) {
         self.document = Document::parse(source);
+        self.refresh_study();
         self.tex_preview = None;
         self.tex_task = None;
         self.issues = issues(&self.document);
@@ -1179,7 +1183,7 @@ impl Render for Viewer {
             root = root.child(actions);
         }
         let source_editor = self.source_editor(cx);
-        if source_editor.is_none() && !self.is_tex() && !self.is_source_format() && !self.issues.is_empty() {
+        if self.study.is_none() && source_editor.is_none() && !self.is_tex() && !self.is_source_format() && !self.issues.is_empty() {
             root = root.child(
                 div()
                     .id("rich-diagnostics")
@@ -1270,6 +1274,8 @@ impl Render for Viewer {
                     .child(raw(text, cx))
                     .into_any_element(),
             });
+        } else if let Some(study) = &self.study {
+            root = root.child(self.study_reader(study, reader_wide, cx));
         } else if self.is_tex() {
             root = root.child(self.tex_preview(window, cx));
         } else {

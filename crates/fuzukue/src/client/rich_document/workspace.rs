@@ -193,6 +193,7 @@ impl Viewer {
         if let Some(remote) = self.remote.as_mut().filter(|remote| remote.file.id == document_id) {
             remote.file.locator = locator.clone();
             self.path = locator.relative_path.clone().into();
+            self.refresh_study();
             self.rename_pending = false;
             let is_tex = self.is_tex();
             if let Some(workspace) = &mut self.workspace {

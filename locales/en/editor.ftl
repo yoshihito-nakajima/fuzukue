@@ -36,6 +36,15 @@ editor-discard-unsaved-document = Discard unsaved changes to { $name }?
 editor-discard-unsaved-window = Discard unsaved changes and close the window?
 
 editor-reader-contents = Contents
+editor-study-lecture = Lecture
+editor-study-translation = Translation
+editor-study-notes = Notes
+editor-study-memo = Local memo
+editor-study-sync = Sync
+editor-study-split = Resize panes
+editor-study-rights = Rights
+editor-study-no-original = No original text supplied
+editor-study-related = Related studies
 editor-reader-details = Details
 editor-reader-show = Show
 editor-reader-views = Reading views

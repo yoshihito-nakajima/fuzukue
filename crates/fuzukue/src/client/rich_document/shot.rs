@@ -369,7 +369,7 @@ impl Runner {
             let source = fs::read(&path)?;
             let stem = path.file_stem().and_then(|stem| stem.to_str()).context("Invalid corpus file name")?;
             let viewer = Viewer::open(path.clone())?;
-            ensure!(viewer.document.reader().is_some(), "Expected a reader in {stem}");
+            ensure!(viewer.study.is_some() || viewer.document.reader().is_some(), "Expected a reader in {stem}");
             ensure!(viewer.document.diagnostics.is_empty(), "Reader parse errors in {stem}: {}", viewer.document.diagnostics.len());
             let assets: std::collections::BTreeSet<_> = viewer
                 .document
@@ -403,6 +403,9 @@ impl Runner {
             for (layout, width) in [("wide", 1440.), ("narrow", 420.)] {
                 cx.update_window(self.handle, |_, window, _| window.resize(size(px(width), px(900.))))?;
                 self.wait(cx, "corpus viewport", |view| {
+                    if let Some(study) = &view.study {
+                        return study.panes_ready(layout == "wide");
+                    }
                     let actual = view.body.bounds().size.width;
                     actual > px(0.) && (actual > px(900.)) == (layout == "wide")
                 }).await?;
