@@ -3,6 +3,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{ImageFormat, ImageReader};
 use std::io::Cursor;
 
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
 pub(super) struct ImageInfo {
     pub ext: &'static str,
     pub width: u32,
@@ -29,23 +31,41 @@ pub(super) fn decode(src: &str) -> Result<(ImageInfo, Vec<u8>)> {
     Ok((info, bytes))
 }
 
-pub(super) fn embed(bytes: &[u8]) -> Result<String> {
-    let mime = if inspect(bytes)?.ext == "png" {
-        "png"
-    } else {
-        "jpeg"
-    };
-    Ok(format!(
-        "data:image/{mime};base64,{}",
-        STANDARD.encode(bytes)
-    ))
+pub(super) fn embed(bytes: &[u8]) -> Result<(ImageInfo, String)> {
+    let info = inspect(bytes)?;
+    let mime = if info.ext == "png" { "png" } else { "jpeg" };
+    let src = format!("data:image/{mime};base64,{}", STANDARD.encode(bytes));
+    Ok((info, src))
+}
+
+// Only work on a validated PNG from decode(). Removing complete chunks keeps
+// the pixel data and other chunks (including their CRCs) byte for byte. With
+// no physical resolution, dvipdfmx uses one bp per pixel.
+pub(super) fn beamer_sidecar(info: &ImageInfo, mut bytes: Vec<u8>) -> Vec<u8> {
+    if info.ext == "png" {
+        let (mut read, mut write) = (PNG.len(), PNG.len());
+        while read < bytes.len() {
+            let end = read + 12 + chunk_len(&bytes[read..]);
+            if &bytes[read + 4..read + 8] != b"pHYs" {
+                bytes.copy_within(read..end, write);
+                write += end - read;
+            }
+            read = end;
+        }
+        bytes.truncate(write);
+    }
+    bytes
+}
+
+fn chunk_len(bytes: &[u8]) -> usize {
+    u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize
 }
 
 // Check container framing and size before any pixel allocation. The reading
 // crate enables only the JPEG decoder, so inspect the PNG chunks directly.
 fn inspect(bytes: &[u8]) -> Result<ImageInfo> {
     ensure!(bytes.len() <= MAX_IMAGE, "image exceeds 8 MiB");
-    let (ext, w, h) = if let Some(mut rest) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") {
+    let (ext, w, h) = if let Some(mut rest) = bytes.strip_prefix(PNG) {
         let number = |s: &[u8]| u32::from_be_bytes(s[..4].try_into().unwrap());
         ensure!(
             rest.len() >= 25 && &rest[..8] == b"\0\0\0\rIHDR",
@@ -56,7 +76,7 @@ fn inspect(bytes: &[u8]) -> Result<ImageInfo> {
         let mut data = false;
         loop {
             ensure!(rest.len() >= 12, "missing PNG end");
-            let len = number(rest) as usize;
+            let len = chunk_len(rest);
             ensure!(len <= rest.len() - 12, "truncated PNG chunk");
             let kind = &rest[4..8];
             rest = &rest[len + 12..];

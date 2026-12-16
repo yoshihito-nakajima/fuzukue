@@ -67,6 +67,7 @@ fn render(deck: &Deck, sidecars: bool) -> Result<BeamerBundle> {
 \documentclass[dvipdfmx,uplatex,aspectratio=169]{beamer}
 \usepackage{bxdpx-beamer,pxjahyper,tikz}
 \setbeamertemplate{navigation symbols}{}
+\newsavebox{\FuzukueTextBox}
 ",
     );
     writeln!(tex, "\\title{{{}}}", escape(&deck.title))?;
@@ -84,6 +85,7 @@ fn render(deck: &Deck, sidecars: bool) -> Result<BeamerBundle> {
         for item in &slide.items {
             let image = if sidecars && !item.src.is_empty() {
                 let (info, bytes) = assets::decode(&item.src)?;
+                let bytes = assets::beamer_sidecar(&info, bytes);
                 let name = format!("slide-{:x}.{}", Sha256::digest(&bytes), info.ext);
                 assets.entry(name.clone()).or_insert(bytes);
                 Some((name, info))
@@ -315,8 +317,8 @@ fn draw(tex: &mut String, i: &Item, image: Option<(String, assets::ImageInfo)>) 
             iw <= 24000. && ih <= 24000.,
             "cropped image exceeds TeX dimension limit"
         );
-        // Both output dimensions are explicit. Supply the full pixel box so
-        // dvipdfmx's graphicx driver need not run extractbb for fresh assets.
+        // The sidecar PNG has no physical resolution. The explicit bounding
+        // box and output dimensions avoid an extractbb call.
         let graphic = format!(
             r"\includegraphics[bb=0 0 {} {},width={:.5}mm,height={:.5}mm]{{{name}}}",
             info.width,
@@ -332,12 +334,6 @@ fn draw(tex: &mut String, i: &Item, image: Option<(String, assets::ImageInfo)>) 
             linked(&i.link, graphic)
         )?;
     } else if !i.text.is_empty() || matches!(i.kind.as_str(), "image" | "raw") {
-        let content = match i.kind.as_str() {
-            "math" if math(&i.text) => format!(r"\({}\)", i.text),
-            "raw" | "math" => format!("【未変換】{}", escape(&i.text)),
-            "image" => format!("【画像未添付】{}", escape(&i.text)),
-            _ => prose(&i.text),
-        };
         let bold = if i.bold { r"\bfseries " } else { "" };
         let style = match i.extra.get("format").and_then(Value::as_str) {
             Some("textit" | "emph") => r"\itshape ",
@@ -345,23 +341,80 @@ fn draw(tex: &mut String, i: &Item, image: Option<(String, assets::ImageInfo)>) 
             _ => "",
         };
         let size = i.font_size * 72.27 / 152.4;
-        // Give top-anchored runs a common first baseline even when a run
-        // contains only short glyphs. Keep tight, explicitly sized boxes intact.
-        let strut = if h >= i.font_size * 1.2 {
-            r"\strut "
+        if i.text.contains('\n') {
+            multiline(tex, i, size, bold, style)?;
         } else {
-            ""
-        };
-        writeln!(
-            tex,
-            r"\node[anchor=north west,inner sep=0pt,outer sep=0pt,text=ink,text width={:.5}mm,align={}] at (0,0) {{\fontsize{{{size:.3}}}{{{:.3}}}\selectfont {bold}{style}{strut}{}}};",
-            w / 6.,
-            i.align,
-            size * 1.2,
-            linked(&i.link, content)
-        )?;
+            let content = item_text(i, &i.text, true);
+            // Give top-anchored runs a common first baseline even when a run
+            // contains only short glyphs. Keep tight, explicitly sized boxes intact.
+            let strut = if h >= i.font_size * 1.2 {
+                r"\strut "
+            } else {
+                ""
+            };
+            writeln!(
+                tex,
+                r"\node[anchor=north west,inner sep=0pt,outer sep=0pt,text=ink,text width={:.5}mm,align={}] at (0,0) {{\fontsize{{{size:.3}}}{{{:.3}}}\selectfont {bold}{style}{strut}{}}};",
+                w / 6.,
+                i.align,
+                size * 1.2,
+                linked(&i.link, content)
+            )?;
+        }
     }
     tex.push_str("\\end{scope}\n\\end{scope}\n");
+    Ok(())
+}
+
+fn item_text(i: &Item, text: &str, first: bool) -> String {
+    match i.kind.as_str() {
+        "math" if math(&i.text) => format!(r"\({text}\)"),
+        "raw" | "math" if first => format!("【未変換】{}", prose(text)),
+        "image" if first => format!("【画像未添付】{}", prose(text)),
+        _ => prose(text),
+    }
+}
+
+fn multiline(tex: &mut String, i: &Item, size: f64, bold: &str, style: &str) -> Result<()> {
+    let (align, position) = match i.align.as_str() {
+        "center" => (r"\centering", "c"),
+        "right" => (r"\raggedleft", "r"),
+        _ => (r"\raggedright", "l"),
+    };
+    let (w, h) = (i.w / 6., i.h / 6.);
+    let leading = size * 1.2;
+    let strut = format!(
+        r"\vrule width0pt height{:.3}pt depth{:.3}pt\relax ",
+        size * 0.88,
+        size * 0.24
+    );
+    writeln!(
+        tex,
+        r"\node[anchor=north west,inner sep=0pt,outer sep=0pt,text=ink] at (0,0) {{%
+\setbox\FuzukueTextBox=\vbox{{\hsize={w:.5}mm\relax {align}\parindent=0pt\parskip=0pt%
+\fontsize{{{size:.3}}}{{{leading:.3}}}\selectfont {bold}{style}\baselineskip={leading:.3}pt%
+\lineskiplimit=-\maxdimen\noindent%"
+    )?;
+    for (index, line) in i.text.split('\n').enumerate() {
+        if index != 0 {
+            writeln!(tex, r"\break%")?;
+        }
+        write!(
+            tex,
+            "{strut}{}",
+            linked(&i.link, item_text(i, line, index == 0))
+        )?;
+        ensure!(tex.len() <= MAX_TEX, "rendered Beamer exceeds 16 MiB");
+    }
+    // Fit the measured paragraph, including any automatic wraps and the final
+    // line's depth, before TikZ clips to the editable item rectangle.
+    writeln!(
+        tex,
+        r"\par}}%
+\ifdim\dimexpr\ht\FuzukueTextBox+\dp\FuzukueTextBox\relax>{h:.5}mm%
+\makebox[{w:.5}mm][{position}]{{\resizebox*{{!}}{{{h:.5}mm}}{{\usebox{{\FuzukueTextBox}}}}}}%
+\else\usebox{{\FuzukueTextBox}}\fi}};"
+    )?;
     Ok(())
 }
 

@@ -57,6 +57,19 @@ JSON は 32 MiB、深さ 32、配列とオブジェクトの合計 50,000、構�
 
 本文、太字、リンク、インライン数式は個別に編集できる項目に分け、幅が収まる限り同じ行に置く。原稿の単一の改行は空白として扱う。箇条書きの各項目、空行、明示的な改行、別行立ての数式で行を分ける。字幅は概算で、行に収まらないときは項目の境界で折り返す。長い単独の項目や複雑な数式は枠からはみ出すことがある。
 
+静的な 2 段組みは `\begin{columns}…\end{columns}` または `\columns…\endcolumns` で指定できる。中では `\begin{column}{.43\textwidth}…\end{column}` と `\column{.52\linewidth}…` を混在させられる。幅は `\linewidth` または `\textwidth` の正の割合で、2 段の合計は 1 以下。段組みのオプションは `onlytextwidth` と相対指定の `totalwidth=`、縦揃えは `t`・`T`・`c`・`b` に対応する。縦揃えの指定がなければ上揃えとし、段の間に余白を確保する。
+
+左右の項目には読み込み順で ID を付け、それぞれの段の範囲に配置する。固定長、入れ子、未対応の段数やオプションを含む段組みは、警告付きの単一の `raw` 項目として残す。未対応の段組み内の画像は解決しない。対応する段内の画像は、相対指定の `width=` を使い、縦横比を保って段に収める。未対応の画像オプションは元の TeX と警告を画像項目に残す。左右は独立して積み上げ、続く本文は高い方の段の後に置く。収まらなければ内容を縮め、極端に密な場合はエラーになる。寸法と折り返しは静的な概算。
+
+合成画像を含む[架空の潮位観測の Beamer 原稿](../crates/fuzukue-reading/examples/beamer-columns/tide.tex)で読み込みと書き出しを試せる。例のディレクトリで、ビルド済みの `reading-companion` に次の引数を渡す。
+
+```sh
+reading-companion slides import tide.tex --images . --out tide.slides.json
+reading-companion slides export tide.slides.json --out tide.pdf
+reading-companion slides export tide.slides.json --out tide.pptx
+reading-companion slides export tide.slides.json --out tide-bundle.tex
+```
+
 オーバーレイの展開はしない。未知のマクロや TikZ などは編集できる `raw` と警告を残す。通常のコメントは除く。壊れた区切り、深さ 64 を超える引数、32 段を超えるリストはエラーになる。読み込みも書き出しも TeX を実行しない。
 
 ```rust
@@ -68,8 +81,8 @@ assert_eq!(deck::from_beamer(&bundle.tex)?, deck);
 `approved` は事前に利用を認めた画像名と `Vec<u8>` の対応表。コールバックに渡すのは単純な相対 PNG / JPEG 名だけ。許可済み画像の合計は 20 MiB まで。ファイルを扱う側でも、ルート外への参照、シンボリックリンク、過大な読み込みを防ぐ。`None` や既定の読み込みでは未添付を表示する。ネットワーク取得やパスの自動読み込みはない。
 
 - `to_beamer(&deck)` の戻り値は単一の文字列。画像は未添付表示になり、復元用コメントには元データが残る。画像を組版するときは `to_beamer_with_assets` を使い、`tex` と `assets` の各ファイルを同じ新規ディレクトリに保存する。ファイル名は SHA-256 から生成し、同一画像はまとめる。既存ファイルは上書きしない。
-- 日本語 upLaTeX / dvipdfmx 用。Beamer、bxdpx-beamer、pxjahyper、TikZ が必要。PNG / JPEG は切り抜き前の画素寸法から `graphicx` の `bb` を明記するため、`extractbb` や事前の `.xbb` 作成は不要。通常は `uplatex -no-shell-escape slides.tex` を 2 回通して位置を確定し、`dvipdfmx slides.dvi` で PDF を作る。
-- 出力は枠でクリップし、書体や長い行の折り返しは環境で変わる。本文とノートはエスケープする。数式は `$\Delta h=h_1-h_2$` のような標準のギリシャ文字を含む、許可した記号とコマンドだけを組版する。その他の数式と raw は未変換表示になる。
+- 日本語 upLaTeX / dvipdfmx 用。Beamer、bxdpx-beamer、pxjahyper、TikZ が必要。PNG の組版用コピーからは解像度チャンク `pHYs` を取り除く。620 × 640 px、360 dpi の例でも、組版用コピーの自然寸法と `graphicx` の `bb` が一致する。画素データと復元用コメントの元バイト列は保持する。画像の `bb` は明記するため、`extractbb` や事前の `.xbb` 作成は不要。通常は `uplatex -no-shell-escape slides.tex` を 2 回通して位置を確定し、`dvipdfmx slides.dvi` で PDF を作る。
+- 出力は枠でクリップし、書体や長い行の折り返しは環境で変わる。明示的な改行がある項目は一定のベースライン間隔で組み、最終行の深さを含めた組版結果が枠を超える場合は全体を縮める。本文とノートはエスケープする。数式は `$\Delta h=h_1-h_2$` のような標準のギリシャ文字を含む、許可した記号とコマンドだけを組版する。その他の数式と raw は未変換表示になる。
 - 本体は 16 MiB、復元コメントを含む入力は 64 MiB まで。末尾の `% fuzukue-slides-v1` 以下は完全な JSON の Base64 と、本体・JSON に対する SHA-256。これは整合性検査用で、署名や暗号化の機能はない。手で TeX を変更して不一致になった場合はエラーになる。元の JSON に変更を反映するか、別の写しでコメント末尾をマーカーから削除して静的に読み直す。後者では生成済みの TikZ も raw 扱いとなる。
 
 ## Literature の study v1

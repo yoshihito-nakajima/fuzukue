@@ -5,6 +5,168 @@ use serde_json::json;
 const TIDE: &str = include_str!("../../tests/fixtures/tide.slides.json");
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const COLUMNS_TEX: &str = include_str!("../../examples/beamer-columns/tide.tex");
+const DENSE_PNG: &[u8] = include_bytes!("../../examples/beamer-columns/tide-bars.png");
+
+#[test]
+fn deck_beamer_columns_keep_editable_geometry_and_order() -> Result<()> {
+    let load = || {
+        from_beamer_with_resolver(COLUMNS_TEX, |path| {
+            assert_eq!(path, "tide-bars.png");
+            Ok(Some(DENSE_PNG.to_vec()))
+        })
+    };
+    let deck = load()?;
+    assert_eq!(deck, load()?);
+    let slide = &deck.slides[0];
+    assert_eq!(slide.title, "東と西の潮位を比べる");
+    let items = &slide.items;
+    assert_eq!(items[0].id, "heading");
+    let [intro, plot, lead, math, end, heading, one, two, three, outro] = &items[1..] else {
+        panic!("{items:?}");
+    };
+    assert_eq!(plot.kind, "image");
+    assert_eq!(assets::decode(&plot.src)?.1, DENSE_PNG);
+    assert!((plot.w / plot.h - 620. / 640.).abs() < 1e-9);
+    assert_eq!(math.text, "h_1-h_2");
+    assert_inline(&[lead.clone(), math.clone(), end.clone()]);
+    assert!(heading.bold);
+    assert_eq!(
+        (one.y > heading.y, one.x, plot.y),
+        (true, heading.x, heading.y)
+    );
+    assert_eq!(three.text, "3. 同じ単位で差を求める。");
+    assert!(intro.y + intro.h <= plot.y);
+    for item in [plot, lead, math, end] {
+        assert!(item.x + item.w + 23. <= heading.x);
+        assert!(item.y + item.h <= outro.y);
+    }
+    for item in [heading, one, two, three] {
+        assert!(item.x + item.w <= WIDTH - 32.);
+        assert!(item.y + item.h <= outro.y);
+    }
+    assert_eq!(outro.text, "図と数値は架空の例。");
+    assert!(outro.y + outro.h <= HEIGHT);
+    assert_eq!(from_beamer(&to_beamer_with_assets(&deck)?.tex)?, deck);
+    Ok(())
+}
+
+#[test]
+fn deck_beamer_columns_accept_command_ends_and_warn_on_unsupported_layouts() -> Result<()> {
+    let command = r"\frame{\columns[totalwidth=.9\textwidth,b]\column{0.35\linewidth}左\endcolumn\column{.65\textwidth}右\endcolumns}";
+    let deck = from_beamer(command)?;
+    let [left, right] = &deck.slides[0].items[..] else {
+        panic!("expected two columns")
+    };
+    assert_eq!((&*left.text, &*right.text), ("左", "右"));
+    assert_eq!(left.y, right.y);
+    assert!(left.x > 32. && right.x > WIDTH / 3.);
+
+    for parts in [
+        r"\column{.6\linewidth}左\includegraphics{x.png}\column{.6\textwidth}右",
+        r"\begin{column}{3cm}左\includegraphics{x.png}\end{column}\column{.5\textwidth}右",
+        r"\column{.5\textwidth}左\includegraphics{x.png}",
+        r"\column{.3\linewidth}左\includegraphics{x.png}\column{.3\linewidth}中\column{.3\linewidth}右",
+        r"\column{.5\linewidth}\begin{columns}\column{.2\linewidth}内\includegraphics{x.png}\end{columns}\column{.5\linewidth}右",
+    ] {
+        let input = format!(r"\frame{{前\begin{{columns}}{parts}\end{{columns}}後}}");
+        let deck =
+            from_beamer_with_resolver(&input, |_| panic!("unsupported layout resolved an asset"))?;
+        let [before, raw, after] = &deck.slides[0].items[..] else {
+            panic!("expected raw block")
+        };
+        assert_eq!(raw.kind, "raw");
+        assert!(
+            raw.text.contains(parts) && raw.extra["warning"].as_str().unwrap().contains("段組み")
+        );
+        assert!(before.y + before.h <= raw.y && raw.y + raw.h <= after.y);
+    }
+    for malformed in [
+        r"\begin{columns}\column{.5\textwidth}左",
+        r"\begin{columns}\begin{column}{.5\textwidth}左\end{columns}",
+        r"\begin{columns}\column\end{columns}",
+        r"\begin{columns}\column{.5\linewidth}左\end{column}\end{columns}",
+    ] {
+        assert!(
+            from_beamer(&format!(r"\frame{{{malformed}}}")).is_err(),
+            "{malformed}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn deck_beamer_sidecar_normalizes_png_without_changing_snapshot() -> Result<()> {
+    assert!(DENSE_PNG.windows(4).any(|s| s == b"pHYs"));
+    let deck = from_beamer_with_resolver(COLUMNS_TEX, |_| Ok(Some(DENSE_PNG.to_vec())))?;
+    let bundle = to_beamer_with_assets(&deck)?;
+    let (name, sidecar) = bundle.assets.first_key_value().unwrap();
+    let density = DENSE_PNG.windows(4).position(|s| s == b"pHYs").unwrap() - 4;
+    assert_eq!(
+        sidecar,
+        &[&DENSE_PNG[..density], &DENSE_PNG[density + 21..]].concat()
+    );
+    assert!(bundle
+        .tex
+        .contains(r"\includegraphics[bb=0 0 620 640,width="));
+    assert!(bundle.tex.contains(name));
+    assert_eq!(from_beamer(&bundle.tex)?, deck);
+    Ok(())
+}
+
+#[test]
+fn deck_beamer_columns_export_pdf_and_editable_pptx() -> Result<()> {
+    let deck = from_beamer_with_resolver(COLUMNS_TEX, |_| Ok(Some(DENSE_PNG.to_vec())))?;
+    let json = to_json(&deck)?;
+    let pdf = crate::deck_export::pdf(&json)?;
+    let doc = String::from_utf8_lossy(&pdf);
+    assert!(doc.starts_with("%PDF-1.7") && doc.ends_with("%%EOF\n"));
+    assert!(doc.contains("/Type /Pages /Count 1"));
+    assert!(doc.contains("/Subtype /Image /Width 620 /Height 640"));
+    assert!(doc.contains("/Im2 Do"));
+    let xref: usize = doc.lines().rev().nth(1).unwrap().parse()?;
+    assert!(pdf[xref..].starts_with(b"xref\n"));
+    let japanese: String = "同じ単位で差を求める。"
+        .encode_utf16()
+        .map(|ch| format!("{ch:04X}"))
+        .collect();
+    assert!(doc.contains(&format!("<{japanese}> Tj")));
+
+    let pptx = crate::deck_export::pptx(&json)?;
+    assert!(pptx.starts_with(b"PK\x03\x04"));
+    // The PPTX writer re-encodes the pixels. Check the stored media entry's
+    // PNG header and dimensions, independent of encoding or density chunks.
+    let media = [b"ppt/media/image1.png".as_slice(), &DENSE_PNG[..24]].concat();
+    assert!(pptx.windows(media.len()).any(|entry| entry == media));
+    let pptx = String::from_utf8_lossy(&pptx);
+    assert!(pptx.contains("ppt/slides/slide1.xml") && pptx.contains("ppt/media/image1.png"));
+    assert!(pptx.contains("<p:pic>") && pptx.contains("<p:txBody>"));
+    assert!(pptx.contains("<a:t>3. 同じ単位で差を求める。</a:t>"));
+    assert!(pptx.contains("baseline=\"-27000\""));
+    Ok(())
+}
+
+#[test]
+fn deck_beamer_multiline_japanese_uses_fixed_leading_and_fits_complete_box() -> Result<()> {
+    let mut deck = Deck::new("日本語");
+    let mut slide = Slide::new("s1", "");
+    let mut text = Item::new("text", "text", [20., 20., 432., 57.08]);
+    text.font_size = 15.3;
+    text.text = "一行目の説明\n二行目の説明\n三行目の説明".into();
+    slide.items.push(text);
+    deck.slides.push(slide);
+    let tex = to_beamer(&deck)?;
+    let (body, _) = tex.split_once("% fuzukue-slides-v1 ").unwrap();
+    assert_eq!(body.matches(r"\break%").count(), 2);
+    assert!(body.contains(r"\baselineskip=8.707pt"));
+    assert!(body.contains(r"\hsize=72.00000mm"));
+    assert!(body.contains(r"\dimexpr\ht\FuzukueTextBox+\dp\FuzukueTextBox\relax>9.51333mm"));
+    assert!(body.contains(r"\resizebox*{!}{9.51333mm}"));
+    assert!(body.contains(r"三行目の説明\par"));
+    assert!(!body.contains(r"\strut\newline"));
+    assert_eq!(from_beamer(&tex)?, deck);
+    Ok(())
+}
 
 #[test]
 fn deck_fixture_json_and_beamer_roundtrip() -> Result<()> {

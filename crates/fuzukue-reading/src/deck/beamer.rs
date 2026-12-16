@@ -3,6 +3,8 @@ use super::*;
 use anyhow::bail;
 use serde_json::json;
 
+mod columns;
+
 pub fn from_beamer(input: &str) -> Result<Deck> {
     from_beamer_with_resolver(input, |_| Ok(None))
 }
@@ -25,6 +27,7 @@ pub fn from_beamer_with_resolver(
     let mut pending = String::new();
     let mut count = 0;
     let mut image_bytes = 0;
+    let mut layouts = Vec::new();
     while !rest.is_empty() {
         rest = rest.trim_start();
         if rest.is_empty() {
@@ -101,9 +104,12 @@ pub fn from_beamer_with_resolver(
             }
             until(&mut rest, r"\end{frame}")?
         };
+        let mut blocks = Vec::new();
         let mut reader = Frame {
             slide: &mut slide,
             line: Line::default(),
+            width: BODY_WIDTH,
+            blocks: &mut blocks,
             source: String::new(),
             count: &mut count,
             image_bytes: &mut image_bytes,
@@ -117,14 +123,16 @@ pub fn from_beamer_with_resolver(
         if slide.title.is_empty() {
             slide.title = section.clone();
         }
-        if !slide.title.is_empty() && !slide.items.iter().any(|i| i.text == slide.title) {
+        if !slide.title.is_empty()
+            && (!blocks.is_empty() || !slide.items.iter().any(|i| i.text == slide.title))
+        {
             let mut heading = Item::new("heading", "text", [32., 12., 896., 54.]);
             heading.text = slide.title.clone();
             heading.bold = true;
             heading.font_size = 30.;
             slide.items.insert(0, heading);
         }
-        layout(&mut slide);
+        layouts.push(blocks);
         deck.slides.push(slide);
     }
     let last = deck.slides.last_mut().context("no Beamer frame found")?;
@@ -132,13 +140,21 @@ pub fn from_beamer_with_resolver(
         Frame {
             slide: last,
             line: Line::default(),
+            width: BODY_WIDTH,
+            blocks: layouts.last_mut().unwrap(),
             source: String::new(),
             count: &mut count,
             image_bytes: &mut image_bytes,
             resolve: &mut resolve,
         }
         .raw(&pending)?;
-        layout(last);
+    }
+    for (slide, blocks) in deck.slides.iter_mut().zip(layouts) {
+        if blocks.is_empty() {
+            layout(slide);
+        } else {
+            columns::layout(slide, &blocks)?;
+        }
     }
     to_json(&deck)?;
     Ok(deck)
@@ -358,6 +374,8 @@ type Resolver<'a> = dyn FnMut(&str) -> Result<Option<Vec<u8>>> + 'a;
 struct Frame<'a> {
     slide: &'a mut Slide,
     line: Line,
+    width: f64,
+    blocks: &'a mut Vec<columns::Block>,
     source: String,
     count: &'a mut usize,
     image_bytes: &'a mut usize,
@@ -383,12 +401,12 @@ impl Frame<'_> {
         let mut item = Item::new(
             format!("i{}", self.slide.items.len() + 1),
             kind,
-            [MARGIN, 0., BODY_WIDTH, 1.],
+            [MARGIN, 0., self.width, 1.],
         );
         item.text = text.into();
         item.source = self.source.clone();
         if inline && !text.contains('\n') && (kind != "math" || write::math(text)) {
-            self.line.place(&mut item);
+            self.line.place(&mut item, self.width);
         } else {
             self.line = Line::default();
         }
@@ -405,13 +423,39 @@ impl Frame<'_> {
         Ok(())
     }
     fn raw(&mut self, text: &str) -> Result<()> {
+        self.raw_with_warning(text, "未変換の TeX（実行しない）")
+    }
+    fn raw_with_warning(&mut self, text: &str, warning: &str) -> Result<()> {
         let item = self.add("raw", text)?;
         item.color = "#9E3518".into();
-        item.extra
-            .insert("warning".into(), json!("未変換の TeX（実行しない）"));
+        item.extra.insert("warning".into(), json!(warning));
         Ok(())
     }
-    fn image(&mut self, path: &str, original: &str) -> Result<()> {
+    fn columns(&mut self, s: &mut &str, start: &str, title: &str, environment: bool) -> Result<()> {
+        let columns = columns::scan(s, environment)?.filter(|_| self.width == BODY_WIDTH);
+        let Some([left, right]) = columns else {
+            return self.raw_with_warning(
+                &start[..start.len() - s.len()],
+                "未変換の段組み（幅、オプション、段数または入れ子）",
+            );
+        };
+        let source = self.source.clone();
+        let mut read = |column: columns::Column<&str>| -> Result<_> {
+            let start = self.slide.items.len();
+            self.line = Line::default();
+            self.width = column.width;
+            self.source.clone_from(&source);
+            self.read(column.content, title)?;
+            Ok(column.with_content(start..self.slide.items.len()))
+        };
+        let block = [read(left)?, read(right)?];
+        self.blocks.push(block);
+        self.line = Line::default();
+        self.width = BODY_WIDTH;
+        self.source = source;
+        Ok(())
+    }
+    fn image(&mut self, path: &str, original: &str, options: &str) -> Result<()> {
         if !relative(path) {
             return self.raw(if path.contains(['/', '\\', ':']) {
                 r"\includegraphics{[外部パス省略]}"
@@ -420,6 +464,7 @@ impl Frame<'_> {
             });
         }
         let bytes = (self.resolve)(path)?;
+        let mut dimensions = None;
         let src = if let Some(bytes) = bytes {
             ensure!(bytes.len() <= MAX_IMAGE, "image exceeds 8 MiB");
             *self.image_bytes += bytes.len();
@@ -427,11 +472,34 @@ impl Frame<'_> {
                 *self.image_bytes <= 20 * 1024 * 1024,
                 "resolved images exceed 20 MiB"
             );
-            assets::embed(&bytes)?
+            let (info, src) = assets::embed(&bytes)?;
+            dimensions = Some((info.width, info.height));
+            src
         } else {
             String::new()
         };
+        let column_width = self.width;
         let item = self.add("image", path)?;
+        let mut width = 1.;
+        if column_width < BODY_WIDTH {
+            let mut approximated = false;
+            for option in options.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(value) = option.strip_prefix("width=").and_then(columns::fraction) {
+                    width = value;
+                } else if option != "keepaspectratio" {
+                    approximated = true;
+                }
+            }
+            if approximated {
+                item.extra
+                    .insert("warning".into(), json!("未対応の画像指定を省略"));
+            }
+        }
+        if let Some((w, h)) = dimensions {
+            let ratio = f64::from(w) / f64::from(h);
+            item.w = (column_width * width).min(240. * ratio);
+            item.h = item.w / ratio;
+        }
         item.extra.insert("tex".into(), json!(original));
         if src.is_empty() {
             item.extra.insert("warning".into(), json!("画像未添付"));
@@ -513,10 +581,12 @@ impl Frame<'_> {
                     }
                 }
                 "note" => note(&mut s, self.slide)?,
+                "columns" => self.columns(&mut s, start, title, false)?,
                 "begin" => {
                     self.line = Line::default();
                     let env = arg(&mut s)?;
                     match env {
+                        "columns" => self.columns(&mut s, start, title, true)?,
                         "itemize" | "enumerate" | "description" => {
                             ensure!(lists.len() < 32, "list nesting exceeds 32");
                             lists.push((env == "enumerate").then_some(0));
@@ -558,9 +628,10 @@ impl Frame<'_> {
                     };
                 }
                 "includegraphics" => {
-                    optional(&mut s)?;
+                    group(&mut s, '<', '>')?;
+                    let options = group(&mut s, '[', ']')?.unwrap_or_default();
                     let path = arg(&mut s)?;
-                    self.image(path, &start[..start.len() - s.len()])?;
+                    self.image(path, &start[..start.len() - s.len()], options)?;
                 }
                 "href" | "url" => {
                     let url = arg(&mut s)?;
@@ -627,11 +698,11 @@ struct Line {
 }
 
 impl Line {
-    fn place(&mut self, item: &mut Item) {
+    fn place(&mut self, item: &mut Item, width: f64) {
         let em = item.font_size;
         let gap = if self.space { 0.3 * em } else { 0. };
-        item.w = (run_width(&item.text, item.kind == "math") * em).min(BODY_WIDTH);
-        if self.right > 0. && self.right + gap + item.w <= WIDTH - MARGIN {
+        item.w = (run_width(&item.text, item.kind == "math") * em).min(width);
+        if self.right > 0. && self.right + gap + item.w <= MARGIN + width {
             item.x = self.right + gap;
         }
         self.right = item.x + item.w;
@@ -659,7 +730,9 @@ fn run_width(text: &str, math: bool) -> f64 {
             }
             '{' | '}' | ' ' if math => continue,
             '=' | '<' | '>' | '+' | '-' if math => 1.35,
-            ' ' | '.' | ',' | ':' | ';' | 'i' | 'l' | '!' => 0.33,
+            // The editable PPTX layout reserves at least half an em for
+            // ASCII. Keep punctuation on the same row in both exports.
+            ' ' | '.' | ',' | ':' | ';' | 'i' | 'l' | '!' => 0.5,
             'm' | 'w' | 'M' | 'W' => 0.95,
             _ if c.is_ascii_uppercase() => 0.78,
             _ if c.is_ascii() => 0.6,
