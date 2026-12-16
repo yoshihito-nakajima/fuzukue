@@ -3,7 +3,13 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{ImageFormat, ImageReader};
 use std::io::Cursor;
 
-pub(super) fn decode(src: &str) -> Result<(&'static str, Vec<u8>)> {
+pub(super) struct ImageInfo {
+    pub ext: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub(super) fn decode(src: &str) -> Result<(ImageInfo, Vec<u8>)> {
     let (header, data) = src
         .split_once(',')
         .context("expected embedded PNG or JPEG")?;
@@ -12,19 +18,19 @@ pub(super) fn decode(src: &str) -> Result<(&'static str, Vec<u8>)> {
         "image exceeds 8 MiB"
     );
     let bytes = STANDARD.decode(data).context("invalid base64 image")?;
-    let ext = inspect(&bytes)?;
+    let info = inspect(&bytes)?;
     ensure!(
         matches!(
-            (header, ext),
+            (header, info.ext),
             ("data:image/png;base64", "png") | ("data:image/jpeg;base64", "jpg")
         ),
         "image MIME mismatch"
     );
-    Ok((ext, bytes))
+    Ok((info, bytes))
 }
 
 pub(super) fn embed(bytes: &[u8]) -> Result<String> {
-    let mime = if inspect(bytes)? == "png" {
+    let mime = if inspect(bytes)?.ext == "png" {
         "png"
     } else {
         "jpeg"
@@ -37,7 +43,7 @@ pub(super) fn embed(bytes: &[u8]) -> Result<String> {
 
 // Check container framing and size before any pixel allocation. The reading
 // crate enables only the JPEG decoder, so inspect the PNG chunks directly.
-fn inspect(bytes: &[u8]) -> Result<&'static str> {
+fn inspect(bytes: &[u8]) -> Result<ImageInfo> {
     ensure!(bytes.len() <= MAX_IMAGE, "image exceeds 8 MiB");
     let (ext, w, h) = if let Some(mut rest) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") {
         let number = |s: &[u8]| u32::from_be_bytes(s[..4].try_into().unwrap());
@@ -80,5 +86,9 @@ fn inspect(bytes: &[u8]) -> Result<&'static str> {
         w > 0 && h > 0 && w <= 8192 && h <= 8192 && w * h <= 16_777_216,
         "image exceeds dimensions or pixel limit"
     );
-    Ok(ext)
+    Ok(ImageInfo {
+        ext,
+        width: w,
+        height: h,
+    })
 }

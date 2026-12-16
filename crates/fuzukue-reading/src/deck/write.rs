@@ -82,15 +82,15 @@ fn render(deck: &Deck, sidecars: bool) -> Result<BeamerBundle> {
             &slide.background[1..]
         )?;
         for item in &slide.items {
-            let name = if sidecars && !item.src.is_empty() {
-                let (ext, bytes) = assets::decode(&item.src)?;
-                let name = format!("slide-{:x}.{ext}", Sha256::digest(&bytes));
+            let image = if sidecars && !item.src.is_empty() {
+                let (info, bytes) = assets::decode(&item.src)?;
+                let name = format!("slide-{:x}.{}", Sha256::digest(&bytes), info.ext);
                 assets.entry(name.clone()).or_insert(bytes);
-                Some(name)
+                Some((name, info))
             } else {
                 None
             };
-            draw(&mut tex, item, name.as_deref())?;
+            draw(&mut tex, item, image)?;
             ensure!(tex.len() <= MAX_TEX, "rendered Beamer exceeds 16 MiB");
         }
         tex.push_str("\\end{scope}\n\\end{tikzpicture}\n");
@@ -153,7 +153,7 @@ fn prose(s: &str) -> String {
 }
 
 // A small allowlist only. Never interpolate arbitrary TeX even for math.
-fn math(s: &str) -> bool {
+pub(super) fn math(s: &str) -> bool {
     if s.len() > 4096 || s.contains("^^") {
         return false;
     }
@@ -190,11 +190,42 @@ fn math(s: &str) -> bool {
                         | "beta"
                         | "gamma"
                         | "delta"
-                        | "pi"
-                        | "sigma"
+                        | "epsilon"
+                        | "varepsilon"
+                        | "zeta"
+                        | "eta"
                         | "theta"
+                        | "vartheta"
+                        | "iota"
+                        | "kappa"
                         | "lambda"
                         | "mu"
+                        | "nu"
+                        | "xi"
+                        | "pi"
+                        | "varpi"
+                        | "rho"
+                        | "varrho"
+                        | "sigma"
+                        | "varsigma"
+                        | "tau"
+                        | "upsilon"
+                        | "phi"
+                        | "varphi"
+                        | "chi"
+                        | "psi"
+                        | "omega"
+                        | "Gamma"
+                        | "Delta"
+                        | "Theta"
+                        | "Lambda"
+                        | "Xi"
+                        | "Pi"
+                        | "Sigma"
+                        | "Upsilon"
+                        | "Phi"
+                        | "Psi"
+                        | "Omega"
                         | "times"
                         | "cdot"
                         | "pm"
@@ -222,7 +253,7 @@ fn math(s: &str) -> bool {
     depth == 0
 }
 
-fn draw(tex: &mut String, i: &Item, image: Option<&str>) -> Result<()> {
+fn draw(tex: &mut String, i: &Item, image: Option<(String, assets::ImageInfo)>) -> Result<()> {
     let (w, h) = (i.w, i.h);
     let (cx, cy) = (w / 2., h / 2.);
     let fill = if i.fill == "none" {
@@ -269,15 +300,19 @@ fn draw(tex: &mut String, i: &Item, image: Option<&str>) -> Result<()> {
         _ if fill != "none" => writeln!(tex, r"\fill[{fill}] (0,0) rectangle ({w:.5},{h:.5});")?,
         _ => (),
     }
-    if let Some(name) = image {
+    if let Some((name, info)) = image {
         let [l, t, r, b] = i.crop.unwrap_or_default();
         let (iw, ih) = (w / (1. - l - r), h / (1. - t - b));
         ensure!(
             iw <= 24000. && ih <= 24000.,
             "cropped image exceeds TeX dimension limit"
         );
+        // Both output dimensions are explicit. Supply the full pixel box so
+        // dvipdfmx's graphicx driver need not run extractbb for fresh assets.
         let graphic = format!(
-            r"\includegraphics[width={:.5}mm,height={:.5}mm]{{{name}}}",
+            r"\includegraphics[bb=0 0 {} {},width={:.5}mm,height={:.5}mm]{{{name}}}",
+            info.width,
+            info.height,
             iw / 6.,
             ih / 6.
         );
@@ -302,9 +337,16 @@ fn draw(tex: &mut String, i: &Item, image: Option<&str>) -> Result<()> {
             _ => "",
         };
         let size = i.font_size * 72.27 / 152.4;
+        // Give top-anchored runs a common first baseline even when a run
+        // contains only short glyphs. Keep tight, explicitly sized boxes intact.
+        let strut = if h >= i.font_size * 1.2 {
+            r"\strut "
+        } else {
+            ""
+        };
         writeln!(
             tex,
-            r"\node[anchor=north west,inner sep=0pt,outer sep=0pt,text=ink,text width={:.5}mm,align={}] at (0,0) {{\fontsize{{{size:.3}}}{{{:.3}}}\selectfont {bold}{style}{}}};",
+            r"\node[anchor=north west,inner sep=0pt,outer sep=0pt,text=ink,text width={:.5}mm,align={}] at (0,0) {{\fontsize{{{size:.3}}}{{{:.3}}}\selectfont {bold}{style}{strut}{}}};",
             w / 6.,
             i.align,
             size * 1.2,
