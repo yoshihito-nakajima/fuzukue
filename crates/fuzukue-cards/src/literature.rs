@@ -3,6 +3,7 @@
 pub mod cli;
 mod format;
 mod input;
+mod inhibitor;
 mod ledger;
 pub use ledger::{parse_search_ids, project_summaries, validate_response};
 mod lookup;
