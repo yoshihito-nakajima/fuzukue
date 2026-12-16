@@ -127,8 +127,22 @@ fn edit_reload_export_and_restore_two_slides() {
     assert!(pdf.starts_with("%PDF-1.7") && pdf.ends_with("%%EOF\n"));
     assert!(pdf.contains("/Type /Pages /Count 2"));
     assert!(pdf.contains("/URI (https://example.org/growth)"));
-    assert!(pdf.contains("432.00000 252.00000 re W n 480.00000 0 0 300.00000"));
-    assert!(pdf.contains(&hex("芽の長さを比べる")) && pdf.contains(&hex("8 mm 伸びた")));
+    assert!(pdf.contains(&format!("/Title <FEFF{}>", hex("芽の長さを比べる"))));
+    let content = pdf
+        .split("\nstream\n")
+        .skip(1)
+        .map(|s| s.split_once("\nendstream").unwrap().0)
+        .find(|s| s.contains("432.00000 252.00000 re W n 480.00000 0 0 300.00000"))
+        .expect("slide content stream with the cropped chart");
+    // Helvetica takes the ASCII prefix (including the space), then the CID font takes over.
+    let result = slide["items"][6]["text"].as_str().unwrap();
+    let (latin, japanese) = result.split_at(result.find(|c: char| !c.is_ascii()).unwrap());
+    let latin: String = latin.bytes().map(|b| format!("{b:02X}")).collect();
+    assert!(content.contains(&format!(
+        "/F2 28.0000 Tf 0.00000 Ts\n1 0 0 1 0.00000 72.00000 Tm <{latin}> Tj\n\
+         /F1 28.0000 Tf 0.00000 Ts\n<{}> Tj\nET",
+        hex(japanese)
+    )));
     assert!(!pdf.contains(&hex("発表メモ")));
 
     // The shared writer uses store-only ZIP, so XML and entry names are literal.
@@ -154,6 +168,7 @@ fn edit_reload_export_and_restore_two_slides() {
     assert!(tex.contains(r"\title{芽の長さを比べる}"));
     assert_eq!(tex.matches(r"\begin{frame}").count(), 2);
     assert!(tex.contains("8 mm 伸びた") && tex.contains(r"\href{https://example.org/growth}"));
+    assert!(tex.contains(r"\includegraphics[bb=0 0 80 50,width=80.00000mm,height=50.00000mm]"));
     let image = sidecar(&tex);
     assert_eq!(case.bytes(image), png());
     fs::remove_file(case.0.path().join(image)).unwrap();
