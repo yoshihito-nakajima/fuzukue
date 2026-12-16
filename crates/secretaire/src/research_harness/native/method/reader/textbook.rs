@@ -4,10 +4,13 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+mod supplements;
+
 pub(super) struct Study<'a> {
     pub title: &'static str,
     pub cards: HashSet<&'a str>,
     pub guide: String,
+    supplements: BTreeMap<String, Card>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -234,6 +237,7 @@ fn prepare<'a>(
         },
         cards: HashSet::new(),
         guide: String::new(),
+        supplements: BTreeMap::new(),
     };
     let mut order = Vec::new();
     let mut seen = HashSet::new();
@@ -303,13 +307,17 @@ fn prepare<'a>(
     } else {
         study.cards = seen;
     }
+    let books = supplements::bind(root, &order, &plans, &mut study)?;
     let mut preparation = BTreeMap::new();
     for (name, (ids, plan)) in plans {
         guide(root, &plan, &ids, &mut study)?;
         preparation.insert(name, plan);
     }
-    let report =
+    let mut report =
         json!({"route":route,"cards":order,"dependencies":dependencies,"preparation":preparation});
+    if !books.is_empty() {
+        report["books"] = json!(books);
+    }
     Ok((study, order, report))
 }
 
@@ -428,9 +436,11 @@ fn exercise(
     Ok(())
 }
 
-fn render(root: &Root, route: &str, study: &Study<'_>) -> Result<Artifacts> {
+fn render(root: &Root, route: &str, study: &Study<'_>, inputs: &[&str]) -> Result<Artifacts> {
     let config = toml::from_str(&read(&root.path.join("harness.toml"))?)?;
-    let figures = figures::FigureRoots::new(root, &[])?;
+    let expanded = supplements::expanded(root, study);
+    let root = expanded.as_ref().unwrap_or(root);
+    let figures = figures::FigureRoots::new(root, inputs)?;
     route_only::build(root, route, &config, &figures, Some(study))
 }
 
@@ -447,15 +457,25 @@ pub(in super::super) fn command(path: &Path, args: &Args<'_>) -> Result<i32> {
             && (blind.is_some() || args.get("--after").is_none()),
         "choose one textbook operation; --after requires --blind"
     );
+    ensure!(
+        args.multi.is_empty()
+            || (blind.is_none() && args.get("--trace").is_none() && !args.flags.contains("--prerequisites")),
+        "--figure-root requires a rendered textbook"
+    );
     let route = args.get("--route").context("missing route")?;
     let root = load_local(path)?;
     let (study, order, report) = prepare(&root, route, None)?;
-    if args.flags.contains("--prerequisites") {
+    if args.flags.contains("--tex") || args.flags.contains("--paper-report") || args.get("--verify-paper").is_some() {
+        ensure!(args.multi.is_empty(), "--figure-root requires a rendered textbook");
+        let expanded = supplements::expanded(&root, &study);
+        super::print::course(expanded.as_ref().unwrap_or(&root), route, &order, args.flags.contains("--tex"), args.get("--verify-paper"))?;
+    } else if args.flags.contains("--prerequisites") {
         println!("{report}");
     } else if let Some(target) = blind.or_else(|| args.get("--trace")) {
-        exercise(&root, &order, target, blind.is_some(), args.get("--after"))?;
+        let expanded = supplements::expanded(&root, &study);
+        exercise(expanded.as_ref().unwrap_or(&root), &order, target, blind.is_some(), args.get("--after"))?;
     } else {
-        let artifacts = render(&root, route, &study)?;
+        let artifacts = render(&root, route, &study, &args.multi)?;
         return publish(&root, route, args, paths::Edition::Textbook, artifacts);
     }
     Ok(0)
@@ -466,7 +486,7 @@ pub(in super::super) fn excerpt(root: &Root, selection: &Json) -> Result<i32> {
         .as_str()
         .context("missing excerpt route")?;
     let (study, _, _) = prepare(root, route, Some(selection))?;
-    let mut artifacts = render(root, route, &study)?;
+    let mut artifacts = render(root, route, &study, &[])?;
     artifacts.insert(
         "selection.json".to_owned(),
         serde_json::to_vec_pretty(selection)?,

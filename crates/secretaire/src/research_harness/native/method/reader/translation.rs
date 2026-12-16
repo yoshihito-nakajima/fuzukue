@@ -15,6 +15,7 @@ pub(super) struct Section {
     pub number: String,
     pub title: String,
     pub html: String,
+    pub pdf_page: Option<usize>,
     paragraphs: Vec<(usize, Option<String>)>,
     equations: HashMap<u64, usize>,
     algorithms: HashMap<u64, (usize, Vec<usize>)>,
@@ -34,10 +35,7 @@ impl Section {
             .map(|row| {
                 let number = yaml_text(&row["id"]);
                 ensure!(
-                    number
-                        .split('.')
-                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-                        && seen.insert(number.clone()),
+                    super::original::valid_section(&number) && seen.insert(number.clone()),
                     "READER-TRANSLATION: invalid or duplicate section {number}"
                 );
                 let title = row["title"]
@@ -55,12 +53,15 @@ impl Section {
                     &mut anchors,
                 )
                 .with_context(|| format!("READER-HTML: {}", path.display()))?;
-                Self::index(number, title.to_owned(), html)
+                let pdf_page = row.get("pdf_page").map(|page| page.as_u64()
+                    .and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0)
+                    .context("READER-REGION: invalid pdf_page")).transpose()?;
+                Self::index(number, title.to_owned(), html, pdf_page)
             })
             .collect()
     }
 
-    fn index(number: String, title: String, html: String) -> Result<Self> {
+    fn index(number: String, title: String, html: String, pdf_page: Option<usize>) -> Result<Self> {
         static TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]+>").unwrap());
         static ANNOTATION: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?s)<annotation[^>]*>.*?</annotation>").unwrap());
@@ -125,6 +126,7 @@ impl Section {
             number,
             title,
             html,
+            pdf_page,
             paragraphs,
             equations,
             algorithms,

@@ -320,3 +320,88 @@ fn invalid_prerequisites_stop_publication() {
     }
     assert!(!root.join("out").exists());
 }
+
+#[test]
+fn textbook_expands_only_reviewed_book_statements_and_selected_proofs() {
+    use fuzukue_cards::book_harness::RouteEvidence;
+    let tmp = course();
+    let root = tmp.path().canonicalize().unwrap();
+    put(&root, "fuzukue.toml", "");
+    put(
+        &root,
+        "harness.toml",
+        "[book_harnesses.math]\nroot='local/Book'\nroute='book'\n",
+    );
+    put(
+        &root,
+        "local/Book/route/book/route.yaml",
+        "sections: [{items: [{card: claim, proof: demo}]}]\n",
+    );
+    put(&root,"local/Book/pool/math/claim.md","---\nid: claim\nkind: A2\ntitle: Addition\n---\n## 結論\nPublic statement.\n## 備考\nPrivate note.\n");
+    let path = "local/Book/pool/math/demo.md";
+    let proof = "---\nid: demo\nkind: A3\nproves: claim\n---\n## Steps\nChosen Book proof.\n";
+    put(&root, path, proof);
+    put(
+        &root,
+        "local/Book/pool/math/other.md",
+        "---\nid: other\nkind: A3\nowner: true\nproves: claim\n---\n## Steps\nAlternative proof.\n",
+    );
+    let version = RouteEvidence::default()
+        .version(&root, &root.join("local/Book"), "book", "claim")
+        .unwrap();
+    let args = ["textbook", "--prerequisites"];
+    assert!(report(&root, &args).get("books").is_none());
+    let card = "pool/test/definition.md";
+    let content = format!(
+        r#"---
+id: definition
+kind: claim
+title: Example
+form: theorem
+supplement: true
+book_basis:
+  ref: math:claim
+  mode: inline
+  reason: "Read <addition>"
+  version: "{version}"
+---
+## 内容
+{{{{book:statement}}}}
+## 証明
+{{{{book:proof}}}}
+"#
+    );
+    put(&root, card, &content);
+    let details = report(&root, &args);
+    assert_eq!(details["books"]["definition"]["version"], version);
+    assert_eq!(details["books"]["definition"]["proof"], "demo");
+    assert!(!details.to_string().contains("Public statement"));
+    method(&root, &["textbook"], true);
+    let output = root.join("out/course-textbook/index.html");
+    let html = fs::read_to_string(&output).unwrap();
+    for required in [
+        "Public statement.",
+        "Chosen Book proof.",
+        "math:claim",
+        &version,
+        "Read &lt;addition&gt;",
+    ] {
+        assert!(html.contains(required), "{required}");
+    }
+    for private in ["Private note.", "Alternative proof.", "{{book:"] {
+        assert!(!html.contains(private), "{private}");
+    }
+    assert_eq!(fs::read_to_string(root.join(card)).unwrap(), content);
+    for altered in [
+        content.replace("{{book:proof}}", "Fragment"),
+        content.replace("mode: inline", "mode: inline\n  bridge: {extra: basic}"),
+        content.replace("Read <addition>", " "),
+    ] {
+        put(&root, card, &altered);
+        method(&root, &args, false);
+    }
+    put(&root, card, &content);
+    put(&root, path, &proof.replace("Chosen", "Changed"));
+    method(&root, &["textbook"], false);
+    assert_eq!(fs::read_to_string(&output).unwrap(), html);
+}

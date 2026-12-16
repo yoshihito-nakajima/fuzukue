@@ -1,5 +1,7 @@
 pub(super) mod figures;
-mod paths;
+mod original;
+mod print;
+pub(super) mod paths;
 mod route_only;
 pub(super) mod textbook;
 mod translation;
@@ -259,18 +261,8 @@ fn build(root: &Root, route: &str, config: &toml::Table) -> Result<Artifacts> {
         );
     }
     let mut warnings: BTreeSet<_> = warnings.into_iter().map(|(_, message)| message).collect();
-    for (feature, detail) in [
-        ("source_regions", "原文 PDF の切り抜き画像"),
-        ("fact_page", "外部の証明ページ指定"),
-    ] {
-        if options
-            .get(feature)
-            .is_some_and(|value| value.as_bool() != Some(false))
-        {
-            warnings.insert(format!(
-                "READER-UNAVAILABLE {feature}: {detail}はこの版で未対応"
-            ));
-        }
+    if options.get("fact_page").is_some_and(|v| v.as_bool() != Some(false)) {
+        warnings.insert("READER-UNAVAILABLE fact_page: 外部の証明ページ指定はこの版で未対応".into());
     }
     let sections = Section::load(&root.path, manifest)?;
     let by_section: HashMap<_, _> = sections
@@ -421,6 +413,10 @@ fn build(root: &Root, route: &str, config: &toml::Table) -> Result<Artifacts> {
         artifacts: BTreeMap::new(),
         route_only: false,
     };
+    let originals: HashMap<_, _> = original::render(
+        root, config, original::Scope::Translation(&sections),
+        &mut renderer.warnings, &mut renderer.artifacts,
+    )?.into_iter().collect();
     let title = selected["title"].as_str().unwrap_or(route);
     let mut main = String::new();
     let mut faithful = String::new();
@@ -578,10 +574,12 @@ fn build(root: &Root, route: &str, config: &toml::Table) -> Result<Artifacts> {
         for (position, insert) in notes.into_iter().rev() {
             body.insert_str(position, &insert);
         }
+        let source = originals.get(&section.number).map_or("", String::as_str);
+        body.push_str(source);
         faithful.push_str(&fold(
             "sec",
             section,
-            &format!("{}{faithful_figures}", section.html),
+            &format!("{}{faithful_figures}{source}", section.html),
             true,
         ));
         main.push_str(&fold("sec", section, &body, true));

@@ -17,7 +17,7 @@ set-status ID STATUS
 run RUN-ID [--preview | --approved-plan SHA256]
 html --route R [--name N] [--out PATH]
 reader --route R [--out DIR | --plan-pins | --pin-new SHA256] [--figure-root DIR ...]
-textbook --route R [--prerequisites | --blind STEP [--after STEP] | --trace STEP | --plan-pins | --pin-new SHA256]
+textbook --route R [--prerequisites | --blind STEP [--after STEP] | --trace STEP | --plan-pins | --pin-new SHA256] [--figure-root DIR ...]
 excerpt --route R --target QUERY (--suggest | --plan | --reader PLAN_ID) [--mode MODE] [--max-cards N]
 rounds --job DIR
 list [--kind KIND] [--route R]
@@ -62,10 +62,11 @@ states describe record freshness. Translation and paper coverage require the ful
 
 Figure cards use `image` paths relative to the method harness root. By default these
 paths must stay inside the harness. To permit PNGs in specific sibling directories
-for a route-only build, repeat `--figure-root DIR` for each directory:
+for a route-only reader or rendered textbook, repeat `--figure-root DIR` for each directory.
 
 ```sh
 m reader --route R --figure-root ../figures --figure-root ../../../plots
+m textbook --route R --figure-root ../figures --plan-pins
 ```
 
 Pass an existing directory relative to the method root, or an absolute directory
@@ -161,8 +162,8 @@ the source text; `probe` holds a hand calculation for the reader. After rereadin
 `anchor MAP-ID` records the fingerprints.
 
 `[reader]` options in `harness.toml`: `inline_figures`, `ordered_reading`, `structured_facts`
-(`## Setup`, `## Proof`, `## In code` with `reader_code` on writing-harness facts), `fold_evidence`
-(not with appendices), `code_proofs`, `source_regions`, `claim_readings`,
+(`## Setup`, `## Proof`, `## In code` with `reader_code` on writing-harness facts), `fold_evidence`,
+`code_proofs`, `source_regions`, `claim_readings`,
 `require_code_walkthroughs`, `appendices`, `require_points`, `require_realizations`,
 `max_main_per_section` (default 2), `require_lineage`, `paragraph_ledger`.
 
@@ -304,7 +305,9 @@ holding the equation) or recorded in the ledger; figure and caption positions ar
 `none` gives the reason the paragraph holds no claim; `passage` names the passage that handles its
 claim. `fp` is the fingerprint of the paragraph text, so a changed translation reopens it. A ledger
 entry for a paragraph that has a passage, or for a missing paragraph, is an error.
-`PassageViews.check_paragraphs` checks and `paragraph_coverage` reports how each paragraph is handled.
+The full edition validates paragraph coverage against the translation. A route-only reader
+displays the recorded reasons, fingerprints and links to included passages. Without a translation
+it cannot check the fingerprints or certify that every paragraph was covered.
 
 ## Reverse staleness
 
@@ -334,8 +337,23 @@ Git.
 
 `[reader].source_regions` names a JSON file: `source` (the source card), `sha256` of the local PDF,
 and `sections` mapping each section ID to regions `[PDF page, left, top, right, bottom]` in PDF points
-from the top left, in reading order. The native reader reports this legacy feature as unavailable.
-Source locators with `pdf_page` can still link to the corresponding physical page of a local PDF.
+from the top left, in reading order. Use physical page numbers starting at 1 and keep continuations
+on the same or later pages. Section IDs are dotted numbers or lowercase words like `abstract`.
+The manifest and source card must pin the same SHA-256 as the PDF. Resolve the source card's
+`file` relative to the method root, inside the local workspace, without symlinks. Keep the
+manifest inside the method root.
+
+The full edition checks the section set against the translation and the first page against
+each recorded `pdf_page`. Route-only readers include the facsimiles when the selected route
+references the source. Textbook and excerpt builds omit this paper-wide appendix. Each included
+page is rasterized once at 144 dpi without annotations. Ordered PNG crops link back to the local
+PDF and are included in the edition hashes. Keep both the originals and rendered copies local.
+
+If a configured manifest or PDF is absent, inspect `READER-UNAVAILABLE` and restore the file
+before relying on the images. Invalid coordinates, mismatched fingerprints and exceeded limits
+stop publication. Limits include 1 MiB for the manifest, 2,048 regions, 128 MiB each for the PDF
+and combined PNGs, 16,777,216 pixels per page and 268,435,456 pixels each for all pages and crops.
+A source locator with `pdf_page` can link to a physical page even without a manifest.
 
 ## Selection and review planning
 
@@ -369,7 +387,41 @@ later:
   - {topic: 射影, where: 応用編, lookup: [直交射影]}
 ```
 
-Each use names one declared assumption or an ordered list of earlier claims. A teaching claim needs a nonempty 内容 or Statement and a chain of cited `requires` links (`[[ID]]`, `[[proof:ID]]` or `[[eq:LABEL]]` with an `equations` entry). A card marked `supplement: true` needs a registered use. The report keeps lookup terms for a subsequent book search. It does not adopt or expand external book cards. Limit each preparation file to 1 MiB and 2,048 uses, and the course to 4,096 cards.
+Each use names one declared assumption or an ordered list of earlier claims. A teaching claim needs a nonempty 内容 or Statement and a chain of cited `requires` links (`[[ID]]`, `[[proof:ID]]` or `[[eq:LABEL]]` with an `equations` entry). A card marked `supplement: true` needs a registered use. The report keeps lookup terms for a subsequent book search. Lookup terms alone never adopt a card. Limit each preparation file to 1 MiB and 2,048 uses, and the course to 4,096 cards.
+
+#### Include a reviewed Book supplement
+
+Use a registered `[book_harnesses.<namespace>]` entry and the selected route's proof-sensitive
+version. Review the exact statement, proof and prerequisites first. In a course with a preparation
+guide, add `book_basis` only to the specific claim that needs the source. An example for an A2 theorem follows.
+
+```yaml
+form: theorem
+book_basis:
+  ref: linear:projection
+  mode: inline
+  reason: Use the reviewed projection theorem with its original hypotheses.
+  version: "sha256:<reviewed 64-digit digest>"
+  bridge:
+    vector-addition: vectors
+```
+
+For `inline`, put only `{{book:statement}}` in the 内容 or Statement section. Include
+`{{book:proof}}` alone in 証明 or Proof if a proof was selected. Routed A1, A2 and A4 cards
+need the corresponding definition, theorem environment or example form. The bridge covers each
+direct requirement of the statement and selected proof. Map it to a declared assumption or an
+earlier card named by `requires`. Omit the bridge when there are no direct requirements.
+An unmapped Book mention stops inline expansion. The lesson accepts up to 8 MiB of expanded text.
+
+For `specialize`, write the adapted local statement and its own proof when applicable. An A1
+definition may justify a narrower assumption with `{restrict: reason}`. An A2 claim with a
+local proof may justify a replacement derivation with `{instead: reason}`. For `compare`, write
+a local statement and an explicit 注意 or Note section. Neither mode accepts inline markers.
+
+Inspect `books` in the prerequisites JSON for references, versions, selected proof IDs and bridge
+decisions without copying the source text. Only selected lesson cards are expanded in memory.
+Review the rendered lesson before sharing. A changed version blocks publication, and the command
+never refreshes a pin or writes an adopted statement back to a card.
 
 Use `--blind STEP` to read the prerequisites and the calculation's 導入 and 説明 without opening the code file or showing saved results. Check author-provided explanations for spoilers. With `--after EARLIER_STEP` the reader skips covered dependencies while retaining direct requirements other than that step.
 
@@ -386,3 +438,16 @@ Run `reader --route R --plan-pins` or `textbook --route R --plan-pins`. Compare 
 Use `method --root WORKSPACE rounds --job RELATIVE_JOB_DIR` for the workspace containing the PDF, existing job and outputs. The job's `source.json` must supply `pdf`, `sha256` and `pages`. A missing `plan.json` yields stage `plan`. Its `units` must cover the original pages in order, with each row naming a unique `id`, a nonempty `goal` and inclusive `first` and `last` pages.
 
 The command checks the original PDF digest and the saved file hashes and review chain in `accepted/UNIT/STAGE.json`. It returns the earliest outstanding `write`, `review`, `assemble` or `inspect` stage with its basis, or `checked` for a complete chain. A changed deliverable makes the relevant stage pending. Invalid worker identities or reviews by the author are errors. Use this result to inspect existing work. It does not assess a budget, dispatch a worker, accept a receipt or authorize publication.
+
+### Local literature links and a print edition
+
+Only qualified `references` and `evidence` may select a literature collection. Declare it inside the same workspace, for example in the Method harness.toml
+
+```toml
+[literature_harnesses]
+lit = "../Lantern"
+```
+
+With this entry, `references: [lit:reader]` is checked in Lantern. A missing mapping yields UNVERIFIED-LITERATURE. A missing registered card yields MISSING-LITERATURE. A local prerequisite must still resolve in the course. This check never searches a remote service.
+
+Use `textbook --route R --paper-report` to inspect the numbered card list, section headings, dependencies and print labels. `textbook --route R --tex` writes a plain-text LuaLaTeX edition to stdout. Keep it in a separate new directory under the Method root. After reviewing the file, compile it there with `lualatex --no-shell-escape lesson.tex` and check `textbook --route R --verify-paper DIR/lesson.aux`. Missing, duplicate, reordered or changed entries invalidate the check. It checks this edition's section numbers and page order. It does not assert agreement with an original publisher's pagination. Card content, including TeX snippets, is printed literally. Use the HTML reader for the figures, stored results and interactive details. Only the optional typesetting step needs TeX Live with LuaTeX-ja.

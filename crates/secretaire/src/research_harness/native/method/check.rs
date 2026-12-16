@@ -10,6 +10,8 @@ use super::{read, resolve, sequence, yaml_text, Card, Root, Yaml, FACT, GLUE, ID
 
 pub(super) mod claims;
 mod closed_formula;
+mod literature;
+pub(super) use literature::external;
 pub(super) mod passages;
 
 pub(super) const STATUSES: &[&str] = &["stated", "traced", "reproduced", "checked"];
@@ -138,9 +140,10 @@ pub(super) fn diagnostics_with_figures(
     }).collect::<Vec<_>>();
     let config: toml::Table = toml::from_str(&read(&root.path.join("harness.toml"))?)?;
     let mut books = passages::Books::new(root, &config);
+    let mut corpora = literature::Corpora::default();
     issues.extend(claims::diagnostics(root, &config)?);
     for (id, card) in &root.cards {
-        check_card(root, id, card, &config, &mut books, figures, &mut issues)?;
+        check_card(root, id, card, &config, &mut books, &mut corpora, figures, &mut issues)?;
     }
     let mut visited = HashSet::new();
     let mut stack = Vec::new();
@@ -157,6 +160,7 @@ pub(super) fn diagnostics_with_figures(
 
 fn check_card(
     root: &Root, id: &str, card: &Card, config: &toml::Table, books: &mut passages::Books<'_>,
+    corpora: &mut literature::Corpora,
     figures: Option<&super::reader::figures::Figures>,
     issues: &mut Vec<Issue>,
 ) -> Result<()> {
@@ -219,7 +223,13 @@ fn check_card(
             add(Warn, "DUP-REF", message("dup_ref", &[field]));
         }
         for target in references {
-            if root.card(target).is_none() {
+            if let Some((namespace, key)) = external(field, target) {
+                match corpora.contains(root, config, namespace, key)? {
+                    Some(true) => {}
+                    Some(false) => add(Err, "MISSING-LITERATURE", format!("{field}: {target}")),
+                    None => add(Warn, "UNVERIFIED-LITERATURE", format!("{target}: set [literature_harnesses].{namespace} to verify")),
+                }
+            } else if root.card(target).is_none() {
                 add(Err, "UNKNOWN-REF", format!("{field}: {target}"));
             } else if target == id && *field == "requires" {
                 add(Err, "SELF-EDGE", message("self_edge", &[]));

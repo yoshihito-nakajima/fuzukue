@@ -47,6 +47,7 @@ sha2 = "0.10"
 ring = "0.17"
 semver = { version = "1", features = ["serde"] }
 flate2 = "1"
+hayro = "0.8.0"
 hayro-syntax = { version = "0.8", default-features = false, features = ["std"] }
 tempfile = "3"
 unicode-normalization = "0.1"

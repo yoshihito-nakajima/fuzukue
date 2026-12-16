@@ -27,7 +27,7 @@ def prepare(root, binary):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(contents, encoding="utf-8")
 
-    put("Method/harness.toml", "title = 'Synthetic Method'\n")
+    put("Method/harness.toml", "title = 'Synthetic Method'\n[literature_harnesses]\nlit = '../Lantern'\n")
     put("Method/route/paper/route.yaml", "title: 検算の記録\nsections:\n- title: 結果\n  items: [run-toy]\n")
     put("Method/src/src-toy.md", """---
 id: src-toy

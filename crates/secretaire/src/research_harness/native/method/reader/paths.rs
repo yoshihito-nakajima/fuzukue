@@ -9,7 +9,7 @@ use super::super::check::passages::local_workspace;
 use super::super::{hash, read, Root, ID};
 use super::figures::FigureRoots;
 
-pub(super) fn local(root: &Path, base: &Path, name: &str) -> Result<PathBuf> {
+pub(in crate::research_harness::native::method) fn local(root: &Path, base: &Path, name: &str) -> Result<PathBuf> {
     walk_local(root, base, name, checked)
 }
 
@@ -66,7 +66,7 @@ pub(super) fn preflight(root: &Root, config: &toml::Table, figures: Option<&Figu
     let workspace = local_workspace(root);
     let workspace_path = |name: &str| local(workspace, &root.path, name);
     if let Some(reader) = config.get("reader") {
-        for field in ["claim_readings", "paragraph_ledger", "translation"] {
+        for field in ["claim_readings", "paragraph_ledger", "translation", "source_regions"] {
             if let Some(name) = reader.get(field).and_then(toml::Value::as_str) {
                 path(name)?;
             }
@@ -309,7 +309,8 @@ fn verify_previous(out: &Path, edition: Edition) -> Result<()> {
         let name = super::super::super::portable_path(entry.path().strip_prefix(out)?);
         if entry.file_type().is_dir() {
             ensure!(
-                ["assets", edition.asset_dir()].contains(&name.as_str()),
+                ["assets", edition.asset_dir()].contains(&name.as_str())
+                    || (edition != Edition::Textbook && name == "assets/original-sections"),
                 "READER-OUT: unmanaged directory {name}"
             );
             continue;
@@ -321,6 +322,8 @@ fn verify_previous(out: &Path, edition: Edition) -> Result<()> {
         if name != edition.manifest() {
             let managed = matches!(name.as_str(), "index.html" | "code.html")
                 || (edition == Edition::Full && name == "faithful.html")
+                || (edition != Edition::Textbook && name.strip_prefix("assets/original-sections/")
+                    .is_some_and(|n| n.ends_with(".png") && !n.contains('/')))
                 || name
                     .strip_prefix(edition.asset_dir())
                     .and_then(|name| name.strip_prefix('/'))

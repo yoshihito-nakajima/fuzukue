@@ -37,8 +37,10 @@ pub(super) fn build(
     let mut index = 0;
     while let Some(&id) = ids.get(index) {
         if let Some(card) = root.card(id) {
-            for (_, target) in references(card) {
-                add(&mut ids, &mut seen, target);
+            for (field, target) in references(card) {
+                if check::external(field, target).is_none() {
+                    add(&mut ids, &mut seen, target);
+                }
             }
             if card.kind() == "map" {
                 for data in sequence(card.get("passages")) {
@@ -98,15 +100,8 @@ pub(super) fn build(
             warnings.insert(format!("{} {}: {}", issue.code, issue.id, issue.message));
         }
     }
-    if let Some(reader) = config.get("reader") {
-        for option in ["paragraph_ledger", "source_regions", "fact_page"] {
-            if reader
-                .get(option)
-                .is_some_and(|value| value.as_bool() != Some(false))
-            {
-                warnings.insert(format!("READER-UNAVAILABLE {option}: ルート読本の対象外"));
-            }
-        }
+    if config.get("reader").and_then(|r| r.get("fact_page")).is_some_and(|v| v.as_bool() != Some(false)) {
+        warnings.insert("READER-UNAVAILABLE fact_page: ルート読本の対象外".into());
     }
 
     let mut renderer = Renderer {
@@ -189,6 +184,25 @@ pub(super) fn build(
         body.push_str("</section>");
     }
 
+    // A focused textbook or excerpt must not pull in the whole paper.
+    if study.is_none() {
+        if let Some(ledger) = original::route_ledger(root, config, &placed, &mut renderer.warnings)? {
+            toc.push_str("<li><a href=\"#paragraph-ledger\">段落表</a></li>");
+            body.push_str(&ledger);
+        }
+        let images = original::render(
+            root, config, original::Scope::Route(&ids),
+            &mut renderer.warnings, &mut renderer.artifacts,
+        )?;
+        if !images.is_empty() {
+            toc.push_str("<li><a href=\"#originals\">原文画像</a></li>");
+            body.push_str("<section id=\"originals\"><h2>原文画像</h2>");
+            for (_, region) in images {
+                body.push_str(&region);
+            }
+            body.push_str("</section>");
+        }
+    }
     let code = renderer.preview.evidence_page(&title, &ids)?;
     if renderer.preview.used_tex_fallback() {
         renderer
@@ -397,7 +411,9 @@ fn render_card<'a>(
     }
     let mut links = HashSet::new();
     for (field, target) in references(card).filter(|pair| links.insert(*pair)) {
-        let reference = if let Some(card) = renderer.root.card(target) {
+        let reference = if check::external(field, target).is_some() {
+            format!("外部文献 <code>{}</code>", escape(target))
+        } else if let Some(card) = renderer.root.card(target) {
             card_link(target, &card.text("title", target))
         } else {
             let warning = format!("READER-LINK {id}: {field} → {target} (カードなし)");

@@ -426,8 +426,8 @@ pub(super) fn spec(command: &str) -> Option<Spec> {
         "run" => Spec::new("ID [--preview | --approved-plan SHA256]", 1, 1, &["--approved-plan"], &["--preview"]),
         "excerpt" => Spec::new("--route NAME --target QUERY (--suggest | --plan | --reader PLAN_ID) [--mode MODE] [--max-cards N]", 0, 0,
             &["--route", "--target", "--mode", "--max-cards", "--reader"], &["--suggest", "--plan"]).requiring("--route"),
-        "textbook" => Spec::new("--route NAME [--prerequisites | --trace STEP | --blind STEP [--after STEP] | --plan-pins | --pin-new SHA256]", 0, 0,
-            &["--route", "--trace", "--blind", "--after", "--pin-new"], &["--prerequisites", "--plan-pins"]).requiring("--route"),
+        "textbook" => Spec::new("--route NAME [--prerequisites | --tex | --paper-report | --verify-paper AUX | --trace STEP | --blind STEP [--after STEP] | --plan-pins | --pin-new SHA256] [--figure-root DIR]...", 0, 0,
+            &["--route", "--trace", "--blind", "--after", "--pin-new", "--verify-paper"], &["--prerequisites", "--plan-pins", "--tex", "--paper-report"]).requiring("--route").repeatable("--figure-root"),
         "rounds" => Spec::new("--job DIR", 0, 0, &["--job"], &[]).requiring("--job"),
         "reader" => Spec::new("--route NAME [--out DIR | --plan-pins | --pin-new SHA256] [--figure-root DIR]...", 0, 0,
             &["--route", "--out", "--pin-new"], &["--plan-pins"])
