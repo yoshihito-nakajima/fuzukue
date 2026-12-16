@@ -1467,6 +1467,104 @@ fn review_batches_bind_context_and_owner_without_granting_credit() {
 }
 
 #[test]
+fn trial_checks_every_step_citation_against_declared_premises() {
+    let tmp = review_fixture();
+    let root = tmp.path();
+    let args = [
+        "book",
+        "trial-check",
+        "old",
+        "--route",
+        "r",
+        "--source-id",
+        "src",
+        "--source-text",
+        "source.txt",
+    ];
+    let proof = root.join("old/pool/math/answer.md");
+    let original = fs::read_to_string(&proof).unwrap();
+    fs::write(
+        root.join("old/pool/math/even.md"),
+        "---\nid: even\nkind: A1\n---\n## Definition\nAn even integer has the form $2k$.\n",
+    )
+    .unwrap();
+    for extra in ["even", "absent"] {
+        let text = original.replace(
+            "By definition [by: def].",
+            &format!("$2k+2=2(k+1)$ [by: def, {extra}]."),
+        );
+        fs::write(&proof, text).unwrap();
+        let before = snapshot(root);
+        let result = cli(root, &args);
+        assert!(!result.status.success());
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["checks"]["proof_citations"], false);
+        assert_eq!(report["approval_granted"], false);
+        assert_eq!(snapshot(root), before);
+    }
+    let fixed = original
+        .replace("requires: [def]", "requires: [def, even]")
+        .replace("By definition [by: def].", "$2k+2=2(k+1)$ [by: def, even].");
+    fs::write(&proof, fixed).unwrap();
+    assert_eq!(json(root, &args)["checks"]["proof_citations"], true);
+}
+
+#[test]
+fn source_packets_pin_only_fields_shared_by_the_whole_selection() {
+    let tmp = review_fixture();
+    let root = tmp.path();
+    let source_hash = "a".repeat(64);
+    for (id, edition) in [("map", "first"), ("second", "revised")] {
+        let text = format!("---\nid: {id}\nkind: C2\njob_scope: 偶数と奇数\nedition: {edition}\nsource_sha256: {source_hash}\nscope_audit: OUT\nadoption: not-adopted\nreason: appendix\nsources: [{{src: src, loc: p.4}}]\n---\n## 原著との差\n奇数の積を補足する。\n");
+        fs::write(root.join(format!("old/route/r/map/{id}.md")), text).unwrap();
+    }
+    fs::write(root.join("mapping.txt"), "map second").unwrap();
+    let before = snapshot(&root.join("old"));
+    let report = json(
+        root,
+        &[
+            "book",
+            "plan-review-batches",
+            "old",
+            "--route",
+            "r",
+            "--cards-file",
+            "mapping.txt",
+            "--role",
+            "source",
+            "--limits",
+            "4096",
+            "--out",
+            "output",
+        ],
+    );
+    let packet = root.join("output/packet-01");
+    let cards = fs::read_to_string(packet.join("cards.md")).unwrap();
+    assert!(cards.contains("edition: first") && cards.contains("edition: revised"));
+    assert!(!cards.contains("job_scope:") && !cards.contains("source_sha256:"));
+    assert_eq!(report["trials"][0]["sizes"][0], cards.chars().count());
+    let anchors = packet.join("anchors.md");
+    let shared: Value = serde_yaml::from_str(&fs::read_to_string(&anchors).unwrap()).unwrap();
+    assert_eq!(
+        shared,
+        serde_json::json!({"job_scope":"偶数と奇数","source_sha256":source_hash})
+    );
+    let ledger = [
+        "book",
+        "review-ledger",
+        "old",
+        "--route",
+        "r",
+        "--input",
+        "output",
+    ];
+    assert_eq!(json(root, &ledger)["checked"], 2);
+    assert_eq!(snapshot(&root.join("old")), before);
+    fs::write(anchors, "job_scope: changed\n").unwrap();
+    assert!(!cli(root, &ledger).status.success());
+}
+
+#[test]
 fn output_reviews_pin_omissions_and_reject_stale_copies() {
     let tmp = review_fixture();
     let root = tmp.path();

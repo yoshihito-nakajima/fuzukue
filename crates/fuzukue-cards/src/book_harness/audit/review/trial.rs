@@ -183,14 +183,20 @@ pub(in super::super) fn trial(root: &Path, book: &Book, args: &[String]) -> Resu
     let by = Regex::new(r"\[by:\s*([^\]]+)\]")?;
     let mut proof_ok = !proofs.is_empty();
     for card in proofs {
+        let required = card.refs("requires")?.into_iter().collect::<BTreeSet<_>>();
         let cites = by
             .captures_iter(card.field("steps"))
             .flat_map(|m| m.get(1).unwrap().as_str().split(',').map(str::trim))
+            .filter(|s| !s.is_empty())
             .collect::<BTreeSet<_>>();
+        // The old trial ran book.check first. Extra step citations and
+        // unknown prerequisites must fail even for proofs outside the route.
         proof_ok &= card.meta["proves"]
             .as_str()
-            .is_some_and(|s| book.items.contains_key(s))
-            && card.refs("requires")?.iter().all(|key| cites.contains(key));
+            .and_then(|id| book.items.get(id))
+            .is_some_and(|target| matches!(target.kind(), "A1" | "A2" | "A5"))
+            && cites == required
+            && required.iter().all(|id| book.items.contains_key(*id));
     }
     checks.insert("proof_citations", proof_ok);
     let matches = overlap(book, &texts)?;

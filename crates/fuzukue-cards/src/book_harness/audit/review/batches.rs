@@ -26,6 +26,7 @@ struct Input<'a> {
     route: &'a str,
     rows: Vec<Row>,
     context: BTreeMap<String, ReviewContext>,
+    shared: String,
 }
 
 fn context(card: &Item, id: &str, full: bool, solution: bool) -> String {
@@ -89,14 +90,34 @@ impl<'a> Input<'a> {
                 .map(String::as_str)
                 .filter(|id| pending.contains(id)),
         );
+        let selected = ordered
+            .into_iter()
+            .map(|id| {
+                let card = book
+                    .items
+                    .get(id)
+                    .with_context(|| format!("unknown target {id}"))?;
+                Ok((id, card))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Legacy lean-source packets move fields shared by the entire selection
+        // to the pinned anchors file. Keep that choice stable across all cuts.
+        let mut common = BTreeMap::new();
+        if !math {
+            let (_, first) = selected.first().context("empty selection")?;
+            for key in ["job_scope", "edition", "source_sha256"] {
+                let value = &first.meta[key];
+                if value.as_str().is_some_and(|s| !s.is_empty())
+                    && selected.iter().all(|(_, c)| &c.meta[key] == value)
+                {
+                    common.insert(key, value);
+                }
+            }
+        }
         let mut rows = Vec::new();
         let mut full = BTreeSet::new();
         let mut solutions = BTreeSet::new();
-        for id in ordered {
-            let card = book
-                .items
-                .get(id)
-                .with_context(|| format!("unknown target {id}"))?;
+        for (id, card) in selected {
             if !math {
                 ensure!(card.kind() == "C2", "source packets require C2 targets");
             } else {
@@ -108,6 +129,7 @@ impl<'a> Input<'a> {
             let mut metadata = card.meta.clone();
             metadata.as_object_mut().unwrap().retain(|key, _| {
                 !matches!(key.as_str(), "status" | "reviews" | "anchors")
+                    && !common.contains_key(key.as_str())
                     && (!math
                         || !matches!(
                             key.as_str(),
@@ -178,6 +200,14 @@ impl<'a> Input<'a> {
             route: &book.route.slug,
             rows,
             context: context_map,
+            shared: if common.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "# Shared by every REVIEW row in this packet\n\n{}\n",
+                    serde_yaml::to_string(&common)?
+                )
+            },
         })
     }
 
@@ -256,7 +286,7 @@ impl<'a> Input<'a> {
                 manifest["lean_math"] = json!(true);
             } else {
                 manifest["lean_source"] = json!(true);
-                let mut text = String::new();
+                let mut text = self.shared.clone();
                 for row in group {
                     let anchors = row.entry["anchor_versions"]
                         .as_object()
@@ -277,7 +307,15 @@ impl<'a> Input<'a> {
                     anchors = Some(text);
                 }
             }
-            let readme=format!("# {} review {}/{}\n\nReview only the {} REVIEW rows in cards.md. CONTEXT rows supply evidence. Keep these files immutable. Record findings separately, including any missing evidence. This packet carries no approval.\n",self.role,number+1,cuts.len(),group.len());
+            let mut readme = format!(
+                "# {} review {}/{}\n\nReview only the {} REVIEW rows in cards.md. CONTEXT rows supply evidence. Keep these files immutable. Record findings separately, including any missing evidence. This packet carries no approval.\n",
+                self.role, number + 1, cuts.len(), group.len()
+            );
+            if !self.shared.is_empty() {
+                readme.push_str(
+                    "\nRead the shared fields in anchors.md as part of every REVIEW row.\n",
+                );
+            }
             result.push(Group {
                 cards,
                 manifest,
