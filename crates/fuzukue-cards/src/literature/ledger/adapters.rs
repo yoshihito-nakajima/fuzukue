@@ -2,6 +2,8 @@
 //! No network access, credential handling, remote lookups or article downloads.
 use super::*;
 
+mod citations;
+
 const BATCH_LIMIT: usize = 2_000;
 
 fn optional_text(value: &Json) -> Result<Option<&str>> {
@@ -70,7 +72,7 @@ fn crossref(work: &Json) -> Result<(&str, Json)> {
 
 struct Hits<'a> {
     database: &'static str,
-    ids: Vec<&'a str>,
+    ids: Vec<Cow<'a, str>>,
     metadata: Mapping,
     total: &'a Json,
 }
@@ -108,7 +110,7 @@ fn hits<'a>(provider: &str, value: &'a Json) -> Result<Hits<'a>> {
                 .is_none(),
             "duplicate search hit"
         );
-        ids.push(id);
+        ids.push(Cow::Borrowed(id));
     }
     Ok(Hits {
         database,
@@ -160,7 +162,11 @@ pub(super) fn import(
         ids,
         metadata,
         total,
-    } = hits(provider, &value)?;
+    } = match provider {
+        "--pubmed" | "--pmc" => citations::summaries(provider, &value)?,
+        "--openalex" | "--crossref" => hits(provider, &value)?,
+        _ => bail!("expected --openalex, --crossref, --pubmed or --pmc"),
+    };
     let mut raw_ids = ids.join("\n");
     let mut id_hash = Fingerprint::default();
     id_hash.write_str(&raw_ids)?;

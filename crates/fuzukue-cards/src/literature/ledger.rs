@@ -509,7 +509,7 @@ pub(super) fn run(root: &Path, explicit: bool, args: &[String]) -> Result<bool> 
             record(root, &harness, search, hit, file)?;
             json!({"recorded":true})
         }
-        _ => bail!("expected ledger [SEARCH] --json | import SEARCH FILE [--openalex FILE | --crossref FILE] | screen SEARCH --batch FILE | screen SEARCH HIT include|exclude [REASON] | record SEARCH HIT FILE"),
+        _ => bail!("expected ledger [SEARCH] --json | import SEARCH FILE [--openalex FILE | --crossref FILE | --pubmed FILE | --pmc FILE] | screen SEARCH --batch FILE | screen SEARCH HIT include|exclude [REASON] | record SEARCH HIT FILE"),
     };
     println!("{result}");
     Ok(true)
