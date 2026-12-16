@@ -34,6 +34,9 @@ impl gpui_kit::Render for FilesTab {
             return v_flex().id("literature-reference").size_full().min_h_0()
                 .children(self.preview(cx)).into_any_element();
         }
+        if let Some(editor) = &self.slides {
+            return editor.clone().into_any_element();
+        }
         let bounds = self.measure_width(cx);
         let toolbar = self.toolbar(cx);
         let breadcrumbs = self.breadcrumb_bar(cx);
@@ -117,6 +120,8 @@ impl gpui_kit::Render for FilesTab {
             .child(bounds)
             .child(toolbar)
             .children(breadcrumbs)
+            .child(self.slide_actions(cx))
+            .children(self.slide_error.clone().map(|error| div().px_2().text_sm().child(error)))
             .child(
                 v_flex()
                     .flex_1()

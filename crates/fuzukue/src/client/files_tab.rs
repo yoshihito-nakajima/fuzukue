@@ -1,4 +1,5 @@
 mod location;
+pub(crate) mod slide_editor;
 mod view;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
@@ -87,6 +88,22 @@ pub(super) struct FilesPanes {
 }
 
 impl FilesPanes {
+    pub(super) fn slide_draft(&self, cx: &gpui_kit::App) -> bool {
+        [self.main(), self.right()].into_iter().flatten().any(|tab| tab.read(cx).protect_slides(cx))
+    }
+
+    pub(super) fn slide_busy(&self, cx: &gpui_kit::App) -> bool {
+        [self.main(), self.right()].into_iter().flatten().any(|tab| {
+            tab.read(cx).slides.as_ref().is_some_and(|s| s.read(cx).busy)
+        })
+    }
+
+    pub(super) fn slide_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        [self.main(), self.right()].into_iter().flatten().any(|tab| {
+            tab.read(cx).slides.as_ref().is_some_and(|s| s.read(cx).focus.contains_focused(window, cx))
+        })
+    }
+
     pub(super) fn main(&self) -> Option<&Entity<FilesTab>> {
         self.main.as_ref()
     }
@@ -195,6 +212,16 @@ impl Client {
     }
 
     pub(super) fn close_files(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = match pane {
+            Pane::Main => self.files_panes.main(),
+            Pane::Right => self.files_panes.right(),
+        };
+        if let Some(workspace) = tab.and_then(|tab| tab.read(cx).slides.clone()) {
+            if workspace.read(cx).protected() {
+                workspace.update(cx, |editor, cx| editor.exit(window, cx));
+                return;
+            }
+        }
         match pane {
             Pane::Main => {
                 self.files_panes.main = None;
@@ -261,6 +288,9 @@ pub(super) struct FilesTab {
     invalid_path: bool,
     row_scroll: UniformListScrollHandle,
     preview_scroll: ScrollHandle,
+    slides: Option<Entity<slide_editor::Workspace>>,
+    slide_task: Option<Task<()>>,
+    slide_error: Option<String>,
 }
 
 impl FilesTab {
@@ -304,6 +334,9 @@ impl FilesTab {
             invalid_path: false,
             row_scroll: UniformListScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
+            slides: None,
+            slide_task: None,
+            slide_error: None,
         };
         tab.load_listing(cx);
         tab
@@ -423,6 +456,10 @@ impl FilesTab {
         };
         if row.kind == EntryKind::Folder {
             self.navigate(Some(folder.at(row.key.path.clone())), window, cx);
+            return;
+        }
+        if row.name.to_ascii_lowercase().ends_with(".slides.json") {
+            self.open_slide_row(index, cx);
             return;
         }
         let file = row.key.document_id.as_ref().map(|id| DocumentFile {

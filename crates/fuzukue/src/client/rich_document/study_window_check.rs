@@ -11,6 +11,9 @@ pub(crate) fn run(png: PathBuf) -> Result<()> {
         png.extension().is_some_and(|e| e == "png") && !png.try_exists()?,
         "Choose a new .png path"
     );
+    if std::env::var_os("FUZUKUE_SHOT_SLIDES").is_some() {
+        return crate::files_tab::slide_editor::capture(png);
+    }
     let fixture = tempfile::tempdir()?;
     let path = fixture.path().join("garden-pdf.study.md");
     let source = include_str!("../../../../../tests/fixtures/study-reader/garden-pdf.study.md");
@@ -19,6 +22,16 @@ pub(crate) fn run(png: PathBuf) -> Result<()> {
         viewer.study.is_some(),
         "Fixture did not open in the study reader"
     );
+    capture(png, |_| viewer, |viewer, window| {
+        viewer.study.as_ref().is_some_and(|s| s.panes_ready(viewer.reader_wide(window)))
+    })
+}
+
+pub(crate) fn capture<V: gpui_kit::Render + 'static>(
+    png: PathBuf,
+    build: impl FnOnce(&mut gpui_kit::Context<V>) -> V + 'static,
+    ready: fn(&V, &mut gpui_kit::Window) -> bool,
+) -> Result<()> {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(30));
         eprintln!("Timed out waiting for the study window");
@@ -39,7 +52,7 @@ pub(crate) fn run(png: PathBuf) -> Result<()> {
             };
             let (handle, view) = gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("fuzukue study window check");
-                cx.new(|_| viewer)
+                cx.new(build)
             })
             .expect("open native study window");
             cx.activate(true);
@@ -52,11 +65,7 @@ pub(crate) fn run(png: PathBuf) -> Result<()> {
                         let image = cx.update(|cx| {
                             handle.update(cx, |_, window, cx| {
                                 let viewer = view.read(cx);
-                                if !viewer
-                                    .study
-                                    .as_ref()
-                                    .is_some_and(|s| s.panes_ready(viewer.reader_wide(window)))
-                                {
+                                if !ready(viewer, window) {
                                     return Ok(None);
                                 }
                                 let frame = window
@@ -77,7 +86,7 @@ pub(crate) fn run(png: PathBuf) -> Result<()> {
                             return Ok(());
                         }
                     }
-                    anyhow::bail!("Study text panes did not finish layout")
+                    anyhow::bail!("Window did not finish layout")
                 }
                 .await;
                 *completed.borrow_mut() = Some(capture);
