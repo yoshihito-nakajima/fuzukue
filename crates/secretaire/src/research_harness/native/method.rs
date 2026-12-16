@@ -429,7 +429,8 @@ pub(super) fn spec(command: &str) -> Option<Spec> {
             &["--suggest", "--plan", "--with-sources", "--check"]).requiring("--route").repeatable("--figure-root"),
         "textbook" => Spec::new("--route NAME [--lecture] [--prerequisites | --tex | --paper-report | --verify-paper AUX | --trace STEP | --blind STEP [--after STEP] | --plan-pins | --pin-new SHA256] [--figure-root DIR]...", 0, 0,
             &["--route", "--trace", "--blind", "--after", "--pin-new", "--verify-paper"], &["--prerequisites", "--plan-pins", "--tex", "--paper-report", "--lecture"]).requiring("--route").repeatable("--figure-root"),
-        "rounds" => Spec::new("--job DIR", 0, 0, &["--job"], &[]).requiring("--job"),
+        "rounds" => Spec::new("--job DIR [--next [--assist locate|compare] | --start PDF [--meter FILE] | --plan-file FILE | --accept RECEIPT] [--confirm SHA256]", 0, 0,
+            &["--job", "--assist", "--start", "--meter", "--plan-file", "--accept", "--confirm"], &["--next"]).requiring("--job"),
         "reader" => Spec::new("--route NAME [--out DIR | --plan-pins | --pin-new SHA256] [--figure-root DIR]...", 0, 0,
             &["--route", "--out", "--pin-new"], &["--plan-pins"])
             .requiring("--route").repeatable("--figure-root"),

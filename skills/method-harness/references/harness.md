@@ -21,7 +21,7 @@ textbook --route R [--prerequisites | --blind STEP [--after STEP] | --trace STEP
 textbook --route R --lecture [--plan-pins | --pin-new SHA256] [--figure-root DIR ...]
 excerpt --route R --target QUERY (--suggest | --plan | --reader PLAN_ID | --bundle PLAN_ID) [--mode MODE] [--max-cards N] [--with-sources] [--check] [--compare-output RUN=FILE]
 excerpt --route R --catalog TEXTBOOK_PIN EDITION... [--check]
-rounds --job DIR
+rounds --job DIR [--next [--assist locate|compare] | --start PDF [--meter FILE] | --plan-file FILE | --accept RECEIPT] [--confirm SHA256]
 list [--kind KIND] [--route R]
 search QUERY [--kind KIND]
 show ID...
@@ -449,7 +449,19 @@ Use `excerpt --route R --catalog TEXTBOOK_PIN PLAN_ID workbook:OTHER_PLAN_ID` to
 
 Use `method --root WORKSPACE rounds --job RELATIVE_JOB_DIR` for the workspace containing the PDF, existing job and outputs. The job's `source.json` must supply `pdf`, `sha256` and `pages`. A missing `plan.json` yields stage `plan`. Its `units` must cover the original pages in order, with each row naming a unique `id`, a nonempty `goal` and inclusive `first` and `last` pages.
 
-The command checks the original PDF digest and the saved file hashes and review chain in `accepted/UNIT/STAGE.json`. It returns the earliest outstanding `write`, `review`, `assemble` or `inspect` stage with its basis, or `checked` for a complete chain. A changed deliverable makes the relevant stage pending. Invalid worker identities or reviews by the author are errors. Use this result to inspect existing work. It does not assess a budget, dispatch a worker, accept a receipt or authorize publication.
+The command checks the original PDF digest and the saved file hashes and review chain in `accepted/UNIT/STAGE.json`. It returns the earliest outstanding `write`, `review`, `assemble` or `inspect` stage with its basis, or `checked` for a complete chain. A changed deliverable makes the relevant stage pending. Invalid worker identities or reviews by the author are errors. This default inspection is read-only and does not require a meter. No review command launches a worker, authorizes publication or infers success from the existence of a file.
+
+**Propose an assignment.** Add `--next` to read the shared weekly meter, current stage and live matching local drafts. A reply of `CHECKED` means that the saved chain still passes the local checks. A reply of `HOLD` means do not assign new work. For `READY`, inspect the reasons and coverage first and propose only the listed unit. The queue issues no reservation. Recheck before dispatch, especially when other jobs share the meter. For a bounded lookup or mechanical comparison add `--assist locate` or `--assist compare`. Assistance never substitutes for the responsible worker's result.
+
+The meter is a local JSONL file. Each line has `at` and `reset` in Unix seconds and `used` in weekly percentage points from the same account, in chronological order. The Method standard profile considers one-hour and ten-hour windows, gaps, rounding, a reserve for work in flight and the weekly reset. An observed or possible point in the most recent hour triggers a hold. Missing, invalid, expired or stale data also holds assignment. Never invent observations to get past a hold.
+
+The assignment proposes `role`, `task_class` and `family_hint`. Respect a fixed role setting. In automatic mode reassess the current task and select the newest available version within the appropriate family. Substantial writing or assembly suggests Astra, analysis and independent checks suggest Sol, and light location or comparison suggests Terra or Luna. The recorded model on an older receipt is historical evidence only.
+
+**Prepare a job and its plan.** All paths stay within the workspace. Keep the job in its own subdirectory. Use `--start PDF` to inspect a local PDF or a directory with exactly one PDF. The meter defaults to `local/review/book-pace.jsonl`. Pass `--meter FILE` at creation to use another local file. Preview the source hash, page count, related reading projects and destination. An existing job resumes with `--next`. To inspect a proposed plan use `--plan-file FILE` with the source `sha256` and the ordered `units` above. The source and plan are create-only.
+
+**Record an independently verified outcome.** Use `--accept RECEIPT` only with an actual worker's JSON result. It must provide the exact pending `stage`, `basis` and `unit` ID, the real `worker` and `model`, an explicit passing `result` of `pass`, a `report` path and a distinct list of workspace-relative `files` including the report. For writing include the text as a second file. Assembly requires distinct paths in `faithful`, `reader`, `appendices`, `lecture` and `checks`, all listed separately from the report. The reviewer must differ from the author. The final inspector must differ from the assembler. Confirm their identities and the contents independently. The CLI validates the declarations and hashes, not personal identity or the truth of a report.
+
+All three operations preview by default. Inspect the inputs, destination, proposed bytes or digests, and any previous receipt. Only after explicit authorization for this exact proposal, repeat the same command adding `--confirm SHA256` using the returned `confirmation`. A changed version requires a fresh review. Never automate confirmation or pass receipt operations to `read-batch`. A replaced stale receipt is preserved beside the current receipt under its digest. After recording, run the default inspection again.
 
 ### Local literature links and a print edition
 

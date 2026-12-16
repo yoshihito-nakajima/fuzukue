@@ -22,6 +22,8 @@ m excerpt --route "$route" --target "$query" --mode standard --max-cards 12 --pl
 
 Review `target`, `cards`, `why`, `omitted`, `proofs`, `calculations` and `source_locations`. Check any missing evidence in the complete reader. The selection is a preview. For an existing local review job, use `secretaire research-harness method --root WORKSPACE rounds --job JOB` to inspect the next stage without changing a receipt. See [selection and review planning](references/harness.md#selection-and-review-planning).
 
+Use `rounds --job JOB --next` for one budget-aware proposal. Keep fixed roles and re-evaluate automatic routing on each task. Stop on `HOLD`. The job, plan and receipt commands are previews until explicitly confirmed. Never generate a passing receipt on another worker’s behalf. See [local review jobs](references/harness.md#inspect-a-local-review-job).
+
 Use `textbook --lecture` for a continuous course. After reviewing a selection, use `excerpt --reader PLAN_ID` for the reading edition or `--bundle PLAN_ID` for code ranges. Review the source file list separately before adding `--with-sources`. Use `--check` to verify published copies and `--catalog` to link them to a pinned textbook. See [lecture and verified excerpts](references/harness.md#lecture-and-verified-excerpts).
 
 To read a reviewed selection locally, repeat the same options with `--reader "$plan_id"` in place of `--plan`. Stop if the selection changed or exceeds the budget. Read the selected cards in `index.html` and their supporting evidence in `code.html`.

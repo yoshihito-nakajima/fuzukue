@@ -1,4 +1,5 @@
-//! Read-only selection and review planning. Publication revalidates the selection.
+//! Selection and review planning. Publication revalidates the selection.
+mod rounds;
 use super::{hash, json_tokens, reader, sequence, Args, Json, ID};
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
@@ -12,7 +13,7 @@ use std::{
 pub(super) fn command(command: &str, path: &Path, args: &Args<'_>) -> Result<i32> {
     let root = path.canonicalize()?;
     let data = if command == "rounds" {
-        pending(&root, args.get("--job").context("missing job")?)?
+        rounds::command(&root, args)?
     } else {
         let project = reader::load_local(&root)?;
         return reader::textbook::publication::command(&project, args);
@@ -67,27 +68,7 @@ fn record(path: &Path) -> Result<(Json, String)> {
     Ok((serde_json::from_slice(&data)?, hash(data)))
 }
 
-fn pending(workspace: &Path, name: &str) -> Result<Json> {
-    let job = local(workspace, name)?;
-    ensure!(job.is_dir(), "missing job");
-    let (source, _) = record(&local(&job, "source.json")?)?;
-    let pdf = local(
-        workspace,
-        source["pdf"].as_str().context("missing PDF path")?,
-    )?;
-    let sha = digest(&pdf)?;
-    ensure!(source["sha256"] == sha, "Method source PDF changed");
-    let pages = source["pages"]
-        .as_u64()
-        .filter(|n| *n > 0)
-        .context("invalid page count")?;
-    let plan_path = local(&job, "plan.json")?;
-    if !plan_path.try_exists()? {
-        return Ok(
-            json!({"stage":"plan","unit":{"id":"paper","first":1,"last":pages},"basis":sha}),
-        );
-    }
-    let (plan, plan_sha) = record(&plan_path)?;
+fn validate_plan<'a>(plan: &'a Json, sha: &str, pages: u64) -> Result<&'a Vec<Json>> {
     ensure!(plan["sha256"] == sha, "plan belongs to a different PDF");
     let units = plan["units"].as_array().context("missing units")?;
     let (mut first, mut end, mut ids) = (0, 0u64, BTreeSet::new());
@@ -111,6 +92,71 @@ fn pending(workspace: &Path, name: &str) -> Result<Json> {
         (first, end) = (a, b);
     }
     ensure!(end == pages, "missing final pages");
+    Ok(units)
+}
+
+fn validate_receipt<'a>(rec: &'a Json, id: &str, stage: &str, author: &str) -> Result<&'a str> {
+    let files = rec["files"]
+        .as_object()
+        .context("missing receipt file hashes")?;
+    let report = rec["report"].as_str().context("missing review report")?;
+    ensure!(
+        files.contains_key(report),
+        "report is not part of the receipt"
+    );
+    if stage == "write" {
+        ensure!(files.len() >= 2, "writing requires the text and report");
+    }
+    if stage == "assemble" {
+        let mut names = BTreeSet::from([report]);
+        for key in ["faithful", "reader", "appendices", "lecture", "checks"] {
+            let name = rec[key].as_str().context("missing assembly output")?;
+            ensure!(
+                files.contains_key(name) && names.insert(name),
+                "missing or duplicate assembly output"
+            );
+        }
+    }
+    let worker = rec["worker"].as_str().context("missing worker")?;
+    ensure!(
+        rec["unit"] == id
+            && rec["result"] == "pass"
+            && rec["stage"] == stage
+            // The recorded model is provenance. A fixed role can use a
+            // different family and old approvals survive version changes.
+            && rec["model"].as_str().is_some_and(|s| !s.is_empty() && s.len()<=256
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b)))
+            && rec.get("role").is_none_or(|r| r==stage)
+            && rec.get("assistance_only").is_none_or(|v| v==false)
+            && !worker.trim().is_empty()
+            && worker != author,
+        "invalid or non-independent receipt: {id}/{stage}"
+    );
+    Ok(worker)
+}
+
+fn pending(workspace: &Path, name: &str) -> Result<Json> {
+    let job = local(workspace, name)?;
+    ensure!(job.is_dir(), "missing job");
+    let (source, _) = record(&local(&job, "source.json")?)?;
+    let pdf = local(
+        workspace,
+        source["pdf"].as_str().context("missing PDF path")?,
+    )?;
+    let sha = digest(&pdf)?;
+    ensure!(source["sha256"] == sha, "Method source PDF changed");
+    let pages = source["pages"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .context("invalid page count")?;
+    let plan_path = local(&job, "plan.json")?;
+    if !plan_path.try_exists()? {
+        return Ok(
+            json!({"stage":"plan","unit":{"id":"paper","first":1,"last":pages},"basis":sha}),
+        );
+    }
+    let (plan, plan_sha) = record(&plan_path)?;
+    let units = validate_plan(&plan, &sha, pages)?;
     let whole = json!({"id":"paper","first":1,"last":pages,"goal":"原著全体と実装のつながり"});
     let mut reviewed = Vec::<String>::new();
     for unit in units.iter().chain([&whole]) {
@@ -142,34 +188,7 @@ fn pending(workspace: &Path, name: &str) -> Result<Json> {
                     return Ok(next());
                 }
             }
-            let report = rec["report"].as_str().context("missing review report")?;
-            ensure!(
-                files.contains_key(report),
-                "report is not part of the receipt"
-            );
-            if stage == "write" {
-                ensure!(files.len() >= 2, "writing requires the text and report");
-            }
-            if stage == "assemble" {
-                let mut names = BTreeSet::from([report]);
-                for key in ["faithful", "reader", "appendices", "lecture", "checks"] {
-                    let name = rec[key].as_str().context("missing assembly output")?;
-                    ensure!(
-                        files.contains_key(name) && names.insert(name),
-                        "missing or duplicate assembly output"
-                    );
-                }
-            }
-            let worker = rec["worker"].as_str().context("missing worker")?;
-            ensure!(
-                rec["unit"] == id
-                    && rec["result"] == "pass"
-                    && rec["stage"] == stage
-                    && rec["model"] == "gpt-6.2-sol"
-                    && !worker.trim().is_empty()
-                    && worker != author,
-                "invalid or non-independent receipt: {id}/{stage}"
-            );
+            let worker = validate_receipt(&rec, id, stage, &author)?;
             author = worker.to_owned();
             basis = rev;
         }
