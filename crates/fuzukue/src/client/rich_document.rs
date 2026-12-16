@@ -3,6 +3,7 @@ use crate::sizes::touch_button;
 pub(super) mod diagram;
 mod citations;
 mod figures;
+mod pdf_annotation;
 mod reader;
 mod remote;
 #[cfg(all(target_os = "linux", feature = "headless-shot"))]
@@ -219,6 +220,8 @@ impl Viewer {
 
     pub(super) fn has_unsaved_changes(&self, cx: &App) -> bool {
         self.source_is_dirty(cx) || self.edit.as_ref().is_some_and(|edit| edit.is_dirty(cx))
+            || self.remote.as_ref().and_then(|remote| remote.annotations.as_ref())
+                .is_some_and(pdf_annotation::Annotations::editing)
     }
 
     pub(super) fn tab_focus(&self, cx: &App) -> Option<gpui_kit::FocusHandle> {

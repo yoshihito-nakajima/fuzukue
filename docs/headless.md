@@ -93,6 +93,8 @@ HTTP と HTTPS は隔離した PATH の `xdg-open` に渡った引数を検査�
 
 `scripts/shot.sh tests/shots/save-conflict.json` は、原稿に外部の変更を加え、保存時の競合、差分、下書きのコピーと TeX の子ファイルの競合を検査します。
 
+`scripts/shot.sh tests/shots/pdf-annotation.json` は、ファイルから開いた架空の PDF で「ハイライト」から緑を選び、文字をドラッグして日本語メモを保存します。同じハイライトを開いてメモを修正し、タブを閉じて開き直してから復元と削除を確認します。PDF のバイト列も照合します。画像は `pdf-annotation-note.png`、`pdf-annotation-highlight.png`、`pdf-annotation-reopened.png` です。Windows 実機では日本語 IME の候補の位置と確定、タッチでの色選択と文字範囲の指定、高 DPI とリサイズ後の座標、同じ PDF での Ctrl+クリックによる SyncTeX の逆引きと注釈の共存を確認してください。
+
 原稿に外部の変更を加えた後、保存時の競合を `document-save-conflict.png`、差分を `document-save-compare.png`、下書きのコピーの保存先を `document-save-copy.png` に撮影します。コピーが手元の編集内容と一致し、再読み込みで外部の変更が反映されることも検査します。TeX の子ファイルの競合と差分は `paper-editor-child-conflict.png` に保存します。
 
 同じシナリオでファイル一覧から `paper-editor.tex` を開き、SudaRe が `\input` と `\include` の両方の数式を表示することを確認します。`paper-editor-numbering.png` では、節 1 と小節 1.1、ファイルをまたぐ前方参照、補題 1.1、式 (1) と (2)、未解決の参照 `??` を確認します。`align` の `\notag` を付けた行には番号が付きません。

@@ -2591,7 +2591,10 @@ impl PdfView {
                             .bg(fill)
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, event, window, cx| {
-                                if plain_pointer_click(event) && let Some(cb) = this.on_highlight.clone() {
+                                if plain_pointer_click(event)
+                                    && !matches!(event, gpui::ClickEvent::Mouse(event) if event.up.modifiers.secondary(cx))
+                                    && let Some(cb) = this.on_highlight.clone()
+                                {
                                     cb(id, window, cx);
                                 }
                             }));
@@ -2880,7 +2883,7 @@ impl PdfView {
                 .text_color(style.header_fg)
                 .bg(mark_bg)
                 .hover(|s| s.bg(style.placeholder_bg))
-                .child("✎")
+                .child(locale.text("pdf-highlight-label"))
                 .child(div().w(px(12.0)).h(px(2.0)).rounded(px(1.0)).bg(active))
                 .on_click(cx.listener(|this, _, _window, cx| this.toggle_select_mode(cx)))
                 .tooltip(self.tip(locale.text("pdf-highlight")));
@@ -2962,8 +2965,8 @@ impl PdfView {
                     .flex()
                     .flex_row()
                     .gap(px(2.0))
-                    .child(pen)
-                    .child(area)
+                    .children(self.on_create.is_some().then_some(pen))
+                    .children(self.on_create_area.is_some().then_some(area))
                     .children(dropdown),
             )
         };
@@ -3126,7 +3129,7 @@ impl PdfView {
                 }
                 // ⌘⇧H: toggle highlight mode.
                 #[cfg(feature = "markup")]
-                if secondary && ev.keystroke.modifiers.shift && key == "h" {
+                if secondary && ev.keystroke.modifiers.shift && key == "h" && this.on_create.is_some() {
                     this.toggle_select_mode(cx);
                     return;
                 }
