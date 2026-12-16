@@ -567,3 +567,53 @@ fn print_edition_is_literal_and_aux_labels_bind_card_versions() {
     put(&root, "pool/toy.md", &body.replace("41", "42"));
     invoke(&root, &args, "", false);
 }
+
+#[test]
+fn installation_audit_matches_every_bundled_asset_and_refuses_legacy_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    ok(root, &["export-skills", "skills"]);
+    ok(root, &["export-worker-skills", "workers"]);
+    let check = ["audit-skills", "--assets", "skills", "--workers", "workers"];
+    let info: Value = serde_json::from_str(&ok(root, &check)).unwrap();
+    assert_eq!(
+        info["families"],
+        json!(["book", "literature", "method", "slide", "writing"])
+    );
+    let exported = walkdir::WalkDir::new(root.join("skills"))
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|e| e.file_type().is_file() && e.file_name() != "fuzukue-server-path.txt")
+        .count();
+    assert_eq!(info["files"], exported);
+    for path in [
+        "book-harness/SKILL.md",
+        "method-harness/assets/native.toml",
+        "writing-harness/assets/comment-layer.js",
+        "literature-harness/SKILL.md",
+        "slide-harness/SKILL.md",
+    ] {
+        assert!(root.join("skills").join(path).is_file(), "{path}");
+    }
+    assert_eq!(info["sha256"].as_str().unwrap().len(), 64);
+    let legacy = "skills/method-harness/scripts/method.py";
+    put(root, legacy, "never run this");
+    invoke(root, &check, "", false);
+    fs::remove_file(root.join(legacy)).unwrap();
+    fs::remove_dir(root.join("skills/method-harness/scripts")).unwrap();
+    let skill = root.join("workers/writing-harness/SKILL.md");
+    let original = fs::read(&skill).unwrap();
+    fs::write(&skill, "wrong").unwrap();
+    invoke(root, &check, "", false);
+    fs::write(&skill, &original).unwrap();
+    put(
+        root,
+        "workers/unrelated/SKILL.md",
+        "not part of this bundle",
+    );
+    ok(root, &check);
+    let guide = root.join("skills/method-harness/references/harness.md");
+    fs::rename(&guide, root.join("external.md")).unwrap();
+    std::os::unix::fs::symlink(root.join("external.md"), guide).unwrap();
+    invoke(root, &check, "", false);
+}

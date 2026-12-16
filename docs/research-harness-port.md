@@ -16,7 +16,7 @@ These commands run without Python. Method `run` executes the command recorded in
 The packaged `fuzukue-server research-harness` command also runs `book`, `slide` and `literature` in-process. Move the root flag after the family name, as in `fuzukue-server research-harness book --root WORKSPACE structure BOOK`. For Literature use a relative corpus root and consult the [Literature skill](../skills/literature-harness/SKILL.md) for the ledger operations. All five exported skills include the path to this executable.
 
 - For Book extracts, verify inherited page ranges against the donor's original version and confirmation record. For Method excerpts, use `--plan` to check a section, proof, equation or code line before rendering.
-- For trusted Writing decks, `build --typeset pdflatex --incremental` reuses verified PDFs per output. Rebuild without this flag after changes to external fonts, packages or other untracked inputs. See [outputs and editor](../skills/writing-harness/references/outputs-and-editor.md).
+- For trusted Writing decks, `build --typeset pdflatex --incremental` reuses verified PDFs per output. Plain Japanese documents using upLaTeX or pLaTeX can also qualify after verification of the DVI and converter inputs. Rebuild without this flag after changes to external fonts, packages or other untracked inputs. See [outputs and editor](../skills/writing-harness/references/outputs-and-editor.md).
 - For Literature, `fetch crossref|openalex|pubmed|pmc --query TEXT --out NAME` and `fetch pubmed|pmc --ids ID[,ID...] --out NAME` only preview the request by default. A public selection needs explicit authorization and `--online`. Review the file and import separately.
 
 Use `method --root DIR run ID --preview` to inspect a selected run, then `run ID --approved-plan SHA256` only after approval of the exact command. The token covers the executable, working directory, cards, declared files, configuration and previous record. The unflagged form executes immediately. A separate `comment-layer PAGE --out COPY` requires a fresh destination.
@@ -36,6 +36,10 @@ cli="$HOME/.fuzukue-dev/research-harness"
 "$cli" export-worker-skills ./worker-skills --launcher "$cli"
 "$cli" guide method
 ```
+
+Check a deployed bundle with `fuzukue-server research-harness audit-skills --assets DIR --workers WORKERS`. If the guides were exported for a launcher, add the same `--launcher ABSOLUTE_PATH`. Both directory checks are optional. This read-only command compares bytes, rejects symlinks and unexpected files inside managed skills, and reports counts and a bundle digest. It ignores unrelated skills in the same profile. It runs only on request or during the package smoke test.
+
+Literature supports local `comments`, ordered `excerpt` selections and a read-only `grounding CLAIM...` report. Only the selected support fields are searched. Records of human decisions remain separate. See the [Literature guide](../skills/literature-harness/SKILL.md#reader-notes-and-excerpts).
 
 The concise instructions keep larger guides out of the initial worker snapshot. Use `fuzukue-server research-harness guide method` or `fuzukue-server research-harness guide writing references/cards.md` on demand. Only embedded Markdown is available. The detailed skill examples use the full binary command. The [Literature skill](../skills/literature-harness/SKILL.md) describes single-pass trusted deck binding with `--native-fingerprints` and offline search.
 

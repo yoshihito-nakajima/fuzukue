@@ -11,6 +11,7 @@ mkdir -p -- "$stage/method/route/smoke" "$stage/book/cards" "$stage/slides/cards
 export PATH=
 "$exe" research-harness export-skills "$stage/skills"
 "$exe" research-harness export-worker-skills "$stage/workers"
+"$exe" research-harness audit-skills --assets "$stage/skills" --workers "$stage/workers"
 for family in book literature method slide writing; do
     [[ $("$exe" research-harness "$family" --help) == *" $family "* ]]
     worker="$stage/workers/$family-harness/SKILL.md"
@@ -74,6 +75,13 @@ printf 'name = "Smoke corpus"\n' > "$stage/corpus/harness.toml"
     "$exe" research-harness literature --root corpus status
     "$exe" research-harness literature --root corpus compare --json
     "$exe" research-harness literature --root corpus ledger --json
+    printf 'A local note.\n' > corpus/note.md
+    "$exe" research-harness literature --root corpus comments --save note.md
+    "$exe" research-harness literature --root corpus comments
+    printf '%s\n' '- id: arc' > corpus/pool/items.yaml
+    "$exe" research-harness literature --root corpus excerpt create geometry arc
+    "$exe" research-harness literature --root corpus excerpt show geometry
+    "$exe" research-harness literature --root corpus grounding example
     "$exe" research-harness literature --root corpus export
     "$exe" research-harness literature --root corpus search example --limit 1
     "$exe" research-harness literature --root corpus diagram example

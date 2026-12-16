@@ -59,6 +59,7 @@ const ASSETS: &[(&str, &[u8])] = assets![
 
 const FAMILIES: &[&str] = &["book", "literature", "method", "slide", "writing"];
 mod worker;
+mod audit;
 
 pub(crate) fn stage(dir: &Path) -> Result<()> {
     for (name, bytes) in ASSETS {
@@ -147,6 +148,7 @@ pub fn cli(args: impl Iterator<Item = OsString>) -> Result<()> {
     let usage = native::USAGE;
     match args.as_slice() {
         [flag] if flag == OsStr::new("--help") => println!("{usage}"),
+        [command, options @ ..] if command == OsStr::new("audit-skills") => audit::check(options)?,
         [command, family, rest @ ..] if command == OsStr::new("guide") && rest.len() <= 1 => {
             worker::guide(family, rest.first().map(OsString::as_os_str))?;
         }
