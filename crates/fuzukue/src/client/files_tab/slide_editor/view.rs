@@ -14,6 +14,15 @@ fn paint(value: &str) -> Hsla {
 pub(super) fn scale([w, h]: [f32; 2]) -> f32 {
     ((w - 28.) / 960.).min((h - 28.) / 540.).clamp(0.05, 3.)
 }
+// Screen coordinates increase downwards, so positive angles rotate clockwise.
+pub(super) fn arrow_points(w: f64, h: f64, degrees: f64) -> [(f64, f64); 7] {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    [(0., 0.28), (0.72, 0.28), (0.72, 0.), (1., 0.5),
+     (0.72, 1.), (0.72, 0.72), (0., 0.72)].map(|(x, y)| {
+        let (x, y) = ((x - 0.5) * w, (y - 0.5) * h);
+        (x * cos - y * sin, x * sin + y * cos)
+    })
+}
 fn short(s: &str) -> String {
     s.chars().take(72).collect()
 }
@@ -424,6 +433,9 @@ impl Workspace {
                         ),
                     );
             }
+            if i.kind == "arrow" {
+                pane = pane.child(control("rotate-arrow", RotateArrow));
+            }
             if i.kind == "image" {
                 pane = pane
                     .child(self.tool("replace", Replace, cx))
@@ -570,7 +582,10 @@ impl Workspace {
     }
     fn content(&self, i: &Item, w: f64, h: f64, f: f32) -> impl IntoElement {
         let unit = |v: f64| px(v as f32 * f);
-        let mut body = div().relative().size_full().overflow_hidden();
+        let mut body = div().relative().size_full();
+        if i.kind != "arrow" {
+            body = body.overflow_hidden();
+        }
         let ink = paint(&i.color);
         if i.kind == "arrow" {
             let color = if i.fill == "none" {
@@ -578,38 +593,26 @@ impl Workspace {
             } else {
                 paint(&i.fill)
             };
+            let side = (w * w + h * h).sqrt() as f32 * f;
+            let points = arrow_points(w, h, i.rotate);
             body = body.child(
                 canvas(
                     |_, _, _| (),
                     move |b, (), window, _| {
                         let mut path = PathBuilder::fill();
-                        for (n, (x, y)) in [
-                            (0., 0.28),
-                            (0.72, 0.28),
-                            (0.72, 0.),
-                            (1., 0.5),
-                            (0.72, 1.),
-                            (0.72, 0.72),
-                            (0., 0.72),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            let p = point(b.left() + b.size.width * x, b.top() + b.size.height * y);
-                            if n == 0 {
-                                path.move_to(p)
-                            } else {
-                                path.line_to(p)
-                            }
+                        for (n, (x, y)) in points.into_iter().enumerate() {
+                            let p = point(b.left() + b.size.width * 0.5 + px(x as f32 * f),
+                                          b.top() + b.size.height * 0.5 + px(y as f32 * f));
+                            if n == 0 { path.move_to(p) } else { path.line_to(p) }
                         }
                         path.close();
-                        if let Ok(p) = path.build() {
-                            window.paint_path(p, color)
-                        }
+                        if let Ok(p) = path.build() { window.paint_path(p, color) }
                     },
                 )
                 .absolute()
-                .size_full(),
+                .left(px((w as f32 * f - side) / 2.))
+                .top(px((h as f32 * f - side) / 2.))
+                .w(px(side)).h(px(side)),
             );
         } else if i.fill != "none" {
             body = body.child(
@@ -805,7 +808,7 @@ impl gpui_kit::Render for Workspace {
         let m = &self.model;
         let locked =
             m.deck().slides.iter().flat_map(|s| &s.items).any(|i| {
-                i.rotate != 0. || (i.kind == "image" && i.src.is_empty()) || i.kind == "raw"
+                (i.rotate != 0. && i.kind != "arrow") || (i.kind == "image" && i.src.is_empty()) || i.kind == "raw"
             });
         let bar = h_flex()
             .id("slides-strip")

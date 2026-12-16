@@ -39,6 +39,7 @@ pub(super) enum Action {
     Ink(&'static str),
     Fill(&'static str),
     Bold,
+    RotateArrow,
     Size(f64),
     Justify(&'static str),
     Crop(Option<usize>),
@@ -314,6 +315,9 @@ impl Model {
             }
             Ink(value) => return self.modify(|i| i.color = value.into()),
             Fill(value) => return self.modify(|i| i.fill = value.into()),
+            RotateArrow => return self.modify(|i| {
+                if i.kind == "arrow" { i.rotate = (i.rotate + 90.).rem_euclid(360.); }
+            }),
             Bold => {
                 let bold = !self.first().is_some_and(|i| i.bold);
                 return self.modify(|i| i.bold = bold);

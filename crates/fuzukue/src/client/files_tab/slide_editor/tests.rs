@@ -366,3 +366,25 @@ fn slide_editor_native_input_save_and_draft_guard() -> Result<()> {
     assert_eq!(storage::local(target)?.0.slides[0].items[0].text, "観測");
     Ok(())
 }
+
+#[test]
+fn slide_editor_arrow_rotation_geometry_and_history() -> Result<()> {
+    for (angle, expected) in [(0., (50., 0.)), (90., (0., 50.)), (180., (-50., 0.)), (270., (0., -50.))] {
+        let points = view::arrow_points(100., 20., angle);
+        assert!((points[3].0 - expected.0).abs() < 1e-9);
+        assert!((points[3].1 - expected.1).abs() < 1e-9);
+        for (x, y) in points {
+            assert!(x.abs() <= 100_f64.hypot(20.) / 2.);
+            assert!(y.abs() <= 100_f64.hypot(20.) / 2.);
+        }
+    }
+    let mut m = Model::new(blank(Locale::JAPANESE), true)?;
+    m.apply(Insert("arrow"))?;
+    m.apply(RotateArrow)?;
+    assert_eq!(m.first().unwrap().rotate, 90.);
+    m.apply(Undo)?;
+    assert_eq!(m.slide().items[0].rotate, 0.);
+    m.apply(Redo)?;
+    assert_eq!(m.slide().items[0].rotate, 90.);
+    Ok(())
+}
