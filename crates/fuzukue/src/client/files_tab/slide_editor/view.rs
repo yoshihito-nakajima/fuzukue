@@ -4,8 +4,8 @@ use fuzukue_reading::deck::Item;
 use gpui_kit::{
     canvas,
     component::{v_flex, ActiveTheme as _},
-    img, point, rgb, AnyElement, ClickEvent, FontWeight, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder,
+    img, point, rgb, AnyElement, ClickEvent, Div, FontWeight, Hsla, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Stateful,
 };
 const BLUE: u32 = 0x2563eb;
 fn paint(value: &str) -> Hsla {
@@ -34,13 +34,13 @@ enum Tool {
     Edit(Field),
     Apply,
     Cancel,
-    Back,
     Inspector,
     Image,
     Replace,
     Save(Format, bool),
     Open,
     Layer(usize),
+    Resume(usize),
 }
 
 impl Workspace {
@@ -48,6 +48,7 @@ impl Workspace {
         use Action::*;
         let selecting = self.field.is_none() && self.drag.is_none();
         !self.busy
+            && self.mode() == Mode::Edit
             && match tool {
                 Tool::PasteObjects => selecting && self.model.can_paste(),
                 Tool::Change(CopyObjects | DuplicateObjects | Nudge(..)) => {
@@ -67,9 +68,16 @@ impl Workspace {
         }
         self.notice = None;
         cx.notify();
-        if matches!(tool, Back) {
-            self.exit(w, cx);
-            return;
+        if let Resume(page) | Change(Action::Go(page)) = tool {
+            if self.field.is_none() {
+                if self.visit(page, cx) {
+                    if self.width < 640. && self.field.is_none() {
+                        self.panel = false;
+                    }
+                    self.restore_focus(w, cx);
+                }
+                return;
+            }
         }
         if matches!(tool, Cancel) {
             if self
@@ -186,6 +194,206 @@ impl Workspace {
     fn tool(&self, name: &str, tool: Tool, cx: &Context<Self>) -> AnyElement {
         self.button(name, self.label(name), tool, cx)
     }
+
+    fn strip_button(
+        id: &'static str,
+        label: &'static str,
+        text: &'static str,
+        selected: Option<bool>,
+        enabled: bool,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let accent = cx.theme().accent;
+        let button = div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .role(gpui_kit::Role::Button)
+            .aria_label(label)
+            .min_h(px(30.))
+            .min_w(px(30.))
+            .px_2()
+            .flex()
+            .flex_none()
+            .justify_center()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .text_sm()
+            .child(text)
+            // Keep the textarea focused until the click checks its marked text.
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
+            .when(enabled, |button| {
+                button
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(accent))
+                    .focus_visible(|s| s.border_color(rgb(BLUE)))
+            })
+            .when(!enabled, |button| button.opacity(0.52));
+        button.when_some(selected, |button, active| {
+            button
+                .aria_toggled(if active {
+                    gpui_kit::Toggled::True
+                } else {
+                    gpui_kit::Toggled::False
+                })
+                .when(active, |button| button.bg(accent).border_color(rgb(BLUE)))
+        })
+    }
+
+    /// The embedding host can put these alongside its own source and comparison controls.
+    pub(crate) fn mode_buttons(
+        &self,
+        showing_slides: bool,
+        choose: impl Fn(Mode, &mut Window, &mut App) + Clone + 'static,
+        cx: &App,
+    ) -> [AnyElement; 3] {
+        Mode::ALL.map(|mode| {
+            let label = self.locale.text(mode.key());
+            let choose = choose.clone();
+            Self::strip_button(
+                mode.key(),
+                label,
+                label,
+                Some(showing_slides && self.mode() == mode),
+                !self.busy,
+                cx,
+            )
+            .when(!self.busy, |button| {
+                button.on_click(move |event, window, cx| {
+                    if event.standard_click() {
+                        choose(mode, window, cx);
+                    }
+                })
+            })
+            .into_any_element()
+        })
+    }
+
+    fn mode_strip(&self, cx: &Context<Self>) -> AnyElement {
+        let workspace = cx.weak_entity();
+        let back = Self::strip_button(
+            "slides-back",
+            self.label("back"),
+            self.label("back"),
+            None,
+            !self.busy,
+            cx,
+        )
+        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+            if event.standard_click() {
+                this.exit(window, cx);
+            }
+        }));
+        h_flex()
+            .id("slides-mode-strip")
+            .debug_selector(|| "slides-mode-strip".into())
+            .w_full()
+            .flex_none()
+            .flex_wrap()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(back)
+            .children(self.mode_buttons(
+                true,
+                move |mode, window, cx| {
+                    let _ = workspace.update(cx, |this, cx| this.set_mode(mode, window, cx));
+                },
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    fn reader(&self, cx: &Context<Self>) -> AnyElement {
+        let count = self.model.deck().slides.len();
+        let nav = |id, key, glyph, delta, enabled| {
+            Self::strip_button(id, self.label(key), glyph, None, enabled, cx).when(
+                enabled,
+                |button| {
+                    button.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if event.standard_click() && this.mode() == Mode::Read {
+                            this.turn(delta, cx);
+                            if this.model.page == 0
+                                || this.model.page + 1 == this.model.deck().slides.len()
+                            {
+                                this.restore_focus(window, cx);
+                            }
+                        }
+                    }))
+                },
+            )
+        };
+        v_flex()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .id("slides-read-navigation")
+                    .debug_selector(|| "slides-read-navigation".into())
+                    .w_full()
+                    .flex_none()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .child(nav(
+                        "slides-read-previous",
+                        "read-previous",
+                        "←",
+                        -1,
+                        self.model.page > 0,
+                    ))
+                    .child(
+                        div()
+                            .id("slides-read-position")
+                            .role(gpui_kit::Role::Status)
+                            .text_sm()
+                            .flex_none()
+                            .child(format!("{} / {count}", self.model.page + 1)),
+                    )
+                    .child(nav(
+                        "slides-read-next",
+                        "read-next",
+                        "→",
+                        1,
+                        self.model.page + 1 < count,
+                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(short(&self.model.deck().title)),
+                    ),
+            )
+            .children(self.status(cx))
+            .child(self.stage(false, cx))
+            .into_any_element()
+    }
+
+    fn status(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        (self.busy || self.notice.is_some()).then(|| {
+            div()
+                .id("slides-status")
+                .role(gpui_kit::Role::Status)
+                .overflow_y_scroll()
+                .max_h(px(78.))
+                .px_3()
+                .py_1()
+                .bg(cx.theme().accent)
+                .text_sm()
+                .child(if self.busy {
+                    self.label("loading").to_string()
+                } else {
+                    self.notice.clone().unwrap_or_default()
+                })
+                .into_any_element()
+        })
+    }
     fn measure(&self, stage: bool, cx: &Context<Self>) -> impl IntoElement {
         let weak = cx.weak_entity();
         let old = if stage { self.area } else { [self.width, 0.] };
@@ -232,14 +440,17 @@ impl Workspace {
                 .border_b_1()
                 .border_color(cx.theme().border)
         };
-        let dirty = self.model.dirty || self.field.is_some();
+        let dirty = self.model.dirty || self.has_draft();
         let header = row("slides-header")
-            .child(self.button("back", format!("‹ {}", self.label("back")), Back, cx))
             .child(self.tool("save", Save(Format::Json, false), cx))
             .when(self.field.is_some(), |row| {
                 row.child(self.tool("apply", Apply, cx))
                     .child(self.tool("cancel", Cancel, cx))
             })
+            .when_some(
+                self.paused.as_ref().filter(|edit| edit.field.is_some()),
+                |row, edit| row.child(self.tool("resume-draft", Resume(edit.page), cx)),
+            )
             .child(
                 div()
                     .text_xs()
@@ -270,23 +481,7 @@ impl Workspace {
             .child(header)
             .child(tools)
             .child(self.selection_tools(cx))
-            .when(self.busy || self.notice.is_some(), |v| {
-                v.child(
-                    div()
-                        .id("slides-status")
-                        .overflow_y_scroll()
-                        .max_h(px(78.))
-                        .px_3()
-                        .py_1()
-                        .bg(cx.theme().accent)
-                        .text_sm()
-                        .child(if self.busy {
-                            self.label("loading").to_string()
-                        } else {
-                            self.notice.clone().unwrap_or_default()
-                        }),
-                )
-            })
+            .children(self.status(cx))
             .into_any_element()
     }
 
@@ -400,6 +595,8 @@ impl Workspace {
         let label = self.label(key);
         if let Some((_, input)) = self.field.as_ref().filter(|(active, _)| *active == field) {
             return div()
+                .id(format!("slides-edit-{key}"))
+                .debug_selector(move || format!("slides-edit-{key}"))
                 .w_full()
                 .min_w_0()
                 .bg(cx.theme().background)
@@ -411,6 +608,7 @@ impl Workspace {
         }
         v_flex()
             .id(format!("slides-edit-{key}"))
+            .debug_selector(move || format!("slides-edit-{key}"))
             .w_full()
             .min_w_0()
             .cursor_pointer()
@@ -606,6 +804,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.mode() != Mode::Edit {
+            return;
+        }
         cx.stop_propagation();
         if let Err(e) = self.finish(window, cx) {
             self.fail(e, cx);
@@ -632,7 +833,7 @@ impl Workspace {
         cx.notify();
     }
     fn release(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(mut drag) = self.drag.take() {
+        if let Some(mut drag) = self.drag.take().filter(|_| self.mode() == Mode::Edit) {
             drag.update(event.position);
             if let Err(e) = self.model.motion(drag.motion) {
                 self.fail(e, cx)
@@ -734,13 +935,7 @@ impl Workspace {
             .filter(|_| selected)
             .map_or([i.x, i.y, i.w, i.h], |d| d.motion.geometry(i));
         let unit = |v: f64| px(v as f32 * f);
-        let mut node = div()
-            .id(format!("slides-object-{n}"))
-            .absolute()
-            .left(unit(x))
-            .top(unit(y))
-            .w(unit(w))
-            .h(unit(h));
+        let mut node = Self::object_frame(n, [x, y, w, h], f);
         if editing {
             let input_width = unit(w).max(px(136.)).min(unit(960.));
             let input_height = px(62.).min(unit(540.));
@@ -774,6 +969,7 @@ impl Workspace {
                 .child(
                     div()
                         .id(format!("slides-grip-{n}"))
+                        .debug_selector(move || format!("slides-grip-{n}"))
                         .absolute()
                         .right(px(-4.))
                         .bottom(px(-4.))
@@ -792,13 +988,51 @@ impl Workspace {
         node.into_any_element()
     }
 
-    fn stage(&self, cx: &Context<Self>) -> AnyElement {
+    fn object_frame(n: usize, [x, y, w, h]: [f64; 4], factor: f32) -> Stateful<Div> {
+        let unit = |value: f64| px(value as f32 * factor);
+        div()
+            .id(format!("slides-object-{n}"))
+            .debug_selector(move || format!("slides-object-{n}"))
+            .absolute()
+            .left(unit(x))
+            .top(unit(y))
+            .w(unit(w))
+            .h(unit(h))
+    }
+
+    fn slide_frame(&self, factor: f32) -> Stateful<Div> {
+        div()
+            .id("slides-canvas")
+            .debug_selector(|| "slides-canvas".into())
+            .relative()
+            .flex_none()
+            .w(px(960. * factor))
+            .h(px(540. * factor))
+            .bg(paint(&self.model.slide().background))
+            .overflow_hidden()
+    }
+
+    pub(super) fn passive_slide(&self, factor: f32) -> Stateful<Div> {
+        self.slide_frame(factor)
+            .children(self.model.slide().items.iter().enumerate().map(|(n, i)| {
+                Self::object_frame(n, [i.x, i.y, i.w, i.h], factor)
+                    .child(self.content(i, i.w, i.h, factor))
+            }))
+    }
+
+    fn stage(&self, editing: bool, cx: &Context<Self>) -> AnyElement {
         let f = scale(self.area);
-        let s = self.model.slide();
-        let mut order: Vec<_> = s.items.iter().enumerate().collect();
-        if self.field.as_ref().is_some_and(|(k, _)| *k == Field::Text) {
-            order.sort_by_key(|(n, _)| self.model.selected.first() == Some(n));
-        }
+        let slide = if editing {
+            let mut order: Vec<_> = self.model.slide().items.iter().enumerate().collect();
+            if self.field.as_ref().is_some_and(|(k, _)| *k == Field::Text) {
+                order.sort_by_key(|(n, _)| self.model.selected.first() == Some(n));
+            }
+            self.slide_frame(f)
+                .shadow_md()
+                .children(order.into_iter().map(|(n, i)| self.object(n, i, f, cx)))
+        } else {
+            self.passive_slide(f).shadow_md()
+        };
         div()
             .relative()
             .flex_1()
@@ -812,7 +1046,11 @@ impl Workspace {
             .child(self.measure(true, cx))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, w, cx| {
+                cx.listener(move |this, _, w, cx| {
+                    if !editing || this.mode() != Mode::Edit {
+                        this.focus.focus(w, cx);
+                        return;
+                    }
                     if let Err(e) = this.finish(w, cx) {
                         this.fail(e, cx);
                         return;
@@ -823,18 +1061,7 @@ impl Workspace {
                     cx.notify();
                 }),
             )
-            .child(
-                div()
-                    .id("slides-canvas")
-                    .relative()
-                    .flex_none()
-                    .w(px(960. * f))
-                    .h(px(540. * f))
-                    .bg(paint(&s.background))
-                    .shadow_md()
-                    .overflow_hidden()
-                    .children(order.into_iter().map(|(n, i)| self.object(n, i, f, cx))),
-            )
+            .child(slide)
             .into_any_element()
     }
 
@@ -844,6 +1071,26 @@ impl Workspace {
         let mods = k.modifiers;
         let cmd = (mods.platform || mods.control) && !mods.alt && !mods.function;
         let plain = !mods.platform && !mods.control && !mods.alt && !mods.function;
+        if k.key == "tab" && plain && (self.mode() == Mode::Read || self.field.is_none()) {
+            if mods.shift {
+                w.focus_prev(cx);
+            } else {
+                w.focus_next(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.mode() == Mode::Read {
+            if self.navigate(e, self.focus.is_focused(w), cx) {
+                // Navigation may disable the previously focused arrow button.
+                self.focus.focus(w, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.mode() != Mode::Edit {
+            return;
+        }
         let step = if mods.shift { 10. } else { 1. };
         let tool = match k.key.as_str() {
             "s" if cmd => Tool::Save(Format::Json, mods.shift),
@@ -871,7 +1118,31 @@ impl Workspace {
 }
 
 impl gpui_kit::Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_on_open {
+            self.focus_on_open = false;
+            self.restore_focus(window, cx);
+        }
+        let root = v_flex()
+            .id("slides-workspace")
+            .relative()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key));
+        if self.mode() == Mode::Present {
+            return root;
+        }
+        let root = root
+            .child(self.measure(false, cx))
+            .when(!self.embedded, |view| view.child(self.mode_strip(cx)));
+        if self.mode() == Mode::Read {
+            return root.child(self.reader(cx));
+        }
         let compact = self.width < 640.;
         let show = self.width >= 900. || self.panel;
         let m = &self.model;
@@ -904,58 +1175,46 @@ impl gpui_kit::Render for Workspace {
             .h_full()
             .min_w_0()
             .child(bar)
-            .child(self.stage(cx))
+            .child(self.stage(true, cx))
             .child(
                 div()
                     .w_full()
                     .p_2()
                     .child(self.field_view(Field::Notes, cx)),
             );
-        v_flex()
-            .id("slides-workspace")
-            .relative()
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key))
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                if let Some(drag) = &mut this.drag {
-                    if e.pressed_button == Some(MouseButton::Left) {
-                        drag.update(e.position)
-                    } else {
-                        this.drag = None
-                    }
-                    cx.notify();
+        root.on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+            if let Some(drag) = &mut this.drag {
+                if e.pressed_button == Some(MouseButton::Left) {
+                    drag.update(e.position)
+                } else {
+                    this.drag = None
                 }
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
-            .child(self.measure(false, cx))
-            .child(self.ribbon(cx))
-            .when(compact, |v| v.child(self.rail(true, cx)))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .w_full()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .when(!compact, |row| row.child(self.rail(false, cx)))
-                    .when(!compact || !show, |row| row.child(center))
-                    .when(show, |row| row.child(self.inspector(cx))),
-            )
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .w_full()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .when(locked, |d| d.child(div().child(self.label("warning"))))
-                    .child(self.label("private")),
-            )
+                cx.notify();
+            }
+        }))
+        .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+        .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
+        .child(self.ribbon(cx))
+        .when(compact, |v| v.child(self.rail(true, cx)))
+        .child(
+            h_flex()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .overflow_hidden()
+                .when(!compact, |row| row.child(self.rail(false, cx)))
+                .when(!compact || !show, |row| row.child(center))
+                .when(show, |row| row.child(self.inspector(cx))),
+        )
+        .child(
+            div()
+                .px_3()
+                .py_1()
+                .w_full()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .when(locked, |d| d.child(div().child(self.label("warning"))))
+                .child(self.label("private")),
+        )
     }
 }

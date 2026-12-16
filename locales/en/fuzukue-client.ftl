@@ -682,6 +682,12 @@ literature-recipe-missing = Unresolved links
 
 # Files · private slide editor
 slides-new = ＋ New slides
+slides-mode-read = Read
+slides-mode-edit = Edit
+slides-mode-present = Present
+slides-read-previous = Previous slide
+slides-read-next = Next slide
+slides-resume-draft = Resume draft
 slides-local = Open local deck or source…
 slides-from = Create private slides
 slides-original = Open original

@@ -403,10 +403,250 @@ fn slide_editor_bilingual_labels() {
             "slides-nudge-up",
             "slides-nudge-down",
             "slides-nudge-right",
+            "slides-mode-read",
+            "slides-mode-edit",
+            "slides-mode-present",
+            "slides-read-previous",
+            "slides-read-next",
+            "slides-resume-draft",
         ] {
             assert_ne!(locale.text(name), "�", "{lang}: {name}");
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn mode_fixture() -> Deck {
+    let mut deck = Deck::new("Synthetic slides");
+    for (id, section) in [("one", "first"), ("two", "second"), ("three", "second")] {
+        let mut slide = Slide::new(id, id);
+        slide
+            .extra
+            .insert("study".into(), serde_json::json!({"section": section}));
+        slide.notes = "Synthetic speaker notes".into();
+        let mut item = deck::Item::new("text", "text", [80., 80., 380., 100.]);
+        item.text = id.into();
+        slide.items.push(item);
+        deck.slides.push(slide);
+    }
+    deck
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[test]
+fn slide_editor_read_navigation_is_focusable_and_passive() -> Result<()> {
+    use gpui_kit::{size, KeyUpEvent, Keystroke, MouseButton};
+
+    let deck = mode_fixture();
+    let loaded = Loaded::new(deck.clone(), None)?;
+    let app = gpui_kit::TestAppContext::single();
+    let (handle, workspace) = app.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(Default::default(), cx, |_, cx| {
+            cx.new(|cx| {
+                let mut workspace = Workspace::new(loaded, Locale::supported("en").unwrap(), cx);
+                workspace.model.select(0, false);
+                workspace
+            })
+        })
+    })?;
+    app.simulate_window_resize(handle, size(px(420.), px(680.)));
+    app.run_until_parked();
+    let mut visual = gpui_kit::VisualTestContext::from_window(handle, &app);
+    visual.simulate_keystrokes("tab tab"); // Files, then Read.
+    app.update(|cx| handle.update(cx, |_, window, cx| window.draw(cx).clear(cx)))?;
+    visual.simulate_keystrokes("enter");
+    visual.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
+    assert_eq!(app.read(|cx| workspace.read(cx).mode()), Mode::Read);
+    let read = visual.debug_bounds("slides-mode-read").unwrap();
+    let edit = visual.debug_bounds("slides-mode-edit").unwrap();
+    let present = visual.debug_bounds("slides-mode-present").unwrap();
+    assert!(read.right() <= edit.left() && edit.right() <= present.left());
+    assert!(present.right() <= px(420.));
+    for id in ["slides-save", "slides-grip-0", "slides-edit-notes"] {
+        assert!(
+            visual.debug_bounds(id).is_none(),
+            "Read unexpectedly drew {id}"
+        );
+    }
+    let text = visual.debug_bounds("slides-object-0").unwrap().center();
+    visual.simulate_mouse_down(text, MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(
+        text + point(px(60.), px(30.)),
+        MouseButton::Left,
+        Default::default(),
+    );
+    visual.simulate_mouse_up(text, MouseButton::Left, Default::default());
+    visual.simulate_keystrokes("cmd-a cmd-d cmd-z cmd-s delete space pagedown right");
+    app.read(|cx| {
+        let workspace = workspace.read(cx);
+        assert_eq!(workspace.model.page, 2);
+        assert_eq!(workspace.model.deck(), &deck);
+        assert!(!workspace.busy);
+    });
+    let previous = visual
+        .debug_bounds("slides-read-previous")
+        .unwrap()
+        .center();
+    visual.simulate_click(previous, Default::default());
+    assert_eq!(app.read(|cx| workspace.read(cx).model.page), 1);
+    visual.simulate_keystrokes("home left");
+    visual.simulate_click(edit.center(), Default::default());
+    app.read(|cx| {
+        let workspace = workspace.read(cx);
+        assert_eq!(workspace.mode(), Mode::Edit);
+        assert_eq!(workspace.model.page, 0);
+        assert_eq!(workspace.model.selected, vec![0]);
+    });
+    assert!(visual.debug_bounds("slides-grip-0").is_some());
+    assert!(visual.debug_bounds("slides-edit-notes").is_some());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn slide_editor_presentation_restores_mode_window_and_draft() -> Result<()> {
+    use gpui_kit::{size, EntityInputHandler, Focusable};
+
+    let app = gpui_kit::TestAppContext::single();
+    app.update(|cx| gpui_kit::init(cx));
+    for (initial, fullscreen) in [(Mode::Read, false), (Mode::Edit, true)] {
+        let deck = mode_fixture();
+        let loaded = Loaded::new(deck.clone(), None)?;
+        let (source, workspace) = app.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                if initial == Mode::Edit {
+                    Workspace::embedded(
+                        deck.clone(),
+                        Locale::JAPANESE,
+                        initial,
+                        Some("second"),
+                        window,
+                        cx,
+                    )
+                    .unwrap()
+                } else {
+                    cx.new(|cx| Workspace::new(loaded, Locale::JAPANESE, cx))
+                }
+            })
+        })?;
+        app.simulate_window_resize(source, size(px(1040.), px(700.)));
+        app.run_until_parked();
+        let draft = app.update(|cx| {
+            source.update(cx, |_, window, cx| {
+                if fullscreen {
+                    window.toggle_fullscreen();
+                }
+                let draft = workspace.update(cx, |v, cx| {
+                    if initial == Mode::Edit {
+                        assert_eq!(v.current_section(), Some("second"));
+                        assert_eq!(v.model.page, 1);
+                        assert!(v.go_to_section("first", window, cx));
+                    }
+                    v.model.select(0, false);
+                    v.start(Field::Notes, window, cx);
+                    v.field.as_ref().unwrap().1.clone()
+                });
+                window.draw(cx).clear(cx);
+                draft.update(cx, |input, cx| {
+                    input.replace_and_mark_text_in_range(None, "へんかん", Some(4..4), window, cx);
+                });
+                workspace.update(cx, |v, cx| {
+                    assert!(!v.set_mode(Mode::Read, window, cx));
+                    assert!(!v.set_mode(Mode::Present, window, cx));
+                    assert!(v.protected());
+                    assert_eq!(v.mode(), Mode::Edit);
+                });
+                draft.update(cx, |input, cx| {
+                    input.replace_text_in_range(None, "観測の下書き", window, cx);
+                });
+                workspace.update(cx, |v, cx| {
+                    assert!(v.set_mode(initial, window, cx));
+                    assert!(v.set_mode(Mode::Present, window, cx));
+                });
+                draft
+            })
+        })?;
+        app.run_until_parked();
+        let presenter = app.read(|cx| workspace.read(cx).presentation).unwrap();
+        let mut visual = gpui_kit::VisualTestContext::from_window(presenter.into(), &app);
+        app.update(|cx| {
+            presenter.update(cx, |v, window, _| {
+                assert!(window.is_fullscreen());
+                assert!(v.focus.is_focused(window));
+            })
+        })?;
+        #[cfg(debug_assertions)]
+        {
+            let stage = visual.debug_bounds("slides-presentation").unwrap();
+            let canvas = visual.debug_bounds("slides-canvas").unwrap();
+            assert!(
+                stage.size.width == canvas.size.width || stage.size.height == canvas.size.height
+            );
+            for id in [
+                "slides-mode-strip",
+                "slides-read-navigation",
+                "slides-save",
+                "slides-edit-notes",
+                "slides-grip-0",
+            ] {
+                assert!(
+                    visual.debug_bounds(id).is_none(),
+                    "Presentation unexpectedly drew {id}"
+                );
+            }
+        }
+        visual.simulate_click(point(px(200.), px(150.)), Default::default());
+        assert_eq!(app.read(|cx| workspace.read(cx).model.page), 1);
+        visual.simulate_keystrokes("right cmd-d cmd-s delete");
+        assert_eq!(app.read(|cx| workspace.read(cx).model.page), 2);
+        visual.simulate_keystrokes("escape");
+        app.run_until_parked();
+        assert!(app.update(|cx| presenter.update(cx, |_, _, _| ())).is_err());
+        app.update(|cx| {
+            source.update(cx, |_, window, cx| {
+                assert_eq!(window.is_fullscreen(), fullscreen);
+                assert_eq!(window.viewport_size(), size(px(1040.), px(700.)));
+                workspace.update(cx, |v, cx| {
+                    assert_eq!(v.mode(), initial);
+                    assert_eq!(v.model.page, 2);
+                    assert!(v.focus.is_focused(window));
+                    assert_eq!(v.current_section(), Some("second"));
+                    assert!(v.go_to_section("second", window, cx));
+                    assert_eq!(v.model.page, 2);
+                    assert!(!v.go_to_section("absent", window, cx));
+                    if initial == Mode::Read {
+                        assert!(v.set_mode(Mode::Edit, window, cx));
+                        assert!(v.field.is_none() && v.protected());
+                        assert_eq!(v.model.deck(), &deck);
+                        v.finish(window, cx).unwrap();
+                        assert_eq!(v.model.page, 2);
+                        assert_eq!(v.model.slide().notes, deck.slides[2].notes);
+                        assert_eq!(v.model.deck().slides[0].notes, "観測の下書き");
+                        v.action(Undo, window, cx).unwrap();
+                        assert_eq!(v.model.deck(), &deck);
+                        return;
+                    }
+                    assert!(v.go_to_section("first", window, cx));
+                    assert!(v.set_mode(Mode::Edit, window, cx));
+                    assert_eq!(v.model.selected, vec![0]);
+                    assert_eq!(v.model.deck(), &deck);
+                    assert_eq!(&v.field.as_ref().unwrap().1, &draft);
+                    assert_eq!(draft.read(cx).value().as_ref(), "観測の下書き");
+                    assert!(draft.read(cx).focus_handle(cx).is_focused(window));
+                    assert!(v.protected());
+                    v.finish(window, cx).unwrap();
+                    assert_eq!(v.model.slide().notes, "観測の下書き");
+                    v.action(Undo, window, cx).unwrap();
+                    assert_eq!(v.model.deck(), &deck);
+                });
+                window.remove_window();
+            })
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

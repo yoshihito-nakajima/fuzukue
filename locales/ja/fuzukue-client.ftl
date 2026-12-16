@@ -682,6 +682,12 @@ literature-recipe-missing = 未解決の参照
 
 # Files · private slide editor
 slides-new = ＋ 新規スライド
+slides-mode-read = 資料
+slides-mode-edit = 編集
+slides-mode-present = 発表
+slides-read-previous = 前のスライド
+slides-read-next = 次のスライド
+slides-resume-draft = 下書きを続ける
 slides-local = 端末のスライド・原稿を開く…
 slides-from = 自分用スライドを作る
 slides-original = 元ファイルを開く

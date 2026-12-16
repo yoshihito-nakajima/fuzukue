@@ -1,5 +1,6 @@
 //! Native private slides within each Files pane.
 mod model;
+mod modes;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -12,12 +13,14 @@ use gpui_kit::{
     component::{button::ButtonVariants as _, h_flex, input::TextareaState},
     div,
     prelude::*,
-    px, App, Context, Entity, FocusHandle, PathPromptOptions, Pixels, Point, PromptButton,
-    PromptLevel, Window,
+    px, AnyWindowHandle, App, Context, Entity, FocusHandle, PathPromptOptions, Pixels, Point,
+    PromptButton, PromptLevel, Window, WindowHandle,
 };
 
 use super::{Content, DocumentFile, FilesTab, Listing, MAX_DOCUMENT_VIEW_BYTES};
 use model::{Action, Field, Model, Motion};
+pub(crate) use modes::Mode;
+use modes::Presentation;
 use storage::{Format, Pictures, Saved};
 
 fn new_id() -> String {
@@ -58,6 +61,8 @@ impl FilesTab {
                 .filter(|&i| !self.row_is_folder(i) && storage::input(&rows[i].name)),
             _ => None,
         };
+        let native = matches!((&self.listing, selected), (Listing::Rows(rows), Some(index))
+            if rows[index].name.to_ascii_lowercase().ends_with(".slides.json"));
         h_flex()
             .id(self.pane.id("slides"))
             .w_full()
@@ -67,14 +72,31 @@ impl FilesTab {
             .px_2()
             .py_1()
             .when_some(selected, |row, index| {
-                row.child(
-                    touch_button(self.pane.id("from-file"))
-                        .primary()
-                        .child(self.locale.text("slides-from"))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.open_slide_row(index, cx)),
-                        ),
-                )
+                row.when(native, |row| {
+                    row.children(Mode::ALL.map(|mode| {
+                        touch_button(self.pane.id(mode.key()))
+                            .ghost()
+                            .child(self.locale.text(mode.key()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_slide_row_in(
+                                    index,
+                                    mode,
+                                    Some(window.window_handle()),
+                                    cx,
+                                );
+                            }))
+                    }))
+                })
+                .when(!native, |row| {
+                    row.child(
+                        touch_button(self.pane.id("from-file"))
+                            .primary()
+                            .child(self.locale.text("slides-from"))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.open_slide_row(index, cx)),
+                            ),
+                    )
+                })
                 .child(
                     touch_button(self.pane.id("open-source"))
                         .ghost()
@@ -98,7 +120,12 @@ impl FilesTab {
                     .child(self.locale.text("slides-new"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let deck = blank(this.locale);
-                        this.load_slides(async move { Ok(Some(Loaded::new(deck, None)?)) }, cx);
+                        this.load_slides(
+                            async move { Ok(Some(Loaded::new(deck, None)?)) },
+                            Mode::Edit,
+                            None,
+                            cx,
+                        );
                     })),
             )
             .child(
@@ -119,6 +146,8 @@ impl FilesTab {
                                 })
                                 .await
                             },
+                            Mode::Edit,
+                            None,
                             cx,
                         );
                     })),
@@ -129,6 +158,26 @@ impl FilesTab {
     }
 
     pub(super) fn open_slide_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        let mode = match &self.listing {
+            Listing::Rows(rows)
+                if rows
+                    .get(index)
+                    .is_some_and(|row| row.name.to_ascii_lowercase().ends_with(".slides.json")) =>
+            {
+                Mode::Read
+            }
+            _ => Mode::Edit,
+        };
+        self.open_slide_row_in(index, mode, None, cx);
+    }
+
+    fn open_slide_row_in(
+        &mut self,
+        index: usize,
+        mode: Mode,
+        window: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) {
         let (Listing::Rows(rows), Some(folder)) = (&self.listing, &self.folder) else {
             return;
         };
@@ -180,6 +229,8 @@ impl FilesTab {
                 smol::unblock(move || Ok(Some(Loaded::new(storage::import(&name, bytes)?, None)?)))
                     .await
             },
+            mode,
+            window,
             cx,
         );
     }
@@ -187,6 +238,8 @@ impl FilesTab {
     fn load_slides(
         &mut self,
         future: impl std::future::Future<Output = Result<Option<Loaded>>> + 'static,
+        mode: Mode,
+        window: Option<AnyWindowHandle>,
         cx: &mut Context<Self>,
     ) {
         if self.slides.is_some() || self.slide_task.is_some() {
@@ -204,12 +257,23 @@ impl FilesTab {
                     }
                     Ok(None) => {}
                     Ok(Some(loaded)) => {
-                        let workspace = cx.new(|cx| Workspace::new(loaded, this.locale, cx));
+                        let workspace = cx.new(|cx| {
+                            let mut workspace = Workspace::new(loaded, this.locale, cx);
+                            workspace.mode = mode.without_presentation();
+                            workspace
+                        });
                         cx.subscribe(&workspace, |this, _, _: &Exit, cx| {
                             this.slides = None;
                             this.load_listing(cx);
                         })
                         .detach();
+                        if let Some(window) = window.filter(|_| mode == Mode::Present) {
+                            let _ = window.update(cx, |_, window, cx| {
+                                workspace.update(cx, |workspace, cx| {
+                                    workspace.set_mode(mode, window, cx);
+                                });
+                            });
+                        }
                         this.slides = Some(workspace);
                     }
                 }
@@ -224,7 +288,7 @@ impl FilesTab {
     }
 }
 
-struct Exit;
+pub(crate) struct Exit;
 impl gpui_kit::EventEmitter<Exit> for Workspace {}
 
 struct Drag {
@@ -239,19 +303,31 @@ impl Drag {
     }
 }
 
-pub(super) struct Workspace {
+pub(crate) struct Workspace {
     model: Model,
     pictures: Pictures,
     saved: Option<Saved>,
     locale: Locale,
     pub(super) focus: FocusHandle,
     field: Option<(Field, Entity<TextareaState>)>,
+    paused: Option<PausedEdit>,
+    mode: Mode,
+    presentation: Option<WindowHandle<Presentation>>,
+    launch_pending: bool,
+    embedded: bool,
+    focus_on_open: bool,
     drag: Option<Drag>,
     area: [f32; 2],
     width: f32,
     panel: bool,
     pub(super) busy: bool,
     notice: Option<String>,
+}
+
+struct PausedEdit {
+    page: usize,
+    selected: Vec<usize>,
+    field: Option<(Field, Entity<TextareaState>)>,
 }
 
 impl Workspace {
@@ -267,6 +343,12 @@ impl Workspace {
             locale,
             focus: cx.focus_handle(),
             field: None,
+            paused: None,
+            mode: Mode::Edit,
+            presentation: None,
+            launch_pending: false,
+            embedded: false,
+            focus_on_open: true,
             drag: None,
             area: [480., 270.],
             width: 0.,
@@ -284,8 +366,16 @@ impl Workspace {
         }
     }
 
-    pub(super) fn protected(&self) -> bool {
-        self.busy || self.model.dirty || self.field.is_some() || self.drag.is_some()
+    pub(crate) fn protected(&self) -> bool {
+        self.busy || self.model.dirty || self.has_draft() || self.drag.is_some()
+    }
+
+    fn has_draft(&self) -> bool {
+        self.field.is_some()
+            || self
+                .paused
+                .as_ref()
+                .is_some_and(|edit| edit.field.is_some())
     }
     fn label(&self, key: &str) -> &'static str {
         self.locale.text(&format!("slides-{key}"))
@@ -297,6 +387,22 @@ impl Workspace {
 
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         ensure!(!self.busy, "{}", self.label("loading"));
+        if let Some(paused) = self.paused.as_mut().filter(|edit| edit.field.is_some()) {
+            let (field, input) = paused.field.as_ref().unwrap();
+            ensure!(
+                !crate::composing(input, window, cx),
+                "{}",
+                self.label("ime")
+            );
+            let input = input.read(cx).value().to_string();
+            std::mem::swap(&mut self.model.page, &mut paused.page);
+            std::mem::swap(&mut self.model.selected, &mut paused.selected);
+            let result = self.model.edit(*field, input);
+            std::mem::swap(&mut self.model.page, &mut paused.page);
+            std::mem::swap(&mut self.model.selected, &mut paused.selected);
+            result?;
+            paused.field = None;
+        }
         if let Some((field, input)) = &self.field {
             ensure!(
                 !crate::composing(input, window, cx),
@@ -307,6 +413,7 @@ impl Workspace {
                 .edit(*field, input.read(cx).value().to_string())?;
             self.end_field(window, cx);
         }
+        self.paused = None;
         Ok(())
     }
     fn end_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -484,8 +591,12 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
+            return;
+        }
+        if self.mode() == Mode::Present {
+            self.set_mode(self.mode, window, cx);
             return;
         }
         if !self.protected() {
@@ -522,7 +633,8 @@ pub(crate) fn capture(png: std::path::PathBuf) -> Result<()> {
     let mut loaded = Loaded::new(
         storage::import(
             "tide.slides.json",
-            include_bytes!("../../../../../fuzukue-reading/tests/fixtures/tide.slides.json").to_vec(),
+            include_bytes!("../../../../../fuzukue-reading/tests/fixtures/tide.slides.json")
+                .to_vec(),
         )?,
         None,
     )?;
@@ -533,6 +645,30 @@ pub(crate) fn capture(png: std::path::PathBuf) -> Result<()> {
         .ok()
         .and_then(|s| Locale::supported(&s))
         .unwrap_or(Locale::JAPANESE);
+    let mode = match std::env::var("FUZUKUE_SHOT_SLIDES_MODE").as_deref() {
+        Ok("read") => Mode::Read,
+        Ok("present") => Mode::Present,
+        Ok("edit") | Err(std::env::VarError::NotPresent) => Mode::Edit,
+        _ => anyhow::bail!("FUZUKUE_SHOT_SLIDES_MODE must be read, edit or present"),
+    };
+    if mode == Mode::Present {
+        // Keep the isolated capture runner as the owner of the capture window.
+        // The same presentation root and macOS full-screen operation are used here.
+        return crate::rich_document::study_window_check::capture(
+            png,
+            move |cx| {
+                let workspace = cx.new(|cx| Workspace::new(loaded, locale, cx));
+                Presentation::for_capture(workspace, cx)
+            },
+            |view, window| {
+                if !view.capture_requested.replace(true) {
+                    window.toggle_simple_fullscreen();
+                    return false;
+                }
+                window.is_simple_fullscreen()
+            },
+        );
+    }
     let narrow = std::env::var_os("FUZUKUE_SHOT_SLIDES_NARROW").is_some();
     let ready: fn(&Workspace, &mut Window) -> bool = if narrow {
         |v, window| {
@@ -547,7 +683,11 @@ pub(crate) fn capture(png: std::path::PathBuf) -> Result<()> {
     };
     crate::rich_document::study_window_check::capture(
         png,
-        move |cx| Workspace::new(loaded, locale, cx),
+        move |cx| {
+            let mut workspace = Workspace::new(loaded, locale, cx);
+            workspace.mode = mode;
+            workspace
+        },
         ready,
     )
 }
