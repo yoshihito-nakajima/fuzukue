@@ -1823,3 +1823,84 @@ fn checked_excerpt_is_a_closed_draft_and_refuses_modified_joined_cards() {
         .status
         .success());
 }
+
+#[test]
+fn legacy_exercise_keeps_source_records_and_last_heading_fingerprint() {
+    let tmp = review_fixture();
+    let root = tmp.path();
+    let file = root.join("old/pool/math/exercise.md");
+    let exercise = "---\nid: exercise\nkind: A5\nfrom:\n- src: src\n  loc: page 8\n- src: src\n  loc: page 9\n---\n## 問\nOld.\n## Question\nCurrent.\n## 解答\nYes.\n";
+    fs::write(&file, exercise).unwrap();
+    fs::write(root.join("selection.txt"), "exercise").unwrap();
+    let original = snapshot(&root.join("old"));
+    ok(
+        root,
+        &[
+            "book",
+            "plan-review-batches",
+            "old",
+            "--route",
+            "r",
+            "--cards-file",
+            "selection.txt",
+            "--role",
+            "math",
+            "--limits",
+            "4096",
+            "--out",
+            "exercise-input",
+        ],
+    );
+    let batch = root.join("exercise-input/packet-01");
+    let cards = fs::read_to_string(batch.join("cards.md")).unwrap();
+    let raw = cards
+        .split_once("\n---\n")
+        .unwrap()
+        .1
+        .split_once("\n---\n")
+        .unwrap()
+        .0;
+    let emitted: Value = serde_yaml::from_str(raw).unwrap();
+    assert_eq!(
+        emitted["from"],
+        serde_json::json!([{"src":"src","loc":"page 8"},{"src":"src","loc":"page 9"}])
+    );
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(batch.join("manifest.json")).unwrap()).unwrap();
+    let expected = format!(
+        "{:x}",
+        Sha256::digest(b"A5\n\nquestion:Current.\nsolution:Yes.")
+    );
+    assert_eq!(manifest["cards"][0]["fp"], &expected[..8]);
+    let ledger = [
+        "book",
+        "review-ledger",
+        "old",
+        "--route",
+        "r",
+        "--input",
+        "exercise-input",
+    ];
+    let result = json(root, &ledger);
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["approval_granted"], false);
+    assert_eq!(
+        result["repeated_sections"]["exercise"],
+        serde_json::json!(["question"])
+    );
+    assert_eq!(snapshot(&root.join("old")), original);
+
+    // The legacy exception never permits lists on ordinary cards or invalid source records.
+    assert!(fuzukue_cards::parse_card(root, &file, exercise).is_err());
+    for broken in [
+        exercise.replace("kind: A5", "kind: A1"),
+        exercise.replace("- src: src", "- src: []"),
+        exercise.replace("- src: src", "- invalid: src"),
+        exercise.replace("kind: A5", "kind: A5\nrequires: oops"),
+    ] {
+        fs::write(&file, broken).unwrap();
+        let before = snapshot(root);
+        assert!(!cli(root, &ledger).status.success());
+        assert_eq!(snapshot(root), before);
+    }
+}

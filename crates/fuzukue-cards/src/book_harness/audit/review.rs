@@ -10,6 +10,7 @@ pub(super) struct Item {
     pub body: String,
     pub sections: BTreeMap<&'static str, String>,
     pub file_sha256: String,
+    repeated_sections: BTreeSet<&'static str>,
     pub fp: String,
 }
 
@@ -79,12 +80,14 @@ impl Item {
         let meta: Json = serde_yaml::from_str(header)?;
         let kind = string(&meta, "kind")?;
         let mut sections = BTreeMap::new();
+        let mut repeated_sections = BTreeSet::new();
         for (name, text) in crate::markdown::card_sections(body) {
             if let Some(key) = section_key(kind, name) {
-                ensure!(
-                    sections.insert(key, text.trim().to_owned()).is_none(),
-                    "duplicate section {name}"
-                );
+                // Old Book fingerprints use the last occurrence of a heading,
+                // including its translated aliases. Flag ambiguity in the ledger.
+                if sections.insert(key, text.trim().to_owned()).is_some() {
+                    repeated_sections.insert(key);
+                }
             }
         }
         let mut version = format!("{kind}\n{}", meta["variant"].as_str().unwrap_or(""));
@@ -104,6 +107,7 @@ impl Item {
             body: body.to_owned(),
             sections,
             file_sha256,
+            repeated_sections,
             fp: digest(version.as_bytes()),
         })
     }
@@ -341,6 +345,7 @@ fn compare(book: &Book, dir: &Path, expected: Option<&[String]>) -> Result<Json>
     let mut ids = BTreeSet::new();
     let mut bytes_changed = Vec::new();
     let mut history = BTreeMap::new();
+    let mut repeated = BTreeMap::new();
     let marker = Regex::new(r"(?m)^<!-- REVIEW ([a-z0-9-]+) fingerprint ([0-9a-f]+) -->\n")?;
     for packet in &packets {
         let rows = array(&packet.data, "cards")?;
@@ -369,6 +374,9 @@ fn compare(book: &Book, dir: &Path, expected: Option<&[String]>) -> Result<Json>
                 changes.insert(id, vec![id.to_owned()]);
                 continue;
             };
+            if !card.repeated_sections.is_empty() {
+                repeated.insert(id, &card.repeated_sections);
+            }
             if entry["file_sha256"] != card.file_sha256 {
                 bytes_changed.push(id);
             }
@@ -437,7 +445,7 @@ fn compare(book: &Book, dir: &Path, expected: Option<&[String]>) -> Result<Json>
     }
     Ok(
         json!({"route":book.route.slug,"kind":kind,"packets":packets.len(),"checked":ids.len(),"changed":changes,
-        "file_bytes_changed":bytes_changed,"history":history,"ok":changes.is_empty(),"approval_granted":false}),
+        "repeated_sections":repeated,"file_bytes_changed":bytes_changed,"history":history,"ok":changes.is_empty(),"approval_granted":false}),
     )
 }
 

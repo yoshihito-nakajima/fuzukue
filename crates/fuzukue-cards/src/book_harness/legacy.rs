@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{ensure, Context, Result};
 use serde_yaml::Value;
 
-use super::{course, load_cards, workspace_paths, DeckConfig, Graph};
+use super::{course, workspace_paths, DeckConfig, Graph};
 
 pub(super) struct Route {
     pub slug: String,
@@ -68,21 +68,64 @@ impl Route {
         let mut outline = Value::Mapping(Default::default());
         outline["sections"] = Value::Sequence(ordered);
         let mut sections = course::sections_in(&outline)?;
-        let mut graph = load_cards(workspace, deck, cfg)?;
-        let mut aliases = BTreeMap::new();
         let mut metadata = BTreeMap::new();
         let mut revisions = BTreeMap::new();
-        for (id, card) in &mut graph.cards {
-            let path = workspace_paths::resolve(workspace, deck, &card.path)?;
-            let text = fs::read_to_string(path)?;
-            revisions.insert(id.clone(), super::pool::digest(text.as_bytes()));
-            let (front, body) =
-                crate::split_frontmatter(&text).context("missing pool card metadata")?;
-            let fields: Value = serde_yaml::from_str(front)?;
-            ensure!(
-                fields["id"].as_str() == Some(id.as_str()),
-                "pool card changed: {id}"
-            );
+        let graph = Graph::load_cards_with_parser(
+            deck,
+            &cfg.dirs,
+            Some(workspace),
+            true,
+            |root, path, text| {
+                let Some((front, body)) = crate::split_frontmatter(text) else {
+                    return Ok(None);
+                };
+                workspace_paths::resolve(workspace, root, path.strip_prefix(root)?)?;
+                let fields: Value = serde_yaml::from_str(front)?;
+                let tex_dir = path.parent().filter(|_| path.ends_with("card.md"));
+                // Old exercise cards use a list of source records in `from`. Keep it
+                // in the original metadata, separate from a lecture's single origin.
+                let mut card = if fields["kind"] == "A5"
+                    && fields["from"].as_sequence().is_some_and(|items| {
+                        items
+                            .iter()
+                            .all(|item| item["src"].as_str().is_some_and(|src| !src.is_empty()))
+                    }) {
+                    let mut shared = fields.clone();
+                    shared.as_mapping_mut().unwrap().remove("from");
+                    crate::card_from_front(
+                        root,
+                        path,
+                        text,
+                        tex_dir,
+                        front,
+                        body,
+                        serde_yaml::from_value(shared)?,
+                    )?
+                } else {
+                    crate::parse_card_with_tex(root, path, text, tex_dir)?
+                };
+                ensure!(
+                    fields["id"].as_str() == Some(card.id.as_str()),
+                    "invalid pool card id"
+                );
+                if card.statement.is_none() {
+                    card.statement = crate::markdown::section(text, body, "本文")
+                        .or_else(|| crate::markdown::section(text, body, "Body (imported text)"))
+                        .or_else(|| crate::markdown::section(text, body, "Body"));
+                }
+                if card.proof.is_none() {
+                    card.proof = crate::markdown::section(text, body, "証明");
+                }
+                revisions.insert(card.id.clone(), super::pool::digest(text.as_bytes()));
+                metadata.insert(card.id.clone(), fields);
+                Ok(Some(card))
+            },
+        )?;
+        if let Some(problem) = graph.diagnostics.first() {
+            anyhow::bail!("{}: {}", problem.path.display(), problem.message);
+        }
+        let mut aliases = BTreeMap::new();
+        for (id, fields) in &metadata {
             if !fields["aliases"].is_null() {
                 for alias in fields["aliases"]
                     .as_sequence()
@@ -103,15 +146,6 @@ impl Route {
                     );
                 }
             }
-            if card.statement.is_none() {
-                card.statement = crate::markdown::section(&text, body, "本文")
-                    .or_else(|| crate::markdown::section(&text, body, "Body (imported text)"))
-                    .or_else(|| crate::markdown::section(&text, body, "Body"));
-            }
-            if card.proof.is_none() {
-                card.proof = crate::markdown::section(&text, body, "証明");
-            }
-            metadata.insert(id.clone(), fields);
         }
         for alias in aliases.keys() {
             ensure!(
