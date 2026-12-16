@@ -7,6 +7,7 @@ use std::{fs, io::Write as _};
 
 mod selection;
 mod grounding;
+mod inhibitor_find;
 
 pub(super) const COMMANDS: &[&str] = &[
     "check",
@@ -18,6 +19,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "impact",
     "closure",
     "search",
+    "inhibitor-find",
     "diagram",
     "paper",
     "sketch",
@@ -31,6 +33,11 @@ pub(super) const COMMANDS: &[&str] = &[
 type Bases = BTreeMap<String, BTreeMap<String, String>>;
 
 pub(super) fn run(root: &Path, explicit: bool, command: &str, args: &[String]) -> Result<bool> {
+    if command == "inhibitor-find" {
+        ensure!(explicit, "literature inhibitor-find requires an explicit --root");
+        println!("{}", inhibitor_find::run(root, args)?);
+        return Ok(true);
+    }
     let writing = matches!(command, "review-input" | "record-review")
         || matches!(
             (command, args.first().map(String::as_str)),

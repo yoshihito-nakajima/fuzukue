@@ -9,6 +9,27 @@ Use the local `fuzukue-server` executable listed in `fuzukue-server-path.txt` in
 
 Keep real queries, result files, source cards, review details and generated indexes on the authorized local machine. Use invented examples for tests and reports. Never publish a corpus. Stay offline unless the user explicitly authorizes a particular public bibliographic search.
 
+## 阻害剤の調査
+
+阻害剤の依頼では、明示した文献庫で `inhibitor-find` を実行する。配布版の入口は `fuzukue-server research-harness literature --root DIR`、単体版は `fuzukue-cards --root DIR literature`。以下のコマンドをその後に続ける。
+
+```text
+inhibitor-find --drug TEXT [--alias TEXT]... --target TEXT [--gene TEXT]... [--limit N]
+inhibitor init NAME
+inhibitor plan NAME
+inhibitor save NAME --confirm SHA256
+```
+
+1. 同一化合物と筋分化、同一化合物の他の実験系、同じ分子標的と分化、標的と分化関連遺伝子の4経路を確認する。実験系が不明な同一化合物の候補も原著で確認する。0件の経路は次の検索の手がかりを記録する。検索台帳の未選別・除外・採用済みの書誌は確認候補として扱い、収録済みの実験記録と混同しない。
+2. メーカーの製品説明と Background の引用、原著で化合物を実際に使用した実験、別化合物・遺伝子操作・発現などから得た間接根拠を区別する。Citations に掲載されていても使用は原著で確認する。メーカーの説明記録に一次情報としての来歴や派生キーワードがあっても、メーカー自身が記載した箇所、実験の出典、観察値をそれぞれ確認する。化合物名や標的が一致する場合も、供給元、製品番号、処置を推定しない。
+3. 少なくとも1本の原著を読み、該当する Figure 番号・パネル、凡例、Methods の節・位置を記録する。次の項目を実験単位で照合する。
+   - 試薬の名称、供給元、製品番号、溶媒、ストック濃度、培地中の最終濃度と単位、最終溶媒濃度。
+   - 細胞・実験系、分化誘導の方法と培地、血清の種類と濃度、播種密度または誘導時のコンフルエンシー、無処置・溶媒などの対照。
+   - 分化誘導の前・同時・後のどこで処置を始めたか。開始・終了時点、曝露時間、洗浄・培地交換の有無、誘導中の曝露継続、再播種の有無と時点、測定時点。
+   - 測定法、測定項目、比較対象、観察された結果。mRNA の変化から予測した作用、実測した酵素活性やタンパク質量・活性、観察された分化や表現型を別々に記す。mRNA を実測していても、酵素・タンパク質への作用は対応する測定箇所で確認する。
+4. 該当箇所を確認して項目が書かれていなければ「記載なし」、該当箇所を読めない、または調べていなければ「未確認」と記す。閲覧、引用、翻訳、図表の転載・配布について確認できた権利を個別に記録する。許諾が未確認の資料は出典と確認状況を記し、許諾の範囲を確認してから本文や図表を収録する。
+5. `inhibitor init NAME` で作った `inhibitors/NAME.json` に確認内容を記入し、`inhibitor plan NAME` で検証する。出力段階は第0講〜第7講。第1講（`01_製品情報`）に製品情報を置き、第2講（Background）と第3講（Citations）も生成する。第7講（`07_報告書の論点整理`）は、与えられた報告書の問い01だけを扱う。問い02・03は未提示のため、設問や回答を補わない。保存の許可と対象版を確認し、同じ計画の確認値で `inhibitor save NAME --confirm SHA256` を実行する。出力は `collections/NAME/SHA256/` にまとまり、`NAME.study.md` を含む。
+
 ```sh
 fuzukue-server research-harness literature --root Corpus status
 fuzukue-server research-harness literature --root Corpus ledger --json
