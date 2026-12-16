@@ -1,5 +1,7 @@
 //! Offline projection of the canonical Harness into the client v1 index.
 mod diagram;
+pub(super) mod reading;
+pub(super) mod wording;
 mod entries;
 mod evidence;
 mod navigation;

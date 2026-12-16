@@ -615,3 +615,78 @@ source_only:
     reject(base, &["diagram", "--map", "../outside"]);
     assert!(!base.join("Library.fuzukue-literature.json").exists());
 }
+
+#[test]
+fn local_views_escape_inputs_and_suggest_only_matching_declared_links() {
+    let temp = corpus();
+    let base = temp.path();
+    let root = base.join("Library");
+    put(
+        &root,
+        "diagram/maps.yaml",
+        r#"
+demo:
+  nodes:
+    a: {label: '<script>alert(1)</script>'}
+    b: {label: Second}
+  edges:
+    - {from: a, to: b, label: 'first </title><script>'}
+    - {from: a, to: b, evidence: [rec]}
+    - {from: b, to: a}
+    - {from: a, to: a}
+"#,
+    );
+    let view = |args: &[&str]| {
+        let result = cli(base).args(args).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    for format in ["--svg", "--html"] {
+        let text = view(&["diagram", "--map", "demo", format]);
+        assert!(!text.contains("<script>"));
+        assert!(text.contains("&lt;script&gt;") && text.contains("<svg"));
+        assert_eq!(text.contains("<details"), format == "--html");
+    }
+    let matches = run(base, &["diagram", "--map", "demo", "--search", "SECOND"]);
+    assert_eq!(matches["count"], 3);
+    let hints = run(base, &["diagram", "--map", "demo", "--suggest"]);
+    assert_eq!(
+        hints,
+        json!({"candidates":[{"edge":1,"inspect":[{"map":"demo","edge":2}]}],"applied":false})
+    );
+    put(
+        &root,
+        "pool/claims/lamp.md",
+        "---\nid: lamp\n---\n<iframe> 照度計。照度計。保留。",
+    );
+    let paper = view(&["paper", "lamp"]);
+    assert!(paper.contains("&lt;iframe&gt;") && !paper.contains("<iframe>"));
+    assert!(
+        paper.contains("根拠の記載なし")
+            && paper.contains("支持資料なし")
+            && !paper.contains("参照先あり")
+    );
+    reject(base, &["paper", "lamp", "lamp"]);
+    put(&root, "examples/r.txt", "# 照度計\n明るさを計測する。");
+    put(
+        &root,
+        "pool/wording.yaml",
+        "dir: examples\navoid: [{word: 保留, instead: 再読}]\ncorpus: [{title: Test}]\n",
+    );
+    let words = run(base, &["wording"]);
+    assert_eq!(words["unknown"], json!([["照度計", 2]]));
+    assert_eq!(words["theirs"], json!([["を計測する", 1]]));
+    assert_eq!(words["warnings"][0]["instead"], "再読");
+    assert_eq!(
+        words["corpus_issues"][0]["missing"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    reject(base, &["wording", "--corpus", "../examples"]);
+}

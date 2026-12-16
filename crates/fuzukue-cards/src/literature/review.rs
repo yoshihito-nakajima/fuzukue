@@ -14,6 +14,8 @@ pub(super) const COMMANDS: &[&str] = &[
     "closure",
     "search",
     "diagram",
+    "paper",
+    "wording",
     "search-diff",
     "review-input",
     "record-review",
@@ -48,7 +50,19 @@ pub(super) fn run(root: &Path, explicit: bool, command: &str, args: &[String]) -
         ("search", [query, flag, limit]) if flag == "--limit" => {
             lookup::search(&h, query, limit.parse()?)?
         }
+        ("wording", []) => index::wording::report(&mut input, &h, None)?,
+        ("wording", [opt, dir]) if opt == "--corpus" => {
+            index::wording::report(&mut input, &h, Some(dir))?
+        }
+        ("paper", ids) => {
+            println!("{}", index::reading::paper(&h, ids)?);
+            return Ok(true);
+        }
         ("diagram", [flag, id, options @ ..]) if flag == "--map" => {
+            if !options.is_empty() && options[0] != "--audit" {
+                println!("{}", index::reading::view(&mut input, id, options)?);
+                return Ok(true);
+            }
             let audit = match options {
                 [] => false,
                 [option] if option == "--audit" => true,

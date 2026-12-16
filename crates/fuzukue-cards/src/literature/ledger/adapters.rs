@@ -68,34 +68,14 @@ fn crossref(work: &Json) -> Result<(&str, Json)> {
     Ok((id, meta))
 }
 
-pub(super) fn import(
-    root: &Path,
-    harness: &Harness,
-    search: &str,
-    descriptor: &str,
-    provider: &str,
-    response: &str,
-) -> Result<Json> {
-    new_id(harness, search)?;
-    let mut fields = read_entry(root, descriptor, harness)?;
-    if fields.contains_key("id") {
-        ensure!(id_field(&fields, "id")? == search, "search ID mismatch");
-    }
-    for key in ["query", "date"] {
-        ensure!(
-            string(fields.get(key)).is_some_and(|s| !s.trim().is_empty()),
-            "missing search {key}"
-        );
-    }
-    ensure!(
-        index::relative(response),
-        "expected a corpus-relative response"
-    );
-    let mut input = Input::new(root)?;
-    let raw = input.read(Path::new(response))?;
-    let value: Json = serde_json::from_str(&raw).context("expected a saved JSON response")?;
-    // The corpus parser rejects duplicate JSON object keys, including nested ones.
-    input.parse_yaml(&raw)?;
+struct Hits<'a> {
+    database: &'static str,
+    ids: Vec<&'a str>,
+    metadata: Mapping,
+    total: &'a Json,
+}
+
+fn hits<'a>(provider: &str, value: &'a Json) -> Result<Hits<'a>> {
     let (database, rows, total) = match provider {
         "--openalex" => ("OpenAlex", &value["results"], &value["meta"]["count"]),
         "--crossref" => (
@@ -130,6 +110,57 @@ pub(super) fn import(
         );
         ids.push(id);
     }
+    Ok(Hits {
+        database,
+        ids,
+        metadata,
+        total,
+    })
+}
+
+/// Validate a newly fetched response against exactly the offline import rules.
+/// Reject ambiguous keys before any normalization or writing occurs.
+pub fn validate_response(root: &Path, provider: &str, raw: &str) -> Result<usize> {
+    ensure!(raw.len() <= input::FILE_LIMIT, "response too large");
+    Input::new(root)?.parse_yaml(raw)?;
+    let value: Json = serde_json::from_str(raw)?;
+    Ok(hits(provider, &value)?.ids.len())
+}
+
+pub(super) fn import(
+    root: &Path,
+    harness: &Harness,
+    search: &str,
+    descriptor: &str,
+    provider: &str,
+    response: &str,
+) -> Result<Json> {
+    new_id(harness, search)?;
+    let mut fields = read_entry(root, descriptor, harness)?;
+    if fields.contains_key("id") {
+        ensure!(id_field(&fields, "id")? == search, "search ID mismatch");
+    }
+    for key in ["query", "date"] {
+        ensure!(
+            string(fields.get(key)).is_some_and(|s| !s.trim().is_empty()),
+            "missing search {key}"
+        );
+    }
+    ensure!(
+        index::relative(response),
+        "expected a corpus-relative response"
+    );
+    let mut input = Input::new(root)?;
+    let raw = input.read(Path::new(response))?;
+    let value: Json = serde_json::from_str(&raw).context("expected a saved JSON response")?;
+    // The corpus parser rejects duplicate JSON object keys, including nested ones.
+    input.parse_yaml(&raw)?;
+    let Hits {
+        database,
+        ids,
+        metadata,
+        total,
+    } = hits(provider, &value)?;
     let mut raw_ids = ids.join("\n");
     let mut id_hash = Fingerprint::default();
     id_hash.write_str(&raw_ids)?;
@@ -137,7 +168,7 @@ pub(super) fn import(
     let path = format!("search/{search}-ids.txt");
     for (key, value) in [
         ("database", Value::from(database)),
-        ("count", serde_yaml::to_value(rows.len())?),
+        ("count", serde_yaml::to_value(ids.len())?),
         ("reported_total", serde_yaml::to_value(total)?),
         ("hits", Value::Mapping(metadata)),
         ("ids_file", Value::from(path.as_str())),
@@ -181,5 +212,5 @@ pub(super) fn import(
         "search IDs changed during import"
     );
     metadata_file.persist_noclobber(root.join(ledger))?;
-    Ok(json!({"imported": true, "hits": rows.len(), "database": database}))
+    Ok(json!({"imported": true, "hits": ids.len(), "database": database}))
 }

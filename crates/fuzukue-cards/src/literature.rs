@@ -4,6 +4,7 @@ pub mod cli;
 mod format;
 mod input;
 mod ledger;
+pub use ledger::validate_response;
 mod lookup;
 mod review;
 pub mod index;

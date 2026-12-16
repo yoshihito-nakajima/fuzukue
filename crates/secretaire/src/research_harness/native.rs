@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 
 mod batch;
+mod bibliography;
 mod method;
 mod writing;
 
@@ -18,7 +19,7 @@ pub(super) const USAGE: &str = "Usage: secretaire research-harness <command>\n\
     \x20 export-skills <new-dir>\n\
     \x20 cards <workspace> <deck>\n\
     \x20 book [--root WORKSPACE] <structure|excerpt|course-structure|save|set-owner|sync|plan-lesson|preflight|compare-readers|split-reader|check-truth-tables|check-fitch|fitch-labels|split-html|reader-progress|import-tex|verify-import|view-truth-rows|review-exposure|omission-evidence|review-ledger|plan-review-batches|trial-check|audit-density|estimate-walk|check-lesson-links|locator-audit|extract-reader>\n\
-    \x20 literature [--root DIR] <status|check|compare --json|ledger|import|screen|record|queue|show|search|diagram|search-diff|review-input|record-review|impact|closure|fingerprints|export>\n\
+    \x20 literature [--root DIR] <status|check|compare --json|ledger|fetch|import|screen|record|queue|show|search|diagram|paper|wording|search-diff|review-input|record-review|impact|closure|fingerprints|export>\n\
     \x20 slide [--root WORKSPACE] <check|anchor|export|map|preview>\n\
     \x20 method [--root DIR] <init|check|status|anchor|set-status|run|html|reader|textbook|list|show|search|new|excerpt|rounds|closure|impact|graph|fingerprints>\n\
     \x20 writing [--root DIR] <init|check|build|hook|watch|fingerprints|render|read|anchor|load|html|exemplar|status|graph|impact|terms|new|inspect|preview-edit|save-edit|save-comments>\n\
@@ -69,7 +70,7 @@ fn run(args: &[OsString]) -> Result<i32> {
                 println!("{}", help.replace(&format!("fuzukue-cards [--root WORKSPACE] {group} "),
                     &format!("secretaire research-harness {group} [--root WORKSPACE] ")));
             }
-            "literature" => println!("search QUERY [--limit N]\nimport SEARCH FILE [--openalex FILE | --crossref FILE]\nscreen SEARCH --batch FILE\ndiagram CLAIM... | diagram --map ID [--audit]\nexport [--method NS=PATH] [--writing NS=PATH] [--native-fingerprints [--method-input NS=DIR] | --fingerprints NS=PATH] [--watch]"),
+            "literature" => println!("fetch crossref|openalex --query TEXT --out NAME [--limit 1..100] [--online]\nsearch QUERY [--limit N]\nimport SEARCH FILE [--openalex FILE | --crossref FILE]\nscreen SEARCH --batch FILE\ndiagram CLAIM... | diagram --map ID [--audit|--svg|--html|--search TEXT|--suggest]\npaper CLAIM...\nwording [--corpus DIR]\nexport [--method NS=PATH] [--writing NS=PATH] [--native-fingerprints [--method-input NS=DIR] | --fingerprints NS=PATH] [--watch]"),
             _ => {}
         }
         return Ok(if args.is_empty() { 2 } else { 0 });
@@ -80,6 +81,9 @@ fn run(args: &[OsString]) -> Result<i32> {
         // Use the same parsers and protection of sources as that executable.
         if root.is_some_and(|path| path.as_os_str().is_empty() || path.to_string_lossy().starts_with('-')) {
             bail!("--root requires a directory");
+        }
+        if group == "literature" && args.first() == Some(&"fetch") {
+            return bibliography::run(root, &args[1..]);
         }
         let path = root.unwrap_or_else(|| Path::new("."));
         let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
