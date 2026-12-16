@@ -36,7 +36,7 @@ fn live(
     workspace: &Path,
     config: &Path,
     with_html: bool,
-    preview: Option<&mut String>,
+    preview: Option<(&mut String, bool)>,
 ) -> Result<Vec<(String, Value)>> {
     let cfg: Config = toml::from_str(&fs::read_to_string(config)?)?;
     let dir = config.parent().context("missing slide directory")?;
@@ -193,9 +193,10 @@ fn pdf_order(destinations: &str, ids: &[&str]) -> Result<()> {
 
 pub(super) fn run(workspace: &Path, config: &Path, command: &str, args: &[String]) -> Result<bool> {
     let with_html = command == "preview" || args.iter().any(|a| a == "--html");
+    let with_comments = command == "preview" && args.iter().any(|a| a == "--with-comments");
     let filtered = args
         .iter()
-        .filter(|a| *a != "--html")
+        .filter(|a| *a != "--html" && (!with_comments || *a != "--with-comments"))
         .cloned()
         .collect::<Vec<_>>();
     let args = filtered.as_slice();
@@ -204,7 +205,7 @@ pub(super) fn run(workspace: &Path, config: &Path, command: &str, args: &[String
         workspace,
         config,
         with_html,
-        (command == "preview").then_some(&mut content),
+        (command == "preview").then_some((&mut content, with_comments)),
     )?;
     let ids = frames.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>();
     let path = config.with_file_name("slide-anchors.json");
@@ -225,7 +226,7 @@ pub(super) fn run(workspace: &Path, config: &Path, command: &str, args: &[String
             if command == "preview" {
                 ensure!(
                     matches!(args,[flag, file] if flag == "--out" && file.ends_with(".html")),
-                    "preview requires --out FILE.html"
+                    "preview requires --out FILE.html [--with-comments]"
                 );
             } else if let [flag, file] = args {
                 ensure!(flag == "--pdf", "expected --pdf FILE");

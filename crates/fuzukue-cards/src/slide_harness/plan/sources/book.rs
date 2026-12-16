@@ -484,7 +484,25 @@ impl RouteEvidence {
         };
         let proof_id = parts.get(1);
         let proof = proof_id.map(|pid| content(pid)).transpose()?;
-        let title = book.cards[id].1["title"].as_str().unwrap_or(id);
-        Ok(json!({"title":title,"statement":content(id)?,"proof_id":proof_id,"proof":proof}))
+        let meta = &book.cards[id].1;
+        let title = meta["title"].as_str().unwrap_or(id);
+        // The lesson needs only direct dependencies of this result and the
+        // selected proof. Do not disclose the bodies of other Book cards.
+        let mut requires = BTreeSet::new();
+        for part in parts {
+            for dep in list(&book.cards[part].1, "requires")? {
+                let dep = dep.as_str().context("invalid Book requirement")?;
+                if dep != id {
+                    requires.insert(dep);
+                }
+            }
+        }
+        if meta["kind"] == "A4" {
+            if let Some(example) = meta["illustrates"].as_str() {
+                requires.insert(example);
+            }
+        }
+        Ok(json!({"title":title,"statement":content(id)?,"proof_id":proof_id,"proof":proof,
+            "kind":meta["kind"],"env":meta["env"],"requires":requires}))
     }
 }

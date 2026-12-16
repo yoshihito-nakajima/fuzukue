@@ -18,7 +18,7 @@ use crate::{
 pub const USAGE: &str = "fuzukue-cards [--root WORKSPACE] slide check <deck>
 fuzukue-cards [--root WORKSPACE] slide check <slide-harness.toml> [--html] [--pdf FILE]
 fuzukue-cards [--root WORKSPACE] slide anchor <slide-harness.toml> (--all | ID...) [--html]
-fuzukue-cards [--root WORKSPACE] slide preview <slide-harness.toml> --out FILE.html
+fuzukue-cards [--root WORKSPACE] slide preview <slide-harness.toml> --out FILE.html [--with-comments]
 fuzukue-cards [--root WORKSPACE] slide anchor <deck> (--all | ID...)
 fuzukue-cards [--root WORKSPACE] slide export <deck> --out FILE
 fuzukue-cards [--root WORKSPACE] slide map <deck> --tex FILE [--pdf FILE]";

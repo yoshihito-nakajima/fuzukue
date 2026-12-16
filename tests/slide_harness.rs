@@ -642,3 +642,127 @@ fn method_reading_versions_cover_the_selected_prerequisites_and_their_locators()
     assert!(!anchor().status.success());
     assert_eq!(fs::read(path).unwrap(), original);
 }
+
+#[test]
+fn reviewed_math_is_static_and_invalid_equations_preserve_escaped_source() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let config = "talk/slide-harness.toml";
+    write(root, config, "plan='PLAN.md'\n[html]\nslides='html'\n");
+    write(root,"talk/PLAN.md","- **1. Start**\n  - **Slide ID**: `z`\n  - **Structural**: Opening\n- **2. Result**\n  - **Slide ID**: `a`\n  - **Structural**: Discussion\n");
+    let source = r#"<div data-target="eq" data-math>\begin{aligned} f_i^2&amp;=\frac{1}{\sqrt{x_i}}\\g&amp;=\sum_j\lambda_j<0\end{aligned}</div>"#;
+    write(root, "talk/html/z.html", source);
+    write(
+        root,
+        "talk/html/a.html",
+        &format!(
+            r#"<span data-from="z#eq" data-math>x\in\mathbb R</span>
+        <span data-math>\unsupported{{&lt;script&gt;}}</span><span data-math>x^2^3</span>
+        <span data-math>{}x{}</span><code>\frac12</code>"#,
+            "{".repeat(200),
+            "}".repeat(200)
+        ),
+    );
+    let anchor = cli(root, &["anchor", config, "--all", "--html"]);
+    assert!(anchor.status.success(), "{}", output(&anchor));
+    let result = cli(root, &["preview", config, "--out", "review.html"]);
+    assert!(result.status.success(), "{}", output(&result));
+    let page = fs::read_to_string(root.join("review.html")).unwrap();
+    for token in [
+        "<mtable>",
+        "<mfrac>",
+        "<msqrt>",
+        "<msubsup>",
+        "<mi>λ</mi>",
+        "<mo>&lt;</mo>",
+        "<mi>ℝ</mi>",
+        "id=\"z.eq\"",
+        "href=\"#z.eq\"",
+        r"\unsupported{&lt;script&gt;}",
+        r"<code>\frac12</code>",
+    ] {
+        assert!(page.contains(token), "missing {token}");
+    }
+    assert_eq!(page.matches("<math ").count(), 2);
+    assert_eq!(page.matches("class=\"tex-source\"").count(), 3);
+    assert!(!page.contains("<script"));
+    assert_eq!(
+        fs::read_to_string(root.join("talk/html/z.html")).unwrap(),
+        source
+    );
+    write(root, "talk/html/z.html", &source.replace("x_i", "x_k"));
+    assert!(!cli(root, &["preview", config, "--out", "stale.html"])
+        .status
+        .success());
+    assert!(!root.join("stale.html").exists());
+}
+
+#[test]
+fn review_notes_are_explicit_local_and_mark_source_versions() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let config = "talk/slide-harness.toml";
+    write(root, config, "plan='PLAN.md'\n[html]\nslides='html'\n");
+    write(
+        root,
+        "talk/PLAN.md",
+        "- **1. Start**\n  - **Slide ID**: `z`\n  - **Structural**: Opening\n",
+    );
+    write(root, "talk/html/z.html", r#"<p data-target="eq">Text</p>"#);
+    assert!(cli(root, &["anchor", config, "--all", "--html"])
+        .status
+        .success());
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("talk/slide-anchors.json")).unwrap()).unwrap();
+    let note = serde_json::json!({"slide":"z","target":"eq","version":saved["z"]["html"]["frame"],"state":"open","created":"now","text":"<script>private</script>","quote":"quote","point":[0.1,0.25]});
+    let record = "talk/reviews/html-comments/a.json";
+    write(root, record, &note.to_string());
+    let mut stale = note.clone();
+    stale["version"] = "0000000000000000".into();
+    stale["state"] = "resolved".into();
+    write(
+        root,
+        "talk/reviews/html-comments/b.json",
+        &stale.to_string(),
+    );
+    stale["state"] = "deleted".into();
+    stale["text"] = "discarded".into();
+    write(
+        root,
+        "talk/reviews/html-comments/c.json",
+        &stale.to_string(),
+    );
+    assert!(cli(root, &["preview", config, "--out", "clean.html"])
+        .status
+        .success());
+    assert!(!fs::read_to_string(root.join("clean.html"))
+        .unwrap()
+        .contains("private"));
+    let result = cli(
+        root,
+        &[
+            "preview",
+            config,
+            "--out",
+            "private.html",
+            "--with-comments",
+        ],
+    );
+    assert!(result.status.success(), "{}", output(&result));
+    let html = fs::read_to_string(root.join("private.html")).unwrap();
+    for token in [
+        "スライド同版",
+        "別版のコメント",
+        "&lt;script&gt;private",
+        "10.0%",
+        "25.0%",
+        "href=\"#z.eq\"",
+    ] {
+        assert!(html.contains(token), "{token}");
+    }
+    assert!(!html.contains("discarded") && !html.contains("<script"));
+    assert_eq!(
+        fs::read_to_string(root.join(record)).unwrap(),
+        note.to_string()
+    );
+}

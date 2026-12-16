@@ -2,6 +2,7 @@
 //! comments, URLs or styles into the generated document.
 use super::*;
 use std::fmt::Write;
+mod math;
 
 pub(super) const HEADER: &str = r#"<!doctype html>
 <html lang="ja"><head><meta charset="utf-8">
@@ -14,6 +15,12 @@ article{background:white;margin:1.5rem 0;padding:4%;border-radius:8px;overflow-w
 header,footer{color:#486078;font-size:.85rem;padding:.75rem 0}
 header{border-bottom:1px solid #cad2dc}footer{border-top:1px solid #cad2dc;margin-top:2rem}
 img{max-width:100%;max-height:70vh}pre{white-space:pre-wrap}
+math[display=block]{overflow:auto;margin:1em 0;padding:.4em}
+.tex-source{white-space:pre-wrap;background:#fff4dc;color:#704600}
+nav{font-size:.85rem}nav a{color:#005b81;margin-right:1em}
+aside{background:#f1f6f9;border-left:3px solid #4e7c95;padding:.6rem 1rem;margin:1rem 0}
+aside p{white-space:pre-wrap;margin:0}aside strong{font-size:.85rem}
+.target{scroll-margin-top:4rem}.target:target+*{outline:2px solid #007d97;outline-offset:3px}
 td,th{padding:.4em;border:1px solid #cad2dc}table{border-collapse:collapse}
 @media print{body{background:white}main{padding:0}article{margin:0}}
 </style></head><body><main>
@@ -21,6 +28,7 @@ td,th{padding:.4em;border:1px solid #cad2dc}table{border-collapse:collapse}
 
 pub(super) struct Slide<'a> {
     pub out: &'a mut String,
+    id: &'a str,
     workspace: &'a Path,
     dir: &'a Path,
     cfg: &'a Config,
@@ -30,7 +38,7 @@ pub(super) struct Slide<'a> {
 impl<'a> Slide<'a> {
     pub fn start(
         out: &'a mut String,
-        id: &str,
+        id: &'a str,
         number: usize,
         workspace: &'a Path,
         dir: &'a Path,
@@ -45,6 +53,7 @@ impl<'a> Slide<'a> {
         .unwrap();
         Self {
             out,
+            id,
             workspace,
             dir,
             cfg,
@@ -52,7 +61,34 @@ impl<'a> Slide<'a> {
         }
     }
 
-    pub fn finish(self, frame: &Value) -> Result<()> {
+    pub fn target(&mut self, key: &str) -> Result<()> {
+        write!(
+            self.out,
+            r#"<span class="target" id="{}.{key}"></span>"#,
+            self.id
+        )?;
+        Ok(())
+    }
+
+    pub fn formula(&mut self, text: &str, block: bool) -> Result<()> {
+        math::render(self.out, text, block)?;
+        ensure!(
+            self.out.len() <= 96 * 1024 * 1024,
+            "preview exceeds output limit"
+        );
+        Ok(())
+    }
+
+    pub fn finish(self, frame: &Value, links: &BTreeSet<String>) -> Result<()> {
+        if !links.is_empty() {
+            self.out
+                .push_str("<nav aria-label=\"前のスライドの参照先\">参照 ");
+            for link in links {
+                let (slide, key) = link.split_once('#').context("invalid link")?;
+                write!(self.out, r##"<a href="#{slide}.{key}">{link}</a>"##)?;
+            }
+            self.out.push_str("</nav>");
+        }
         if let Some(sources) = frame["sources"].as_object().filter(|s| !s.is_empty()) {
             self.out.push_str("<footer>出典 ");
             for name in sources.keys() {
@@ -142,7 +178,7 @@ impl<'a> Slide<'a> {
     }
 }
 
-fn escape(value: &str) -> String {
+pub(super) fn escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
