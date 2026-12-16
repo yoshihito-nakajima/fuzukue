@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use toryo_core::AgentOutcome;
 
+mod compact;
 mod orchestration;
 
 pub(super) const JOB_STATE: &str = "CASE

@@ -15,6 +15,14 @@ struct JobId {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct JobList {
+    #[serde(default)]
+    compact: bool,
+    since: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IntegrationRetry {
     job_id: String,
     #[serde(default)]
@@ -428,7 +436,26 @@ pub(crate) fn call(
             let job = store.worker_status(thread, Some(&job_id))?.pop().context("Missing job")?;
             Ok(json!({"job_id":job_id, "status":job.status}))
         }
-        "list_jobs" => Ok(serde_json::to_value(store.worker_status(thread, None)?)?),
+        "list_jobs" => {
+            let JobList { compact, since } = serde_json::from_value(args)?;
+            if !compact && since.is_none() {
+                return Ok(serde_json::to_value(store.worker_status(thread, None)?)?);
+            }
+            let mut jobs = store.compact_jobs(thread)?;
+            // Checkpoints can change without advancing the thread's event cursor.
+            // A stale or foreign revision always gets the current snapshot.
+            let mut digest = Sha256::new();
+            serde_json::to_writer(&mut digest, &(thread, &jobs))?;
+            let mut revision = format!("{:x}", digest.finalize());
+            revision.truncate(32);
+            let unchanged = since.as_ref() == Some(&revision);
+            if unchanged {
+                jobs.clear();
+            }
+            let mut result = json!({"revision":revision, "unchanged":unchanged});
+            result["jobs"] = Value::Array(jobs);
+            Ok(result)
+        }
         "job_status" => {
             let JobId { job_id } = serde_json::from_value(args)?;
             let job = store
@@ -575,8 +602,8 @@ pub(crate) fn definitions() -> Vec<Value> {
         tool("start_job", "Start a saved draft only on the user's explicit instruction, using the current turn's permissions.", json!({"job_id":string}), &["job_id"], false),
         tool(
             "list_jobs",
-            "List jobs and dependencies in this thread. queued waits for a slot, waiting_dependency waits for prerequisites, dependency_held requires desk review, running is executing, approval awaits a user decision.",
-            json!({}),
+            "List this thread's jobs. Use compact=true for summaries, then pass revision as since for another check. since implies compact and returns jobs=[] with unchanged=true only for identical summaries, otherwise all current summaries. Use job_status for details. queued waits for a slot, waiting_dependency for prerequisites, dependency_held needs review, approval needs the user.",
+            json!({"compact":{"type":"boolean","default":false},"since":string}),
             &[],
             true,
         ),
@@ -636,6 +663,9 @@ mod tests {
         let schema = |name: &str| &tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
         assert_eq!(schema("todo_list")["required"], json!([]));
         assert_eq!(schema("todo_list")["properties"]["ids"]["items"]["type"], "integer");
+        assert_eq!(schema("list_jobs")["required"], json!([]));
+        assert_eq!(schema("list_jobs")["properties"]["compact"]["default"], false);
+        assert_eq!(schema("list_jobs")["properties"]["since"]["type"], "string");
         for tool in [
             schema("consult"), schema("running_work_status"), schema("delegate"),
             &schema("delegate_batch")["properties"]["jobs"]["items"],
@@ -663,6 +693,69 @@ mod tests {
             endpoint = 'fixture'
         "#)?;
         Ok((home, server))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compact_job_list_checks_revisions_and_preserves_details_for_lookup() -> Result<()> {
+        use fuzukue_server_protocol::{EventBody, PromptKind};
+
+        let (_home, server) = delegate_fixture()?;
+        let db = &server.store;
+        let thread = db.create("Jobs")?.id;
+        let other = db.create("Other")?.id;
+        let list = |args| call(&server, &thread, "list_jobs", args, None);
+        let empty = list(json!({"compact":true}))?;
+        let foreign = call(&server, &other, "list_jobs", json!({"since":empty["revision"]}), None)?;
+        assert_eq!(foreign["unchanged"], false);
+        assert_ne!(foreign["revision"], empty["revision"]);
+        db.admit(&thread, "request", "Work")?;
+        let todo = db.todo_add(&thread, "Check")?;
+        let instruction = format!("Check the project\n{}", "long body".repeat(1024));
+        let (first, _) = db.delegate(&thread, "local", &json!({"instruction":instruction,"closes":[todo]}), 2)?;
+        let worker = db.active_workers()?.pop().unwrap();
+        db.delegate(&thread, "local", &json!({"instruction":"Review","after":[first]}), 2)?;
+        let full = list(json!({}))?;
+        assert_eq!(full, list(json!({"compact":false}))?);
+        assert_eq!(full[1]["instruction"], instruction);
+        let snapshot = list(json!({"since":empty["revision"]}))?;
+        assert_eq!(snapshot, list(json!({"compact":true}))?);
+        assert_eq!(snapshot, list(json!({"since":"stale"}))?);
+        assert_eq!(snapshot["jobs"][0]["blocked_by"], json!([first]));
+        assert_eq!(snapshot["jobs"][0]["after"], json!([first]));
+        assert_eq!(snapshot["jobs"][1]["closes"], json!([todo]));
+        assert_eq!(snapshot["jobs"][1]["title"], "Check the project");
+        assert!(snapshot.to_string().len() * 10 < full.to_string().len());
+        let poll = || list(json!({"since":snapshot["revision"]}));
+        let unchanged = poll()?;
+        assert_eq!(unchanged, json!({"revision":snapshot["revision"],"unchanged":true,"jobs":[]}));
+        assert!(unchanged.to_string().len() < 100);
+
+        // No event is appended for this status transition.
+        db.checkpoint_worker(&worker, Some(r#"{"started":true}"#), &[])?;
+        let running = poll()?;
+        assert_eq!(running["unchanged"], false);
+        assert_eq!(running["jobs"][1]["status"], "running");
+        db.checkpoint_worker(&worker, None, &[EventBody::WorkerPrompt {
+            job_id: first.clone(), kind: PromptKind::Approval, approval_choices: None,
+            prompt_id: "review".into(), text: instruction.clone(),
+        }])?;
+        let approval = list(json!({"since":running["revision"]}))?;
+        assert_eq!(approval["jobs"][1]["status"], "approval");
+        assert_eq!(approval["jobs"][1]["prompts"], json!([{"kind":"approval","prompt_id":"review"}]));
+        assert!(!approval.to_string().contains("long body"));
+        let detail = call(&server, &thread, "job_status", json!({"job_id":first}), None)?;
+        assert_eq!(detail["prompts"][0]["text"], instruction);
+        let stopped = json!({"reported_outcome":"succeeded", "integration":{
+            "after":2,"status":"stopped","needs_rebase":true,"tests":"failed","reason":instruction
+        }});
+        db.checkpoint_worker(&worker, Some(&stopped.to_string()), &[])?;
+        let changed = list(json!({"since":approval["revision"]}))?;
+        assert_eq!(changed["jobs"][1]["implementation"], "implemented");
+        assert_eq!(changed["jobs"][1]["integration"], json!({"after":2,"status":"needs_rebase","tests":"failed"}));
+        assert!(!changed.to_string().contains("long body"));
+        assert_eq!(call(&server, &other, "list_jobs", json!({"since":changed["revision"]}), None)?, foreign);
+        Ok(())
     }
 
     #[cfg(unix)]

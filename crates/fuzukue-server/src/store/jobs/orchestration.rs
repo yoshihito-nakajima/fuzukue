@@ -188,7 +188,23 @@ pub(super) fn warn_overlap(tx: &Transaction<'_>, job: &WorkerJob, remote: &Value
     if !warnings.is_empty() {
         let text =
             format!("Possible file overlap with other active work. Both jobs continue. {}", json!(warnings));
-        worker_notice(tx, &job.thread_id, &job.id, "overlap_warning", &text)?;
+        // This is an advisory about paths, never a request for a decision.
+        // Keep the full detail for job_status, but don't manufacture another
+        // desk turn (or replay one after restart) for a progress update.
+        let event = EventBody::WorkerEvent {
+            job_id: job.id.clone(), status: "overlap_warning".into(), text, prompt_id: None,
+        };
+        let added = tx.execute(
+            "INSERT INTO external_events(thread_id, event_key, text, worker, delivered)
+             VALUES (?1, ?2, ?3, 1, 1) ON CONFLICT(thread_id, event_key) DO NOTHING",
+            params![job.thread_id, format!("\0worker:overlap_warning-{}", job.id), serde_json::to_string(&event)?],
+        )?;
+        if added == 1 {
+            append(tx, &job.thread_id, &EventBody::Progress {
+                text: format!("Possible file overlap · {} · {} other job(s) · both continue", job.id, warnings.len()),
+                worker_report: None,
+            })?;
+        }
     }
     Ok(())
 }
@@ -491,13 +507,33 @@ mod tests {
             let info = status(&db, &thread, &id)?;
             assert_eq!(info["status"], "running");
             if index == 0 {
-                first = id;
+                first = id.clone();
             }
             if index < 2 {
                 assert!(info.get("overlap_warning").is_none());
             } else {
                 let text = info["overlap_warning"].as_str().unwrap();
                 assert!(text.contains(&first) && text.contains("docs/shared.md") && text.contains("docs/2.md"));
+                // Even after replay of a checkpoint there is one durable notice
+                // and no model turn to drain after the desk becomes idle.
+                db.checkpoint_worker(&job, Some(&remote.to_string()), &[])?;
+                db.read(|conn| {
+                    let counts: (i64, i64) = conn.query_row(
+                        "SELECT count(*), sum(delivered) FROM external_events
+                         WHERE thread_id=?1 AND event_key=?2",
+                        params![thread, format!("\0worker:overlap_warning-{id}")],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    assert_eq!(counts, (1, 1));
+                    let updates: i64 = conn.query_row(
+                        "SELECT count(*) FROM events WHERE thread_id=?1
+                         AND json_extract(body, '$.type')='progress'
+                         AND json_extract(body, '$.text') LIKE 'Possible file overlap%'",
+                        [&thread], |r| r.get(0),
+                    )?;
+                    assert_eq!(updates, 1);
+                    Ok(())
+                })?;
                 assert_eq!(db.integration_peers(&job, "host", "ws", "main")?, ["remote-0"]);
                 assert!(db.integration_peers(&job, "host", "ws", "side")?.is_empty());
             }

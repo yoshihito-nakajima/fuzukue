@@ -3,6 +3,24 @@ use super::{json, Result, Server, Turn, Value};
 
 const LIMIT: usize = 50;
 
+// A tool hint, not a command handler. The desk must still determine intent
+// and obtain the usual shell and local file permissions. Keep it out of
+// other turns, in particular worker reports and external messages.
+pub(super) fn daily_report_hint(home: &std::path::Path, text: &str) -> Option<&'static str> {
+    let report = text.contains("作業記録")
+        || (text.contains("記録") && (text.contains("今日") || text.contains("全件")))
+        || text.contains("daily work report")
+        || text.trim().starts_with("/daily-report");
+    if !report || !home.ends_with(".fuzukue-dev/server") {
+        return None;
+    }
+    let scripts = home.parent()?.join("work-report");
+    if !scripts.join("daily-work-report.py").is_file() || !scripts.join("codex-turn-report.py").is_file() {
+        return None;
+    }
+    Some("Only for a requested local all-activity export, use python3 -I -B \"$HOME/.fuzukue-dev/work-report/daily-work-report.py\" --today (or --date YYYY-MM-DD, JST). Includes all local Codex, desk and worker timings, not bodies. Use the counts and saved path; don't reread logs or upload. No write for questions or plan mode.")
+}
+
 fn command(text: &str) -> Option<(&'static str, bool)> {
     let text = text.trim();
     if text.len() > 128 || text.contains(['\n', '\r']) {
@@ -127,6 +145,24 @@ fn render(rows: &[Value], kind: &str, ja: bool) -> (String, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_relevant_requests_see_installed_daily_report_hint() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dev = dir.path().join(".fuzukue-dev");
+        let home = dev.join("server");
+        let scripts = dev.join("work-report");
+        std::fs::create_dir_all(&scripts)?;
+        let request = "今日の記録を全件残して";
+        assert!(daily_report_hint(&home, request).is_none());
+        for name in ["daily-work-report.py", "codex-turn-report.py"] {
+            std::fs::write(scripts.join(name), "")?;
+        }
+        assert!(daily_report_hint(&home, request).unwrap().contains("--today"));
+        assert!(daily_report_hint(&home, "今日の予定").is_none());
+        assert!(daily_report_hint(&dir.path().join("server"), request).is_none());
+        Ok(())
+    }
 
     #[test]
     fn lookup_is_exact_and_remembers_only_the_shown_ids() {
