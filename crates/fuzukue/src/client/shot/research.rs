@@ -230,7 +230,7 @@ impl Runner {
         ensure!(source.canonicalize()? == source && input.contains("週末に利用増"));
         let old = fs::read(&manifest)?;
         let export = || {
-            Command::new(std::env::current_exe()?.with_file_name("secretaire"))
+            Command::new(std::env::current_exe()?.with_file_name("fuzukue-server"))
                 .args(["research-harness", "literature", "--root"])
                 .arg(root.join("Lantern"))
                 .args(["export", "--method", "method=Method", "--writing", "writing=Method/Manuscript"])

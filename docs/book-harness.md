@@ -4,7 +4,7 @@
 
 `fuzukue-cards --root WORKSPACE book --help` で引数を確認できる。デッキと出力先は
 ワークスペース相対で指定する。次の処理は Rust で実行し、Python・Pandoc・TeX を起動しない。
-Mac Dev に同梱の CLI では `secretaire research-harness book --root WORKSPACE` の後に
+Mac Dev に同梱の CLI では `fuzukue-server research-harness book --root WORKSPACE` の後に
 `structure` などの操作を指定する。
 
 | コマンド | 出力 |
@@ -168,12 +168,9 @@ A3 の `owner`、証明の所属、借用記録は変えない。`--from` は本
 
 ~~~sh
 cargo run -p fuzukue-cards -- import-latex ~/manuscript/main.tex ~/my-book
-scripts/run.sh ~/my-book
 ~~~
 
-研究用のワークスペースに置く場合は、例えば出力先を ~/lab/books/my-book にして
-`scripts/run.sh ~/lab books/my-book` で開く。MCP からは `import_latex_book` に
-プロジェクト相対の `main` と `out_deck` を渡す。取り込みは利用者が承認してから始まる。
+取り込んだファイルを開発版のファイル一覧から開けます。
 
 `structure.yaml` に部・章・節の順序、`preamble.tex` にマクロとパッケージ設定が入る。
 カードには `statement.tex`、証明があるときは `proof.tex`、元ファイルと行範囲を記した
@@ -250,24 +247,6 @@ Markdown の先頭には「失敗 1 / 全 3（成功 1・警告あり 1）」の
 ビルドはワークスペースの一時コピーで行い、PDF や中間ファイルは完了時に削除する。
 デッキ間の相対パスとワークスペース内のシンボリックリンクはコピー先でも使える。
 設定で原稿や出力を指定する場合もワークスペース内の相対パスを使う。
-
-## 読み書き量
-
-`cargo test -p secretaire large_book_tool_bytes -- --nocapture` で生成・計測できる。
-UTF-8 のバイト数を使う。カード経由はツールの引数と結果を一組ずつ数え、原稿経由は
-該当章の読み込みと全文書き戻しを数える。章の用語変更では、章の全主張を読んで
-該当するカードだけを編集する。
-
-30 章、3,000 枚、原稿 6,476,244 B の計測結果。
-
-| 作業 | 原稿 読む B | 原稿 書く B | ツール 読む B | ツール 書く B | 合計の削減倍率 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 証明 1 件 | 215,737 | 215,736 | 15,558 | 256 | 27.28 倍 |
-| 参照切れ 1 件 | 215,737 | 215,734 | 15,581 | 276 | 27.21 倍 |
-| 章内の用語変更 | 215,737 | 215,737 | 237,170 | 2,602 | 1.80 倍 |
-
-章の用語変更はカードごとの呼び出しと要約ぶん、読み込みだけでは原稿の全文より増えた。
-証明と参照の修正では、見取り図と編集結果を含めても原稿の読み込みだけの約 1/13.6 だった。
 
 ## labo-skills の book-harness との対応
 

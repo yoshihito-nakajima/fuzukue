@@ -7,7 +7,7 @@ description: Help an author develop a mathematical manuscript from Markdown card
 
 Read the author's existing text, outline, linked writing memo and local style rules first. Preserve their decisions and make edits within the requested scope. Use [paper-writing](../paper-writing/SKILL.md) for notation and proof conventions and [paper-structure](../paper-structure/SKILL.md) for the argument and order.
 
-Build a fuzukue manuscript deck through `check_cards` and `build_paper`. For the standalone card layout in [the reference](references/cards.md), use `secretaire research-harness writing --root DIR` followed by the operation. An exported skill can use the executable in `secretaire-path.txt`. Run `secretaire research-harness writing --help` for the command list. Use `init DIR` only for a new harness. The Rust commands cover the bundled cards, reader, exemplar, reference and build helpers without a Python runtime.
+Build a fuzukue manuscript deck through `check_cards` and `build_paper`. For the standalone card layout in [the reference](references/cards.md), use `fuzukue-server research-harness writing --root DIR` followed by the operation. An exported skill can use the executable in `fuzukue-server-path.txt`. Run `fuzukue-server research-harness writing --help` for the command list. Use `init DIR` only for a new harness. The Rust commands cover the bundled cards, reader, exemplar, reference and build helpers without a Python runtime.
 
 1. Arrange cards in `structure.yaml`. Give sections, statements and displays labels and use those labels in cross-references, including headings. Check the reading page against the rendered TeX.
 2. Compare like passages against an explicitly chosen exemplar. Save applicable rules in `style.toml`. Use `exemplar` and discuss changes in proof or sentence structure before revising flagged passages.
@@ -18,12 +18,12 @@ Build a fuzukue manuscript deck through `check_cards` and `build_paper`. For the
 
 Keep private samples, code outputs and review notes in the workspace with the author's access controls.
 
-When the author asks for an interactive local editor, use `secretaire research-harness studio writing --root DIR ID...` with the requested cards. Omit the IDs to browse all cards in that harness. Keep the printed URL private and open it locally. The editor previews the numbered draft, impact and changes after a short pause. Only the save button publishes a validated edit against the inspected revision. Comments are separate new files. Stop the foreground session with Ctrl+C. See the [editor reference](references/outputs-and-editor.md) for conflict recovery.
+When the author asks for an interactive local editor, use `fuzukue-server research-harness studio writing --root DIR ID...` with the requested cards. Omit the IDs to browse all cards in that harness. Keep the printed URL private and open it locally. The editor previews the numbered draft, impact and changes after a short pause. Only the save button publishes a validated edit against the inspected revision. Comments are separate new files. Stop the foreground session with Ctrl+C. See the [editor reference](references/outputs-and-editor.md) for conflict recovery.
 
-For one batch of edits on a trusted local deck, pipe a JSON event to `secretaire research-harness writing --root DIR hook --no-pdf`. Example when run from the deck directory.
+For one batch of edits on a trusted local deck, pipe a JSON event to `fuzukue-server research-harness writing --root DIR hook --no-pdf`. Example when run from the deck directory.
 
 ```sh
-printf '%s\n' '{"paths":["structure.yaml","cards/def/sample.md"]}' | secretaire research-harness writing --root . hook --no-pdf
+printf '%s\n' '{"paths":["structure.yaml","cards/def/sample.md"]}' | fuzukue-server research-harness writing --root . hook --no-pdf
 ```
 
 The hook also accepts the successful `save-edit` JSON directly. It checks the saved revision before refreshing. Ordinary event paths are relative to the caller or the event's `cwd`. Only the explicit deck can be rebuilt. A repeated event for current outputs does no writing. Review any changed configuration, edited output, shared HTML index or older unstamped output before a manual build. Never schedule a background process without a request.

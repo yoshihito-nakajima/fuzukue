@@ -5,8 +5,8 @@ connections in each reading route. It uses the ideas of `book-harness` (a shared
 fingerprints, STALE). The native reader opens the declared route and its evidence, or assembles
 a paper-order edition with appendices when the project declares a translation manifest.
 
-Use `secretaire research-harness method --root DIR` for these commands. Run
-`secretaire research-harness method --help` for the command list.
+Use `fuzukue-server research-harness method --root DIR` for these commands. Run
+`fuzukue-server research-harness method --help` for the command list.
 
 ```text
 init
@@ -35,7 +35,7 @@ fingerprints
 Set `project` to the harness root.
 
 ```sh
-m() { secretaire research-harness method --root "$project" "$@"; }
+m() { fuzukue-server research-harness method --root "$project" "$@"; }
 m status --route R
 m reader --route R
 ```
@@ -327,7 +327,7 @@ to the workspace. Put `role: book`, `card: <ns>:<card-id>`, `key` and `text` in 
 passage and run `anchor MAP-ID` to record its `version: sha256:…`. The reader
 shows the statement and proof from the native card graph at the point of use.
 A change to that card, its selected proof or a local prerequisite gives `STALE-PASSAGE`. For a source
-checkout, set `FUZUKUE_SECRETAIRE` to the built executable or put it on PATH.
+checkout, set `FUZUKUE_SERVER_BIN` to the built executable or put it on PATH.
 
 New sources are adopted only when the text can be opened at the official host and the terms fit the
 use. Paywalled, private, login-gated or unclear sources are not taken in. An open source is a local

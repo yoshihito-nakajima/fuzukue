@@ -125,7 +125,6 @@ MCP ツールの結果を使う場合も、返信本文に同じ記法を書き�
 
 CommonMark は `<fuzukue:table>` を自動リンクとして解釈します。そのため、クライアントは通常の Markdown を組み立てる前に部品の範囲を取り出します。対象は列 1 から始まる最上位ブロックです。インラインコード、フェンス付きコード、字下げコード、引用、リストの内部は通常の Markdown として扱います。引用符 `>` のない継続行も、CommonMark 上で引用内なら対象外です。旧形式のフェンス内では従来どおり `callout`・`table`・`finding` の接頭辞を省略できます。
 
-対応クライアントは `Hello.markdown_components` で `{"tag":"reply-blocks","version":1}` を通知します。その接続から受付への直接の会話では、Claude と Codex に短い記法案内が付きます。作業役への依頼や、ファイル、GitHub、メールなどに出す内容には会話用の記法を使いません。サーバーは履歴に元の本文を保存し、同じスレッドを Android などから見ると部品を読み取れるテキストに置き換えて配信します。デスクトップの発言全体をコピーする操作でも、部品は読み取れるテキストになります。Markdown を全選択してコピーする場合は元の記述を保持します。
 
 ## 同じツリーの JSON 表現
 
@@ -163,17 +162,13 @@ XML のタグ名と属性名は小文字で、属性値は一重または二重�
 
 ````sh
 scripts/shot.sh examples/lab tests/shots/xml-components.json
-scripts/shot.sh examples/lab tests/shots/ui-kit.json
 scripts/shot.sh examples/lab tests/shots/reply-flowchart.json
 ````
 
-新しい例の PNG は既定で `$TMPDIR/lab-shots/ui-kit/ui-kit-dark.png` と `ui-kit-light.png` に出力されます（`TMPDIR` を設定していない場合は `/tmp`）。[ヘッドレス撮影](headless.md)に依存関係とソケットの条件を記載しています。
+現行クライアントの撮影では、チャット内の図を受信中と描画後に確認します。既定の出力先は `${TMPDIR:-/tmp}/lab-shots/xml-components/` の `chat-diagram-streaming-ja.png` と `chat-diagram-ja.png` です。[ヘッドレス撮影](headless.md)に依存関係とソケットの条件を記載しています。
 
 ````sh
 cargo test --locked -p fuzukue-view -p fuzukue-proto -p fuzukue-i18n
-cargo test --locked -p secretaire reply_components
-cargo test --locked --manifest-path crates/fuzukue/Cargo.toml --features headless-shot xml_components_test
-(cd android && ./gradlew :app:testDebugUnitTest --tests dev.labgui.remote.MarkdownComponentsTest)
 ````
 
 ## 入力につながる部品

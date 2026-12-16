@@ -5,16 +5,16 @@ description: Import a local search ledger, screen hits, record evidence, inspect
 
 # Literature harness
 
-Use the local `secretaire` executable listed in `secretaire-path.txt` in an exported skill. The standalone command `fuzukue-cards --root Corpus literature` uses the same Rust implementation. Use an explicit corpus directory without symlinks.
+Use the local `fuzukue-server` executable listed in `fuzukue-server-path.txt` in an exported skill. The standalone command `fuzukue-cards --root Corpus literature` uses the same Rust implementation. Use an explicit corpus directory without symlinks.
 
 Keep real queries, result files, source cards, review details and generated indexes on the authorized local machine. Use invented examples for tests and reports. Never publish a corpus. Stay offline unless the user explicitly authorizes a particular public bibliographic search.
 
 ```sh
-secretaire research-harness literature --root Corpus status
-secretaire research-harness literature --root Corpus ledger --json
-secretaire research-harness literature --root Corpus compare --json
-secretaire research-harness literature --root Corpus export
-secretaire research-harness literature --root Corpus export --watch
+fuzukue-server research-harness literature --root Corpus status
+fuzukue-server research-harness literature --root Corpus ledger --json
+fuzukue-server research-harness literature --root Corpus compare --json
+fuzukue-server research-harness literature --root Corpus export
+fuzukue-server research-harness literature --root Corpus export --watch
 ```
 
 `status` reports aggregate counts. `compare --json` emits one versioned JSON object with counts, record/search/claim fingerprints, per-claim classifications, evidence group IDs, review bases and dependency diagnostics. An incomplete basis has `basis_complete: false`. Dependency diagnostics give either command exit status 1. Malformed inputs abort loading and report the input path on stderr.
@@ -56,7 +56,7 @@ Use `paper CLAIM...` to print a local HTML reading in the requested order (1–1
 
 ## Search and screening
 
-The packaged CLI supports an optional single page of bibliography metadata. Preview with `secretaire research-harness literature --root Corpus fetch crossref --query "Pythagorean theorem" --limit 5 --out sample`. This shows counts and the destination without sending the query. Only for a user-authorized public query, append `--online` to request one page from [Crossref](https://www.crossref.org/documentation/retrieve-metadata/rest-api/) or choose `openalex` for [OpenAlex](https://help.openalex.org/api/authentication/). The command uses no credentials, follows no redirects, limits the response to 4 MiB and 1–100 works, and creates `sample.json` once. Treat incoming data as untrusted. If access is unavailable, import a separately obtained response. Inspect metadata and terms before a separate import. No background fetch or automatic retry.
+The packaged CLI supports an optional single page of bibliography metadata. Preview with `fuzukue-server research-harness literature --root Corpus fetch crossref --query "Pythagorean theorem" --limit 5 --out sample`. This shows counts and the destination without sending the query. Only for a user-authorized public query, append `--online` to request one page from [Crossref](https://www.crossref.org/documentation/retrieve-metadata/rest-api/) or choose `openalex` for [OpenAlex](https://help.openalex.org/api/authentication/). The command uses no credentials, follows no redirects, limits the response to 4 MiB and 1–100 works, and creates `sample.json` once. Treat incoming data as untrusted. If access is unavailable, import a separately obtained response. Inspect metadata and terms before a separate import. No background fetch or automatic retry.
 
 
 Use `search QUERY [--limit N]` to find local claims, records, sources and saved searches. Matching is case-insensitive and literal. IDs rank above titles, selected metadata and body matches. The response includes the total and up to 20 rows by default (1–200). Open only selected results with `show ID`. The result omits raw queries and bodies. Keep IDs and titles local too.
@@ -81,19 +81,19 @@ ids_file: inbox/hits.txt
 Import registers the ID file in place, so retain it in the corpus. Search and record IDs must be new. Screen one listed ID at a time. A second decision for the same ID is rejected. Record only evidence verified against the source and marked for inclusion.
 
 ```sh
-secretaire research-harness literature --root Corpus import moon inbox/search.yaml
-secretaire research-harness literature --root Corpus screen moon doi:one exclude "Outside scope"
-secretaire research-harness literature --root Corpus screen moon doi:two include
-secretaire research-harness literature --root Corpus record moon doi:two inbox/record.yaml
+fuzukue-server research-harness literature --root Corpus import moon inbox/search.yaml
+fuzukue-server research-harness literature --root Corpus screen moon doi:one exclude "Outside scope"
+fuzukue-server research-harness literature --root Corpus screen moon doi:two include
+fuzukue-server research-harness literature --root Corpus record moon doi:two inbox/record.yaml
 ```
 
 For a saved OpenAlex or Crossref response or a local PubMed or PMC ESummary JSON document, use a descriptor with `src`, `date` and `query` only. Set the source card’s license and terms URL before import. Choose the adapter for the saved JSON file. It reads up to 2,000 works from one response, stores bibliographic metadata and creates a new search entry with an ID list. It does not fetch articles, run live queries or infer screening decisions. Existing entries cannot be overwritten.
 
 ```sh
-secretaire research-harness literature --root Corpus import night inbox/request.yaml --openalex inbox/works.json
-secretaire research-harness literature --root Corpus import stars inbox/request.yaml --crossref inbox/response.json
-secretaire research-harness literature --root Corpus import optics inbox/request.yaml --pubmed inbox/summary.json
-secretaire research-harness literature --root Corpus import curves inbox/request.yaml --pmc inbox/summary.json
+fuzukue-server research-harness literature --root Corpus import night inbox/request.yaml --openalex inbox/works.json
+fuzukue-server research-harness literature --root Corpus import stars inbox/request.yaml --crossref inbox/response.json
+fuzukue-server research-harness literature --root Corpus import optics inbox/request.yaml --pubmed inbox/summary.json
+fuzukue-server research-harness literature --root Corpus import curves inbox/request.yaml --pmc inbox/summary.json
 ```
 
 For ESummary, preserve the order of `result.uids`. Identifiers prefer `PMID:number` and use `PMC:number` if no PMID is recorded. Only citation metadata enters the ledger. These two adapters take local files only. Do not infer a license or permission to reuse a paper from its identifier.
@@ -132,7 +132,7 @@ Supply cross-corpus bindings explicitly, with paths relative to the literature
 corpus's parent directory.
 
 ```sh
-secretaire research-harness literature --root Corpus export --watch \
+fuzukue-server research-harness literature --root Corpus export --watch \
   --method method=Books/Demo --writing writing=Books/Demo/Manuscript \
   --fingerprints method=Books/Demo/fingerprints.json
 ```
@@ -147,7 +147,7 @@ scope rules, and the legacy comparison command.
 For a single export or foreground watch from **trusted** local Method and Writing decks, let the bundled command calculate the selected fingerprints directly.
 
 ```sh
-secretaire research-harness literature --root Corpus export --native-fingerprints \
+fuzukue-server research-harness literature --root Corpus export --native-fingerprints \
   --method method=Books/Demo --writing writing=Books/Demo/Manuscript
 ```
 

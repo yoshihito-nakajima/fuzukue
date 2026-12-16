@@ -35,11 +35,22 @@ static int launch(int argc, char **argv) {
     id version = state[@"current"];
     if (![version isKindOfClass:NSDictionary.class] ||
         ![version[@"hashes"] isKindOfClass:NSDictionary.class]) return 1;
-    NSString *key = version[@"id"], *expected = version[@"hashes"][@"secretaire"];
+    // Never guess from the files on disk or fall back if the active CLI fails.
+    id marker = version[@"method_cli"];
+    NSString *tool;
+    if ([marker isEqual:@"fuzukue-server"]) {
+        if (version[@"hashes"][@"secretaire"]) return 1;
+        tool = @"fuzukue-server";
+    } else if (!marker || marker == (__bridge id)kCFBooleanTrue) {
+        tool = @"secretaire"; // Rollback to a standalone CLI, including pre-marker builds.
+    } else {
+        return 1;
+    }
+    NSString *key = version[@"id"], *expected = version[@"hashes"][tool];
     if (!hexString(key,32) || !hexString(expected,64)) return 1;
     int release = openat(dir, key.UTF8String, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_DIRECTORY);
     if (release < 0) return 1;
-    int fd = openat(release, "secretaire", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int fd = openat(release, tool.UTF8String, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0 || fstat(fd,&st) || !S_ISREG(st.st_mode) ||
         st.st_size <= 0 || st.st_size > UINT32_MAX) return 1;
     void *mapped = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -53,7 +64,7 @@ static int launch(int argc, char **argv) {
         fputs("Dev binary hash mismatch\n",stderr);
         return 1;
     }
-    NSString *path = [[base stringByAppendingPathComponent:key] stringByAppendingPathComponent:@"secretaire"];
+    NSString *path = [[base stringByAppendingPathComponent:key] stringByAppendingPathComponent:tool];
     struct stat live;
     if (lstat(path.fileSystemRepresentation,&live) || live.st_dev!=st.st_dev ||
         live.st_ino!=st.st_ino || live.st_size!=st.st_size ||

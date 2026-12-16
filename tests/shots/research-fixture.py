@@ -94,7 +94,7 @@ def stop(process):
 def run(target, work):
     isolate(work)
     root = work / "research"
-    prepare(root, target / "secretaire")
+    prepare(root, target / "fuzukue-server")
     with ExitStack() as stack:
         key = work / "owner-key"
         toryo = subprocess.Popen([target / "toryo-server", work / "toryo", "fixture",

@@ -5,10 +5,10 @@ description: Read a Method route, prepare lessons and focused readings, compare 
 
 # Read a mathematical method paper
 
-Set `project` to the method harness root and `route` to the reading route. For an exported skill, use the executable recorded in `secretaire-path.txt` when the launcher leaves it off PATH. See [the harness reference](references/harness.md) for schemas and reader diagnostics.
+Set `project` to the method harness root and `route` to the reading route. For an exported skill, use the executable recorded in `fuzukue-server-path.txt` when the launcher leaves it off PATH. See [the harness reference](references/harness.md) for schemas and reader diagnostics.
 
 ```sh
-m() { secretaire research-harness method --root "$project" "$@"; }
+m() { fuzukue-server research-harness method --root "$project" "$@"; }
 m status --route "$route"
 m check --route "$route"
 ```
@@ -20,7 +20,7 @@ m excerpt --route "$route" --target "$query" --suggest
 m excerpt --route "$route" --target "$query" --mode standard --max-cards 12 --plan
 ```
 
-Review `target`, `cards`, `why`, `omitted`, `proofs`, `calculations` and `source_locations`. Check any missing evidence in the complete reader. The selection is a preview. For an existing local review job, use `secretaire research-harness method --root WORKSPACE rounds --job JOB` to inspect the next stage without changing a receipt. See [selection and review planning](references/harness.md#selection-and-review-planning).
+Review `target`, `cards`, `why`, `omitted`, `proofs`, `calculations` and `source_locations`. Check any missing evidence in the complete reader. The selection is a preview. For an existing local review job, use `fuzukue-server research-harness method --root WORKSPACE rounds --job JOB` to inspect the next stage without changing a receipt. See [selection and review planning](references/harness.md#selection-and-review-planning).
 
 Use `rounds --job JOB --next` for one budget-aware proposal. Keep fixed roles and re-evaluate automatic routing on each task. Stop on `HOLD`. The job, plan and receipt commands are previews until explicitly confirmed. Never generate a passing receipt on another worker’s behalf. See [local review jobs](references/harness.md#inspect-a-local-review-job).
 

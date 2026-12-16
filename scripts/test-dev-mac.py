@@ -93,7 +93,7 @@ class MacDev(unittest.TestCase):
             release = cwd / "dev-target/release"
             release.mkdir(parents=True, exist_ok=True)
             for flag, name in zip(args, args[1:]):
-                if flag == "--bin" and not (omit_cli and name == "secretaire"):
+                if flag == "--bin" and not (omit_cli and name == "fuzukue-server"):
                     (release / name).write_text(name)
                     (release / name).chmod(0o700)
 
@@ -112,7 +112,8 @@ class MacDev(unittest.TestCase):
                 self.assertIn(args[2], ("read-tree", "checkout-index"))
                 return ""
             probes.append(exe)
-            if exe.name == "secretaire":
+            if args[0] == "research-harness":
+                self.assertEqual(exe.name, "fuzukue-server")
                 self.assertEqual(args, ("research-harness", "method", "run", "--help"))
                 self.assertEqual(kwargs["stdin"], sp.DEVNULL)
                 return help_text
@@ -123,26 +124,28 @@ class MacDev(unittest.TestCase):
                 patch.dict(supervisor.build.__globals__, output=output):
             supervisor.build()
         self.assertEqual(len(builds), 2)
-        self.assertIn(("-p", "secretaire"), list(zip(builds[0], builds[0][1:])))
+        self.assertIn(("-p", "fuzukue-server"), list(zip(builds[0], builds[0][1:])))
+        self.assertNotIn("secretaire", builds[0])
         self.assertNotIn("secretaire", builds[1])
         candidate = supervisor.state["pending"]
         folder = supervisor.verify(candidate)
-        names = {"toryo", "toryo-server", "fuzukue-server", "fuzukue-client", "secretaire"}
+        names = {"toryo", "toryo-server", "fuzukue-server", "fuzukue-client"}
+        self.assertEqual(candidate["method_cli"], "fuzukue-server")
         self.assertEqual(candidate["hashes"].keys(), names)
         self.assertCountEqual(signed, names)
         self.assertCountEqual(verified, names)
-        self.assertCountEqual(probes, [folder / name for name in names])
+        self.assertCountEqual(probes, [folder / name for name in names] + [folder / "fuzukue-server"])
         return candidate
 
     def test_mac_package_resolves_signed_sibling_and_stages_only_after_checks(self):
         supervisor = self.developer()
-        self.stub("secretaire", 1)
+        self.stub("fuzukue-server", 1)
         candidate = self.package(supervisor)
         client = supervisor.verify(candidate) / "fuzukue-client"
-        cli = client.resolve().with_name("secretaire")
+        cli = client.resolve().with_name("fuzukue-server")
         self.assertTrue(os.access(cli, os.X_OK))
-        self.assertEqual(cli.read_bytes(), b"secretaire-signed")
-        self.assertEqual(candidate["hashes"]["secretaire"], hashlib.sha256(cli.read_bytes()).hexdigest())
+        self.assertEqual(cli.read_bytes(), b"fuzukue-server-signed")
+        self.assertEqual(candidate["hashes"]["fuzukue-server"], hashlib.sha256(cli.read_bytes()).hexdigest())
         original = supervisor.record.read_bytes()
         with self.assertRaises(FileNotFoundError):
             self.package(supervisor, omit_cli=True)
@@ -209,16 +212,76 @@ class MacDev(unittest.TestCase):
         self.assertEqual(supervisor.verify(supervisor.state["previous"]), folder)
         self.assertEqual(supervisor.state["mac_project"], workspace)
 
+    def test_mac_rollback_verifies_standalone_cli_without_reusing_it(self):
+        supervisor = self.developer()
+        legacy = self.legacy(supervisor)
+        cli = supervisor.root / legacy["id"] / "secretaire"
+        cli.write_text("standalone")
+        cli.chmod(0o700)
+        legacy["hashes"][cli.name] = dev["digest"](cli)
+        supervisor.verify(legacy)  # Before the method_cli marker.
+        legacy["method_cli"] = True
+        supervisor.publish(current=legacy)
+        self.assertIsNone(supervisor.reusable(supervisor.head))
+        new = self.package(supervisor)
+        supervisor.promote(new)
+        (supervisor.root / "fuzukue-dev").touch()
+        supervisor.install(rollback=True, dry_run=False)
+        self.assertEqual(supervisor.state["next"], "previous")
+        self.assertEqual(supervisor.verify(supervisor.state["previous"]), cli.parent)
+        with self.assertRaisesRegex(RuntimeError, "secretaire"):
+            supervisor.verify(dict(legacy, method_cli="fuzukue-server"))
+        cli.write_text("damaged")
+        with self.assertRaisesRegex(RuntimeError, "secretaire"):
+            supervisor.verify(legacy)
+        cli.unlink()
+        with self.assertRaisesRegex(RuntimeError, "secretaire"):
+            supervisor.verify(dict(legacy, hashes=new["hashes"]))
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS launcher tools")
+    def test_research_launchers_follow_current_only_and_never_fall_back(self):
+        supervisor = self.developer()
+        root = supervisor.root
+        old, new = self.legacy(supervisor), self.legacy(supervisor, "c")
+        old["method_cli"] = True
+        new["method_cli"] = "fuzukue-server"
+        for record, name in [(old, "secretaire"), (new, "fuzukue-server")]:
+            path = root / record["id"] / name
+            path.write_text(f'#!/bin/sh\n[ "$#" = 3 ] && [ "$1" = research-harness ] && '
+                            f'[ "$2" = method ] && [ "$3" = "two words" ] || exit 2\necho {name}\n')
+            path.chmod(0o700)
+            record["hashes"][name] = dev["digest"](path)
+        shell, binary = root / "cli.sh", root / "cli"
+        shutil.copy2(scripts / "dev-research-harness.sh", shell)
+        sp.run(["sh", scripts / "build-research-launcher.sh", binary], check=True)
+        for launcher in (shell, binary):
+            def run():
+                return sp.run([launcher, "method", "two words"], text=True,
+                              env={"PATH": ""}, capture_output=True, timeout=10)
+            supervisor.publish(current=old, pending=new)
+            result = run()
+            result.check_returncode()
+            self.assertEqual(result.stdout.strip(), "secretaire")
+            supervisor.publish(current=new, previous=old, pending=None)
+            self.assertEqual(run().stdout.strip(), "fuzukue-server")
+            broken = dict(new, hashes={**new["hashes"], "fuzukue-server": "0" * 64})
+            supervisor.publish(current=broken, pending=old)
+            self.assertNotEqual(run().returncode, 0)
+            supervisor.publish(current=dict(old, method_cli="fuzukue-server"))
+            self.assertNotEqual(run().returncode, 0)
+            supervisor.publish(current={k: v for k, v in old.items() if k != "method_cli"})
+            self.assertEqual(run().stdout.strip(), "secretaire")
+
     def test_mac_rejects_damaged_cli_and_recovers_current(self):
         supervisor = self.developer()
         old = self.legacy(supervisor)
         supervisor.publish(current=old)
         version = self.package(supervisor)
-        cli = supervisor.verify(version) / "secretaire"
+        cli = supervisor.verify(version) / "fuzukue-server"
         saved = cli.read_bytes()
-        self.stub("secretaire")
+        self.stub("fuzukue-server")
         cli.chmod(0o600)
-        with self.assertRaisesRegex(RuntimeError, "secretaire"):
+        with self.assertRaisesRegex(RuntimeError, "fuzukue-server"):
             supervisor.verify(version)
         cli.chmod(0o700)
         cli.write_bytes(b"modified")
@@ -226,17 +289,17 @@ class MacDev(unittest.TestCase):
         self.assertIsNone(supervisor.queued)
         self.assertIsNone(supervisor.reusable(supervisor.head))
         cli.unlink()
-        decoy = self.bin / "secretaire"
+        decoy = self.bin / "fuzukue-server"
         decoy.write_bytes(saved)
         cli.symlink_to(decoy)
-        with self.assertRaisesRegex(RuntimeError, "secretaire"):
+        with self.assertRaisesRegex(RuntimeError, "fuzukue-server"):
             supervisor.verify(version)
         cli.unlink()
-        with self.assertRaisesRegex(RuntimeError, "secretaire"):
+        with self.assertRaisesRegex(RuntimeError, "fuzukue-server"):
             supervisor.verify(version)
         hashes = version["hashes"].copy()
-        del hashes["secretaire"]
-        with self.assertRaisesRegex(RuntimeError, "secretaire"):
+        del hashes["fuzukue-server"]
+        with self.assertRaisesRegex(RuntimeError, "manifest"):
             supervisor.verify(dict(version, hashes=hashes))
 
         attempted = []
@@ -251,7 +314,7 @@ class MacDev(unittest.TestCase):
         self.assertEqual(attempted, [version, old])
         self.assertEqual(supervisor.state["current"], old)
 
-    def test_cli_is_mac_dev_only(self):
+    def test_other_platforms_do_not_build_a_separate_cli(self):
         for platform in ("linux", "windows"):
             supervisor = self.developer(platform)
             self.assertNotIn("secretaire", supervisor.names)
@@ -547,15 +610,15 @@ class MacDev(unittest.TestCase):
         supervisor = self.developer()
         supervisor.publish(current=self.legacy(supervisor))
         candidate = self.package(supervisor)
-        cli = supervisor.verify(candidate) / "secretaire"
+        cli = supervisor.verify(candidate) / "fuzukue-server"
         report = self.doctor()
         self.assertIn("current/secretaire legacy (not bundled)", report)
-        self.assertIn("pending/secretaire verified", report)
-        self.assertIn("pending/secretaire quarantine=", report)
+        self.assertIn("pending/fuzukue-server verified", report)
+        self.assertIn("pending/fuzukue-server quarantine=", report)
         cli.write_text(secret)
-        self.assertIn("pending/secretaire hash mismatch", self.doctor())
+        self.assertIn("pending/fuzukue-server hash mismatch", self.doctor())
         cli.unlink()
-        self.assertIn("pending/secretaire missing", self.doctor())
+        self.assertIn("pending/fuzukue-server missing", self.doctor())
 
     @unittest.skipUnless(sys.platform == "darwin", "requires macOS extended attributes")
     def test_doctor_checks_quarantine_and_continues_with_an_installed_dev(self):

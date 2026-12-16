@@ -58,17 +58,8 @@ cargo test --locked --manifest-path crates/fuzukue/Cargo.toml
 Linux でデスクトップの画面を確認する場合は、[ヘッドレス検証ガイド](docs/headless.md) の Xvfb の準備手順を参照してください。次のコマンドでチャット画面のシナリオを実行できます。
 
 ```sh
-scripts/shot.sh examples/lab tests/shots/chat.json
+scripts/shot.sh tests/shots/chat.json
 ```
-
-Android のプロトコル互換性と同梱ライセンスを確認する場合は、リポジトリのルートで次を実行します。ライセンスの確認には JDK 21 を使います。ユニットテストの手順は [Android ガイド](android/README.md) にあります。
-
-```sh
-scripts/check-android-protocol.sh
-scripts/check-android-notices.sh
-```
-
-CI は Linux の Rust テストと macOS のサーバーのコンパイル確認を実行します。Cards は専用のワークフローで確認します。Android の JVM テストは SDK の準備と Gradle のダウンロードに時間がかかるため、変更に応じて手動で実行します。
 
 ## ドキュメント
 

@@ -57,14 +57,20 @@ def quarantine(name, path):
 
 
 def method_cli(slot, folder, version):
-    name = slot + "/secretaire"
-    path = folder / "secretaire"
+    integrated = version.get("method_cli") == "fuzukue-server"
+    tool = "fuzukue-server" if integrated else "secretaire"
+    name = slot + "/" + tool
+    path = folder / tool
     hashes = version.get("hashes", {})
     try:
         if root.is_symlink() or folder.is_symlink() or path.is_symlink():
             status = "unsafe"
-        elif not isinstance(hashes, dict):
+        elif (not isinstance(hashes, dict)
+              or (integrated and "secretaire" in hashes)
+              or (not integrated and version.get("method_cli", True) is not True)):
             status = "invalid record"
+        elif integrated and os.path.lexists(folder / "secretaire"):
+            status = "unexpected secretaire"
         elif ("method_cli" not in version and not path.exists()
               and hashes.keys() == {"toryo", "toryo-server", "fuzukue-server", "fuzukue-client"}):
             status = "legacy (not bundled)"
@@ -75,8 +81,9 @@ def method_cli(slot, folder, version):
         else:
             with path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            status = "verified" if digest == hashes.get("secretaire") else "hash mismatch"
-            quarantine(name, path)
+            status = "verified" if digest == hashes.get(tool) else "hash mismatch"
+            if not integrated:  # Standard server quarantine is reported above.
+                quarantine(name, path)
     except OSError:
         status = "unreadable"
     print(name, status)

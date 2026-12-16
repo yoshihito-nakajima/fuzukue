@@ -17,8 +17,8 @@ pub(super) fn consume_if_current<T>(slot: &mut Option<T>, matches: impl FnOnce(&
 }
 
 fn binary() -> Result<PathBuf> {
-    let binary = std::env::current_exe()?.with_file_name(if cfg!(windows) { "secretaire.exe" } else { "secretaire" });
-    ensure!(binary.is_file(), "The native secretaire binary was not found alongside fuzukue-client");
+    let binary = std::env::current_exe()?.with_file_name(if cfg!(windows) { "fuzukue-server.exe" } else { "fuzukue-server" });
+    ensure!(binary.is_file(), "The native fuzukue-server binary was not found alongside fuzukue-client");
     Ok(binary)
 }
 

@@ -23,7 +23,8 @@ import uuid
 
 CANONICAL = "momota1029/fuzukue"
 SERVICES = ("toryo", "toryo-server", "fuzukue-server")
-METHOD_CLI = "secretaire"
+METHOD_CLI = "fuzukue-server"
+LEGACY_CLI = "secretaire"
 RELAY = "fuzukue-dev-relay.exe"
 REMOTE_CLIENT = "fuzukue-dev-client.exe"
 
@@ -726,7 +727,7 @@ class Developer:
         self.windows = desktop != root
         self.platform = "windows" if self.windows else sys.platform
         self.client = "fuzukue-client" + (".exe" if self.windows else "")
-        self.workspace_bins = (*SERVICES, METHOD_CLI) if self.platform == "darwin" else SERVICES
+        self.workspace_bins = SERVICES
         self.client_bins = (self.client, RELAY) if self.windows else (self.client,)
         self.names = self.workspace_bins + self.client_bins
         for path in {root, desktop}:
@@ -910,7 +911,6 @@ class Developer:
         self.cargo(["cargo", "build", "--locked", "--release", "--target-dir", "dev-target",
                        "-p", "fuzukue-server", "-p", "toryo-core", "--bin", "fuzukue-server",
                        "--bin", "toryo-server", "--bin", "toryo",
-                       *(["-p", METHOD_CLI, "--bin", METHOD_CLI] if self.platform == "darwin" else []),
                        *(["--features", "fuzukue-server/dev-relay"] if self.windows else [])], cwd=src, env=env)
         for name in self.workspace_bins:
             shutil.copy2(src / "dev-target/release" / name, dest / name)
@@ -966,18 +966,17 @@ class Developer:
             self.status("verify", sha)
         version = dict(id=dest.name, commit=sha, hashes={n: digest(dest / n) for n in self.names})
         if self.platform == "darwin":
-            # A missing CLI hash must not turn a new candidate into a legacy build.
-            version["method_cli"] = True
+            # Distinguish a CLI-capable server from older four-binary builds.
+            version["method_cli"] = METHOD_CLI
         self.verify(version)
         for name in self.names:
             executable = dest / name
-            if name == METHOD_CLI:
-                # secretaire has no --build-id mode. Help exits before opening a workspace.
+            if self.platform == "darwin" and name == METHOD_CLI:
+                # Check both the offline CLI and the server's normal build ID.
                 usage = output(executable, "research-harness", "method", "run", "--help",
                                cwd=dest, stdin=sp.DEVNULL, timeout=30)
                 require("--preview" in usage and "--approved-plan" in usage,
-                        "Missing Method preview or approval support in secretaire")
-                continue
+                        "Missing Method preview or approval support in fuzukue-server")
             if self.windows and name.endswith(".exe"):
                 executable = self.windows_copy(version, executable)
             require(self.probe(executable) == sha,
@@ -1024,15 +1023,21 @@ class Developer:
         require(version and re.fullmatch("[0-9a-f]{32}", version["id"]), "No such developer build")
         folder = self.root / version["id"]
         hashes = version["hashes"]
-        for name in self.names:
+        names = self.names
+        if self.platform == "darwin":
+            # Rollback clients may resolve a sibling CLI. Verify every recorded
+            # legacy CLI, and never accept an untracked copy (even a broken link).
+            if LEGACY_CLI in hashes:
+                require(version.get("method_cli", True) is True, "Unexpected secretaire record")
+                names += (LEGACY_CLI,)
+            else:
+                require(version.get("method_cli", METHOD_CLI) == METHOD_CLI
+                        and not os.path.lexists(folder / LEGACY_CLI), "Verification failed: secretaire")
+            require(hashes.keys() == set(names), "Incomplete Mac Dev binary manifest")
+        for name in names:
             if name == RELAY and name not in hashes:
                 continue  # Pre-relay rollback builds can still run locally.
             path = folder / name
-            if name == METHOD_CLI and name not in hashes:
-                # Old clients also resolve this sibling. Never allow an untracked executable.
-                require("method_cli" not in version and hashes.keys() == {*SERVICES, self.client}
-                        and not os.path.lexists(path), f"Verification failed: {name}")
-                continue
             require(path.resolve() == path and path.is_file() and path.stat().st_size
                     and os.access(path, os.X_OK) and digest(path) == hashes.get(name),
                     f"Verification failed: {name}")
@@ -1408,13 +1413,14 @@ class Developer:
                 version = current
 
     def reusable(self, sha):
-        # Legacy builds remain launchable, but cannot supply a newly required
-        # executable even when built from the same commit.
+        # Legacy builds remain launchable, but the server may lack the CLI.
         for key in ("current", "pending"):
             version = self.state.get(key)
             if not version or version.get("commit") != sha:
                 continue
             if not set(self.names).issubset(version.get("hashes", {})):
+                continue
+            if self.platform == "darwin" and version.get("method_cli") != METHOD_CLI:
                 continue
             try:
                 self.verify(version)
@@ -1449,8 +1455,7 @@ class Developer:
         print(f"{self.platform}  {self.repo} [{branch}] {sha}\n"
               f"Developer state: {self.root}\nDesktop: {self.desktop}\nLauncher: {launcher}")
         choice = self.reusable(sha)
-        extra = " plus secretaire" if self.platform == "darwin" else ""
-        print(f"Reuse verified {choice}" if choice else f"Build client, server and Toryo{extra} from local HEAD")
+        print(f"Reuse verified {choice}" if choice else "Build client, server and Toryo from local HEAD")
         first_launch = not (no_launch or self.state.get("desktop_installed") or self.state.get("current"))
         if dry_run:
             print("Would register per-user fuzukue Dev" +

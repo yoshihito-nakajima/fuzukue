@@ -134,7 +134,7 @@ fn literature_export(
             "--native-fingerprints needs an explicit --root"
         );
         let resolve = resolver.ok_or_else(|| {
-            anyhow::anyhow!("use secretaire research-harness for --native-fingerprints")
+            anyhow::anyhow!("use fuzukue-server research-harness for --native-fingerprints")
         })?;
         Some(super::index::NativeInputs {
             resolve,

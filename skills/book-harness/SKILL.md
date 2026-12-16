@@ -16,7 +16,7 @@ Guide: `docs/book-harness.md` in the fuzukue repository. This skill follows the 
 
 ## Structure, excerpts and teaching outlines
 
-Use `secretaire research-harness book --root WORKSPACE` followed by one of these commands. Use the executable from `secretaire-path.txt` in an exported skill. The standalone prefix `fuzukue-cards --root WORKSPACE book` uses the same implementation.
+Use `fuzukue-server research-harness book --root WORKSPACE` followed by one of these commands. Use the executable from `fuzukue-server-path.txt` in an exported skill. The standalone prefix `fuzukue-cards --root WORKSPACE book` uses the same implementation.
 Deck and output arguments are relative to the workspace.
 
 - `structure BOOK` returns ordered course section keys and card IDs alongside the complete layout. Heading and proof entries stay in their original order in the layout.
@@ -78,7 +78,7 @@ Choose a new output file for excerpts.
 
 ## Reconcile local reviews
 
-Use the same `secretaire research-harness book --root WORKSPACE` prefix. Reviews, PDF checks and editing estimates are independent. A clean comparison never approves a card, changes review history or dispatches work.
+Use the same `fuzukue-server research-harness book --root WORKSPACE` prefix. Reviews, PDF checks and editing estimates are independent. A clean comparison never approves a card, changes review history or dispatches work.
 
 - `plan-review-batches BOOK --route SLUG --cards-file FILE --role math --limits 12000 20000 30000 --dispatch-limit 30000` compares contiguous cuts with all prerequisite text included. Use `--role source` for C2 rows. FILE lists distinct IDs, separated by whitespace. Inspect repeated context, linked source packets and the maximum size. If no plan fits, no packets are written. Append `--out NEW_DIR` outside the book only to prepare a new local input. Markdown formatting and packet sizes can differ from older exports.
 - `review-ledger BOOK --route SLUG --input INPUT --cards-file FILE` checks all numbered packets against the selected IDs, hashes, blind REVIEW markers, current fingerprints, context versions, owner proofs, anchors and source editions. Review history counts use the card fingerprint and do not establish independent approval. Investigate a file-only change separately from mathematical drift. Old A5 exercise cards may list source records in `from`. The ledger uses the last matching heading for the legacy fingerprint. Inspect every target listed in `repeated_sections` against the full text, including earlier headings. Retain the original reports. Never copy a past verdict onto a draft.

@@ -28,7 +28,7 @@ This calls `synctex view` on each closing line and returns sorted, distinct `pag
 
 ## Existing Markdown talks and HTML reviews
 
-For the Markdown PLAN format, pass the talk's configuration file in place of a deck directory. The packaged executable also accepts the prefix `secretaire research-harness slide --root WORKSPACE`. Each check runs locally. Pass `--pdf FILE` to a PLAN check only when the Beamer PDF carries slide labels and `pdfinfo` is available.
+For the Markdown PLAN format, pass the talk's configuration file in place of a deck directory. The packaged executable also accepts the prefix `fuzukue-server research-harness slide --root WORKSPACE`. Each check runs locally. Pass `--pdf FILE` to a PLAN check only when the Beamer PDF carries slide labels and `pdfinfo` is available.
 
 ```sh
 fuzukue-cards --root WORKSPACE slide check TALK/slide-harness.toml --html

@@ -1,6 +1,6 @@
 # Edit and preview Writing cards
 
-Use the standalone native command from Fuzukue or a local terminal. Set `SECRETAIRE` to the absolute binary path, available in `secretaire-path.txt` alongside an exported skill. Pass the standalone harness directory before the operation.
+Use the standalone native command from Fuzukue or a local terminal. Set `SECRETAIRE` to the absolute binary path, available in `fuzukue-server-path.txt` alongside an exported skill. Pass the standalone harness directory before the operation.
 
 ```sh
 "$SECRETAIRE" research-harness writing --root "$harness" inspect toy-result
@@ -22,7 +22,7 @@ After reviewing changed facts or evidence, run `anchor ID --revision SHA256` wit
 
 If refreshing a mapping would discard a YAML comment between entries, the command stops without saving. Keep the note with the review and reconcile that field explicitly. New explanation cards quote numeric fingerprints so legacy YAML readers keep them as strings.
 
-To prepare a separate review copy of an existing HTML page, use `secretaire research-harness comment-layer PAGE --out COPY.html` with a fresh destination. The command rejects an existing destination. Omitting `--out` modifies the input page in place. Export any open comments before replacing a generated page.
+To prepare a separate review copy of an existing HTML page, use `fuzukue-server research-harness comment-layer PAGE --out COPY.html` with a fresh destination. The command rejects an existing destination. Omitting `--out` modifies the input page in place. Export any open comments before replacing a generated page.
 
 ## Optional local browser editor
 
@@ -70,7 +70,7 @@ Use these commands for trusted sources after the author requests a PDF. A build 
 
 ## Build the writing preview
 
-Use `secretaire research-harness writing build --no-pdf` with an existing author-led harness or create one with `init`. The build checks the cards before writing TeX, a card viewer and the reading page. It records input fingerprints so `check` can report `OUTDATED` after edits. Native fuzukue decks use `build_paper` for manuscript production.
+Use `fuzukue-server research-harness writing build --no-pdf` with an existing author-led harness or create one with `init`. The build checks the cards before writing TeX, a card viewer and the reading page. It records input fingerprints so `check` can report `OUTDATED` after edits. Native fuzukue decks use `build_paper` for manuscript production.
 
 Keep hand-written sources separate from generated outputs. Use a relative `.tex` name under `paper_dir` for `render --out` and build targets. The renderer refuses `main.tex`, traversal and direct collisions with the configured preamble, macros or bibliography. Generated files can be replaced on subsequent builds.
 

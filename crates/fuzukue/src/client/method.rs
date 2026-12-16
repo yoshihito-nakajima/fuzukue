@@ -990,13 +990,13 @@ fn reader_action(root: &Path, route: &str, page: Option<&str>) -> Result<Option<
     }
 
     let binary = std::env::current_exe()?.with_file_name(if cfg!(windows) {
-        "secretaire.exe"
+        "fuzukue-server.exe"
     } else {
-        "secretaire"
+        "fuzukue-server"
     });
     ensure!(
         binary.is_file(),
-        "The native secretaire binary was not found alongside fuzukue-client."
+        "The native fuzukue-server binary was not found alongside fuzukue-client."
     );
     // The fixed reader command renders local files. It never invokes run cards.
     let output = std::process::Command::new(binary)

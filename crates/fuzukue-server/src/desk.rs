@@ -276,7 +276,7 @@ impl Desk {
             choice.effort.clone_from(&saved.effort);
         }
         let cwd = prepare_workspace(&server.home)?;
-        let developer = crate::jobs::front_instructions(cwd)?;
+        let developer = server.front_instructions(cwd)?;
         if choice.backend == Some(ConversationBackend::Claude) {
             anyhow::ensure!(saved.runtime == claude::RUNTIME, "Desk backend changed");
             return claude::compact(server, saved, &choice, &developer).await;

@@ -18,7 +18,7 @@ for family in book literature method slide writing; do
     "$exe" research-harness guide "$family" > "$stage/$family-guide.md"
     skill="$stage/skills/$family-harness"
     [[ $(<"$stage/$family-guide.md") == "$(<"$skill/SKILL.md")" ]]
-    [[ -s "$skill/SKILL.md" && $(<"$skill/secretaire-path.txt") -ef "$exe" ]]
+    [[ -s "$skill/SKILL.md" && $(<"$skill/fuzukue-server-path.txt") -ef "$exe" ]]
 done
 [[ -s "$stage/skills/writing-harness/assets/native-reader.html" ]]
 [[ -s "$stage/skills/method-harness/assets/native.toml" ]]

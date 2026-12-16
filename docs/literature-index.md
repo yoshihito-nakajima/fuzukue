@@ -161,8 +161,8 @@ fuzukue-cards --root Lantern literature export \
 Each fingerprint file is optional. Supply previously prepared JSON such as
 `{"estimate":"revision-2"}`, with bare IDs as keys and fingerprints as strings.
 Use the same fingerprint scheme as the authored anchors. For native decks, run
-`secretaire research-harness method --root Method fingerprints` and
-`secretaire research-harness writing --root Books/Demo/Manuscript fingerprints`.
+`fuzukue-server research-harness method --root Method fingerprints` and
+`fuzukue-server research-harness writing --root Books/Demo/Manuscript fingerprints`.
 Save each JSON result to a new local file under its respective root and pass
 the file explicitly with the matching namespace. Regenerate it after source
 changes. A file exported from a different revision cannot prove freshness.
