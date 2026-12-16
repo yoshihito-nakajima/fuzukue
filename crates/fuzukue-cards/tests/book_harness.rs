@@ -1735,6 +1735,19 @@ fn lesson_audit_requires_one_remote_pdf_annotation_per_html_occurrence() {
 fn checked_excerpt_is_a_closed_draft_and_refuses_modified_joined_cards() {
     let tmp = review_fixture();
     let root = tmp.path();
+    // Legacy YAML 1.1 does not quote an exponent-shaped hexadecimal pin.
+    // The index mapping also tests preservation of the reader field order.
+    let def = root.join("old/pool/math/def.md");
+    let body = fs::read_to_string(&def)
+        .unwrap()
+        .replace("This is a concept.", "Term 117")
+        .replace("kind: A1", "kind: A1\nindex: [{term: Term, reading: term}]");
+    fs::write(&def, body).unwrap();
+    let map = root.join("old/route/r/map/map.md");
+    let body = fs::read_to_string(&map)
+        .unwrap()
+        .replace("kind: C2", "kind: C2\nanchors:\n  def: 725099e2");
+    fs::write(&map, body).unwrap();
     let hash = |s: &[u8]| format!("{:x}", Sha256::digest(s));
     for dir in ["bundle", "parent/final", "parent/checked/reader"] {
         fs::create_dir_all(root.join(dir)).unwrap();
@@ -1787,6 +1800,11 @@ fn checked_excerpt_is_a_closed_draft_and_refuses_modified_joined_cards() {
         "draft",
     ];
     let data = json(root, &args);
+    let projected_map =
+        fs::read_to_string(root.join("draft/book/route/excerpt/map/map.md")).unwrap();
+    let header = projected_map.split("---\n").nth(1).unwrap();
+    let fields: Value = serde_yaml::from_str(header).unwrap();
+    assert_eq!(fields["anchors"]["def"], "725099e2");
     assert_eq!(data["total"], 3);
     assert_eq!(data["state"], "draft");
     let claim = fs::read_to_string(root.join("draft/book/pool/excerpt/claim.md")).unwrap();
@@ -1903,4 +1921,197 @@ fn legacy_exercise_keeps_source_records_and_last_heading_fingerprint() {
         assert!(!cli(root, &ledger).status.success());
         assert_eq!(snapshot(root), before);
     }
+}
+
+#[test]
+fn public_locator_digest_expands_prose_but_not_formula_or_private_fields() {
+    let tmp = review_fixture();
+    let root = tmp.path();
+    let card = root.join("old/pool/math/answer.md");
+    let expected="---\nid: answer\nkind: A3\nrequires:\n- def\nproves: claim\n---\n## 段階\n\n[用語](./def.md) $[[def]]$ （[def](./def.md)、[claim](./claim.md)）";
+    let check = || {
+        let report = json(root, &["book", "locator-audit", "old", "--route", "r"]);
+        report["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == "answer")
+            .unwrap()
+            .clone()
+    };
+    let text="---\nid: answer\nkind: A3\nproves: claim\nowner: true\nrequires: [def]\n---\n## 方針\nPrivate\n## Steps\n[[def|用語]] $[[def]]$ [by: def, claim]\n## 証明の手筋\nPrivate.\n";
+    fs::write(&card, text).unwrap();
+    let first = check();
+    assert_eq!(
+        first["public_sha256"],
+        format!("{:x}", Sha256::digest(expected.as_bytes()))
+    );
+    fs::write(&card, text.replace("Private", "Other")).unwrap();
+    let next = check();
+    assert_eq!(next["public_sha256"], first["public_sha256"]);
+    assert_ne!(next["file_sha256"], first["file_sha256"]);
+}
+
+#[test]
+fn checked_ancestry_replays_multiple_excerpts_and_rejects_tampering() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let hash = |s: &[u8]| format!("{:x}", Sha256::digest(s));
+    let pin = |value: &Value| hash(&serde_json::to_vec(value).unwrap());
+    let read =
+        |file: &str| serde_json::from_slice::<Value>(&fs::read(root.join(file)).unwrap()).unwrap();
+    let write = |file: &str, data: &Value| fs::write(root.join(file), data.to_string()).unwrap();
+    let bundle = root.join("join");
+    fs::create_dir_all(bundle.join("book/route/r")).unwrap();
+    fs::create_dir_all(bundle.join("book/pool/math")).unwrap();
+    let outline="title: Title\nchapters: {part: {title: Part}}\nsections:\n- id: first\n  chapter: part\n  title: First\n  items: [def]\n";
+    let source = "---\nid: def\nkind: A1\n---\n## 定義\nA term.\n";
+    fs::write(bundle.join("book/route/r/route.yaml"), outline).unwrap();
+    fs::write(bundle.join("book/pool/math/def.md"), source).unwrap();
+    let inventory = json!({"route/r/route.yaml":hash(outline.as_bytes()),"pool/math/def.md":hash(source.as_bytes())});
+    let mut join = json!({"schema":1,"name":"r","lists":{},"editions":{},"files":pin(&inventory)});
+    for name in ["math.txt", "source.txt", "text.txt"] {
+        fs::write(bundle.join(name), "def").unwrap();
+        join["lists"][name] = json!(hash(b"def"));
+    }
+    join["sha256"] = json!(pin(&join));
+    write("join/join.json", &join);
+    let public = hash("---\nid: def\nkind: A1\n---\n## 定義\n\nA term.".as_bytes());
+    let cfg = json!({"reading_plan":{"chapters":[{"id":"intro","title":"Intro","sections":[{"id":"topic","title":"Topic","question":"Which?","outcome":"A term","focus":["def"],"parts":[{"from":["first"]}]}]}]},
+        "step_references":{"rows":{},"pins":{"def":public}},"works":{}});
+    let plan = json!([{"id":"topic","title":"Topic","question":"Which?","outcome":"A term","focus":["def"],"exercises":[],"source_sections":["first"],"placed":["def"]}]);
+    let route = json!({"slug":"r","title":"Title","sections":[{"id":"first","title":"First","items":[{"card":"def"}],"chapter":{"id":"part","title":"Part","appendix":false},"origin":["r","Title"],"work_units":[],"preface":false}],"appendix":[],"strict_borrows":true,"hierarchical":true});
+    let seq = json!([{"id":"def","role":"item","section":0}]);
+    let detail = json!({"local":1,"inserted":0,"roots":{},"links":{},"supplements":[]});
+    let revision = pin(&json!([{"kind":"A1","id":"def"},"## 定義\nA term.\n"]));
+    let material = pin(&json!([route,seq,detail,{"def":revision}]));
+    let edition = |name: &str, manifest: &Value, refs: &Value, reading: &Value| {
+        let dir = root.join(name);
+        fs::create_dir_all(dir.join("final")).unwrap();
+        fs::create_dir_all(dir.join("checked/reader")).unwrap();
+        for file in [
+            "final/index.html",
+            "final/main.tex",
+            "checked/reader/index.html",
+            "checked/reader/book.pdf",
+        ] {
+            fs::write(dir.join(file), name).unwrap();
+        }
+        let stamp = hash(name.as_bytes());
+        let files = json!({"index.html":stamp,"main.tex":stamp});
+        let id = pin(&json!([
+            manifest["material"],
+            files,
+            manifest["cards"],
+            refs
+        ]));
+        write(
+            &format!("{name}/final/checks.json"),
+            &json!({"state":"checked","sha256":id,"reader_cards":1,"files":files,"reading_plan":reading}),
+        );
+        write(
+            &format!("{name}/checked/proof.json"),
+            &json!({"state":"checked","edition":id,"html_sha256":stamp,"pdf_sha256":stamp}),
+        );
+        write(&format!("{name}/references.json"), refs);
+        id
+    };
+    let first = edition(
+        "parent",
+        &json!({"material":material,"cards":{"def":public}}),
+        &cfg,
+        &plan,
+    );
+    let source_before = snapshot(&bundle);
+    let output = json(
+        root,
+        &[
+            "book",
+            "extract-reader",
+            "parent",
+            "--bundle",
+            "join",
+            "--expected",
+            &first,
+            "--section",
+            "topic",
+            "--out",
+            "one",
+        ],
+    );
+    assert_eq!(output["edition_verified"], true);
+    assert_eq!(
+        fs::read_to_string(root.join("one/pairs.txt")).unwrap(),
+        format!("def {public}\n")
+    );
+    let checked = |folder: &str, name: &str| {
+        let manifest = read(&format!("{folder}/selection.json"));
+        let refs = read(&format!("{folder}/references.json"));
+        edition(name, &manifest, &refs, &refs["reading_plan"])
+    };
+    let second = checked("one", "child");
+    let mut args = vec![
+        "book",
+        "extract-reader",
+        "child",
+        "--bundle",
+        "one",
+        "--expected",
+        &second,
+        "--origin",
+        "parent",
+        "join",
+        &first,
+    ];
+    let project = |args: &[&str], out: &str| {
+        [args, &["--section", "topic", "--out", out]]
+            .concat()
+            .iter()
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+    };
+    let draft = |args: &[&str], out: &str| {
+        let command = project(args, out);
+        cli(
+            root,
+            &command.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    };
+    assert!(!draft(&args[..7], "missing").status.success());
+    assert!(!draft(&args, "parent/wrong").status.success());
+    let result = draft(&args, "two");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let third = checked("two", "grandchild");
+    args[2] = "grandchild";
+    args[4] = "two";
+    args[6] = &third;
+    args.extend(["--origin", "child", "one", &second, "--catalog"]);
+    let shown = json(root, &args);
+    assert_eq!(shown["ancestors"], 2);
+    assert_eq!(shown["approval_granted"], false);
+    for (file, field) in [
+        ("one/selection.json", "boundaries"),
+        ("two/selection.json", "material"),
+        ("two/selection.json", "mappings"),
+        ("one/plan.json", "select"),
+        ("parent/references.json", "works"),
+        ("grandchild/final/checks.json", "reading_plan"),
+    ] {
+        let original = read(file);
+        let mut changed = original.clone();
+        changed[field] = json!("tampered");
+        write(file, &changed);
+        assert!(
+            !cli(root, &args).status.success(),
+            "accepted {file} {field}"
+        );
+        write(file, &original);
+    }
+    assert_eq!(source_before, snapshot(&bundle));
+    assert!(!root.join("parent/wrong").exists());
 }

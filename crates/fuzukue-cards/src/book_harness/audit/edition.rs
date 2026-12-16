@@ -392,7 +392,7 @@ pub(super) fn locators(root: &Path, book: &Book, args: &[String]) -> Result<bool
         if keys.is_empty() {
             *counts.entry("no_locator").or_default() += 1;
         }
-        cards.push(json!({"id":id,"kind":card.kind(),"file_sha256":card.file_sha256,"locators":keys,"proves":card.meta["proves"]}));
+        cards.push(json!({"id":id,"kind":card.kind(),"file_sha256":card.file_sha256,"public_sha256":public::version(book,id)?,"locators":keys,"proves":card.meta["proves"]}));
     }
     counts.insert("unique", locators.len());
     let mut report = json!({"state":"candidates-only","route":book.route.slug,"counts":counts,"cards":cards,"locators":locators});

@@ -77,7 +77,30 @@ impl Item {
             .replace('\r', "\n");
         let (header, body) =
             crate::split_frontmatter(&source).context("missing Book card front matter")?;
-        let meta: Json = serde_yaml::from_str(header)?;
+        let mut meta: Json = serde_yaml::from_str(header)?;
+        // Legacy YAML emits an eight-character fingerprint such as 12e45678
+        // as plain text. YAML 1.2 treats it as scientific notation. Recover
+        // the exact scalar only in the anchors map and only for this spelling.
+        if let Some(pins) = meta.get_mut("anchors").and_then(Json::as_object_mut) {
+            if pins.values().any(|pin| !pin.is_string()) {
+                #[derive(serde::Deserialize)]
+                struct LexicalPins {
+                    anchors: BTreeMap<String, String>,
+                }
+                let raw = serde_yaml::from_str::<LexicalPins>(header)?;
+                for (id, value) in raw.anchors {
+                    if value.len() == 8
+                        && value.split_once('e').is_some_and(|(a, b)| {
+                            !a.is_empty()
+                                && !b.is_empty()
+                                && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
+                        })
+                    {
+                        pins.insert(id, Json::String(value));
+                    }
+                }
+            }
+        }
         let kind = string(&meta, "kind")?;
         let mut sections = BTreeMap::new();
         let mut repeated_sections = BTreeSet::new();

@@ -3,6 +3,7 @@
 use super::*;
 use std::collections::VecDeque;
 use walkdir::WalkDir;
+mod origin;
 
 fn compact(value: &Json) -> String {
     match value {
@@ -272,40 +273,202 @@ fn closure(edges: &Edges, seeds: BTreeSet<String>, limit: usize) -> Result<BTree
     Ok(why)
 }
 
+fn select(
+    spec: &Json,
+    sections: &BTreeMap<&str, &Json>,
+    book: &review::Book,
+) -> Result<BTreeSet<String>> {
+    let selection = &spec["select"];
+    ensure!(
+        selection.as_object().is_some_and(|m| m
+            .keys()
+            .all(|k| matches!(k.as_str(), "cards" | "sections" | "focus"))),
+        "invalid selection"
+    );
+    for field in ["cards", "sections", "focus"] {
+        let ids = strings(list(selection, field)?)?;
+        ensure!(
+            ids.iter().collect::<BTreeSet<_>>().len() == ids.len(),
+            "duplicate {field} selection"
+        );
+    }
+    let mut seeds = strings(list(selection, "cards")?)?
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    for (key, field) in [("sections", "placed"), ("focus", "focus")] {
+        for id in strings(list(selection, key)?)? {
+            seeds.extend(
+                strings(array(sections.get(id).context("unknown section")?, field)?)?
+                    .into_iter()
+                    .map(str::to_owned),
+            );
+        }
+    }
+    ensure!(
+        seeds
+            .iter()
+            .any(|k| book.items.get(k).is_some_and(|v| v.kind().starts_with('A'))),
+        "select at least one fact"
+    );
+    Ok(seeds)
+}
+
 pub(super) fn run(root: &Path, parent: &str, args: &[String]) -> Result<bool> {
     let [a, bundle, b, expected, rest @ ..] = args else {
         bail!("{USAGE}")
     };
     ensure!(a == "--bundle" && b == "--expected", "{USAGE}");
-    let parent = folder(root, parent)?;
-    let bundle = folder(root, bundle)?;
-    let (join, deck) = verify_bundle(root, &bundle)?;
-    let (checks, refs) = check_parent(&parent, expected)?;
-    let mut cfg = DeckConfig::read_in_workspace(&deck, root)?;
-    let route = Route::load(root, &deck, &mut cfg, string(&join, "name")?)?;
-    let book = review::Book::load(root, &deck, &route)?;
-    let plan = array(&checks, "reading_plan")?;
-    let mut order = Vec::new();
-    let mut sections = BTreeMap::new();
-    for row in plan {
-        let id = string(row, "id")?;
-        ensure!(sections.insert(id, row).is_none(), "duplicate section");
-        let ids = strings(array(row, "placed")?)?;
-        ensure!(
-            strings(array(row, "focus")?)?
-                .iter()
-                .all(|id| ids.contains(id)),
-            "unplaced focus item"
-        );
-        order.extend(ids.into_iter().map(str::to_owned));
+    let mut layers = Vec::new();
+    let mut rest = rest;
+    while let [flag, checked, source, stamp, tail @ ..] = rest {
+        if flag != "--origin" {
+            break;
+        }
+        layers.push(origin::Layer::new(root, checked, source, stamp)?);
+        rest = tail;
     }
+    layers.push(origin::Layer::new(root, parent, bundle, expected)?);
+    let protected = layers
+        .iter()
+        .flat_map(|l| [l.checked.as_path(), l.bundle.as_path()])
+        .collect::<Vec<_>>();
+    let mut seen = BTreeSet::new();
+    let mut selection: Option<Json> = None;
+    let mut prior_order: Option<Vec<String>> = None;
+    for (n, layer) in layers.iter().enumerate() {
+        let expected = layer.expected;
+        let bundle = &layer.bundle;
+        ensure!(seen.insert(bundle), "repeated excerpt bundle");
+        let (join, deck) = match selection.as_ref() {
+            None => verify_bundle(root, bundle)?,
+            Some(sel) => (
+                json!({"name":sel["route"],"sha256":pin(sel)}),
+                checked_subdir(bundle, "book")?,
+            ),
+        };
+        let (checks, refs) = check_parent(&layer.checked, expected)?;
+        let mut cfg = DeckConfig::read_in_workspace(&deck, root)?;
+        let route = Route::load(root, &deck, &mut cfg, string(&join, "name")?)?;
+        let book = review::Book::load(root, &deck, &route)?;
+        let plan = array(&checks, "reading_plan")?;
+        let mut order = Vec::new();
+        let mut sections = BTreeMap::new();
+        for row in plan {
+            let id = string(row, "id")?;
+            ensure!(sections.insert(id, row).is_none(), "duplicate section");
+            let ids = strings(array(row, "placed")?)?;
+            ensure!(
+                strings(array(row, "focus")?)?
+                    .iter()
+                    .all(|id| ids.contains(id)),
+                "unplaced focus item"
+            );
+            order.extend(ids.into_iter().map(str::to_owned));
+        }
+        let placed = order.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        ensure!(
+            placed.len() == order.len() && book.placed()? == placed,
+            "parent placement differs from joined cards"
+        );
+        closed_material(&book, &order)?;
+        let edges = graph(&book, &order, &refs)?;
+        // Early native drafts used a flat reference plan and file-only pins.
+        // They may be inspected but cannot serve as links in an ancestry chain.
+        let strict = layers.len() > 1
+            || checks.get("reader_cards").is_some()
+            || !refs["reading_plan"].is_array()
+            || rest.first().is_some_and(|r| r == "--verify-edition");
+        let cards = if strict {
+            origin::verify(&book, &order, &checks, &refs, expected, selection.as_ref())?
+        } else {
+            ensure!(
+                refs["reading_plan"] == checks["reading_plan"],
+                "changed reference plan"
+            );
+            origin::versions(&book, &order)?
+        };
+        if let Some(prior) = prior_order.take() {
+            ensure!(prior == order, "reordered excerpt");
+        }
+        if let Some(next) = layers.get(n + 1) {
+            let child = origin::replay(
+                next, &book, &join, expected, &order, &sections, &edges, &cards,
+            )?;
+            if let Some(hash) = child.get("references_sha256") {
+                ensure!(*hash == pin(&refs), "changed source reference digest");
+            }
+            prior_order = Some(
+                order
+                    .iter()
+                    .filter(|id| child["cards"].get(*id).is_some())
+                    .cloned()
+                    .collect(),
+            );
+            selection = Some(child);
+            continue;
+        }
+        let rest = if rest.first().is_some_and(|r| r == "--verify-edition") {
+            &rest[1..]
+        } else {
+            rest
+        };
+        return project(
+            root,
+            rest,
+            &protected,
+            Verified {
+                plan,
+                sections,
+                order,
+                edges,
+                book,
+                join,
+                expected,
+                refs,
+                cards,
+                strict,
+                ancestors: n,
+            },
+        );
+    }
+    bail!("missing checked parent")
+}
+
+struct Verified<'a> {
+    plan: &'a [Json],
+    sections: BTreeMap<&'a str, &'a Json>,
+    order: Vec<String>,
+    edges: Edges,
+    book: review::Book<'a>,
+    join: Json,
+    expected: &'a str,
+    refs: Json,
+    cards: Json,
+    strict: bool,
+    ancestors: usize,
+}
+
+fn project(
+    root: &Path,
+    rest: &[String],
+    protected: &[&Path],
+    edition: Verified<'_>,
+) -> Result<bool> {
+    let Verified {
+        plan,
+        sections,
+        order,
+        edges,
+        book,
+        join,
+        expected,
+        refs,
+        cards,
+        strict,
+        ancestors: n,
+    } = edition;
     let placed = order.iter().map(String::as_str).collect::<BTreeSet<_>>();
-    ensure!(
-        placed.len() == order.len() && book.placed()? == placed,
-        "parent placement differs from joined cards"
-    );
-    closed_material(&book, &order)?;
-    let edges = graph(&book, &order, &refs)?;
     if matches!(rest,[flag] if flag=="--catalog")
         || matches!(rest,[flag,opt] if flag=="--catalog"&&opt=="--exercise-costs")
     {
@@ -342,7 +505,9 @@ pub(super) fn run(root: &Path, parent: &str, args: &[String]) -> Result<bool> {
             }
             catalog.push(entry);
         }
-        write_json(&json!({"parent":expected,"sections":catalog}))?;
+        write_json(
+            &json!({"parent":expected,"sections":catalog,"edition_verified":strict,"ancestors":n,"approval_granted":false}),
+        )?;
         return Ok(true);
     }
     let [pick, value, options @ ..] = rest else {
@@ -363,7 +528,7 @@ pub(super) fn run(root: &Path, parent: &str, args: &[String]) -> Result<bool> {
                 out = Some(new_dir(
                     root,
                     args.next().context("missing output")?,
-                    &[&parent, &bundle],
+                    protected,
                 )?)
             }
             "--max-cards" => limit = args.next().context("missing limit")?.parse()?,
@@ -389,32 +554,7 @@ pub(super) fn run(root: &Path, parent: &str, args: &[String]) -> Result<bool> {
     };
     let slug = string(&spec, "name")?;
     ensure!(valid_id(slug), "unsafe route name");
-    let selection = &spec["select"];
-    ensure!(
-        selection.as_object().is_some_and(|m| m
-            .keys()
-            .all(|k| matches!(k.as_str(), "cards" | "sections" | "focus"))),
-        "invalid selection"
-    );
-    let mut seeds = strings(list(selection, "cards")?)?
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
-    for (key, field) in [("sections", "placed"), ("focus", "focus")] {
-        for id in strings(list(selection, key)?)? {
-            seeds.extend(
-                strings(array(sections.get(id).context("unknown section")?, field)?)?
-                    .into_iter()
-                    .map(str::to_owned),
-            );
-        }
-    }
-    ensure!(
-        seeds
-            .iter()
-            .any(|k| book.items.get(k).is_some_and(|v| v.kind().starts_with('A'))),
-        "select at least one fact"
-    );
+    let seeds = select(&spec, &sections, &book)?;
     let chosen = closure(&edges, seeds, limit)?;
     ensure!(
         chosen.keys().all(|id| placed.contains(id.as_str())),
@@ -495,7 +635,15 @@ pub(super) fn run(root: &Path, parent: &str, args: &[String]) -> Result<bool> {
             .collect::<Vec<_>>()
             .join("\n\n");
         ensure!(!body.trim().is_empty(), "no excerpt text in {id}");
-        let text = format!("---\n{}---\n{body}\n", serde_yaml::to_string(&meta)?);
+        // Preserve ordered nested YAML mappings. Their field order is part
+        // of the historical public Markdown digest.
+        let mut header = serde_yaml::to_value(&meta)?;
+        for field in ["index", "formula_index", "source_attribution"] {
+            if let Some(original) = book.route.metadata[id].get(field) {
+                header[field] = original.clone();
+            }
+        }
+        let text = format!("---\n{}---\n{body}\n", serde_yaml::to_string(&header)?);
         pins.insert(id, digest(text.as_bytes()));
         let dir = if card.kind().starts_with('A') {
             "pool/excerpt".to_string()
@@ -553,7 +701,7 @@ pub(super) fn run(root: &Path, parent: &str, args: &[String]) -> Result<bool> {
             id.clone()
         };
         ensure!(
-            valid_id(&key) && mappings.insert(key.clone(), id).is_none(),
+            valid_id(&key) && mappings.insert(key.clone(), json!({"parent":id,"targets":rows.iter().map(|v|&v["card"]).collect::<Vec<_>>(),"parent_only_glue":omitted})).is_none(),
             "duplicate projected map"
         );
         for row in list(&meta, "sources")? {
@@ -598,29 +746,80 @@ pub(super) fn run(root: &Path, parent: &str, args: &[String]) -> Result<bool> {
     if let Some(records) = works.as_object_mut() {
         records.retain(|id, _| sources.contains(id));
     }
-    let manifest = json!({"schema":1,"state":"draft","parent":expected,"bundle":join["sha256"],"route":slug,"selection":chosen,
+    let mut manifest = json!({"schema":1,"state":"draft","parent":expected,"bundle":join["sha256"],"route":slug,"selection":chosen,
         "boundaries":boundaries,"mappings":mappings,"file_sha256":pins,"approval_granted":false,"references_sha256":pin(&refs),
-        "historical_public_digest_rebuilt":false});
-    let new_refs = json!({"reading_plan":reading,"step_references":{"rows":rows},"works":works,"state":"draft"});
+        "historical_public_digest_rebuilt":true,"edition_verified":strict,"ancestors":n});
+    let mut new_refs = json!({"reading_plan":reading,"step_references":{"rows":rows},"works":works,"state":"draft"});
     files.insert(
         format!("book/route/{slug}/route.yaml"),
         serde_yaml::to_string(&json!({"title":slug,"sections":layout}))?,
     );
-    fs::create_dir(&out)?;
+    if let Some(all_pins) = refs["step_references"]["pins"].as_object() {
+        let mut pins = json!({});
+        for (id, digest) in all_pins {
+            if chosen.contains_key(id) {
+                ensure!(cards[id] == *digest, "stale step pin {id}");
+                pins[id] = digest.clone();
+            }
+        }
+        new_refs["step_references"]["pins"] = pins;
+    }
+    let temp = tempfile::tempdir_in(out.parent().context("missing output parent")?)?;
+    let stage = temp.path();
+
     for (name, body) in files {
-        let target = out.join(name);
+        let target = stage.join(name);
         fs::create_dir_all(target.parent().unwrap())?;
         emit(Some(&target), body.as_bytes())?;
     }
+    let deck = stage.join("book");
+    let mut cfg = DeckConfig::read_in_workspace(&deck, root)?;
+    let route = Route::load(root, &deck, &mut cfg, slug)?;
+    let projected = review::Book::load(root, &deck, &route)?;
+    let kept = order
+        .iter()
+        .filter(|id| chosen.contains_key(*id))
+        .cloned()
+        .collect::<Vec<_>>();
+    closed_material(&projected, &kept)?;
+    let versions = origin::versions(&projected, &kept)?;
+    ensure!(
+        kept.iter().all(|id| versions[id] == cards[id]),
+        "projection changed public text"
+    );
+    let (material, _) = origin::material(&projected, &kept)?;
+    manifest["cards"] = versions;
+    manifest["material"] = json!(material);
+    manifest["spec"] = json!(pin(&spec));
+    manifest["layout"] = json!(pin(&new_refs));
+    let mut pairs = String::new();
+    let mut ids = String::new();
+    for id in &kept {
+        pairs.push_str(&format!("{} {}\n", id, string(&manifest["cards"], id)?));
+        ids.push_str(&format!("{id}\n"));
+    }
+    emit(Some(&stage.join("pairs.txt")), pairs.as_bytes())?;
+    emit(Some(&stage.join("cards.txt")), ids.as_bytes())?;
     for (name, data) in [
         ("plan.json", &spec),
         ("references.json", &new_refs),
         ("selection.json", &manifest),
     ] {
-        emit_json(Some(&out.join(name)), data)?;
+        emit_json(Some(&stage.join(name)), data)?;
+    }
+    fs::create_dir(&out)?;
+    for name in [
+        "book",
+        "cards.txt",
+        "pairs.txt",
+        "plan.json",
+        "references.json",
+        "selection.json",
+    ] {
+        fs::rename(stage.join(name), out.join(name))?;
     }
     write_json(
-        &json!({"route":slug,"total":chosen.len(),"new_boundaries":boundaries.len(),"checked_parent":expected,"state":"draft"}),
+        &json!({"ancestors":n,"edition_verified":strict,"approval_granted":false,"route":slug,"total":chosen.len(),"new_boundaries":boundaries.len(),"checked_parent":expected,"state":"draft"}),
     )?;
     Ok(true)
 }

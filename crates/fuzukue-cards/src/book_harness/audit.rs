@@ -8,6 +8,7 @@ mod edition;
 mod extract;
 mod frozen;
 mod pdf;
+mod public;
 mod review;
 
 pub(super) fn standalone(

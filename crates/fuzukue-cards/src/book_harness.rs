@@ -53,7 +53,7 @@ fuzukue-cards [--root WORKSPACE] book audit-density BOOK --route SLUG --edition 
 fuzukue-cards [--root WORKSPACE] book locator-audit BOOK --route SLUG [--source-plan JSON] [--out FILE]
 fuzukue-cards [--root WORKSPACE] book estimate-walk PREVIEW.json CHECKED.json CHECKED.json... [--deadline RFC3339]
 fuzukue-cards [--root WORKSPACE] book check-lesson-links LESSON PARENT PROOF.json TARGETS.json
-fuzukue-cards [--root WORKSPACE] book extract-reader PARENT --bundle DIR --expected SHA256 (--catalog | --section ID | --plan JSON) [--out NEW_DIR]
+fuzukue-cards [--root WORKSPACE] book extract-reader PARENT --bundle DIR --expected SHA256 [--origin CHECKED BUNDLE SHA256]... [--verify-edition] (--catalog | --section ID | --plan JSON) [--out NEW_DIR]
 fuzukue-cards [--root WORKSPACE] book reader-progress <book> --route SLUG --expected SHA256 --works FILE [--prior REPORT SHA256]... [--out FILE]
 fuzukue-cards [--root WORKSPACE] book course-structure <lecture> [--out FILE]";
 
