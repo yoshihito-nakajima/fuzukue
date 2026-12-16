@@ -54,13 +54,27 @@ An unchanged save needs no refresh. A stale receipt fails with `EDIT-CONFLICT`. 
 
 For a foreground session, run `watch --no-pdf` with the same explicit root. It listens for changes to the cards, structure, style rules and configured manuscript inputs. It groups writes after 350 ms of quiet and checks again every 30 seconds for missed changes. If native filesystem notifications cannot start, it reports the fallback and checks manuscript file names, sizes and timestamps once per second. Recheck the settings before restarting after `harness.toml` changes. Stop with Ctrl+C. Hooks and watches do not start external builders. Run a full `check` after changes to evidence in another deck.
 
+## Checked PDF builds
+
+Use these commands for trusted sources after the author requests a PDF. A build runs local TeX programs. The second command verifies the saved edition without calling external tools. Prefer it for repeated checks.
+
+```sh
+"$SECRETAIRE" research-harness writing --root "$harness" build --typeset pdflatex
+"$SECRETAIRE" research-harness writing --root "$harness" build --verify-pdf
+```
+
+- Install TeX Live or MacTeX with the manuscript's packages. Use `pdflatex` for the included English preamble, `uplatex` for the Japanese one, or a matching `lualatex`, `xelatex` or `platex` for a custom preamble. Japanese DVI builds also require `dvipdfmx`. Use the explicit engine even when a custom `pdf_command` is configured. This path ignores custom commands and respects `pdf = false`.
+- The build checks the cards, renders up to 32 configured TeX targets, and stages each PDF separately. It uses the harness as the working directory, disables shell escape, runs bibliography and conversion tools when needed and allows up to six TeX passes. A subprocess has a 120-second limit. Use deck-relative paths for local inputs. Review the source before building. This is not a TeX sandbox.
+- Unresolved references, engine failures and invalid PDFs prevent publication. After all targets pass, the command publishes TeX and HTML when needed, then PDFs alongside their TeX targets. Each file has an individual revision check. Concurrent external writes or an interrupted publication may require recovery. Resolve any conflict with the author before rebuilding. Keep earlier unstamped PDFs, annotated copies and shared HTML indexes separate.
+- Verification compares the current cards, configuration, TeX and HTML output stamps, regenerated TeX, recorded local TeX inputs, PDF SHA-256 and page counts. It reports each PDF and card warnings as JSON. A mismatch returns failure. This check does not attest to system packages, fonts, unrecorded external dependencies, typography, mathematical correctness or reviewer approval. Inspect the final pages separately.
+
 ## Build the writing preview
 
 Use `secretaire research-harness writing build --no-pdf` with an existing author-led harness or create one with `init`. The build checks the cards before writing TeX, a card viewer and the reading page. It records input fingerprints so `check` can report `OUTDATED` after edits. Native fuzukue decks use `build_paper` for manuscript production.
 
 Keep hand-written sources separate from generated outputs. Use a relative `.tex` name under `paper_dir` for `render --out` and build targets. The renderer refuses `main.tex`, traversal and direct collisions with the configured preamble, macros or bibliography. Generated files can be replaced on subsequent builds.
 
-For a standalone PDF, configure a local build command. Install MacTeX on
+For compatibility, a plain `build` supports a configured local command and records its exit status. Use the checked workflow above when a PDF and its fingerprint must be verified. Install MacTeX on
 macOS to supply `latexmk` and its engines. The preview checks PATH, the
 standard Homebrew binary directories, and `/Library/TeX/texbin`.
 

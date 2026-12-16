@@ -28,6 +28,7 @@ mod paper;
 mod render;
 mod structure;
 mod style;
+mod typeset;
 mod xref;
 
 const FACTS: &[&str] = &["definition", "theorem", "proposition", "lemma", "corollary", "remark"];
@@ -109,7 +110,7 @@ impl Harness {
 
     fn publish(&self, path: &Path, output: &str, text: &str, source: &str, sections: Option<i64>) -> Result<()> {
         if let Some(outputs) = &self.hook_outputs {
-            hook::publish(self, outputs, path, text, source)?;
+            hook::publish(self, outputs, path, text.as_bytes(), source)?;
         } else {
             fs::create_dir_all(path.parent().context("output has no parent directory")?)?;
             fs::write(path, text).with_context(|| format!("write {}", path.display()))?;
@@ -132,12 +133,16 @@ impl Harness {
             #[serde(skip_serializing_if = "Option::is_none")]
             sections: Option<i64>,
         }
+        let time = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        self.save_stamp(output, &Stamp { output, source, time, ok, digest, sections })
+    }
+
+    fn save_stamp(&self, output: &str, stamp: &impl Serialize) -> Result<()> {
         let directory = self.path("paper_dir", "paper").join(".build-stamps");
         fs::create_dir_all(&directory)?;
         let path = directory.join(format!("{}.json", hash(output)));
         let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
-        let time = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-        serde_json::to_writer(&mut temporary, &Stamp { output, source, time, ok, digest, sections })?;
+        serde_json::to_writer(&mut temporary, stamp)?;
         temporary.persist(&path).with_context(|| format!("write {}", path.display()))?;
         Ok(())
     }
@@ -359,7 +364,7 @@ pub(super) fn spec(command: &str) -> Option<Spec> {
         "init" => Spec::new("DIR", 1, 1, &[], &[]),
         "check" => Spec::new("[--json]", 0, 0, &[], &["--json"]),
         "render" => Spec::new("[--sections N] [--out NAME]", 0, 0, &["--sections", "--out"], &[]),
-        "build" => Spec::new("[--no-pdf]", 0, 0, &[], &["--no-pdf"]),
+        "build" => Spec::new("[--no-pdf | --typeset ENGINE | --verify-pdf]", 0, 0, &["--typeset"], &["--no-pdf", "--verify-pdf"]),
         "watch" => Spec::new("--no-pdf [--once]", 0, 0, &[], &["--no-pdf", "--once"]),
         "hook" => Spec::new("--no-pdf", 0, 0, &[], &["--no-pdf"]),
         "anchor" => Spec::new("ID [--revision SHA256]", 1, 1, &["--revision"], &[]),
@@ -396,6 +401,11 @@ pub(super) fn run(command: &str, root: Option<&Path>, args: &Args<'_>) -> Result
         ensure!(root.is_some() && args.flags.contains("--no-pdf"),
             "use an explicit --root and watch --no-pdf for a trusted writing project");
         return hook::watch(root, args.flags.contains("--once"));
+    }
+    if command == "build" && (args.get("--typeset").is_some() || args.flags.contains("--verify-pdf")) {
+        ensure!(!args.flags.contains("--no-pdf") && !(args.get("--typeset").is_some() && args.flags.contains("--verify-pdf")),
+            "choose only one of --no-pdf, --typeset ENGINE and --verify-pdf");
+        return typeset::run(root.context("use an explicit --root for a trusted writing project")?, args.get("--typeset"));
     }
     let h = Harness::load(root)?;
     if command == "terms" {

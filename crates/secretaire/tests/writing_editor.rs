@@ -575,3 +575,76 @@ fn save_receipt_and_watch_share_safe_output_ownership() {
     rejected(f.run(&once, ""), "output edited");
     assert_eq!(f.read("html/read.html"), "Hand-edited.");
 }
+
+#[test]
+fn checked_typesetting_requires_one_explicit_engine_and_protects_existing_outputs() {
+    let f = Fixture::new();
+    for flags in [
+        &["build", "--typeset", "pdflatex", "--no-pdf"][..],
+        &["build", "--typeset", "pdflatex", "--verify-pdf"],
+        &["build", "--verify-pdf", "--no-pdf"],
+    ] {
+        rejected(f.run(flags, ""), "choose only one");
+    }
+    rejected(
+        f.run(&["build", "--typeset", "arbitrary-command"], ""),
+        "select pdflatex",
+    );
+    rejected(f.run(&["build", "--verify-pdf"], ""), "outdated TeX/HTML");
+    let build = ["build", "--typeset", "pdflatex"];
+    f.write("harness.toml", "[build]\npdf = false\n");
+    rejected(f.run(&build, ""), "PDF disabled");
+    f.write("harness.toml", "[build]\ntex = ['cards.tex', 'appendix.tex']\n");
+    f.write("paper/appendix.pdf", "author PDF");
+    rejected(f.run(&build, ""), "untracked PDF");
+    assert_eq!(f.read("paper/appendix.pdf"), "author PDF");
+    for path in ["paper/cards.pdf", "paper/cards.tex", "html/index.html"] {
+        assert!(!f.root.join(path).exists());
+    }
+}
+
+#[test]
+fn checked_typesetting_verifies_each_output_and_local_input_without_a_builder() {
+    let f = Fixture::new();
+    f.write(
+        "harness.toml",
+        "[build]\ntex=['full.tex',{out='intro.tex',sections=1}]\npdf_command=['must-not-run']\n",
+    );
+    // This is an actual TeX integration test on hosts with TeX Live or MacTeX.
+    if fuzukue_reading::external::executable("pdflatex").is_none() {
+        eprintln!("pdflatex unavailable; skipping external typesetting");
+        return;
+    }
+    f.write("note.tex", "Independently edited note.\n");
+    f.write("cards/expl/prose.md", &f.read("cards/expl/prose.md").replace("opening.", "opening. \\input{note.tex}"));
+    let build = ["build", "--typeset", "pdflatex"];
+    let verify = ["build", "--verify-pdf"];
+    let result = f.run(&build, "");
+    assert!(result.status.success(), "{result:?}");
+    let report = response(f.run(&verify, ""), 0);
+    assert_eq!(report["verified"].as_array().unwrap().len(), 2);
+    for (i, name) in ["full", "intro"].iter().enumerate() {
+        let path = format!("paper/{name}.pdf");
+        let pdf = fs::read(f.root.join(&path)).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        let row = &report["verified"][i];
+        assert_eq!(row["path"].as_str().unwrap().replace('\\', "/"), path);
+        assert_eq!(row["engine"], "pdflatex");
+        assert_eq!(row["sha256"], format!("{:x}", Sha256::digest(pdf)));
+        assert!(row["pages"].as_u64().unwrap() > 0);
+    }
+    let saved = fs::read(f.root.join("paper/full.pdf")).unwrap();
+    f.write("note.tex", "A revised note.\n");
+    rejected(f.run(&verify, ""), "local TeX input changed");
+    f.write("note.tex", "\\undefinedTeXCommand\n");
+    rejected(f.run(&build, ""), "pdflatex failed");
+    assert_eq!(fs::read(f.root.join("paper/full.pdf")).unwrap(), saved);
+    f.write("note.tex", "Independently edited note.\n");
+    f.write("paper/intro.pdf", "annotations by hand");
+    rejected(f.run(&verify, ""), "PDF edited");
+    rejected(f.run(&build, ""), "PDF edited");
+    assert_eq!(f.read("paper/intro.pdf"), "annotations by hand");
+    assert_eq!(fs::read(f.root.join("paper/full.pdf")).unwrap(), saved);
+    assert_eq!(f.read("reviews/frozen/README.md"), "A previous review.\n");
+    assert_eq!(f.read(CARD_PATH), CARD);
+}

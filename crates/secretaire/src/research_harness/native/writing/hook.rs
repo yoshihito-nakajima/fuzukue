@@ -73,7 +73,7 @@ enum Trigger<'a> {
     Watch(&'a [u8]),
 }
 
-fn sources(h: &Harness) -> Result<Vec<PathBuf>> {
+pub(super) fn sources(h: &Harness) -> Result<Vec<PathBuf>> {
     let mut sources = vec![
         editor::configured_path(h, "structure", "structure.yaml")?,
         editor::scoped(&h.root, Path::new("style.toml"))?,
@@ -152,7 +152,7 @@ fn refresh(root: &Path, trigger: Trigger<'_>) -> Result<i32> {
 
 // Check every destination before touching even the first one. A manual build
 // establishes ownership for outputs predating the digest in the stamp.
-fn snapshot(h: &Harness, source: &str) -> Result<(bool, Outputs)> {
+pub(super) fn snapshot(h: &Harness, source: &str) -> Result<(bool, Outputs)> {
     let mut baseline = Outputs::new();
     let mut limits = BTreeMap::new();
     let paper = editor::configured_path(h, "paper_dir", "paper")?;
@@ -224,7 +224,7 @@ pub(super) fn publish(
     h: &Harness,
     baseline: &Outputs,
     path: &Path,
-    text: &str,
+    bytes: &[u8],
     source: &str,
 ) -> Result<()> {
     use std::io::Write;
@@ -234,7 +234,7 @@ pub(super) fn publish(
     let directory = path.parent().context("missing output directory")?;
     fs::create_dir_all(directory)?;
     let mut stage = tempfile::NamedTempFile::new_in(directory)?;
-    stage.write_all(text.as_bytes())?;
+    stage.write_all(bytes)?;
     ensure!(h.source_hash()? == source, "writing inputs changed, retry");
     editor::scoped(&h.root, relative)?;
     if let Some(digest) = expected {
