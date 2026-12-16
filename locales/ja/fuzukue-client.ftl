@@ -759,3 +759,17 @@ slides-open = ブラウザーで開く
 slides-replace = 画像を差し替え…
 slides-unsaved-source = 元の文書は編集中または保存中です。保存完了後に取り込んでください。
 slides-rotate-arrow = 矢印を90°回転
+
+document-modes-open = 文書モードで開く
+document-modes-study = 教材本文
+document-modes-slides = スライド
+document-modes-close = スライドを閉じる
+document-modes-pick-material = スライド（.slides.json）か教材（.study.md）を選ぶか、この PDF を背景画像にした自分用スライドを作れます。
+document-modes-pick-deck = 編集できるスライド（.slides.json）を選ぶか、この教材から自分用スライドを作れます。
+document-modes-pick-pdf = スライドと一緒に表示する PDF を選んでください。
+document-modes-files = ファイルから選ぶ…
+document-modes-local = この端末から選ぶ…
+document-modes-create-pdf = PDF からスライドを作る
+document-modes-error = 文書を組み合わせられませんでした。
+document-modes-pdf-title = PDF を選ぶ
+document-modes-material-title = 資料を選ぶ

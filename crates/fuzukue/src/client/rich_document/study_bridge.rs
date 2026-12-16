@@ -147,7 +147,7 @@ impl Viewer {
 
     pub(super) fn export_study(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.study.is_some() {
-            self.choose_study_copy(CopySource::Study(self.document.source.clone()), window, cx);
+            self.choose_study_copy(CopySource::Study(self.paired_manuscript().unwrap_or(&self.document.source).to_owned()), window, cx);
         }
     }
 

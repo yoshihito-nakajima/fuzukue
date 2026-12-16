@@ -117,6 +117,7 @@ pub(super) struct Viewer {
     rename_pending: bool,
     document: Document,
     study: Option<study::State>,
+    modes: study::document_modes::Connection,
     study_pdf: Option<study::PdfPane>,
     tex_preview: Option<tex::Preview>,
     tex_task: Option<Task<()>>,
@@ -172,6 +173,7 @@ impl Viewer {
         Self {
             study: study::State::open(&path, &document.source, None),
             study_pdf: None,
+            modes: Default::default(),
             path,
             horizontal_inset,
             workspace: None,
@@ -233,6 +235,9 @@ impl Viewer {
     }
 
     pub(super) fn tab_focus(&self, cx: &App) -> Option<gpui_kit::FocusHandle> {
+        if let Some(focus) = self.deck_focus(cx) {
+            return Some(focus);
+        }
         if self.reading_only() {
             self.reader_focus.clone()
         } else {
@@ -1015,6 +1020,10 @@ impl Viewer {
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_document_modes(window, cx);
+        if self.is_slide_host() {
+            return div().size_full().child(self.document_modes_body(false, cx).unwrap());
+        }
         self.sync_study_pdf(window, cx);
         if self.workspace.is_some() && self.remote.as_ref().is_some_and(|r| r.pdf.is_none()) {
             if let Some(source) = self.located_source(cx) {
@@ -1202,7 +1211,12 @@ impl Render for Viewer {
                     .children(self.issues.iter().cloned().map(|issue| div().child(issue))),
             );
         }
-        if let Some(body) = self.remote_body(cx) {
+        let modes = if source_editor.is_none() && self.edit.is_none() && self.origin.is_none() {
+            self.document_modes_body(reader_wide, cx)
+        } else {
+            None
+        };
+        if let Some(body) = modes.or_else(|| self.remote_body(cx)) {
             root = root.child(div().flex_1().min_h_0().overflow_hidden().child(body));
         } else if let Some(editor) = source_editor {
             root = root.child(editor);

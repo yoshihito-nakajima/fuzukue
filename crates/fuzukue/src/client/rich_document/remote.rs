@@ -142,6 +142,7 @@ impl Viewer {
     }
 
     pub(super) fn locale(&self) -> Locale {
+        if let Some(locale) = self.slide_host_locale() { return locale; }
         self.remote.as_ref().map_or_else(
             || {
                 #[cfg(any(all(target_os = "linux", feature = "headless-shot"),
@@ -380,6 +381,7 @@ impl Viewer {
                 if this.remote_pdf() != Some(pdf) {
                     return;
                 }
+                this.document_pdf_event(pdf, event, cx);
                 this.track_study_selection(event);
                 this.on_remote_pdf_event(event, window, cx);
             }).detach();

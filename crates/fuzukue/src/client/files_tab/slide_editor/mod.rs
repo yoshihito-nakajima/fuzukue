@@ -34,8 +34,65 @@ fn blank(locale: Locale) -> Deck {
     deck
 }
 
-struct Loaded(Model, Pictures, Option<Saved>);
+pub(crate) struct Loaded(Model, Pictures, Option<Saved>);
+
+// A PDF explicitly selected for conversion can also be shown natively. Keep
+// its bytes only for this pane; never try to reopen a path found in a deck.
+struct Opened {
+    slides: Loaded,
+    pdf: Option<Vec<u8>>,
+}
+
+impl Opened {
+    fn import(name: &str, bytes: Vec<u8>) -> Result<Self> {
+        let pdf = name
+            .to_ascii_lowercase()
+            .ends_with(".pdf")
+            .then(|| bytes.clone());
+        Ok(Self {
+            slides: Loaded::from_bytes(name, bytes)?,
+            pdf,
+        })
+    }
+
+    fn local(path: std::path::PathBuf) -> Result<Self> {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        {
+            return Self::import(
+                "local.pdf",
+                storage::read(&path, fuzukue_reading::deck::MAX_JSON)?,
+            );
+        }
+        let (deck, saved) = storage::local(path)?;
+        Ok(Self {
+            slides: Loaded::new(deck, saved)?,
+            pdf: None,
+        })
+    }
+}
+
+pub(crate) fn read_local(path: &std::path::Path, limit: usize) -> Result<Vec<u8>> {
+    storage::read(path, limit)
+}
+
 impl Loaded {
+    pub(crate) fn from_local_deck(path: std::path::PathBuf) -> Result<Self> {
+        ensure!(
+            path.to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".slides.json"),
+            "Expected .slides.json"
+        );
+        let (deck, saved) = storage::local(path)?;
+        Self::new(deck, saved)
+    }
+
+    pub(crate) fn from_bytes(name: &str, bytes: Vec<u8>) -> Result<Self> {
+        Self::new(storage::import(name, bytes)?, None)
+    }
+
     fn new(deck: Deck, saved: Option<Saved>) -> Result<Self> {
         let model = Model::new(deck, saved.is_none())?;
         let images = storage::pictures(model.deck(), Pictures::new())?;
@@ -43,7 +100,7 @@ impl Loaded {
     }
 }
 
-fn picker(prompt: &str) -> PathPromptOptions {
+pub(crate) fn picker(prompt: &str) -> PathPromptOptions {
     PathPromptOptions {
         files: true,
         directories: false,
@@ -63,6 +120,8 @@ impl FilesTab {
         };
         let native = matches!((&self.listing, selected), (Listing::Rows(rows), Some(index))
             if rows[index].name.to_ascii_lowercase().ends_with(".slides.json"));
+        let document = matches!((&self.listing, selected), (Listing::Rows(rows), Some(i))
+            if rows[i].name.to_ascii_lowercase().ends_with(".pdf") || rows[i].name.ends_with(".study.md"));
         h_flex()
             .id(self.pane.id("slides"))
             .w_full()
@@ -72,7 +131,17 @@ impl FilesTab {
             .px_2()
             .py_1()
             .when_some(selected, |row, index| {
-                row.when(native, |row| {
+                row.when(document, |row| {
+                    row.child(
+                        touch_button(self.pane.id("document-modes"))
+                            .primary()
+                            .child(self.locale.text("document-modes-open"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.activate_row(index, window, cx)
+                            })),
+                    )
+                })
+                .when(native, |row| {
                     row.children(Mode::ALL.map(|mode| {
                         touch_button(self.pane.id(mode.key()))
                             .ghost()
@@ -97,22 +166,24 @@ impl FilesTab {
                             ),
                     )
                 })
-                .child(
-                    touch_button(self.pane.id("open-source"))
-                        .ghost()
-                        .child(self.locale.text("slides-original"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Listing::Rows(rows) = &this.listing {
-                                if let Some(id) =
-                                    rows.get(index).and_then(|r| r.key.document_id.clone())
-                                {
-                                    let _ = this.client.update(cx, |client, cx| {
-                                        client.open_document_id(id, window, cx)
-                                    });
+                .when(!document, |row| {
+                    row.child(
+                        touch_button(self.pane.id("open-source"))
+                            .ghost()
+                            .child(self.locale.text("slides-original"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Listing::Rows(rows) = &this.listing {
+                                    if let Some(id) =
+                                        rows.get(index).and_then(|r| r.key.document_id.clone())
+                                    {
+                                        let _ = this.client.update(cx, |client, cx| {
+                                            client.open_document_id(id, window, cx)
+                                        });
+                                    }
                                 }
-                            }
-                        })),
-                )
+                            })),
+                    )
+                })
             })
             .child(
                 touch_button(self.pane.id("new-slides"))
@@ -121,7 +192,12 @@ impl FilesTab {
                     .on_click(cx.listener(|this, _, _, cx| {
                         let deck = blank(this.locale);
                         this.load_slides(
-                            async move { Ok(Some(Loaded::new(deck, None)?)) },
+                            async move {
+                                Ok(Some(Opened {
+                                    slides: Loaded::new(deck, None)?,
+                                    pdf: None,
+                                }))
+                            },
                             Mode::Edit,
                             None,
                             cx,
@@ -140,11 +216,7 @@ impl FilesTab {
                                 else {
                                     return Ok(None);
                                 };
-                                smol::unblock(move || {
-                                    let (deck, saved) = storage::local(path)?;
-                                    Ok(Some(Loaded::new(deck, saved)?))
-                                })
-                                .await
+                                smol::unblock(move || Opened::local(path).map(Some)).await
                             },
                             Mode::Edit,
                             None,
@@ -226,8 +298,7 @@ impl FilesTab {
                         .text
                         .into_bytes()
                 };
-                smol::unblock(move || Ok(Some(Loaded::new(storage::import(&name, bytes)?, None)?)))
-                    .await
+                smol::unblock(move || Opened::import(&name, bytes).map(Some)).await
             },
             mode,
             window,
@@ -237,7 +308,7 @@ impl FilesTab {
 
     fn load_slides(
         &mut self,
-        future: impl std::future::Future<Output = Result<Option<Loaded>>> + 'static,
+        future: impl std::future::Future<Output = Result<Option<Opened>>> + 'static,
         mode: Mode,
         window: Option<AnyWindowHandle>,
         cx: &mut Context<Self>,
@@ -256,14 +327,22 @@ impl FilesTab {
                             Some(format!("{} {e:#}", this.locale.text("slides-error")))
                     }
                     Ok(None) => {}
-                    Ok(Some(loaded)) => {
-                        let workspace = cx.new(|cx| {
-                            let mut workspace = Workspace::new(loaded, this.locale, cx);
-                            workspace.mode = mode.without_presentation();
-                            workspace
-                        });
+                    Ok(Some(Opened { slides, pdf })) => {
+                        let workspace =
+                            Workspace::embed_loaded(slides, this.locale, mode, None, cx);
+                        workspace.update(cx, |w, _| w.focus_on_open = mode != Mode::Present);
+                        this.slide_view = Some(cx.new(|cx| {
+                            crate::rich_document::Viewer::for_slides(
+                                workspace.clone(),
+                                this.locale,
+                                this.address,
+                                pdf,
+                                cx,
+                            )
+                        }));
                         cx.subscribe(&workspace, |this, _, _: &Exit, cx| {
                             this.slides = None;
+                            this.slide_view = None;
                             this.load_listing(cx);
                         })
                         .detach();
@@ -368,6 +447,48 @@ impl Workspace {
 
     pub(crate) fn protected(&self) -> bool {
         self.busy || self.model.dirty || self.has_draft() || self.drag.is_some()
+    }
+
+    #[cfg(all(target_os = "macos", any(test, feature = "study-window-check")))]
+    pub(crate) fn stage_window(&self) -> Option<AnyWindowHandle> {
+        self.presentation.map(Into::into)
+    }
+
+    #[cfg(all(target_os = "macos", feature = "study-window-check"))]
+    pub(crate) fn prepare_capture(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let index = self
+            .model
+            .slide()
+            .items
+            .iter()
+            .position(|item| item.id == "explanation")
+            .context("Missing fixture lecture")?;
+        self.model.select(index, false);
+        let text = format!(
+            "{}\n\n{}",
+            self.model.value(Field::Text),
+            self.locale.text("slides-draft")
+        );
+        self.model.edit(Field::Text, text)?;
+        self.model
+            .edit(Field::Notes, "PRIVATE STAGE SENTINEL".into())?;
+        cx.notify();
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", feature = "study-window-check"))]
+    pub(crate) fn layout_ready(&self) -> bool {
+        self.width > 0. && self.area[0] > 0. && self.area[1] > 0.
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_deck(&self) -> &Deck {
+        self.model.deck()
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn test_input(&self) -> Option<Entity<TextareaState>> {
+        self.field.as_ref().map(|(_, input)| input.clone())
     }
 
     fn has_draft(&self) -> bool {

@@ -682,7 +682,7 @@ literature-recipe-missing = Unresolved links
 
 # Files · private slide editor
 slides-new = ＋ New slides
-slides-mode-read = Read
+slides-mode-read = Material
 slides-mode-edit = Edit
 slides-mode-present = Present
 slides-read-previous = Previous slide
@@ -759,3 +759,17 @@ slides-open = Open in browser
 slides-replace = Replace image…
 slides-unsaved-source = The source has unsaved changes or is saving. Finish saving before importing.
 slides-rotate-arrow = Rotate arrow 90°
+
+document-modes-open = Open document modes
+document-modes-study = Study text
+document-modes-slides = Slides
+document-modes-close = Close slides
+document-modes-pick-material = Choose a slide deck (.slides.json) or study (.study.md), or create private slides with this PDF as image backgrounds.
+document-modes-pick-deck = Choose an editable deck (.slides.json) or create private slides from this study.
+document-modes-pick-pdf = Choose the PDF to display with these slides.
+document-modes-files = Choose in Files…
+document-modes-local = Choose on this device…
+document-modes-create-pdf = Create slides from PDF
+document-modes-error = Could not connect the documents.
+document-modes-pdf-title = Choose PDF
+document-modes-material-title = Choose material

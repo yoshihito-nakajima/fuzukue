@@ -40,6 +40,8 @@ use crate::{
 #[cfg(all(target_os = "macos", feature = "study-window-check"))]
 mod capture;
 
+pub(super) mod document_modes;
+
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 enum Tab {
     #[default]
@@ -447,6 +449,7 @@ pub(super) struct State {
     contents: bool,
     details: bool,
     reveal_pdf: bool,
+    deck_pdf: Option<bool>,
     definition: Option<usize>,
     memo: Option<Entity<TextareaState>>,
     mode_focus: Option<[FocusHandle; 3]>,
@@ -511,6 +514,7 @@ impl State {
             contents: false,
             details: false,
             reveal_pdf: false,
+            deck_pdf: None,
             definition: None,
             memo: None,
             mode_focus: None,
@@ -620,6 +624,9 @@ impl State {
     }
 
     fn wants_pdf(&self) -> bool {
+        if let Some(show) = self.deck_pdf {
+            return show;
+        }
         match self.progress.mode {
             Mode::Pdf => true,
             Mode::Material => false,
@@ -781,11 +788,15 @@ impl Viewer {
             state.reveal_pdf = !state.progress.independent && state.current().source.pdf.is_some();
         }
         state.persist();
+        if !same_section {
+            self.follow_paired_section(cx);
+        }
         cx.notify();
         true
     }
 
     pub(super) fn refresh_study(&mut self) {
+        if self.paired_manuscript().is_some() { return; }
         self.study = State::open(
             &self.path,
             &self.document.source,
@@ -799,6 +810,10 @@ impl Viewer {
     }
 
     fn study_pdf_source_for(&self, path: &str) -> Option<PdfSource> {
+        // An explicitly attached study has no authority to resolve siblings of the PDF.
+        if self.paired_manuscript().is_some() {
+            return None;
+        }
         if let Some(remote) = &self.remote {
             return Some(PdfSource::Remote(
                 remote.address,
@@ -867,8 +882,12 @@ impl Viewer {
         let reveal = std::mem::take(&mut state.reveal_pdf);
         let path = state.pdf_path().unwrap();
         if new_view {
-            cx.subscribe_in(&pdf, window, |this, pdf, event, _, cx| {
+            cx.subscribe_in(&pdf, window, |this, pdf, event, window, cx| {
+                let before = this.study_section_id().map(str::to_owned);
                 this.study_pdf_event(pdf, event, cx);
+                if before.as_deref() != this.study_section_id() {
+                    this.follow_study_click(window, cx);
+                }
             })
             .detach();
             #[cfg(all(target_os = "macos", feature = "study-window-check"))]
@@ -1770,6 +1789,10 @@ impl Viewer {
     }
 
     fn study_pdf_body(&self, state: &State, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        if self.paired_manuscript().is_some() {
+            return Some(div().id("study-pdf-view").flex_1().min_h_0().min_w_0()
+                .overflow_hidden().children(self.remote_body(cx)));
+        }
         state.pdf_path()?;
         let pane = self.study_pdf.as_ref()?;
         if let Some(view) = &pane.view {

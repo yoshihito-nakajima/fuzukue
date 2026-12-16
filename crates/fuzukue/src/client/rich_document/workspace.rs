@@ -387,6 +387,7 @@ impl Viewer {
     }
 
     pub(crate) fn release_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_document_modes(window, cx);
         self.release_study_pdf(window, cx);
         self.release_reference(window, cx);
         self.release_remote(window, cx);
