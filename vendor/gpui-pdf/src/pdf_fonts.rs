@@ -35,8 +35,10 @@ pub(crate) fn interpreter_settings(missing_font: Option<Arc<AtomicBool>>) -> Int
             && font.character_collection.as_ref().is_some_and(|cc| cc.family == CidFamily::AdobeJapan1)
         {
             if let Some((mincho, gothic)) = JAPANESE.as_ref() {
-                let sans = font.post_script_name.as_deref()
-                    .is_some_and(|name| name.to_ascii_lowercase().contains("gothic"));
+                let sans = font.post_script_name.as_deref().is_some_and(|name| {
+                    let name = name.to_ascii_lowercase();
+                    name.contains("gothic") || name.contains("heiseikakugo")
+                });
                 return Some((if sans { gothic.clone() } else { mincho.clone() }, 0));
             }
             if let Some(missing_font) = &missing_font {
