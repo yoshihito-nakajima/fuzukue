@@ -110,12 +110,20 @@ fn render(deck: &Deck, sidecars: bool) -> Result<BeamerBundle> {
 }
 
 fn escape(s: &str) -> String {
+    escape_tex(s, true)
+}
+
+fn escape_tex(s: &str, text_mode: bool) -> String {
     let mut out = String::new();
     for c in s.chars() {
         match c {
             '\\' => out.push_str(r"\textbackslash{}"),
             '^' => out.push_str(r"\textasciicircum{}"),
             '~' => out.push_str(r"\textasciitilde{}"),
+            // OT1 assigns other glyphs to these positions in text fonts.
+            '<' if text_mode => out.push_str(r"\textless{}"),
+            '>' if text_mode => out.push_str(r"\textgreater{}"),
+            '|' if text_mode => out.push_str(r"\textbar{}"),
             '{' | '}' | '$' | '&' | '#' | '_' | '%' => {
                 out.push('\\');
                 out.push(c);
@@ -361,6 +369,6 @@ fn linked(link: &str, content: String) -> String {
     if link.is_empty() {
         content
     } else {
-        format!("\\href{{{}}}{{{content}}}", escape(link))
+        format!("\\href{{{}}}{{{content}}}", escape_tex(link, false))
     }
 }

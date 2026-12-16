@@ -26,6 +26,18 @@ fn deck_fixture_json_and_beamer_roundtrip() -> Result<()> {
 }
 
 #[test]
+fn deck_beamer_escapes_ot1_symbols_only_in_text() -> Result<()> {
+    let deck = from_beamer(
+        r"\frame{\href{https://example.org/?q=a|b\&n=3}{A \& B < 3 | C > 1} $x<|y|>z$}",
+    )?;
+    let tex = to_beamer(&deck)?;
+    assert!(tex.contains(r"\href{https://example.org/?q=a|b\&n=3}"));
+    assert!(tex.contains(r"A \& B \textless{} 3 \textbar{} C \textgreater{} 1"));
+    assert!(tex.contains(r"\(x<|y|>z\)"));
+    Ok(())
+}
+
+#[test]
 fn deck_harness_provenance_stays_with_text() -> Result<()> {
     let input = r"\documentclass[dvipdfmx,uplatex,notheorems,aspectratio=169]{beamer}
 \usepackage{bxdpx-beamer,pxjahyper,mathtools}
