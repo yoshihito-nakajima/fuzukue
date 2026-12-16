@@ -1,9 +1,11 @@
 //! Offline projection of the canonical Harness into the client v1 index.
+mod diagram;
 mod entries;
 mod evidence;
 mod navigation;
 
-pub use evidence::CorpusKind;
+pub(super) use diagram::map_report;
+pub use evidence::{split_reference, CorpusKind};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -74,6 +76,9 @@ pub struct Exporter {
 struct Last {
     local: Snapshot,
     external: Snapshot,
+    // Header snapshots do not cover Method code, figures and saved runs,
+    // or the body of an imported Writing card. Compare their actual hashes.
+    native: Option<BTreeMap<String, String>>,
     manifest: Vec<u8>,
 }
 
@@ -109,9 +114,6 @@ impl Exporter {
         resolver: Option<NativeInputs<'_>>,
     ) -> Result<Refresh> {
         if resolver.is_some() {
-            // Native hashes also depend on code, figures and run results outside
-            // the indexer's front-matter snapshot. Never cache these for watch.
-            self.last = None;
             ensure!(
                 !self.options.corpora.is_empty() && self.options.fingerprints.is_empty(),
                 "select --method or --writing and omit --fingerprints with --native-fingerprints"
@@ -134,20 +136,31 @@ impl Exporter {
             dir
         };
         let previous = Previous::load(base, &manifest)?;
+        let mut observed = None;
         if let (Some(last), Some(previous)) = (&self.last, &previous) {
             if last.manifest == previous.bytes
                 && last.local.matches(&self.root)?
                 && last.external.matches(base)?
             {
-                return Ok(Refresh {
-                    manifest,
-                    generation: previous.generation().to_owned(),
-                    published: false,
-                    changed_files: 0,
-                    written_files: 0,
-                    reused_details: 0,
-                    elapsed_ms: start.elapsed().as_millis(),
-                });
+                if let Some(inputs) = resolver {
+                    observed = Some(evidence::native_hashes(
+                        base,
+                        &self.root,
+                        &self.options,
+                        inputs,
+                    )?);
+                }
+                if observed == last.native {
+                    return Ok(Refresh {
+                        manifest,
+                        generation: previous.generation().to_owned(),
+                        published: false,
+                        changed_files: 0,
+                        written_files: 0,
+                        reused_details: 0,
+                        elapsed_ms: start.elapsed().as_millis(),
+                    });
+                }
             }
         }
 
@@ -159,7 +172,10 @@ impl Exporter {
         // Validate namespaces, directory identities and overlaps before
         // handing a path to the application.
         if let Some(resolve) = resolver {
-            imports.approved = evidence::native_hashes(base, &self.options, resolve)?;
+            imports.approved = match observed {
+                Some(hashes) => hashes,
+                None => evidence::native_hashes(base, &self.root, &self.options, resolve)?,
+            };
         }
         let namespace = &self.options.namespace;
         let harness = Harness::load_input(&mut local, &imports.approved)?;
@@ -170,7 +186,8 @@ impl Exporter {
         let verify = || -> Result<()> {
             if let Some(resolve) = resolver {
                 ensure!(
-                    imports.approved == evidence::native_hashes(base, &self.options, resolve)?,
+                    imports.approved
+                        == evidence::native_hashes(base, &self.root, &self.options, resolve)?,
                     "external fingerprints changed during export; retry"
                 );
             }
@@ -202,6 +219,7 @@ impl Exporter {
             self.last = Some(Last {
                 local,
                 external,
+                native: resolver.map(|_| imports.approved),
                 manifest: previous.bytes,
             });
             return Ok(Refresh {
@@ -283,6 +301,7 @@ impl Exporter {
         self.last = Some(Last {
             local,
             external,
+            native: resolver.map(|_| imports.approved),
             manifest: bytes,
         });
         Ok(Refresh {
@@ -298,17 +317,28 @@ impl Exporter {
 
     /// Watch a single explicit corpus in the foreground. Changes between polls
     /// are exported together. A failed attempt leaves the last good edition.
-    pub fn watch(&mut self, mut published: impl FnMut(&Refresh) -> Result<()>) -> Result<()> {
+    pub fn watch(&mut self, published: impl FnMut(&Refresh) -> Result<()>) -> Result<()> {
+        self.watch_with_resolver(None, published)
+    }
+
+    pub(super) fn watch_with_resolver(
+        &mut self,
+        resolver: Option<NativeInputs<'_>>,
+        mut published: impl FnMut(&Refresh) -> Result<()>,
+    ) -> Result<()> {
         let mut error = String::new();
         loop {
             let first = self.last.is_none();
-            match self.refresh() {
+            match self.refresh_with_resolver(resolver) {
                 Ok(result) => {
                     error.clear();
                     if first || result.published {
                         published(&result)?;
                     }
                 }
+                // A bad initial native scope must fail immediately instead of
+                // keeping an unusable watcher alive. Later failures are retried.
+                Err(problem) if first && resolver.is_some() => return Err(problem),
                 Err(problem) => {
                     let message = format!("{problem:#}");
                     if message != error {

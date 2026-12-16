@@ -34,16 +34,21 @@ fn token(value: &str) -> bool {
     super::super::valid_id(value).is_ok()
 }
 
-fn split(value: &str) -> Option<(&str, &str)> {
+/// Parse a qualified evidence ID, using the same rules as index link resolution.
+/// A valid namespace and ID do not by themselves establish that a card exists.
+pub fn split_reference(value: &str) -> Option<(&str, &str)> {
     let (ns, id) = value.split_once(':')?;
     (namespace(ns) && token(id)).then_some((ns, id))
 }
 
 pub(super) fn native_hashes(
     base: &Path,
+    root: &Path,
     options: &Options,
     inputs: NativeInputs<'_>,
 ) -> Result<BTreeMap<String, String>> {
+    let mut names = BTreeSet::from([options.namespace.clone()]);
+    validate_roots(base, root, options, &mut names)?;
     let mut hashes = BTreeMap::new();
     for (kind, ns, path) in &options.corpora {
         let roots = inputs.roots.get(ns).map(Vec::as_slice).unwrap_or_default();
@@ -57,6 +62,66 @@ pub(super) fn native_hashes(
         }
     }
     Ok(hashes)
+}
+
+// Recheck the imported roots before resolving native fingerprints on a
+// watch poll. A previously selected directory may have been moved or replaced.
+fn validate_roots(
+    base: &Path,
+    root: &Path,
+    options: &Options,
+    names: &mut BTreeSet<String>,
+) -> Result<Vec<(CorpusKind, PathBuf, Vec<Identity>)>> {
+    ensure!(
+        namespace(&options.namespace),
+        "invalid literature namespace"
+    );
+    ensure!(
+        options.corpora.len() + options.fingerprints.len() <= 128,
+        "too many evidence bindings"
+    );
+    let mut roots: Vec<(CorpusKind, PathBuf, Vec<Identity>)> = Vec::new();
+    let project = ancestors(base, root)?;
+    for (kind, ns, path) in &options.corpora {
+        ensure!(
+            namespace(ns) && names.insert(ns.clone()),
+            "choose distinct corpus namespaces"
+        );
+        ensure!(
+            relative(path),
+            "expected a scoped relative corpus directory"
+        );
+        let path = base.join(path);
+        let identity = ancestors(base, &path)?;
+        ensure!(
+            !overlaps(&project, &identity),
+            "literature and evidence roots overlap"
+        );
+        for (other_kind, other_path, other) in &roots {
+            if !overlaps(&identity, other) {
+                continue;
+            }
+            let (method, writing, writing_path) = if *kind == CorpusKind::Method {
+                (&identity, other, other_path)
+            } else {
+                (other, &identity, &path)
+            };
+            let reserved = ["pool", "src", "route", "runs"];
+            ensure!(
+                kind != other_kind
+                    && writing.get(1) == method.first()
+                    && writing_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| !reserved
+                            .iter()
+                            .any(|reserved| name.eq_ignore_ascii_case(reserved))),
+                "evidence roots overlap"
+            );
+        }
+        roots.push((*kind, path, identity));
+    }
+    Ok(roots)
 }
 
 pub(super) struct Imports {
@@ -77,55 +142,7 @@ impl Imports {
             approved: BTreeMap::new(),
             cards: Vec::new(),
         };
-        ensure!(
-            namespace(&options.namespace),
-            "invalid literature namespace"
-        );
-        ensure!(
-            options.corpora.len() + options.fingerprints.len() <= 128,
-            "too many evidence bindings"
-        );
-        let mut roots: Vec<(CorpusKind, PathBuf, Vec<Identity>)> = Vec::new();
-        let project = ancestors(base, root)?;
-        for (kind, ns, path) in &options.corpora {
-            ensure!(
-                namespace(ns) && result.names.insert(ns.clone()),
-                "choose distinct corpus namespaces"
-            );
-            ensure!(
-                relative(path),
-                "expected a scoped relative corpus directory"
-            );
-            let path = base.join(path);
-            let identity = ancestors(base, &path)?;
-            ensure!(
-                !overlaps(&project, &identity),
-                "literature and evidence roots overlap"
-            );
-            for (other_kind, other_path, other) in &roots {
-                if !overlaps(&identity, other) {
-                    continue;
-                }
-                let (method, writing, writing_path) = if *kind == CorpusKind::Method {
-                    (&identity, other, other_path)
-                } else {
-                    (other, &identity, &path)
-                };
-                let reserved = ["pool", "src", "route", "runs"];
-                ensure!(
-                    kind != other_kind
-                        && writing.get(1) == method.first()
-                        && writing_path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| !reserved
-                                .iter()
-                                .any(|reserved| name.eq_ignore_ascii_case(reserved))),
-                    "evidence roots overlap"
-                );
-            }
-            roots.push((*kind, path, identity));
-        }
+        let roots = validate_roots(base, root, options, &mut result.names)?;
         let mut seen_prints = BTreeSet::new();
         for (ns, path) in &options.fingerprints {
             ensure!(
@@ -345,7 +362,7 @@ impl Graph {
             let owner = id.split_once(':').unwrap().0;
             let mut seen = BTreeSet::new();
             for target in node.targets.iter().filter(|id| seen.insert(*id)) {
-                let status = match split(target) {
+                let status = match split_reference(target) {
                     Some((ns, _)) if imports.names.contains(ns) => {
                         self.status(namespace, harness, imports, node, owner, target)
                     }
@@ -435,7 +452,7 @@ fn targets<'a>(
             )
         })
         .filter_map(move |id| {
-            if split(id).is_some() {
+            if split_reference(id).is_some() {
                 return Some(id.to_owned());
             }
             match local {
@@ -554,7 +571,7 @@ pub(super) fn graph(
                             Some(ns),
                         ));
                     } else if let Some(id) = section.as_str() {
-                        let local = split(id)
+                        let local = split_reference(id)
                             .filter(|(owner, _)| *owner == ns)
                             .map(|(_, id)| id)
                             .or_else(|| token(id).then_some(id));
@@ -600,7 +617,7 @@ pub(super) fn graph(
                 .iter()
                 .filter_map(Json::as_str)
                 .filter_map(|id| {
-                    if split(id).is_some() {
+                    if split_reference(id).is_some() {
                         Some(id.into())
                     } else if token(id) {
                         Some(format!("{ns}:{id}"))
@@ -641,7 +658,7 @@ pub(super) fn graph(
         .nodes
         .values()
         .flat_map(|node| &node.targets)
-        .filter_map(|target| split(target))
+        .filter_map(|target| split_reference(target))
         .filter_map(|(owner, id)| (owner == ns && harness.searches.contains_key(id)).then_some(id))
         .map(str::to_owned)
         .collect();

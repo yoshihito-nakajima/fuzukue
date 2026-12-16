@@ -48,6 +48,15 @@ pub(super) fn run(root: &Path, explicit: bool, command: &str, args: &[String]) -
         ("search", [query, flag, limit]) if flag == "--limit" => {
             lookup::search(&h, query, limit.parse()?)?
         }
+        ("diagram", [flag, id, options @ ..]) if flag == "--map" => {
+            let audit = match options {
+                [] => false,
+                [option] if option == "--audit" => true,
+                _ => bail!("expected diagram --map ID [--audit]"),
+            };
+            println!("{}", index::map_report(&mut input, &h, id, audit)?);
+            return Ok(true);
+        }
         ("diagram", ids) => {
             println!("{}", lookup::diagram(&h, ids)?);
             return Ok(true);

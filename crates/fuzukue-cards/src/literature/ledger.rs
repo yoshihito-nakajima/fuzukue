@@ -7,6 +7,8 @@ use serde_json::{json, Value as Json};
 use super::*;
 use crate::translation::yaml::{self, Event};
 
+mod adapters;
+
 const HIT_LIMIT: usize = 40_000;
 
 pub(super) fn hits(raw: &str) -> impl Iterator<Item = (Cow<'_, str>, Option<Json>)> {
@@ -250,26 +252,61 @@ fn record(root: &Path, harness: &Harness, search: &str, hit: &str, file: &str) -
     )
 }
 
-// Insert one key into the existing YAML mapping. Leave hand-authored notes,
-// aliases, order and comments intact, and reparse before replacing anything.
+fn read_choices(root: &Path, file: &str) -> Result<BTreeMap<String, Json>> {
+    ensure!(
+        index::relative(file),
+        "expected a corpus-relative decisions file"
+    );
+    let mut input = Input::new(root)?;
+    let raw = input.read(Path::new(file))?;
+    let values = mapping(input.parse_yaml(&raw)?.value)?;
+    ensure!(
+        (1..=HIT_LIMIT).contains(&values.len()),
+        "empty or oversized selection"
+    );
+    let mut choices = BTreeMap::new();
+    for (hit, value) in values {
+        let hit = hit.as_str().context("expected a search hit ID")?;
+        let choice = serde_json::to_value(value)?;
+        let decision = if let Some(object) = choice.as_object() {
+            ensure!(
+                object
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "decision" | "reason"))
+                    && object.get("reason").is_none_or(Json::is_string),
+                "expected decision and optional reason"
+            );
+            choice["decision"].as_str()
+        } else {
+            choice.as_str()
+        };
+        ensure!(
+            matches!(decision, Some("include" | "exclude")),
+            "expected include or exclude"
+        );
+        choices.insert(hit.to_owned(), choice);
+    }
+    Ok(choices)
+}
+
+// Validate all requested outcomes before changing the ledger. One pass over
+// the hit list and one YAML insertion, even for a large screening round.
 fn screen(
     root: &Path,
     harness: &Harness,
     name: &str,
-    hit: &str,
-    decision: &str,
-    reason: &[String],
+    choices: BTreeMap<String, Json>,
 ) -> Result<()> {
-    ensure!(
-        matches!(decision, "include" | "exclude") && reason.len() <= 1,
-        "expected include|exclude [REASON]"
-    );
-    let (search, previous) = selected(harness, name, hit)?;
-    ensure!(previous.is_none(), "hit already screened");
-    let choice = match reason.first() {
-        Some(reason) => json!({"decision":decision,"reason":reason}),
-        None => json!(decision),
-    };
+    let search = harness.searches.get(name).context("unknown search")?;
+    let raw = ids(harness, search).context("search has no local IDs")?;
+    let mut matched = BTreeSet::new();
+    for (hit, inline) in hits(raw) {
+        if choices.contains_key(hit.as_ref()) {
+            ensure!(inline.is_none(), "hit already screened");
+            ensure!(matched.insert(hit), "ambiguous search hit");
+        }
+    }
+    ensure!(matched.len() == choices.len(), "unknown search hit");
     let mut fields = search.fields.clone();
     let existing = fields.contains_key("decisions");
     if !existing {
@@ -281,7 +318,16 @@ fn screen(
         .as_mapping_mut()
         .context("expected a decisions mapping")?;
     let nonempty = !existing || !decisions.is_empty();
-    decisions.insert(hit.into(), serde_yaml::to_value(&choice)?);
+    let mut entries = Vec::with_capacity(choices.len());
+    for (hit, choice) in choices {
+        entries.push(format!("{}: {choice}", serde_json::to_string(&hit)?));
+        ensure!(
+            decisions
+                .insert(hit.into(), serde_yaml::to_value(&choice)?)
+                .is_none(),
+            "hit already screened"
+        );
+    }
     let mut input = Input::new(root)?;
     let original = input.read(&search.path)?;
     let mut depth = 0;
@@ -312,23 +358,33 @@ fn screen(
     })?;
     let (offset, flow) = position.context("expected a direct search decisions mapping")?;
     let prefix = original.get(..offset).context("invalid YAML offset")?;
-    let mut entry = format!("{}: {choice}", serde_json::to_string(hit)?);
-    if !existing {
-        entry = format!("decisions: {{{entry}}}");
-    }
+    let mut entry = if existing {
+        entries.join(", ")
+    } else {
+        format!("decisions: {{{}}}", entries.join(", "))
+    };
     if flow {
         if nonempty {
             entry.push_str(", ");
         }
     } else {
         let indent = prefix.rsplit('\n').next().unwrap_or_default();
-        entry.push_str(if original.contains("\r\n") {
+        let line = if original.contains("\r\n") {
             "\r\n"
         } else {
             "\n"
-        });
-        entry.push_str(indent);
+        };
+        let separator = format!("{line}{indent}");
+        if existing {
+            entry = entries.join(&separator);
+        }
+        entry.push_str(&separator);
     }
+    let source = string(search.fields.get("ids_file")).context("missing IDs file")?;
+    ensure!(
+        input.read(Path::new(source))? == raw,
+        "search hit list changed, retry"
+    );
     let mut edited = original.clone();
     edited.insert_str(offset, &entry);
     publish(
@@ -339,6 +395,31 @@ fn screen(
     )
 }
 
+fn text_for_new_entry(root: &Path, expected: &Value) -> Result<String> {
+    let text = serde_json::to_string_pretty(expected)? + "\n";
+    validate_entry(root, &text, expected)?;
+    Ok(text)
+}
+
+fn validate_entry(root: &Path, text: &str, expected: &Value) -> Result<()> {
+    ensure!(
+        text.len() <= input::FILE_LIMIT,
+        "entry exceeds the file limit"
+    );
+    ensure!(
+        &Input::new(root)?.parse_yaml(text)?.value == expected,
+        "cannot save entry without changing metadata"
+    );
+    Ok(())
+}
+
+fn stage(root: &Path, text: &str) -> Result<tempfile::NamedTempFile> {
+    let mut staged = tempfile::NamedTempFile::new_in(root)?;
+    staged.write_all(text.as_bytes())?;
+    staged.as_file().sync_all()?;
+    Ok(staged)
+}
+
 pub(super) fn publish(
     root: &Path,
     path: &Path,
@@ -346,18 +427,12 @@ pub(super) fn publish(
     expected: Value,
 ) -> Result<()> {
     let (old, text) = match edit {
-        Some((old, text)) => (Some(old), text),
-        None => (None, serde_json::to_string_pretty(&expected)? + "\n"),
+        Some((old, text)) => {
+            validate_entry(root, &text, &expected)?;
+            (Some(old), text)
+        }
+        None => (None, text_for_new_entry(root, &expected)?),
     };
-    ensure!(
-        text.len() <= input::FILE_LIMIT,
-        "entry exceeds the file limit"
-    );
-    let mut input = Input::new(root)?;
-    ensure!(
-        input.parse_yaml(&text)?.value == expected,
-        "cannot save entry without changing metadata"
-    );
     let mut directory = root.to_owned();
     for name in path.parent().unwrap().iter() {
         directory.push(name);
@@ -367,12 +442,13 @@ pub(super) fn publish(
         }
         input::open_directory(&directory)?;
     }
-    let mut staged = tempfile::NamedTempFile::new_in(root)?;
-    staged.write_all(text.as_bytes())?;
-    staged.as_file().sync_all()?;
+    let staged = stage(root, &text)?;
     let dest = root.join(path);
     if let Some(old) = old {
-        ensure!(input.read(path)? == old, "entry changed, retry the edit");
+        ensure!(
+            Input::new(root)?.read(path)? == old,
+            "entry changed, retry the edit"
+        );
         ensure!(
             !fs::metadata(&dest)?.permissions().readonly(),
             "read-only entry"
@@ -405,19 +481,34 @@ pub(super) fn run(root: &Path, explicit: bool, args: &[String]) -> Result<bool> 
         ("ledger", [rest @ .., flag]) if flag == "--json" && rest.len() <= 1 => {
             ledger(&harness, rest.first().map(String::as_str))?
         }
+        ("import", [search, file, provider, response]) => {
+            adapters::import(root, &harness, search, file, provider, response)?
+        }
         ("import", [search, file]) => {
             import(root, &harness, search, file)?;
             json!({"imported":true})
         }
+        ("screen", [search, flag, file]) if flag == "--batch" && !matches!(file.as_str(), "include" | "exclude") => {
+            let choices = read_choices(root, file)?;
+            let count = choices.len();
+            screen(root, &harness, search, choices)?;
+            json!({"screened":true,"count": count})
+        }
         ("screen", [search, hit, choice, reason @ ..]) => {
-            screen(root, &harness, search, hit, choice, reason)?;
+            ensure!(matches!(choice.as_str(), "include" | "exclude") && reason.len() <= 1,
+                "expected include|exclude [REASON]");
+            let choice = match reason.first() {
+                Some(reason) => json!({"decision":choice,"reason":reason}),
+                None => json!(choice),
+            };
+            screen(root, &harness, search, BTreeMap::from([(hit.to_owned(), choice)]))?;
             json!({"screened":true})
         }
         ("record", [search, hit, file]) => {
             record(root, &harness, search, hit, file)?;
             json!({"recorded":true})
         }
-        _ => bail!("expected ledger [SEARCH] --json | import SEARCH FILE | screen SEARCH HIT include|exclude [REASON] | record SEARCH HIT FILE"),
+        _ => bail!("expected ledger [SEARCH] --json | import SEARCH FILE [--openalex FILE | --crossref FILE] | screen SEARCH --batch FILE | screen SEARCH HIT include|exclude [REASON] | record SEARCH HIT FILE"),
     };
     println!("{result}");
     Ok(true)

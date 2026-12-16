@@ -383,3 +383,235 @@ fn freeze_check_and_apply_selected_reviews() {
     assert!(review["review"].get("severity").is_none());
     assert_eq!(review["review"]["result"], "pass");
 }
+
+#[test]
+fn saved_metadata_imports_feed_the_existing_ledger_without_network() {
+    let temp = corpus();
+    let base = temp.path();
+    let root = base.join("Library");
+    put(
+        &root,
+        "inbox/request.yaml",
+        "src: db\ndate: '2026-01-01'\nquery: private moonlight\n",
+    );
+    let example = json!({
+        "meta":{"count":37}, "results":[
+            {"id":"https://openalex.org/W100","display_name":"Moon study","publication_year":2024,
+              "doi":"https://doi.org/10.5555/One","open_access":{"is_oa": true,"oa_status":"gold"},
+              "best_oa_location":{"license":"cc-by"},"abstract_inverted_index":{"ignore": [1]}},
+            {"id":"W200","title":"Night study"}
+        ]
+    });
+    put(&root, "inbox/works.json", &example.to_string());
+    let command = [
+        "import",
+        "night",
+        "inbox/request.yaml",
+        "--openalex",
+        "inbox/works.json",
+    ];
+    let result = run(base, &command);
+    assert_eq!(result["hits"], 2);
+    assert!(!result.to_string().contains("private"));
+    assert_eq!(
+        fs::read_to_string(root.join("search/night-ids.txt")).unwrap(),
+        "W100\nW200\n"
+    );
+    let ledger = run(base, &["show", "night"]);
+    let fields = &ledger["fields"];
+    assert_eq!(fields["reported_total"], 37);
+    assert_eq!(fields["hits"]["W100"]["doi"], "10.5555/One");
+    assert_eq!(fields["hits"]["W100"]["license"], "cc-by");
+    assert!(fields["hits"]["W100"]
+        .get("abstract_inverted_index")
+        .is_none());
+    assert_eq!(fields["source_snapshot"]["license"], "Research only");
+    let original = fs::read(root.join("search/night.yaml")).unwrap();
+    reject(base, &command);
+    assert_eq!(fs::read(root.join("search/night.yaml")).unwrap(), original);
+    put(
+        &root,
+        "inbox/cross.json",
+        &json!({"message":{"total-results":1,"items":[
+            {"DOI":"10.5555/One","title":["Moon study"],"issued":{"date-parts":[[2024]]}}
+        ]}})
+        .to_string(),
+    );
+    run(
+        base,
+        &[
+            "import",
+            "cross",
+            "inbox/request.yaml",
+            "--crossref",
+            "inbox/cross.json",
+        ],
+    );
+    let detail = run(base, &["show", "cross"]);
+    assert_eq!(detail["fields"]["hits"]["10.5555/One"]["year"], 2024);
+    run(base, &["screen", "cross", "10.5555/One", "include"]);
+    put(
+        &root,
+        "inbox/batch.yaml",
+        "W100: include\nW200: {decision: exclude, reason: 一致せず}\n",
+    );
+    let assessed = run(base, &["screen", "night", "--batch", "inbox/batch.yaml"]);
+    assert_eq!(assessed["count"], 2);
+    let ledger = run(base, &["ledger", "night", "--json"]);
+    assert_eq!(ledger["searches"][0]["remaining"], 0);
+    assert_eq!(
+        ledger["searches"][0]["decisions"]["W200"]["reason"],
+        "一致せず"
+    );
+    assert_eq!(run(base, &["queue"]).as_array().unwrap().len(), 2);
+    assert_eq!(
+        fs::read_to_string(root.join("inbox/works.json")).unwrap(),
+        example.to_string()
+    );
+    assert_eq!(run(base, &["export"])["published"], true);
+}
+
+#[test]
+fn saved_import_rejects_ambiguous_ids_escaping_paths_and_occupied_targets() {
+    let temp = corpus();
+    let base = temp.path();
+    let root = base.join("Library");
+    put(
+        &root,
+        "inbox/request.yaml",
+        "src: db\ndate: '2026-01-01'\nquery: moonlight\n",
+    );
+    let cmd = |file| ["import", "night", "inbox/request.yaml", "--openalex", file];
+    let file = "inbox/works.json";
+    reject(base, &cmd("../outside.json"));
+    for contents in [
+        r#"{"results":[{"id":"W1"},{"id":"W1"}]}"#,
+        r#"{"results":[{"id":"W2","id":"W3"}]}"#,
+        r#"{"results":[{"id":"https://other.invalid/W1"}]}"#,
+        r#"{"results":[{"id":"W1\nW2"}]}"#,
+        r#"{"meta":{"count":0},"results":[{"id":"W1"}]}"#,
+        r#"{"results":[]}"#,
+    ] {
+        put(&root, file, contents);
+        reject(base, &cmd(file));
+        assert!(!root.join("search/night-ids.txt").exists());
+        assert!(!root.join("search/night.yaml").exists());
+    }
+    put(&root, file, r#"{"results":[{"id":"W1"}]}"#);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("works.json", root.join("inbox/alias.json")).unwrap();
+        reject(base, &cmd("inbox/alias.json"));
+    }
+    put(&root, "search/night-ids.txt", "private\n");
+    reject(base, &cmd(file));
+    assert!(!root.join("search/night.yaml").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("search/night-ids.txt")).unwrap(),
+        "private\n"
+    );
+}
+
+#[test]
+fn batch_validates_all_choices_before_one_comment_preserving_update() {
+    let temp = corpus();
+    let base = temp.path();
+    let root = base.join("Library");
+    let original =
+        "ids_file: inbox/hits.txt\r\ndecisions:\r\n  '3': include # Preserve this note\r\n";
+    put(&root, "search/moon.yaml", original);
+    let command = ["screen", "moon", "--batch", "inbox/choices.yaml"];
+    for invalid in [
+        "{}",
+        "doi:one: include\nmissing: exclude\n",
+        "doi:one: include\n'3': exclude\n",
+        "doi:one: include\ndoi:one: exclude\n",
+        "doi:one: include\ndoi:two: wrong\n",
+        "doi:one: {decision: include, reason: []}\n",
+        "doi:two: {decision: include, extra: 1}\n",
+    ] {
+        put(&root, "inbox/choices.yaml", invalid);
+        reject(base, &command);
+        assert_eq!(
+            fs::read_to_string(root.join("search/moon.yaml")).unwrap(),
+            original
+        );
+    }
+    put(
+        &root,
+        "inbox/choices.yaml",
+        "doi:one: include\ndoi:two: exclude\n",
+    );
+    run(base, &command);
+    let result = fs::read_to_string(root.join("search/moon.yaml")).unwrap();
+    assert!(result.contains("  '3': include # Preserve this note\r\n"));
+    assert!(!result.replace("\r\n", "").contains('\n'));
+    assert_eq!(
+        run(base, &["ledger", "moon", "--json"])["searches"][0]["screened"],
+        3
+    );
+    reject(base, &command);
+    assert_eq!(
+        fs::read_to_string(root.join("search/moon.yaml")).unwrap(),
+        result
+    );
+}
+
+#[test]
+fn offline_map_audit_and_dot_share_declared_nodes_and_evidence() {
+    let temp = corpus();
+    let base = temp.path();
+    let root = base.join("Library");
+    put(
+        &root,
+        "pool/claims/one.md",
+        "---\nid: one\nsupports: [absent]\n---\nprivate card body\n",
+    );
+    put(
+        &root,
+        "diagram/maps.yaml",
+        r#"
+overview:
+  nodes:
+    first: {label: 'A "quoted" label'}
+    second: {label: Second}
+    third: {label: Third, desc: private description}
+  edges:
+    - {from: first, to: second, claim: one, via_map: sub}
+    - {from: second, to: first, evidence: [{record: absent}]}
+    - {from: first, to: missing, claim: unknown}
+    - {from: first, to: second}
+  regions:
+    - {id: zone, maps: [unknown-map]}
+source_only:
+  nodes:
+    omitted: {label: Private}
+"#,
+    );
+    put(&root, "pool/diagrams/sub.yaml", "region_of: overview\n");
+    let audit = run(base, &["diagram", "--map", "overview", "--audit"]);
+    assert_eq!(audit["isolated"], json!(["third"]));
+    assert_eq!(audit["nodes"], 3);
+    assert_eq!(audit["edges"], 4);
+    assert_eq!(audit["unbound_edges"], json!([4]));
+    assert_eq!(audit["bases"]["claim"], 2);
+    assert_eq!(audit["incomplete_or_stale_claims"], json!(["one"]));
+    assert_eq!(
+        audit["missing"],
+        json!([
+            {"kind":"claim","id":"unknown"},{"kind":"map","id":"unknown-map"},
+            {"kind":"node","id":"missing"},{"kind":"record","id":"absent"}
+        ])
+    );
+    let dot = cli(base)
+        .args(["diagram", "--map", "overview"])
+        .output()
+        .unwrap();
+    assert!(dot.status.success());
+    let text = String::from_utf8(dot.stdout).unwrap();
+    assert!(text.contains("style=dashed") && text.contains(r#"A \"quoted\" label"#));
+    assert!(!text.contains("private"));
+    reject(base, &["diagram", "--map", "source_only"]);
+    reject(base, &["diagram", "--map", "../outside"]);
+    assert!(!base.join("Library.fuzukue-literature.json").exists());
+}

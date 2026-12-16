@@ -6,7 +6,7 @@ pub(super) struct Document {
     pub data: Json,
 }
 
-pub(super) fn documents(input: &mut Input<'_>) -> Result<(Vec<Document>, Vec<Document>)> {
+pub(super) fn maps(input: &mut Input<'_>) -> Result<Vec<Document>> {
     let mut maps = Vec::new();
     let mut diagrams = keyed(Some(Value::Mapping(read_mapping(
         input,
@@ -103,6 +103,11 @@ pub(super) fn documents(input: &mut Input<'_>) -> Result<(Vec<Document>, Vec<Doc
     }
     maps.sort_by_key(|(rank, _)| *rank);
 
+    Ok(maps.into_iter().map(|(_, map)| map).collect())
+}
+
+pub(super) fn documents(input: &mut Input<'_>) -> Result<(Vec<Document>, Vec<Document>)> {
+    let maps = maps(input)?;
     let mut routes = Vec::new();
     for (name, kind) in input.children(Path::new("route"))?.unwrap_or_default() {
         let Some(id) = name.to_str().filter(|id| relative(id)) else {
@@ -121,7 +126,7 @@ pub(super) fn documents(input: &mut Input<'_>) -> Result<(Vec<Document>, Vec<Doc
             .value;
         routes.push(route(id, &raw)?);
     }
-    Ok((maps.into_iter().map(|(_, map)| map).collect(), routes))
+    Ok((maps, routes))
 }
 
 fn route(id: &str, value: &Value) -> Result<Document> {

@@ -35,6 +35,8 @@ Use `search QUERY [--limit N]` to find local claims, records, sources and saved 
 
 `diagram CLAIM...` prints a Graphviz DOT diagram of the selected claims with edges for supporting, opposing, null and context records. It marks missing records and incomplete bases. It accepts up to 100 selected claims and 2,000 edges. It runs no rendering program.
 
+Use `diagram --map ID --audit` for counts of declared links by evidence type, isolated nodes, one-based positions of edges with no basis, incomplete or stale claims and missing nodes, claims, records or maps. An audit describes the declared structure, without deciding whether the claims are true. Use `diagram --map ID` for DOT with quoted labels. It accepts up to 2,000 nodes and 4,000 edges. A dashed node indicates a missing endpoint. A dashed edge lacks a declared basis.
+
 `ledger --json` lists local searches with hit counts and review totals. Use `ledger SEARCH --json` locally for the query, ID file, decisions and linked records. A hit list contains one ID per nonblank line, or JSON objects with a string or numeric `id`. The `results` list includes the IDs and any inline decisions. The separate `decisions` mapping holds choices made on the search. Import accepts at most 40,000 distinct IDs.
 
 Use the following steps when the user authorizes recording specific results. The input files are relative to the corpus root. Prepare the search and evidence metadata in separate local files outside `search/` and `pool/records/`. Use verified source cards under `src/`. Preserve each card's title, license and terms URL.
@@ -56,6 +58,22 @@ secretaire research-harness literature --root Corpus screen moon doi:one exclude
 secretaire research-harness literature --root Corpus screen moon doi:two include
 secretaire research-harness literature --root Corpus record moon doi:two inbox/record.yaml
 ```
+
+For an existing local OpenAlex or Crossref search response, use a descriptor with `src`, `date` and `query` only. Set the source card’s license and terms URL before import. Choose the adapter for the saved JSON file. It reads up to 2,000 works from one response, stores bibliographic metadata and creates a new search entry with an ID list. It does not fetch articles, run live queries or infer screening decisions. Existing entries cannot be overwritten.
+
+```sh
+secretaire research-harness literature --root Corpus import night inbox/request.yaml --openalex inbox/works.json
+secretaire research-harness literature --root Corpus import stars inbox/request.yaml --crossref inbox/response.json
+```
+
+To apply a reviewed set in one write, run `screen night --batch inbox/choices.yaml`. Use a mapping from listed IDs to `include`, `exclude` or an object with a decision and optional reason. For example:
+
+```yaml
+W100: include
+W200: {decision: exclude, reason: Outside scope}
+```
+
+The entire batch is checked first. Ambiguous, unknown, duplicate and already screened IDs prevent any update. Existing unrelated notes and decisions are retained.
 
 An evidence input such as `inbox/record.yaml` names the actual source and location.
 
@@ -94,14 +112,14 @@ missing targets and change propagation. See the
 [index documentation](../../docs/literature-index.md) for native input paths,
 scope rules, and the legacy comparison command.
 
-For a one-off export from **trusted** local Method and Writing decks, let the bundled command calculate the selected fingerprints directly.
+For a single export or foreground watch from **trusted** local Method and Writing decks, let the bundled command calculate the selected fingerprints directly.
 
 ```sh
 secretaire research-harness literature --root Corpus export --native-fingerprints \
   --method method=Books/Demo --writing writing=Books/Demo/Manuscript
 ```
 
-Supply at least one deck and an explicit corpus root. This mode reads full cards and the files referenced by Method fingerprints, including figures, code and saved run data. Review the paths and access grant first. Inputs stay within each deck by default. For trusted code or PNGs in a sibling directory, repeat `--method-input method=../figures` for each required directory, using the selected Method namespace. These directories are relative to that Method deck and must stay inside its Fuzukue or Git workspace. An ancestor of the deck cannot be granted. Only select the specific source directories needed. Files must be present. Use an explicit fingerprint map for other layouts. It never executes card commands. It checks the fingerprints again before publication, without writing intermediate fingerprint files. Use the explicit file mode for an external reviewer, for `--watch` or for an untrusted deck. A changed fingerprint only affects the index when a link or review depends on it.
+Supply at least one deck and an explicit corpus root. This mode reads full cards and the files referenced by Method fingerprints, including figures, code and saved run data. Review the paths and access grant first. Inputs stay within each deck by default. For trusted code or PNGs in a sibling directory, repeat `--method-input method=../figures` for each required directory, using the selected Method namespace. These directories are relative to that Method deck and must stay inside its Fuzukue or Git workspace. An ancestor of the deck cannot be granted. Only select the specific source directories needed. Files must be present. Use an explicit fingerprint map for other layouts. It never executes card commands. It checks the fingerprints again before publication, without writing intermediate fingerprint files. Add `--watch` to recheck the selected files and fingerprints between editions. Invalid native inputs at startup stop the command. Later failures preserve the last good edition until the inputs are fixed. With no changes the watcher skips rebuilding the projection. Use the explicit file mode for an external reviewer or for an untrusted deck. A changed fingerprint only affects the index when a link or review depends on it.
 
 ## Review a local selection
 

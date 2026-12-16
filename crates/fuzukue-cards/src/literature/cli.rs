@@ -30,7 +30,7 @@ pub fn run_with_resolver(
     let json = match args {
         [status] if status == "status" => false,
         [compare, flag] if compare == "compare" && flag == "--json" => true,
-        _ => bail!("usage: fuzukue-cards [--root DIR] literature (status | check | compare --json | queue | show ID | search QUERY [--limit N] | diagram CLAIM... | fingerprints | impact ID | closure ID | search-diff SEARCH FILE | review-input --out DIR | record-review --manifest FILE --report FILE | ledger [SEARCH] --json | import SEARCH FILE | screen SEARCH HIT include|exclude [REASON] | record SEARCH HIT FILE | export [--watch])"),
+        _ => bail!("usage: fuzukue-cards [--root DIR] literature (status | check | compare --json | queue | show ID | search QUERY [--limit N] | diagram CLAIM... | diagram --map ID [--audit] | fingerprints | impact ID | closure ID | search-diff SEARCH FILE | review-input --out DIR | record-review --manifest FILE --report FILE | ledger [SEARCH] --json | import SEARCH FILE [--openalex FILE | --crossref FILE] | screen SEARCH --batch FILE | screen SEARCH HIT include|exclude [REASON] | record SEARCH HIT FILE | export [--watch])"),
     };
     let harness = super::Harness::load(root)?;
     if json {
@@ -130,8 +130,8 @@ fn literature_export(
     }
     let resolver = if native {
         anyhow::ensure!(
-            root_selected && !watch,
-            "--native-fingerprints needs an explicit --root and a single export"
+            root_selected,
+            "--native-fingerprints needs an explicit --root"
         );
         let resolve = resolver.ok_or_else(|| {
             anyhow::anyhow!("use secretaire research-harness for --native-fingerprints")
@@ -152,7 +152,7 @@ fn literature_export(
         Ok(())
     };
     if watch {
-        exporter.watch(report)
+        exporter.watch_with_resolver(resolver, report)
     } else {
         report(&exporter.refresh_with_resolver(resolver)?)
     }
