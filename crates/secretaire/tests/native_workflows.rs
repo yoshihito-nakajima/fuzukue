@@ -453,6 +453,15 @@ fn read_batch_reuses_the_cli_and_refuses_mutations_before_the_first_read() {
     ] {
         assert!(output.contains(label), "{output}");
     }
+    put(&root, "lit/harness.toml", "[primary_classification]\nfile = 'index.yaml'\n");
+    put(&root, "lit/index.yaml", "label: Library\noverview: floor\ndiagrams: [floor]\nitems: []\n");
+    put(&root, "lit/pool/items.yaml", "[]");
+    put(&root, "lit/diagram/maps.yaml", "floor: {nodes: {desk: {label: Desk}}}\n");
+    let small = ok(&root, &[
+        "read-batch", "literature", "--root", "lit", "sketch", "--check", "::",
+        "literature", "--root", "lit", "classification", "--summary",
+    ]);
+    assert!(small.contains("\"sketches\":0") && small.contains("\"unplaced\":0"));
     for extra in [
         &["writing", "--root", "paper", "graph"][..],
         &["writing", "--root", "paper", "build"],
@@ -460,6 +469,8 @@ fn read_batch_reuses_the_cli_and_refuses_mutations_before_the_first_read() {
         &["method", "--root", "method", "show", "x", "--out", "bad"],
         &["slide", "--root", ".", "check", "a", "--pdf", "a.pdf"],
         &["literature", "--root", "lit", "export", "--watch"],
+        &["literature", "--root", "lit", "classification", "--html"],
+        &["literature", "--root", "lit", "sketch", "large", "--html"],
         &["read-batch", "--root", "paper", "status"],
         &[],
     ] {

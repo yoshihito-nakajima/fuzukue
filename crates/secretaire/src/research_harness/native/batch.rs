@@ -28,6 +28,8 @@ pub(super) fn read_batch(args: &[OsString]) -> Result<i32> {
                 "check" | "status" | "list" | "search" | "show" | "fingerprints" | "impact"
                 | "closure" | "graph",
             ) => true,
+            ("literature", "sketch") => matches!(rest, ["--check"]),
+            ("literature", "classification") => matches!(rest, ["--summary"]),
             ("writing", "check" | "status" | "inspect" | "fingerprints" | "impact") => true,
             (
                 "literature",
@@ -43,6 +45,11 @@ pub(super) fn read_batch(args: &[OsString]) -> Result<i32> {
             ensure!(
                 !arg.starts_with('-')
                     || matches!(*arg, "--route" | "--kind" | "--info" | "--json" | "--limit")
+                    || (*family == "literature"
+                        && matches!(
+                            (*command, *arg),
+                            ("sketch", "--check") | ("classification", "--summary")
+                        ))
                     || (*family == "slide"
                         && matches!((*command, *arg), ("check", "--html") | ("map", "--tex"))),
                 "unsupported read option"

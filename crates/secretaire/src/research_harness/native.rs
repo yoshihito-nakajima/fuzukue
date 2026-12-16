@@ -22,7 +22,7 @@ pub(super) const USAGE: &str = "Usage: secretaire research-harness <command>\n\
     \x20 export-skills <new-dir>\n\
     \x20 cards <workspace> <deck>\n\
     \x20 book [--root WORKSPACE] <structure|excerpt|course-structure|save|set-owner|sync|plan-lesson|preflight|compare-readers|split-reader|check-truth-tables|check-fitch|fitch-labels|split-html|reader-progress|import-tex|verify-import|view-truth-rows|review-exposure|omission-evidence|review-ledger|plan-review-batches|trial-check|audit-density|estimate-walk|check-lesson-links|locator-audit|extract-reader>\n\
-    \x20 literature [--root DIR] <status|check|compare --json|ledger|fetch|import|screen|record|queue|show|search|diagram|paper|wording|search-diff|review-input|record-review|impact|closure|fingerprints|export>\n\
+    \x20 literature [--root DIR] <status|check|compare --json|ledger|fetch|import|screen|record|queue|show|search|diagram|paper|sketch|classification|wording|search-diff|review-input|record-review|impact|closure|fingerprints|export>\n\
     \x20 slide [--root WORKSPACE] <check|anchor|export|map|preview|pdf-math FILE.pdf>\n\
     \x20 method [--root DIR] <init|check|status|anchor|set-status|run|html|reader|textbook|list|show|search|new|excerpt|rounds|closure|impact|graph|fingerprints>\n\
     \x20 writing [--root DIR] <init|check|build|hook|watch|fingerprints|render|read|anchor|load|html|exemplar|status|graph|impact|terms|new|inspect|preview-edit|save-edit|save-comments>\n\
@@ -76,7 +76,8 @@ fn run(args: &[OsString]) -> Result<i32> {
                 println!("{}", help.replace(&format!("fuzukue-cards [--root WORKSPACE] {group} "),
                     &format!("secretaire research-harness {group} [--root WORKSPACE] ")));
             }
-            "literature" => println!("fetch crossref|openalex --query TEXT --out NAME [--limit 1..100] [--online]\nsearch QUERY [--limit N]\nimport SEARCH FILE [--openalex FILE | --crossref FILE]\nscreen SEARCH --batch FILE\ndiagram CLAIM... | diagram --map ID [--audit|--svg|--html|--search TEXT|--suggest]\npaper CLAIM...\nwording [--corpus DIR]\nexport [--method NS=PATH] [--writing NS=PATH] [--native-fingerprints [--method-input NS=DIR] | --fingerprints NS=PATH] [--watch]"),
+            "writing" => println!("build --no-pdf | build --typeset pdflatex|lualatex|xelatex|uplatex|platex | build --verify-pdf"),
+            "literature" => println!("fetch crossref|openalex --query TEXT --out NAME [--limit 1..100] [--online]\nsearch QUERY [--limit N]\nimport SEARCH FILE [--openalex FILE | --crossref FILE | --pubmed FILE | --pmc FILE]\nscreen SEARCH --batch FILE\ndiagram CLAIM... | diagram --map ID [--audit|--svg|--html|--search TEXT|--suggest]\npaper CLAIM...\nsketch --check | sketch TERM [--html]\nclassification [--summary | [--map ID] [--html]]\nwording [--corpus DIR]\nexport [--method NS=PATH] [--writing NS=PATH] [--native-fingerprints [--method-input NS=DIR] | --fingerprints NS=PATH] [--watch]"),
             _ => {}
         }
         return Ok(if args.is_empty() { 2 } else { 0 });
