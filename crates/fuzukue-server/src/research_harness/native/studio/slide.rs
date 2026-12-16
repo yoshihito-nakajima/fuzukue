@@ -22,7 +22,7 @@ struct Snapshot {
     revision: String,
     frames: Vec<Frame>,
     html: String,
-    comments: Vec<Value>,
+    comments: Vec<notes::Comment>,
     #[serde(skip)]
     archive: String,
 }
@@ -105,7 +105,7 @@ fn snapshot(root: &Path, config: &str) -> Result<Snapshot> {
         comments: archive
             .notes
             .into_iter()
-            .filter(|note| frames.iter().any(|frame| note["slide"] == frame.id))
+            .filter(|note| frames.iter().any(|frame| note.fields["slide"] == frame.id))
             .collect(),
         archive: archive.revision,
         frames,

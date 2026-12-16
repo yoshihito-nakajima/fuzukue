@@ -720,6 +720,8 @@ fn review_notes_are_explicit_local_and_mark_source_versions() {
     let mut stale = note.clone();
     stale["version"] = "0000000000000000".into();
     stale["state"] = "resolved".into();
+    stale.as_object_mut().unwrap().remove("created");
+    stale["text"] = "undated review".into();
     write(
         root,
         "talk/reviews/html-comments/b.json",
@@ -753,6 +755,7 @@ fn review_notes_are_explicit_local_and_mark_source_versions() {
     for token in [
         "スライド同版",
         "別版のコメント",
+        "undated review",
         "&lt;script&gt;private",
         "10.0%",
         "25.0%",

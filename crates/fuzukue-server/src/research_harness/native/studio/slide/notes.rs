@@ -1,5 +1,5 @@
 //! Preserve the original JSON, including foreign fields and legacy DOM
-//! signatures. Read-only historical snapshots need not carry an editable ID.
+//! signatures. Only a path captured by the checked snapshot may be edited.
 use super::*;
 use std::collections::BTreeMap;
 
@@ -9,9 +9,19 @@ const MAX_ARCHIVE: usize = 8 * 1024 * 1024;
 
 pub(super) struct Archive {
     pub revision: String,
-    pub notes: Vec<Value>,
+    pub notes: Vec<Comment>,
     pub bytes: usize,
     pub count: usize,
+}
+
+#[derive(Serialize)]
+pub(super) struct Comment {
+    id: String,
+    hash: String,
+    #[serde(flatten)]
+    pub fields: Value,
+    #[serde(skip)]
+    relative: PathBuf,
 }
 
 pub(super) fn directory(config: &str) -> PathBuf {
@@ -55,39 +65,63 @@ pub(super) fn read(root: &Path, config: &str, with_rows: bool) -> Result<Archive
     let mut notes = Vec::new();
     let count = files.len();
     for (path, size) in files {
-        let id = path
+        let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .context("invalid comment path")?;
         let data = fs::read(&path)?;
         ensure!(size == data.len() as u64, "EDIT-CONFLICT: comment changed");
         let hash = Sha256::digest(&data);
-        digest.update(id.as_bytes());
+        digest.update(stem.as_bytes());
         digest.update([0]);
         digest.update(hash);
-        if !with_rows || !valid_id(id) {
+        if !with_rows {
             continue;
         }
         let row: Value = serde_json::from_slice(&data)?;
-        if row["id"] != id || !row["updated"].is_string() || !row["text"].is_string() {
-            // Older records without an identity are shown by static preview only.
+        if !row["text"].is_string() || !(row["updated"].is_null() || row["updated"].is_string()) {
             continue;
         }
-        let mut public = json!({"id":id,"hash":format!("{hash:x}")});
+        // Old exports can omit both ID and timestamps. Derive a stable handle
+        // from the basename only, independent of edits and other files. Never
+        // write the handle into the record or trust a conflicting stored ID.
+        let id = if row["id"].is_null() || row["id"] == "" {
+            format!("legacy-{:x}", Sha256::digest(stem.as_bytes()))
+        } else if valid_id(stem) && row["id"] == stem {
+            stem.to_owned()
+        } else {
+            continue;
+        };
+        let mut public = json!({});
         for key in [
             "slide", "version", "state", "created", "text", "quote", "target", "kind", "point",
             "image",
         ] {
             public[key] = row[key].clone();
         }
+        // The old editor stored a point relative to a DOM target. Even a
+        // single rendered image cannot establish that target's identity.
+        // Keep its coordinates in the private HTML and untouched on disk.
+        if row["signature"] != "" || !row["studio_revision"].is_string() || !row["image"].is_u64() {
+            public["point"] = Value::Null;
+        }
         if row["state"] == "deleted"
             && !matches!(row["previous"].as_str(), Some("open" | "resolved"))
         {
             continue;
         }
-        notes.push(public);
+        notes.push(Comment {
+            id,
+            hash: format!("{hash:x}"),
+            fields: public,
+            relative: path.strip_prefix(root)?.to_owned(),
+        });
     }
-    notes.sort_by(|a, b| a["created"].as_str().cmp(&b["created"].as_str()));
+    notes.sort_by(|a, b| {
+        a.fields["created"]
+            .as_str()
+            .cmp(&b.fields["created"].as_str())
+    });
     Ok(Archive {
         revision: format!("{:x}", digest.finalize()),
         notes,
@@ -127,14 +161,18 @@ pub(super) fn save(
     config: &str,
     current: &Snapshot,
     note: Value,
-    previous: Option<&[u8]>,
+    previous: Option<(&Comment, &[u8])>,
 ) -> Result<Value> {
-    let id = note["id"]
-        .as_str()
-        .filter(|s| valid_id(s))
-        .context("invalid comment ID")?;
     let sub = directory(config);
-    let relative = sub.join(format!("{id}.json"));
+    let relative = if let Some((listed, _)) = previous {
+        listed.relative.clone()
+    } else {
+        let id = note["id"]
+            .as_str()
+            .filter(|s| valid_id(s))
+            .context("invalid comment ID")?;
+        sub.join(format!("{id}.json"))
+    };
     let data = serde_json::to_vec_pretty(&note)?;
     ensure!(data.len() <= MAX_NOTE, "comment record too large");
     let archive = read(root, config, false)?;
@@ -144,14 +182,14 @@ pub(super) fn save(
     );
     ensure!(
         (previous.is_some() || archive.count < MAX_FILES)
-            && archive.bytes - previous.map_or(0, <[u8]>::len) + data.len() <= MAX_ARCHIVE,
+            && archive.bytes - previous.map_or(0, |(_, old)| old.len()) + data.len() <= MAX_ARCHIVE,
         "comment archive too large"
     );
     let file = staged(&checked(root, &sub)?, &data)?;
-    if let Some(old) = previous {
+    if let Some((listed, old)) = previous {
         // Keep exact source bytes privately, including creation metadata.
         // Old native readers only enumerate top-level *.json.
-        let history = sub.join(".history").join(id);
+        let history = sub.join(".history").join(&listed.id);
         fs::create_dir_all(checked(root, &history)?)?;
         let backup = checked(
             root,
@@ -182,16 +220,15 @@ pub(super) fn change(
     op: ReviewOp,
     text: Option<String>,
 ) -> Result<Value> {
-    ensure!(valid_id(id), "invalid comment ID");
     let listed = current
         .comments
         .iter()
-        .find(|n| n["slide"] == slide && n["id"] == id)
+        .find(|n| n.fields["slide"] == slide && n.id == id)
         .context("unknown or read-only comment")?;
-    let path = checked(root, &directory(config).join(format!("{id}.json")))?;
+    let path = checked(root, &listed.relative)?;
     let old = fs::read(path)?;
     ensure!(
-        listed["hash"] == format!("{:x}", Sha256::digest(&old)),
+        listed.hash == format!("{:x}", Sha256::digest(&old)),
         "EDIT-CONFLICT: comment changed"
     );
     let mut note: Value = serde_json::from_slice(&old)?;
@@ -237,5 +274,5 @@ pub(super) fn change(
         _ => bail!("invalid comment transition"),
     }
     note["updated"] = json!(Utc::now().to_rfc3339());
-    save(root, config, current, note, Some(&old))
+    save(root, config, current, note, Some((listed, &old)))
 }

@@ -10,7 +10,7 @@ pub(super) struct Note {
     target: String,
     version: String,
     state: String,
-    created: String,
+    created: Option<String>,
     text: String,
     #[serde(default)]
     quote: String,

@@ -220,7 +220,8 @@ fn slide_preview_and_comments_are_bound_to_the_checked_snapshot() {
     let updated = s.api(json!({"action":"open"}), 200);
     assert_eq!(updated["comments"][0]["kind"], "tex");
     assert_eq!(updated["comments"][0]["quote"], "x^2");
-    assert_eq!(updated["comments"].as_array().unwrap().len(), 1);
+    assert_eq!(updated["comments"].as_array().unwrap().len(), 2);
+    assert_eq!(updated["comments"][1]["id"], page["comments"][0]["id"]);
     let html = updated["html"].as_str().unwrap();
     assert!(
         html.contains("25.0%")
@@ -376,6 +377,64 @@ fn simple_slide(root: &Path) -> Studio {
         .unwrap();
     assert!(setup.status.success(), "{setup:?}");
     Studio::start(root, "slide", &[cfg])
+}
+
+#[test]
+fn historical_exports_without_ids_or_timestamps_keep_their_paths_and_original_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let s = simple_slide(&root);
+    let open = || s.api(json!({"action":"open"}), 200);
+    let sub = "talk/reviews/html-comments";
+    let file = format!("{sub}/a.json");
+    let other = format!("{sub}/b.json");
+    let mut row = json!({"slide":"z","version":open()["frames"][0]["version"],"state":"open",
+        "target":"old","point":[0.2,0.5],"quote":"prior","signature":"d".repeat(64),
+        "text":"check","foreign":{"field":true}});
+    let raw = format!("  {row}\n");
+    put(&root, &file, &raw);
+    put(&root, &other, &raw);
+    let conflicting = format!("{sub}/conflict.json");
+    row["id"] = "../../PLAN".into();
+    put(&root, &conflicting, &row.to_string());
+    let page = open();
+    let notes = page["comments"].as_array().unwrap();
+    assert_eq!(notes.len(), 2);
+    let id = notes[0]["id"].as_str().unwrap();
+    assert!(id.starts_with("legacy-"));
+    assert_ne!(notes[1]["id"], id);
+    assert!(notes[0].get("relative").is_none());
+    assert!(notes[0]["point"].is_null());
+    assert!(page["html"].as_str().unwrap().contains("20.0%"));
+    assert_eq!(fs::read_to_string(root.join(&file)).unwrap(), raw);
+    let edit = json!({"action":"slide_note","id":"z","revision":page["revision"],
+        "note":id,"op":"edit","text":"new text"});
+    let mut forged = edit.clone();
+    forged["note"] = "legacy-../../PLAN".into();
+    s.api(forged, 422);
+    assert_eq!(s.api(edit.clone(), 200)["path"], file);
+    s.api(edit, 409);
+    let updated = open();
+    assert_eq!(updated["comments"][0]["id"], id);
+    let changed: Value = serde_json::from_slice(&fs::read(root.join(&file)).unwrap()).unwrap();
+    assert!(changed.get("id").is_none() && changed.get("created").is_none());
+    assert!(changed["updated"].is_string());
+    assert_eq!(changed["text"], "new text");
+    for key in ["target", "point", "quote", "signature", "foreign"] {
+        assert_eq!(changed[key], row[key]);
+    }
+    let backup = fs::read_dir(root.join(sub).join(".history").join(id))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read_to_string(backup).unwrap(), raw);
+    assert_eq!(fs::read_to_string(root.join(other)).unwrap(), raw);
+    assert_eq!(
+        fs::read_to_string(root.join(conflicting)).unwrap(),
+        row.to_string()
+    );
 }
 
 #[test]
