@@ -129,6 +129,8 @@ def codex_fixture():
                 "todo_list", "todo_add", "todo_edit", "todo_set_state", "todo_set_spec", "todo_remove",
                 "consult", "workspace_list", "workspace_read", "workspace_search", "workspace_git",
             }
+            if os.name == "posix":
+                expected_tools.add("folder_grants")
             assert set(memory["tools"]) == expected_tools, sorted(memory["tools"])
             assert "Save a useful durable fact" in params["developerInstructions"]
             assert configured == {"registered": {"enabled": False}}
