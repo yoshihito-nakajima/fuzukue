@@ -83,7 +83,8 @@ fn run(args: &[OsString]) -> Result<i32> {
                 workflow plan NAME [--query TEXT] [--also alias=Sibling] [--since SHA256] [--stats]\n\
                 workflow decide NAME STEP --basis SHA256 (--keep KEY,... | --none) [--query TEXT] [--also alias=Sibling]\n\
                 workflow save NAME --confirm SHA256 [--query TEXT] [--also alias=Sibling] [--since SHA256] [--stats] (save the reviewed plan as local Markdown)\n\
-                inhibitor-find --drug TEXT [--alias TEXT]... --target TEXT [--gene TEXT]... [--limit N] (explicit --root DIR, local candidate JSON)\n\
+                inhibitor-find --drug TEXT [--alias TEXT]... --target TEXT [--gene TEXT]... [--background ID]... [--citation ID]... [--limit N] (explicit --root DIR, local candidate JSON)\n\
+                Supply this Tocris product's Background References or Citations as PMID:123 or DOI:10.0000/example. Exact matches outside the four routes appear in bibliographic_leads. No online lookup.\n\
                 inhibitor init NAME | inhibitor plan NAME | inhibitor save NAME --confirm SHA256 (explicit --root DIR, input inhibitors/NAME.json)\n\
                 grounding CLAIM...\nsearch QUERY [--limit N]\nimport SEARCH FILE [--openalex FILE | --crossref FILE | --pubmed FILE | --pmc FILE]\nscreen SEARCH --batch FILE\ndiagram CLAIM... | diagram --map ID [--audit|--svg|--html|--search TEXT|--suggest]\npaper CLAIM...\nsketch --check | sketch TERM [--html]\nclassification [--summary | [--map ID] [--html]]\nwording [--corpus DIR]\nexport [--method NS=PATH] [--writing NS=PATH] [--native-fingerprints [--method-input NS=DIR] | --fingerprints NS=PATH] [--watch]", bibliography::HELP),
             _ => {}
