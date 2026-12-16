@@ -1429,6 +1429,27 @@ impl PdfView {
         cx.notify();
     }
 
+    /// The first line of a located quote is in view, even if the top of
+    /// the viewport is on the previous page at the document's scroll limit.
+    #[cfg(feature = "markup")]
+    pub fn reference_quote_visible(&self, page: usize) -> bool {
+        let Some(reference) = self.reference_highlight.as_ref().filter(|h| h.page == page) else {
+            return false;
+        };
+        let Some(TextSlot::Ready(text)) = self.page_text.get(&page) else {
+            return false;
+        };
+        let Some(rect) = text.locate(&reference.quote, reference.occurrence).first().copied() else {
+            return false;
+        };
+        let viewport = self.scroll.bounds();
+        self.page_screen_bounds(page, (rect.x, rect.y, rect.w, rect.h))
+            .is_some_and(|bounds| {
+                bounds.size.width > px(0.) && bounds.size.height > px(0.)
+                    && viewport.contains(&bounds.center())
+            })
+    }
+
     /// Show a read-only reference and optionally reveal its quote after layout
     /// and text extraction.
     #[cfg(feature = "markup")]

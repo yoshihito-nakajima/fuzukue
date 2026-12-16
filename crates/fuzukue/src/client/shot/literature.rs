@@ -86,10 +86,15 @@ impl Runner {
         self.wait_visible(cx, "literature-row-0").await?;
         self.click(cx, "literature-row-0")?;
         self.wait_visible(cx, "literature-claim-body").await?;
-        self.wait_visible(cx, "literature-evidence-0-0-source")
-            .await?;
-        self.wait_visible(cx, "literature-evidence-1-0-source")
-            .await?;
+        self.scroll_area_to(
+            cx,
+            "literature-detail",
+            &[
+                "literature-evidence-0-0-source",
+                "literature-evidence-0-0-original-0",
+                "literature-evidence-1-0-source",
+            ],
+        )?;
         self.capture(cx, "literature-compare.png")?;
         self.click(cx, "literature-evidence-0-0-original-0")?;
         self.wait_visible(cx, "files-right-preview-text").await?;
@@ -99,6 +104,11 @@ impl Runner {
             client.files_panes.right().is_none() && client.right_area.is_none()
         }).await?;
         self.assert_visible(cx, "literature-reference", false)?;
+        // Keep the passage, draft and controls in view together for the
+        // proposal captures. The preview above is exercised at laptop height.
+        self.update(cx, |_, window, _| {
+            window.resize(gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(1560.)))
+        })?;
         self.verify_passage_workflow(cx).await?;
         self.click(cx, "literature-evidence")?;
         self.click(cx, "literature-search")?;
@@ -116,7 +126,15 @@ impl Runner {
         self.click(cx, "evidence-review-impact")?;
         self.scroll_area_to(cx, "literature-evidence-panel", &["evidence-choose-target"])?;
         self.click(cx, "evidence-choose-target")?;
-        self.scroll_area_to(cx, "literature-evidence-panel", &["evidence-thread-0"])?;
+        // The thread list arrives from the fixture server. Synchronous
+        // scrolling alone prevents the UI task from installing the rows.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while let Err(error) = self.scroll_area_to(cx, "literature-evidence-panel", &["evidence-thread-0"]) {
+            if std::time::Instant::now() >= deadline {
+                return Err(error);
+            }
+            smol::Timer::after(std::time::Duration::from_millis(25)).await;
+        }
         self.click(cx, "evidence-thread-0")?;
         self.scroll_area_to(cx, "literature-evidence-panel", &["evidence-confirm"])?;
         self.capture(cx, "literature-review-todos.png")?;
@@ -146,7 +164,10 @@ impl Runner {
         self.click(cx, "literature-graph-node-1")?;
         self.click(cx, "literature-map-filter")?;
         self.wait_visible(cx, "literature-row-4").await?;
-        self.assert_visible(cx, "literature-row-6", false)?;
+        // The study edge links both counter (4) and survey (6), but
+        // not the unrelated missing-source record (5).
+        self.assert_visible(cx, "literature-row-6", true)?;
+        self.assert_visible(cx, "literature-row-5", false)?;
         self.click(cx, "literature-map-region-0")?;
         self.wait_visible(cx, "literature-clear-map").await?;
         self.click(cx, "literature-clear-map")?;
@@ -170,6 +191,20 @@ impl Runner {
         self.scroll_area_to(cx, "literature-detail", &["literature-read-selection"])?;
         self.click(cx, "literature-read-selection")?;
         self.wait_visible(cx, "literature-reading-tab").await?;
+        Ok(())
+    }
+
+    // Clicking a draft again revalidates its reference asynchronously.
+    // The old controls can still be painted while they are disabled.
+    async fn wait_passage_controls(&self, cx: &mut AsyncApp) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.update(cx, |view, _, cx| {
+            view.active_literature()
+                .is_none_or(|literature| literature.read(cx).passage_controls_blocked())
+        })? {
+            ensure!(std::time::Instant::now() < deadline, "Passage controls still disabled");
+            smol::Timer::after(std::time::Duration::from_millis(25)).await;
+        }
         Ok(())
     }
 
@@ -197,6 +232,7 @@ impl Runner {
             self.select_literature_fixture_range(cx)?;
             self.scroll_area_to(cx, "literature-detail", &[draft])?;
             self.click(cx, draft)?;
+            self.wait_passage_controls(cx).await?;
             self.wait_visible(cx, "literature-draft-input").await?;
             self.scroll_area_to(cx, "literature-detail", &["literature-draft-input"])?;
             self.click(cx, "literature-draft-input")?;
@@ -204,6 +240,7 @@ impl Runner {
             self.select_literature_fixture_range(cx)?;
             self.scroll_area_to(cx, "literature-detail", &[draft])?;
             self.click(cx, draft)?;
+            self.wait_passage_controls(cx).await?;
             self.scroll_area_to(cx, "literature-detail", &["literature-send"])?;
             self.capture(
                 cx,
@@ -223,7 +260,8 @@ impl Runner {
                 "Draft preparation posted or created a conversation"
             );
             self.click(cx, "literature-send")?;
-            self.wait_visible(cx, "literature-open-result").await?;
+            self.wait_passage_controls(cx).await?;
+            self.scroll_area_to(cx, "literature-detail", &["literature-open-result"])?;
             if draft == "literature-draft-research" {
                 self.preview_literature_proposal(cx)?;
                 let locale = self.update(cx, |client, _, _| client.locale)?;

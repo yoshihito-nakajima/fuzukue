@@ -65,6 +65,10 @@ impl Literature {
         })
     }
 
+    pub(crate) fn passage_controls_blocked(&self) -> bool {
+        self.workflow.busy || self.workflow.preparing.is_some()
+    }
+
     pub(crate) fn passage_busy(&self) -> bool {
         self.workflow.busy
     }
@@ -326,7 +330,7 @@ impl Literature {
     }
 
     pub(super) fn passage_controls(&self, cx: &Context<Self>) -> AnyElement {
-        let blocked = self.workflow.busy || self.workflow.preparing.is_some();
+        let blocked = self.passage_controls_blocked();
         let mut controls = v_flex().gap_2().child(
             h_flex().gap_2().flex_wrap().children(
                 [Purpose::Research, Purpose::Review]

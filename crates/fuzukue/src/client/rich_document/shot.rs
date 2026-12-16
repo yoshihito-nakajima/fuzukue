@@ -506,16 +506,23 @@ impl Runner {
                 window.draw(cx).clear(cx);
                 self.view.read(cx).shot_study_pdf(cx).is_some_and(|pdf| {
                     let pdf = pdf.read(cx);
-                    pdf.page_ready(page) && pdf.reading_position().is_some_and(|position| {
-                        position.page == page && (!quote || position.y > 0.15)
-                    })
+                    pdf.page_ready(page)
+                        && (pdf.reference_quote_visible(page)
+                            || (!quote && pdf.reading_position().is_some_and(|pos| pos.page == page)))
                 })
             })? {
                 return Ok(());
             }
             smol::Timer::after(Duration::from_millis(25)).await;
         }
-        bail!("Timed out waiting for study PDF page {}", page + 1);
+        let state = cx.update_window(self.handle, |_, _, cx| {
+            self.view.read(cx).shot_study_pdf(cx).map(|pdf| {
+                let pdf = pdf.read(cx);
+                (pdf.page_ready(page), pdf.reading_position().map(|p| (p.page + 1, p.y)))
+            })
+        })?;
+        capture(cx, self.handle, &self.output.join("study-page-timeout.png"))?;
+        bail!("Timed out waiting for study PDF page {}, quote={quote}, (ready, position)={state:?}", page + 1);
     }
 
     async fn verify_review_focus(&self, cx: &mut AsyncApp, stem: &str, layout: &str) -> Result<()> {
