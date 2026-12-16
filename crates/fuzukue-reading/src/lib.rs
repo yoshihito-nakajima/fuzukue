@@ -6,3 +6,4 @@ pub mod prose;
 pub mod reader;
 pub mod review;
 pub mod study;
+pub mod deck_export;
