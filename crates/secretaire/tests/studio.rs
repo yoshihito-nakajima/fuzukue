@@ -357,28 +357,62 @@ fn studio_edits_legacy_comments_preserves_unknown_fields_and_detects_conflicting
     assert_eq!(fs::read_dir(versions).unwrap().count(), 7);
 }
 
+fn simple_slide(root: &Path) -> Studio {
+    let cfg = "talk/slide-harness.toml";
+    put(root, cfg, "plan='PLAN.md'\n[html]\nslides='html'\n");
+    put(
+        root,
+        "talk/PLAN.md",
+        "- **1. Start**\n  - **Slide ID**: \x60z\x60\n  - **Structural**: Opening\n",
+    );
+    put(root, "talk/html/z.html", "<p>Test</p>");
+    let setup = cli()
+        .args(["slide", "--root"])
+        .arg(root)
+        .args(["anchor", cfg, "--all", "--html"])
+        .output()
+        .unwrap();
+    assert!(setup.status.success(), "{setup:?}");
+    Studio::start(root, "slide", &[cfg])
+}
+
+#[test]
+fn restoring_invalid_legacy_notes_leaves_the_preview_usable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let s = simple_slide(&root);
+    let id = "0123456789abcdef0123456789abcdef";
+    let sub = root.join("talk/reviews/html-comments");
+    let filename = format!("talk/reviews/html-comments/{id}.json");
+    let open = || s.api(json!({"action":"open"}), 200);
+    for (version, point) in [
+        ("abcd", json!(null)),
+        ("0123456789abcdeg", json!(null)),
+        ("0123456789abcdef", json!([-0.1, 0.5])),
+        ("0123456789abcdef", json!([0.5, 1.1])),
+    ] {
+        let raw = json!({"id":id,"slide":"z","version":version,"point":point,"state":"deleted",
+            "previous":"resolved","created":"yesterday","updated":"today","text":"Hidden note"})
+        .to_string();
+        put(&root, &filename, &raw);
+        let before = open();
+        let result=s.api(json!({"action":"slide_note","id":"z","note":id,"op":"restore","revision":before["revision"]}),422);
+        assert!(result["error"].as_str().unwrap().contains("cannot restore"));
+        assert_eq!(fs::read_to_string(root.join(&filename)).unwrap(), raw);
+        assert!(!sub.join(".history").exists());
+        let after = open();
+        assert_eq!(after["revision"], before["revision"]);
+        assert!(!after["html"].as_str().unwrap().contains("Hidden note"));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn slide_studio_rejects_redirected_comments_and_history() {
     use std::os::unix::fs::symlink;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    let cfg = "talk/slide-harness.toml";
-    put(&root, cfg, "plan='PLAN.md'\n[html]\nslides='html'\n");
-    put(
-        &root,
-        "talk/PLAN.md",
-        "- **1. Start**\n  - **Slide ID**: \x60z\x60\n  - **Structural**: Opening\n",
-    );
-    put(&root, "talk/html/z.html", "<p>Test</p>");
-    let setup = cli()
-        .args(["slide", "--root"])
-        .arg(&root)
-        .args(["anchor", cfg, "--all", "--html"])
-        .output()
-        .unwrap();
-    assert!(setup.status.success(), "{setup:?}");
-    let s = Studio::start(&root, "slide", &[cfg]);
+    let s = simple_slide(&root);
     let read = || s.api(json!({"action":"open"}), 200);
     let saved = s.api(
         json!({"action":"note","id":"z","revision":read()["revision"],"text":"safe"}),

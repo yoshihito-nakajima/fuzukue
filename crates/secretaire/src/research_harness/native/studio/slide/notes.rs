@@ -220,6 +220,17 @@ pub(super) fn change(
                 matches!(note["previous"].as_str(), Some("open" | "resolved")),
                 "missing previous state"
             );
+            // Private preview skips deleted records before checking the frame
+            // and point. Never publish a record that would break the next open.
+            let point: Option<[f64; 2]> = serde_json::from_value(note["point"].clone())?;
+            ensure!(
+                note["version"]
+                    .as_str()
+                    .is_some_and(|version| version.len() == 16
+                        && version.bytes().all(|b| b.is_ascii_hexdigit()))
+                    && point.is_none_or(|xy| xy.iter().all(|n| (0.0..=1.0).contains(n))),
+                "cannot restore a comment with an invalid frame version or position"
+            );
             let previous = note.as_object_mut().unwrap().remove("previous").unwrap();
             note["state"] = previous;
         }
