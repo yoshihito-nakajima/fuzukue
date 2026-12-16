@@ -1,8 +1,12 @@
 //! Local Book exports and revision-checked updates of imported Markdown pool cards.
 
+mod distribute;
+mod fitch;
 mod legacy;
 mod pool;
+mod progress;
 mod reader;
+mod tex;
 mod truth;
 
 // Use the same proof-sensitive versions for slides and Method reader links.
@@ -32,6 +36,13 @@ fuzukue-cards [--root WORKSPACE] book preflight <book> [--route SLUG] [--out FIL
 fuzukue-cards [--root WORKSPACE] book compare-readers <book> [--route SLUG] --prior FILE [--out FILE]
 fuzukue-cards [--root WORKSPACE] book split-reader <book> [--route SLUG] --out DIR
 fuzukue-cards [--root WORKSPACE] book check-truth-tables <book> [--route SLUG] --card ID --count N [--aliases FILE] [--witness N=T|F]...
+fuzukue-cards [--root WORKSPACE] book check-fitch <book> [--route SLUG] --card ID [--card ID]... [--additional] [--fol] [--partial ID]... [--candidate ID]...
+fuzukue-cards [--root WORKSPACE] book check-fitch <cards-dir> --ids FILE [--additional] [--fol] [--partial ID]... [--candidate ID]...
+fuzukue-cards [--root WORKSPACE] book fitch-labels <freeze|expand> FILE [--out FILE]
+fuzukue-cards [--root WORKSPACE] book split-html FILE --expected SHA256 --out DIR
+fuzukue-cards [--root WORKSPACE] book import-tex FILE --route SLUG --area AREA [--lines START-END]... [--owner ROUTE] [--map FILE] [--out NEW_BOOK]
+fuzukue-cards [--root WORKSPACE] book verify-import BOOK --route SLUG --tex FILE [--lines START-END]...
+fuzukue-cards [--root WORKSPACE] book reader-progress <book> --route SLUG --expected SHA256 --works FILE [--prior REPORT SHA256]... [--out FILE]
 fuzukue-cards [--root WORKSPACE] book course-structure <lecture> [--out FILE]";
 
 /// Returns false when a sync or preflight report contains outstanding findings.
@@ -44,6 +55,18 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
         bail!("{USAGE}")
     };
     let workspace = workspace.canonicalize()?;
+    if command == "import-tex" {
+        tex::import(&workspace, deck, options)?;
+        return Ok(true);
+    }
+    if command == "split-html" {
+        distribute::split(&workspace, deck, options)?;
+        return Ok(true);
+    }
+    if command == "fitch-labels" {
+        fitch::rewrite(&workspace, deck, options)?;
+        return Ok(true);
+    }
     let requested = workspace.join(deck);
     let deck = workspace_paths::resolve(&workspace, &workspace, Path::new(deck))?;
     if matches!(command.as_str(), "save" | "set-owner") {
@@ -69,6 +92,9 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
                         | "preflight"
                         | "compare-readers"
                         | "split-reader"
+                        | "reader-progress"
+                        | "verify-import"
+                        | "check-fitch"
                         | "check-truth-tables"
                 ) =>
         {
@@ -80,9 +106,21 @@ pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
         _ => (None, options),
     };
     match (command.as_str(), options) {
-        ("plan-lesson" | "preflight" | "compare-readers" | "split-reader", _) => {
+        ("verify-import", [flag, file, rest @ ..]) if flag == "--tex" => {
+            return tex::verify(
+                &workspace,
+                route.as_ref().context("verify-import requires --route")?,
+                file,
+                rest,
+            );
+        }
+        (
+            "plan-lesson" | "preflight" | "compare-readers" | "split-reader" | "reader-progress",
+            _,
+        ) => {
             return reader::run(&workspace, &deck, &cfg, route, command, options);
         }
+        ("check-fitch", _) => fitch::check(&workspace, &deck, &cfg, route, options)?,
         ("check-truth-tables", [flag, id, rest @ ..]) if flag == "--card" => {
             let excerpt = excerpt(&workspace, &deck, &cfg, flag, id, route)?;
             truth::check(&workspace, &excerpt.cards[0], rest)?;

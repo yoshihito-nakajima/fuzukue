@@ -975,3 +975,372 @@ T&F
         assert!(!cli(root, &args).status.success(), "{from} -> {to}");
     }
 }
+
+#[test]
+fn fitch_scope_and_named_rows_round_trip_without_overwriting() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    copy_layout("templates/book", &root.join("book"));
+    let rel = "book/cards/expl/ch1-intro.md";
+    let path = root.join(rel);
+    let sample = r#"---
+id: ch1-intro
+---
+## Statement
+1. $\mid\;A$　追加仮定（AS） [[fxc-nd-scope]]
+2. $\mid\;A$　1行に再掲（R） [[fxc-nd-reiteration]]
+3. $\mid\;A$　2行に再掲（R） [[fxc-nd-reiteration]]
+4. $A\to A$　1–3行に条件文の導入（→I） [[fxc-nd-if-intro]]
+"#
+    .replace('\n', "\r\n");
+    fs::write(&path, &sample).unwrap();
+    let args = ["book", "check-fitch", "book", "--card", "ch1-intro"];
+    let result = json(root, &args);
+    assert_eq!(result["lines"], 4);
+    assert_eq!(result["rule_uses"]["R"], 2);
+    for (from, to) in [
+        ("1–3", "1–2"),
+        ("1–3", "1–4"),
+        ("→I", "→E"),
+        ("1行", "3行"),
+        (r"A\to A", r"B\to A"),
+        (" [[fxc-nd-if-intro]]", ""),
+    ] {
+        fs::write(&path, sample.replace(from, to)).unwrap();
+        assert!(!cli(root, &args).status.success(), "{from}");
+    }
+    fs::write(
+        &path,
+        format!("{sample}5. $A$　2行に再掲（R） [[fxc-nd-reiteration]]\n"),
+    )
+    .unwrap();
+    assert!(!cli(root, &args).status.success());
+    fs::write(&path, &sample).unwrap();
+    let freeze = ["book", "fitch-labels", "freeze", rel, "--out", "draft.md"];
+    ok(root, &freeze);
+    assert!(!cli(root, &freeze).status.success());
+    let named = fs::read_to_string(root.join("draft.md")).unwrap();
+    let key = format!(
+        "{:x}",
+        Sha256::digest(r"$\mid\;A$　 [[fxc-nd-reiteration]]".as_bytes())
+    );
+    assert!(named.contains(&format!("@{{l-{}-2}}", &key[..10])));
+    let expand = ["book", "fitch-labels", "expand", "draft.md"];
+    assert_eq!(ok(root, &expand), sample.as_bytes());
+    fs::write(root.join("draft.md"), named.replace("@{", "@{missing-")).unwrap();
+    assert!(!cli(root, &expand).status.success());
+    assert_eq!(fs::read_to_string(path).unwrap(), sample);
+}
+
+#[test]
+fn fitch_first_order_quantifiers_equality_and_arbitrary_names() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let path = root.join("proof.md");
+    fs::write(root.join("ids.txt"), "proof\n").unwrap();
+    let args = ["book", "check-fitch", ".", "--ids", "ids.txt", "--fol"];
+    let text = r#"1. $\forall x (P(x)\to Q)$　前提（PR） [[fxc-nd-proof]]
+2. $\exists x P(x)$　前提（PR） [[fxc-nd-proof]]
+3. $\mid\;P(a)$　追加仮定（AS） [[fxc-nd-scope]]
+4. $\mid\;P(a)\to Q$　1行に全称除去（∀E） [[fxc-pr-36-all-elim]]
+5. $\mid\;Q$　4、3行に条件文の除去（→E） [[fxc-nd-if-elim]]
+6. $Q$　2、3–5行に存在除去（∃E） [[fxc-pr-36-exists-elim]]
+
+1. $R(a,b)$　前提（PR） [[fxc-nd-proof]]
+2. $b=a$　前提（PR） [[fxc-nd-proof]]
+3. $R(a,a)$　2、1行に同一性除去（=E） [[fxc-pr-39-id-elim]]
+4. $\exists x R(x,x)$　3行に存在導入（∃I） [[fxc-pr-36-exists-intro]]
+5. $c=c$　同一性導入（=I） [[fxc-pr-39-id-intro]]
+6. $\forall y (y=y)$　5行に全称導入（∀I） [[fxc-pr-36-all-intro]]
+
+1. $\neg\forall x P(x)$　前提（PR） [[fxc-nd-proof]]
+2. $\exists x\neg P(x)$　1行に量化子変換（CQ） [[fxc-pr-38-cq]]
+"#;
+    fs::write(&path, text).unwrap();
+    let report = json(root, &args);
+    assert_eq!(report["groups"], 3);
+    assert_eq!(report["lines"], 14);
+    assert!(!cli(root, &args[..5]).status.success());
+    for (from, to) in [
+        ("Q", "Q(a)"),
+        ("c=c", "a=a"),
+        ("P(a)", "P(y)"),
+        ("R(a,a)", "R(a,c)"),
+        ("R(a,a)", "R(a,b)"),
+        ("R(x,x)", "R(x,b)"),
+        ("P(a)", "P(a,b)"),
+        (r"\exists x\neg", r"\forall x\neg"),
+        ("P(a)", "P(f(a))"),
+        ("3–5", "3–4"),
+    ] {
+        fs::write(&path, text.replace(from, to)).unwrap();
+        assert!(!cli(root, &args).status.success(), "{from} -> {to}");
+    }
+}
+
+#[test]
+fn fitch_rule_sets_and_exceptions_must_be_explicit() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("proof.md"),
+        r#"1. $\neg(A\lor B)$　前提（PR） [[fxc-nd-proof]]
+2. $\neg A\land\neg B$　1行にド・モルガンの規則（DeM） [[fxc-dr-dem]]
+3. $\mid\;A$　追加仮定（AS） [[fxc-nd-scope]]
+4. $C$　候補は3行に再掲（R） [[fxc-nd-reiteration]]
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("ids.txt"), "proof").unwrap();
+    let args = [
+        "book",
+        "check-fitch",
+        ".",
+        "--ids",
+        "ids.txt",
+        "--additional",
+        "--partial",
+        "proof",
+        "--candidate",
+        "proof",
+    ];
+    let report = json(root, &args);
+    assert_eq!(report["lines"], 3);
+    assert_eq!(report["excluded_candidate_lines"], 1);
+    for end in [5, 6, 8] {
+        assert!(!cli(root, &args[..end]).status.success());
+    }
+    for bad in ["proof proof", "../proof", "unknown", ""] {
+        fs::write(root.join("ids.txt"), bad).unwrap();
+        assert!(!cli(root, &args).status.success());
+    }
+}
+
+#[test]
+fn pinned_citations_deduplicate_physical_pages_across_routes() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    lesson_book(root);
+    let p = root.join("legacy/pool/def.md");
+    let input = fs::read_to_string(&p).unwrap();
+    let source="kind: A1\nsources:\n- {src: demo, loc: '§A 印刷 1–2 頁、PDF 5–6 頁'}\n- {src: demo, loc: '§A 印刷 2 頁、PDF 6 頁'}";
+    fs::write(&p, input.replace("kind: A1", source)).unwrap();
+    let pdf = b"%PDF-1.4\nexample";
+    let hash = format!("{:x}", Sha256::digest(pdf));
+    fs::write(root.join("sample.pdf"), pdf).unwrap();
+    fs::write(
+        root.join("works.json"),
+        serde_json::json!({"demo":{"path":"sample.pdf","sha256":hash,"roman_sections":["A"]}})
+            .to_string(),
+    )
+    .unwrap();
+    let preflight = || json(root, &["book", "preflight", "legacy", "--route", "intro"]);
+    let first = preflight();
+    let args = [
+        "book",
+        "reader-progress",
+        "legacy",
+        "--route",
+        "intro",
+        "--expected",
+        first["sha256"].as_str().unwrap(),
+        "--works",
+        "works.json",
+    ];
+    let report = json(root, &args);
+    assert_eq!(report["sources"][&hash]["pages"]["6"], "ii");
+    assert_eq!(report["cited"], 2);
+    assert_eq!(report["additional"], 2);
+    let prior = serde_json::to_vec(&report).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&prior));
+    fs::write(root.join("prior.json"), &prior).unwrap();
+    let with_prior = [args.as_slice(), &["--prior", "prior.json", &digest]].concat();
+    let second = json(root, &with_prior);
+    assert_eq!(second["prior"], 2);
+    assert_eq!(second["additional"], 0);
+    fs::write(root.join("prior.json"), b"{}").unwrap();
+    assert!(!cli(root, &with_prior).status.success());
+    fs::write(root.join("sample.pdf"), b"changed").unwrap();
+    assert!(!cli(root, &args).status.success());
+    fs::write(root.join("sample.pdf"), pdf).unwrap();
+    fs::write(&p, input.replace("kind: A1", &source.replace("5–6", "5–7"))).unwrap();
+    assert!(!cli(root, &args).status.success());
+    let next = preflight();
+    let mut updated = args;
+    updated[6] = next["sha256"].as_str().unwrap();
+    assert!(!cli(root, &updated).status.success());
+}
+
+#[test]
+fn split_pinned_reader_keeps_math_bundle_and_relocates_only_known_links() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let library = " ".repeat(1_000_001);
+    let src = format!(
+        r##"<html><head><title>Example</title></head><body><main>
+<h2 id="chapter-one">Start</h2><h3 id="sec-a">A</h3><a href="#sec-%62">B</a>
+<h3 id="sec-b">B</h3><a href="#chapter-one">A</a><a href="#sec-b">B</a>
+</main><script>{library}</script><script>if (!target || navigation?.type === 'back_forward') return;</script></body></html>"##
+    );
+    let path = root.join("book.html");
+    fs::write(&path, &src).unwrap();
+    let hash = format!("{:x}", Sha256::digest(src.as_bytes()));
+    let args = [
+        "book",
+        "split-html",
+        "book.html",
+        "--expected",
+        &hash,
+        "--out",
+        "out",
+    ];
+    let broken = src.replace("#sec-%62", "#absent");
+    fs::write(&path, &broken).unwrap();
+    assert!(!cli(root, &args).status.success());
+    let bad = format!("{:x}", Sha256::digest(broken.as_bytes()));
+    let mut unknown = args;
+    unknown[4] = &bad;
+    assert!(!cli(root, &unknown).status.success());
+    assert!(!root.join("out").exists());
+    fs::write(&path, &src).unwrap();
+    let report = json(root, &args);
+    assert_eq!(report["targets"], 3);
+    assert_eq!(report["sections"].as_array().unwrap().len(), 2);
+    let page = |file: &str| fs::read_to_string(root.join("out").join(file)).unwrap();
+    assert!(page("index.html").contains("href=\"section-02.html#sec-%62\""));
+    assert!(page("section-02.html").contains("href=\"index.html#chapter-one\""));
+    assert!(page("section-02.html").contains("href=\"#sec-b\""));
+    assert_eq!(page("mathjax-local.js"), library);
+    assert!(!cli(root, &args).status.success());
+    assert_eq!(fs::read_to_string(path).unwrap(), src);
+}
+
+#[test]
+fn tex_mirror_selects_by_start_and_verifies_proof_and_solution_versions() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let tex = r"\section{Sketch}
+\begin{definition}\label{def:x} X.\end{definition}
+\begin{lemma*}[Bound]\label{lem:b}
+Positive \% result. % ignore \end{lemma*}
+\end{lemma*}
+\index{result}
+\begin{proof}
+\begin{proof}sub\end{proof}
+By induction.
+\end{proof}
+Prose outside cards.
+\begin{exercise}\label{exer:t} Try it.\end{exercise}
+\begin{proof}\label{sol:t} Done.\end{proof}
+\begin{theorem}\label{thm:skip} Later.\end{theorem}";
+    fs::write(root.join("text.tex"), tex).unwrap();
+    fs::write(root.join("map.json"),r#"{"lem:b":{"id":"bound","aliases":["old"],"title":"Mapped","requires":["def-x","absent"]}}"#).unwrap();
+    let mut import = vec![
+        "book",
+        "import-tex",
+        "text.tex",
+        "--route",
+        "calc",
+        "--area",
+        "math",
+        "--owner",
+        "calc",
+        "--map",
+        "map.json",
+        "--lines",
+        "2-3",
+        "--lines",
+        "11-13",
+    ];
+    let before = snapshot(root);
+    let dry = json(root, &import);
+    assert_eq!(dry["written"], 0);
+    assert_eq!(dry["cards_planned"], 5);
+    assert_eq!(dry["lines_not_in_any_card"], 1);
+    assert_eq!(
+        dry["dangling_requires"],
+        serde_json::json!([["proof-bound", "absent"]])
+    );
+    assert_eq!(snapshot(root), before);
+    import.extend(["--out", "copy"]);
+    let result = json(root, &import);
+    assert_eq!(result["written"], 5);
+    assert!(!root.join("copy/pool/math/thm-skip.md").exists());
+    assert!(fs::read_to_string(root.join("copy/pool/math/bound.md"))
+        .unwrap()
+        .contains("owner_route: calc"));
+    let proof = root.join("copy/pool/math/proof-bound.md");
+    let original = fs::read_to_string(&proof).unwrap();
+    assert!(original.contains("def-x") && original.contains(r"\begin{proof}sub\end{proof}"));
+    let pinned = snapshot(root);
+    let verify = [
+        "book",
+        "verify-import",
+        "copy",
+        "--route",
+        "calc",
+        "--tex",
+        "text.tex",
+        "--lines",
+        "2-3",
+        "--lines",
+        "11-13",
+    ];
+    let ok = json(root, &verify);
+    assert_eq!(ok["checked"], 5);
+    assert_eq!(ok["tex_lines"], 5);
+    assert_eq!(ok["lines_not_in_any_card"], 1);
+    assert!(!cli(root, &import).status.success());
+    assert_eq!(snapshot(root), pinned);
+    fs::write(
+        &proof,
+        original.replace("By induction.", "By   induction. % note"),
+    )
+    .unwrap();
+    assert!(cli(root, &verify).status.success());
+    fs::write(&proof, original.replace("By induction.", "Wrong.")).unwrap();
+    let drift = cli(root, &verify[..7]);
+    assert!(!drift.status.success());
+    let report: Value = serde_json::from_slice(&drift.stdout).unwrap();
+    assert_eq!(report["changed_text"][0]["card"], "proof-bound");
+    assert_eq!(report["missing_cards"][0], "thm:skip");
+    assert_eq!(fs::read_to_string(root.join("text.tex")).unwrap(), tex);
+}
+
+#[test]
+fn tex_mirror_rejects_unsafe_ids_bad_ranges_and_incomplete_sources() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let claim = r"\begin{axiom}\label{ax:z}A\end{axiom}";
+    fs::write(root.join("t.tex"), claim).unwrap();
+    fs::write(root.join("map.json"), r#"{"ax:z":{"id":"../escape"}}"#).unwrap();
+    let base = [
+        "book",
+        "import-tex",
+        "t.tex",
+        "--route",
+        "r",
+        "--area",
+        "math",
+        "--out",
+        "result",
+    ];
+    for opt in [
+        ["--lines", "0-1"],
+        ["--lines", "2-1"],
+        ["--lines", "1-2"],
+        ["--map", "map.json"],
+        ["--owner", "../x"],
+    ] {
+        assert!(!cli(root, &[base.as_slice(), &opt].concat())
+            .status
+            .success());
+    }
+    fs::write(
+        root.join("t.tex"),
+        format!("{claim}\n\\begin{{proof}}unfinished"),
+    )
+    .unwrap();
+    assert!(!cli(root, &base).status.success());
+    assert!(!root.join("result").exists());
+}

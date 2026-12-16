@@ -541,6 +541,19 @@ pub(super) fn run(
     let report = json!({"ok":ok, "findings":findings, "manifest": reader.manifest, "sha256":reader.manifest.digest()?});
     match (command, args) {
         ("preflight", []) => emit_json(output.as_deref(), &report)?,
+        ("reader-progress", options) => {
+            ensure!(ok, "run preflight to resolve reader findings");
+            let active = route.as_ref().context("reader-progress requires --route")?;
+            let coverage = progress::measure(
+                workspace,
+                active,
+                &graph,
+                reader.rank.keys().cloned(),
+                &reader.manifest.digest()?,
+                options,
+            )?;
+            emit_json(output.as_deref(), &coverage)?;
+        }
         ("compare-readers", [flag, name]) if flag == "--prior" => {
             ensure!(ok, "run preflight to resolve current reader findings");
             emit_json(
