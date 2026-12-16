@@ -137,7 +137,7 @@ mod native;
 
 pub(crate) fn cli(args: impl Iterator<Item = OsString>) -> Result<()> {
     let args: Vec<_> = args.collect();
-    if matches!(args.first().and_then(|value| value.to_str()), Some("read-batch" | "book" | "literature" | "method" | "slide" | "writing" | "comment-layer")) {
+    if matches!(args.first().and_then(|value| value.to_str()), Some("studio" | "read-batch" | "book" | "literature" | "method" | "slide" | "writing" | "comment-layer")) {
         let status = native::dispatch(&args);
         if status != 0 {
             std::process::exit(status);

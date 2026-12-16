@@ -18,6 +18,8 @@ Build a fuzukue manuscript deck through `check_cards` and `build_paper`. For the
 
 Keep private samples, code outputs and review notes in the workspace with the author's access controls.
 
+When the author asks for an interactive local editor, use `secretaire research-harness studio writing --root DIR ID...` with the requested cards. Omit the IDs to browse all cards in that harness. Keep the printed URL private and open it locally. The editor previews the numbered draft, impact and changes after a short pause. Only the save button publishes a validated edit against the inspected revision. Comments are separate new files. Stop the foreground session with Ctrl+C. See the [editor reference](references/outputs-and-editor.md) for conflict recovery.
+
 For one batch of edits on a trusted local deck, pipe a JSON event to `secretaire research-harness writing --root DIR hook --no-pdf`. Example when run from the deck directory.
 
 ```sh

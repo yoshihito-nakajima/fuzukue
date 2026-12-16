@@ -24,6 +24,21 @@ If refreshing a mapping would discard a YAML comment between entries, the comman
 
 To prepare a separate review copy of an existing HTML page, use `secretaire research-harness comment-layer PAGE --out COPY.html` with a fresh destination. The command rejects an existing destination. Omitting `--out` modifies the input page in place. Export any open comments before replacing a generated page.
 
+## Optional local browser editor
+
+Run the editor only when the author requests it. The command stays in the foreground.
+
+```sh
+"$SECRETAIRE" research-harness studio writing --root "$harness" toy-result introduction
+```
+
+Only the listed card IDs can be opened or edited. Omit them to offer all current cards. The checker still reads the harness to report dependencies and diagnostics. To select a port, append `--port N`. The default uses an available port on 127.0.0.1. The printed URL contains a private session key after `#`. Open it locally and keep it out of logs, screenshots and chat. The page removes the key from the address bar. Use the in-page reload button or reopen the full URL after a browser refresh.
+
+1. Choose a card. The body is editable and the original YAML is kept separately. Pause typing for 750 ms or select **下書きを検査** to run the native draft checker. Compare the reported change, warnings, affected cards and rendered fragment. A draft stays unsaved until **本文を保存** succeeds. Requests, including the JSON wrapper, are limited to 2 MiB.
+2. On `EDIT-CONFLICT`, copy the draft to a private location before choosing **読み直す**. Merge the edit into the current card and inspect the new preview. Opening another tab does not grant a fresh revision to an older draft.
+3. For a saved version, use **コメントを書く**. Select preview text and choose **選択箇所を引用** or enter a quote. **新規コメントを保存** creates a new `reviews/review-*.md` with the card ID and revision. Keep earlier files.
+4. Stop with Ctrl+C. The session starts no PDF builder, hook or watcher. Review changed sources before regenerating outputs. Use the CLI for new cards, metadata, evidence checks and anchors.
+
 ## Refresh a trusted local manuscript
 
 Use the Fuzukue editor or the revisioned operations above for the card. For the manuscript and browser comments, open the private generated `html/read.html` and `html/index.html`. No separate web editor process is needed.

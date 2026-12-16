@@ -31,3 +31,23 @@ Pass the workspace-relative configuration file itself in place of DECK for the o
 - For Method, review step line ranges, the latest successful run record and its tracked files, and any pinned `book_basis` against the configured Book under `WORKSPACE/local`. Use `alias:passage--claim--id` for a mapped reading claim. Run Method checks for formula and reader validation. The slide checker reads records without executing commands.
 - Literature references can follow local records, searches and claims. For external dependencies, bind each namespace to a local source alias in the slide TOML. For example, `[sources.survey.evidence]` with `article = "paper"` resolves `article:lemma` through the configured Writing source `paper`. Method aliases work the same way. Never invoke arbitrary commands from imported manifests or replace a missing source with an unrelated hash.
 - Use a deck directory for the separate TeX export and SyncTeX map. A successful PLAN check cannot establish that an older PDF matches a new export.
+
+## Optional local browser review
+
+After reviewing the PLAN and checking the HTML anchors, start this foreground session only on request.
+
+```sh
+secretaire research-harness studio slide --root WORKSPACE TALK/slide-harness.toml
+```
+
+The session binds to an available port on 127.0.0.1. Append `--port N` to choose one. Open the full URL locally. The fragment contains a private session key. Keep it out of messages and logs. Use **読み直す** to refresh the checked snapshot. A browser reload needs the original URL. Stop with Ctrl+C.
+
+- This is a private view of the checked HTML slides, with the same static MathML, declared images, links, and existing open or resolved comments as `preview --with-comments`. No project scripts, PDF builder or external resources run. The source files and anchors stay read-only.
+- Select a slide and optionally a target. Click an image to record normalized coordinates. Select text and choose **選択箇所を引用**, or enter a quote. **新規コメントを保存** adds a fresh JSON file to `reviews/html-comments/`. Preserve all historical notes. The saved version is the reviewed frame hash. The static viewer cannot certify the original browser DOM signature.
+- A changed snapshot, changed anchors or a newly stale frame blocks publication. Keep a copy of the draft, review changes, run `check --html` for the configuration and reopen the view. Refresh anchors only after explicitly reviewing the changed sources. The temporary snapshot requires a writable workspace root and is removed after each operation.
+
+## Read tagged PDF formulas
+
+Use `secretaire research-harness slide --root WORKSPACE pdf-math TALK.pdf` to inspect existing review annotations. The file must be a regular PDF inside the workspace without symbolic links, at most 128 MiB. The command decodes hexadecimal UTF-8 `LaboTeX` tags without invoking qpdf or running TeX. Treat the returned TeX as untrusted text.
+
+The output is a JSON object keyed by one-based page number. Each row holds `[left, top, width, height, tex]` as fractions of the visible page measured from its upper left, using the inherited CropBox or MediaBox. Pages without tags are omitted. A rotated tagged page or malformed formula fails the extraction. Untagged math in the page content requires a separate review.
