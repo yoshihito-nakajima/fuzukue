@@ -182,7 +182,7 @@ impl Fixture {
                 .context("missing fixture turn")?;
             connection
                 .turn(
-                    &Opened { conversation: conversation(), resumed: true, effort_changed: false },
+                    &Opened { text_only: false, conversation: conversation(), resumed: true, effort_changed: false },
                     turn.text.clone(),
                     &server,
                     &turn,

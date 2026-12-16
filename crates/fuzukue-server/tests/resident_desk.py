@@ -101,16 +101,19 @@ def codex_fixture():
         elif method == "config/read":
             Path("app-server.pid").write_text(str(os.getpid()))
             result = {"config": {"mcp_servers": {"registered": {}}}}
-        elif method == "thread/start" and params["model"] == "fixture-chat-title":
+        elif method == "thread/start" and params.get("ephemeral"):
             assert params["ephemeral"] and params["approvalPolicy"] == "never"
             assert params["serviceTier"] == "default"
             assert params["config"]["mcp_servers"] == {"registered": {"enabled": False}}
             thread = f"{os.getpid()}-{len(state)}"
-            state[thread] = [params["model"], None]
+            assert all(params["config"]["features"][name] is False
+                       for name in ("plugins", "apps", "unified_exec", "shell_tool", "apply_patch_freeform"))
+            effort = params["config"].get("model_reasoning_effort")
+            state[thread] = [params["model"], effort]
             result = {
                 "thread": {"id": thread}, "model": params["model"], "modelProvider": "fixture-provider",
                 "cwd": params["cwd"], "runtimeWorkspaceRoots": params["runtimeWorkspaceRoots"],
-                "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False},
+                "reasoningEffort": effort, "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False},
             }
         elif method in {"thread/start", "thread/resume"}:
             configured = params["config"]["mcp_servers"].copy()
@@ -212,7 +215,13 @@ def codex_fixture():
                 assert params["effort"] != state[thread][1]
                 emit(id=identifier, error={"code": -32602, "message": "Invalid effort"})
                 continue
-            if state[thread][0] != "fixture-chat-title":
+            if original == "No tools. Echo amber":
+                assert thread not in memory_threads and "collaborationMode" not in params
+                assert params["approvalPolicy"] == "never" and params["sandboxPolicy"]["type"] == "readOnly"
+                assert set(received) == {"original_request", "request_source"}
+            elif state[thread][0] != "fixture-chat-title":
+                if original == "Continue amber":
+                    assert thread in memory_threads and "Echo amber" in str(received["history"])
                 settings = params["collaborationMode"]["settings"]
                 assert settings["model"] == state[thread][0]
                 assert settings["reasoning_effort"] == params["effort"]
@@ -1027,6 +1036,9 @@ project_model = "fixture-worker"
                     cwd=root, check=True,
                 )
                 return
+            direct = create("Standalone")
+            for direct_text in ["No tools. Echo amber", "Continue amber"]:
+                finish(direct, post(direct, direct_text), reply=direct_text)
             check_attachments(address, create, finish, stop, start)
             titled = create("New chat")
             finish(titled, post(titled, "Explain the Moon"), reply="Explain the Moon")

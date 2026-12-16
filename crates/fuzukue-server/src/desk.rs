@@ -3,6 +3,7 @@
 pub(crate) mod activity;
 mod claude;
 mod codex;
+mod direct;
 
 fn context_percent(tokens: u64, window: u64) -> Option<u8> {
     if window == 0 {
@@ -302,16 +303,25 @@ impl Desk {
         } else {
             ""
         };
-        // Independent cold-start probes can overlap. Keep the same bounded
-        // wait and only advertise environments confirmed by the live routes.
-        let (next, environments) = tokio::join!(
-            server.select_model(
-                Some(&turn.thread_id), ModelRole::Front, text,
-                crate::model_roles::ModelRequest { user: text, image, ..Default::default() },
-            ),
-            server.settings.desk_environment_names(),
+        let direct = direct::eligible(turn, &request.input)
+            && server.store.conversation(&turn.thread_id)?.is_none()
+            && history(&server.store, turn)?.is_empty();
+        let selection = server.select_model(
+            Some(&turn.thread_id), ModelRole::Front, text,
+            crate::model_roles::ModelRequest { user: text, image, ..Default::default() },
         );
-        let next = next?;
+        let (next, environments) = if direct {
+            let choice = selection.await?;
+            if choice.backend != Some(ConversationBackend::Claude) {
+                if let Some(input) = direct::task_input(cwd, turn).await {
+                    return self.direct_reply(server, turn, cwd, input, &choice).await;
+                }
+            }
+            (choice, server.settings.desk_environment_names().await)
+        } else {
+            let (choice, names) = tokio::join!(selection, server.settings.desk_environment_names());
+            (choice?, names)
+        };
         request.input["environments"] = serde_json::json!(environments);
         let first = self.reply_once(server, turn, request, cwd, &next, true).await?;
         if first.as_ref().is_some_and(|text| text.trim().is_empty()) && server.store.has_chat_followup(turn)? {

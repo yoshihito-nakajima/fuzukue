@@ -50,7 +50,7 @@ pub(crate) async fn serve(listener: TcpListener, server: Arc<Server>) -> Result<
 
 pub(super) fn codex_config(connection: &AgentMcpConnection) -> Result<toml::Table> {
     let approvals: BTreeMap<_, _> = tools()
-        .into_iter()
+        .iter()
         .filter_map(|tool| {
             Some((
                 tool["name"].as_str()?.to_owned(),
@@ -138,7 +138,7 @@ async fn handle(
             "serverInfo":{"name":NAME,"version":env!("CARGO_PKG_VERSION")}
         }),
         Some("ping") => json!({}),
-        Some("tools/list") => json!({"tools":tools().into_iter().filter(|tool|
+        Some("tools/list") => json!({"tools":tools().iter().filter(|tool|
             allowed(tool) || (completion.is_some() && tool["name"] == "todo_set_state")
         ).collect::<Vec<_>>()}),
         Some("fuzukue/approval") => json!({"action":"decline"}),
@@ -306,7 +306,14 @@ fn call_memo(store: &crate::store::Store, name: &str, args: Value) -> Result<Val
     }
 }
 
-fn tools() -> Vec<Value> {
+fn tools() -> &'static [Value] {
+    // Only immutable, public schemas are shared, never thread credentials,
+    // permission filters, arguments, or tool results.
+    static DEFINITIONS: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(tool_definitions);
+    &DEFINITIONS
+}
+
+fn tool_definitions() -> Vec<Value> {
     let id = json!({"type":"integer","minimum":1});
     let parent =
         json!({"type":"integer","minimum":0,"description":"Parent item ID, or 0 for the root."});

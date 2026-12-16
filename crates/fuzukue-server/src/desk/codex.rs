@@ -179,6 +179,7 @@ enum Command {
 }
 
 pub struct Opened {
+    text_only: bool,
     pub conversation: Conversation,
     pub resumed: bool,
     pub effort_changed: bool,
@@ -323,7 +324,7 @@ impl Connection {
                 if mode == settings.mode {
                     let mut conversation = saved.clone();
                     conversation.effort = effort.map(str::to_owned);
-                    return Ok(Opened { conversation, resumed: true, effort_changed });
+                    return Ok(Opened { text_only: false, conversation, resumed: true, effort_changed });
                 }
                 self.disconnect(saved.id.clone()).await;
             }
@@ -350,7 +351,14 @@ impl Connection {
             }
         });
         if settings.summary_only {
-            params["config"]["features"] = json!({"shell_tool":false,"apply_patch_freeform":false});
+            // A per-thread features table replaces the resident launch flags
+            // on some CLIs. Keep every isolation flag when removing shell tools.
+            params["config"]["features"] = json!({
+                "shell_tool":false, "unified_exec":false, "apply_patch_freeform":false,
+                "apps":false, "plugins":false, "code_mode":false, "code_mode_only":false,
+                "codex_hooks":false, "computer_use":false, "shell_snapshot":false,
+                "multi_agent":false, "multi_agent_v2":false, "skill_mcp_dependency_install":false
+            });
             params["approvalPolicy"] = json!("never");
         }
         if let Some(provider) = model_provider {
@@ -416,6 +424,7 @@ impl Connection {
         }
 
         Ok(Opened {
+            text_only: settings.summary_only,
             conversation: Conversation {
                 id: id.to_owned(),
                 runtime: RUNTIME.to_owned(),
@@ -607,6 +616,12 @@ impl Connection {
                 "settings":{"model":conversation.model,"reasoning_effort":conversation.effort,"developer_instructions":null}
             }
         });
+        if opened.text_only {
+            // Do not load the interactive planning instructions or widen the
+            // isolated thread's approval policy when sending a text-only turn.
+            params.as_object_mut().unwrap().remove("collaborationMode");
+            params["approvalPolicy"] = json!("never");
+        }
         if let Some(effort) = &conversation.effort {
             params["effort"] = json!(effort);
         }
