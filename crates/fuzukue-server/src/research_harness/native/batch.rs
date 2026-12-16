@@ -28,6 +28,9 @@ pub(super) fn read_batch(args: &[OsString]) -> Result<i32> {
                 "check" | "status" | "list" | "search" | "show" | "fingerprints" | "impact"
                 | "closure" | "graph",
             ) => true,
+            ("literature", "grounding") => !rest.is_empty(),
+            ("literature", "excerpt") => matches!(rest, []|["show",_]),
+            ("literature", "comments") => rest.is_empty(),
             ("literature", "sketch") => matches!(rest, ["--check"]),
             ("literature", "classification") => matches!(rest, ["--summary"]),
             ("writing", "check" | "status" | "inspect" | "fingerprints" | "impact") => true,

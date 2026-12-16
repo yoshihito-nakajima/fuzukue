@@ -5,8 +5,13 @@ use serde_json::{json, Value as Json};
 use sha2::{Digest, Sha256};
 use std::{fs, io::Write as _};
 
+mod selection;
+mod grounding;
+
 pub(super) const COMMANDS: &[&str] = &[
     "check",
+    "excerpt",
+    "comments",
     "fingerprints",
     "queue",
     "show",
@@ -18,6 +23,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "sketch",
     "classification",
     "wording",
+    "grounding",
     "search-diff",
     "review-input",
     "record-review",
@@ -25,7 +31,11 @@ pub(super) const COMMANDS: &[&str] = &[
 type Bases = BTreeMap<String, BTreeMap<String, String>>;
 
 pub(super) fn run(root: &Path, explicit: bool, command: &str, args: &[String]) -> Result<bool> {
-    let writing = matches!(command, "review-input" | "record-review");
+    let writing = matches!(command, "review-input" | "record-review")
+        || matches!(
+            (command, args.first().map(String::as_str)),
+            ("comments", Some("--save")) | ("excerpt", Some("create" | "add" | "drop"))
+        );
     ensure!(
         !writing || explicit,
         "literature {command} requires an explicit --root"
@@ -42,6 +52,16 @@ pub(super) fn run(root: &Path, explicit: bool, command: &str, args: &[String]) -
     };
     if writing {
         input.snapshot = Some(input::Snapshot::default());
+    }
+    if matches!(command, "comments" | "excerpt") {
+        Harness::parse_config(&input.read(Path::new("harness.toml"))?)?;
+        let result = if command == "comments" {
+            selection::comments(root, &mut input, args)?
+        } else {
+            selection::excerpt(root, &mut input, args)?
+        };
+        println!("{result}");
+        return Ok(true);
     }
     // These views only depend on their own input files, never the ledger.
     // Avoid parsing potentially thousands of unrelated records and reviews.
@@ -70,6 +90,7 @@ pub(super) fn run(root: &Path, explicit: bool, command: &str, args: &[String]) -
         ("search", [query, flag, limit]) if flag == "--limit" => {
             lookup::search(&h, query, limit.parse()?)?
         }
+        ("grounding", ids) => grounding::report(&h, ids)?,
         ("wording", []) => index::wording::report(&mut input, &h, None)?,
         ("wording", [opt, dir]) if opt == "--corpus" => {
             index::wording::report(&mut input, &h, Some(dir))?

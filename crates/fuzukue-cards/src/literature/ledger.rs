@@ -421,6 +421,30 @@ fn stage(root: &Path, text: &str) -> Result<tempfile::NamedTempFile> {
     Ok(staged)
 }
 
+fn prepare_directory(root: &Path, path: &Path) -> Result<()> {
+    ensure!(
+        path.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_))),
+        "invalid output path"
+    );
+    let mut directory = root.to_owned();
+    for name in path.parent().unwrap().iter() {
+        directory.push(name);
+        match fs::create_dir(&directory) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+        input::open_directory(&directory)?;
+    }
+    Ok(())
+}
+
+pub(super) fn create_text(root: &Path, path: &Path, text: &str) -> Result<()> {
+    prepare_directory(root, path)?;
+    stage(root, text)?.persist_noclobber(root.join(path))?;
+    Ok(())
+}
+
 pub(super) fn publish(
     root: &Path,
     path: &Path,
@@ -434,15 +458,7 @@ pub(super) fn publish(
         }
         None => (None, text_for_new_entry(root, &expected)?),
     };
-    let mut directory = root.to_owned();
-    for name in path.parent().unwrap().iter() {
-        directory.push(name);
-        match fs::create_dir(&directory) {
-            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
-            _ => {}
-        }
-        input::open_directory(&directory)?;
-    }
+    prepare_directory(root, path)?;
     let staged = stage(root, &text)?;
     let dest = root.join(path);
     if let Some(old) = old {
