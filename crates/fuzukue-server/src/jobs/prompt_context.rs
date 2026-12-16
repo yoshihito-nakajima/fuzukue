@@ -5,6 +5,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 const INLINE_SPEC_BYTES: usize = 1024;
+const BACKLOG_SPEC_BYTES: usize = 3 * INLINE_SPEC_BYTES;
+const SHORT_SPEC_BYTES: usize = 96;
 
 pub(super) fn add_open_todos(input: &mut Value, store: &Store, thread: &str) -> Result<()> {
     let mut todos = Vec::new();
@@ -95,7 +97,7 @@ fn defer_long_specs(input: &mut Value) {
     let Some(rows) = input["open_todos"].as_array() else { return };
     let mut candidates = rows.iter().enumerate().filter(|(_, row)| {
         row["state"] == "todo" && row["waiting"] == false
-            && row["spec"].as_str().is_some_and(|spec| spec.len() > INLINE_SPEC_BYTES)
+            && row["spec"].as_str().is_some_and(|spec| spec.len() > SHORT_SPEC_BYTES)
     }).peekable();
     if candidates.peek().is_none() {
         return;
@@ -111,13 +113,24 @@ fn defer_long_specs(input: &mut Value) {
             linked.extend(job[key].as_array().into_iter().flatten().filter_map(Value::as_i64));
         }
     }
+    // Charge only unrelated, inactive work. A named task must never consume
+    // another task's allowance or lose a condition partway through a spec.
+    let mut remaining = BACKLOG_SPEC_BYTES;
     let deferred: Vec<_> = candidates.filter_map(|(index, row)| {
         let id = row["id"].as_i64()?;
         let title = row["text"].as_str()?;
         let reported = reports.clone().any(|notice| {
             notice["job_id"].as_str().is_some_and(|job| row["last_job_id"] == job)
         });
-        (!linked.contains(&id) && !request.contains(title) && !reported).then_some(index)
+        if linked.contains(&id) || request.contains(title) || reported {
+            return None;
+        }
+        let len = row["spec"].as_str()?.len();
+        if len > INLINE_SPEC_BYTES || len > remaining {
+            return Some(index);
+        }
+        remaining -= len;
+        None
     }).collect();
     for index in deferred {
         let fields = input["open_todos"][index].as_object_mut().unwrap();
@@ -448,6 +461,35 @@ mod tests {
         let mut actual = original;
         compact(&mut actual);
         assert_eq!(expand(actual), expected);
+    }
+
+    #[test]
+    fn an_inactive_backlog_does_not_displace_parallel_handoffs() {
+        let rows: Vec<_> = (1..=20).map(|id| json!({
+            "id":id, "text":format!("Task-{id}:"),
+            "spec":if id == 19 { "short".into() } else { format!("{id} {}", "条件".repeat(120)) },
+            "state":if id == 17 { "doing" } else { "todo" }, "waiting":id == 18,
+            "last_job_id":format!("job-{id}"),
+        })).collect();
+        let mut input = json!({
+            "open_todos":rows, "original_request":"#12 と Task-13: の状況は？",
+            "dispatch":{"jobs":[{"closes":[14],"refs":[15]}]},
+            "worker_event":{"job_id":"job-16","also_completed":[{"job_id":"job-20"}]}
+        });
+        let original = input.clone();
+        compact(&mut input);
+        assert!(original.to_string().len() > input.to_string().len() + 4500);
+        let expanded = expand(input);
+        for i in 0..20 {
+            let row = &expanded["open_todos"][i];
+            if (4..11).contains(&i) {
+                assert_eq!(row["spec_omitted"], true);
+                assert!(row.get("spec").is_none());
+                assert_eq!(row["id"], i+1);
+            } else {
+                assert_eq!(row, &original["open_todos"][i]);
+            }
+        }
     }
 
     #[test]

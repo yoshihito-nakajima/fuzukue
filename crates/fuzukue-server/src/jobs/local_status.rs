@@ -4,14 +4,36 @@ use super::{json, Result, Server, Turn, Value};
 const LIMIT: usize = 50;
 
 fn command(text: &str) -> Option<(&'static str, bool)> {
-    match text.trim().to_ascii_lowercase().as_str() {
+    let text = text.trim();
+    if text.len() > 128 || text.contains(['\n', '\r']) {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    match lower.as_str() {
         "/todos" | "list open todos" => Some(("todos", false)),
         "/jobs" | "list active jobs" => Some(("jobs", false)),
-        "todo一覧" | "todo 一覧" | "todoの一覧" | "未完了のtodoを見せて" | "未完了のtodo一覧" => {
-            Some(("todos", true))
+        _ => {
+            let normalized = lower.replace([' ', '　'], "");
+            match normalized.trim_end_matches(['？', '?', '。']) {
+                "todo一覧"
+                | "todoの一覧"
+                | "todo一覧を見せて"
+                | "未完了のtodoを見せて"
+                | "未完了のtodo一覧"
+                | "未完了のtodoは"
+                | "残りのtodo"
+                | "残りのtodoは"
+                | "残っているtodoは"
+                | "残っているtodoを見せて"
+                | "残っているtodoを確認して"
+                | "残っているtodo一覧"
+                | "残ってるtodoは" => Some(("todos", true)),
+                "ジョブ一覧" | "ジョブの一覧" | "未完了のジョブ一覧" => {
+                    Some(("jobs", true))
+                }
+                _ => None,
+            }
         }
-        "ジョブ一覧" | "ジョブの一覧" => Some(("jobs", true)),
-        _ => None,
     }
 }
 
@@ -114,10 +136,23 @@ mod tests {
             "TODO 一覧\n質問",
             "/jobs cancel",
             "今何してる？",
+            "残っている TODO を確認して、対応して",
+            "残りのTODOは全部直して",
+            "残りの\nTODO",
+            "未完了の TODO は #4 だけ？",
+            "進行中のジョブは止めて",
         ] {
             assert_eq!(command(text), None);
         }
-        assert_eq!(command("TODO一覧"), Some(("todos", true)));
+        for query in [
+            "TODO一覧",
+            "残っている TODO は？",
+            "残りの　todo",
+            "未完了の TODO を見せて。",
+        ] {
+            assert_eq!(command(query), Some(("todos", true)));
+        }
+        assert_eq!(command("未完了のジョブ一覧"), Some(("jobs", true)));
         assert_eq!(command("/jobs"), Some(("jobs", false)));
         let rows: Vec<_> = (1..=51)
             .map(|id| json!({"id":id,"text":"x\n`link`","waiting":true}))
