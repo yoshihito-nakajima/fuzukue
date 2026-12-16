@@ -185,7 +185,15 @@ impl DocumentFile {
                     .map(|id| (id, entry.relative_path))
             })
             .with_context(|| locator.relative_path.clone())?;
-        Ok(Self { id, locator: DocumentLocator { relative_path, ..locator } })
+        let locator = DocumentLocator { relative_path, ..locator };
+        // A workspace listing is keyed by host. Confirm its document belongs
+        // to the requested root, even if that host has since been reconfigured.
+        match wire::command(address, &Request::GetDocument { document_id: id.clone() }).await? {
+            Response::Document { document } if document.id == id && document.locator == locator => {
+                Ok(Self { id, locator })
+            }
+            response => Err(read_response_error(response)),
+        }
     }
 
     pub async fn read(

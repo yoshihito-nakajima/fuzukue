@@ -767,8 +767,7 @@ impl Viewer {
             .is_some_and(|remote| remote.revision.is_some())
     }
 
-    #[cfg(all(target_os = "linux", feature = "headless-shot"))]
-    pub(super) fn read_failed(&self) -> bool {
+    pub(super) fn remote_read_failed(&self) -> bool {
         self.remote
             .as_ref()
             .is_some_and(|remote| remote.read_notice.is_some())

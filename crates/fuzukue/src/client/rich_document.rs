@@ -114,6 +114,7 @@ pub(super) struct Viewer {
     rename_pending: bool,
     document: Document,
     study: Option<study::State>,
+    study_pdf: Option<study::PdfPane>,
     tex_preview: Option<tex::Preview>,
     tex_task: Option<Task<()>>,
     tex_files: HashMap<String, std::sync::Arc<tex::Input>>,
@@ -167,6 +168,7 @@ impl Viewer {
         let opened_details = reader::default_open(&document);
         Self {
             study: study::State::open(&path, &document.source, None),
+            study_pdf: None,
             path,
             horizontal_inset,
             workspace: None,
@@ -1010,6 +1012,7 @@ impl Viewer {
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_study_pdf(window, cx);
         if self.workspace.is_some() && self.remote.as_ref().is_some_and(|r| r.pdf.is_none()) {
             if let Some(source) = self.located_source(cx) {
                 return div().size_full().bg(cx.theme().background).child(source);
