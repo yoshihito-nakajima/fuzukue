@@ -110,10 +110,18 @@ fn dependencies(root: &Path, recorder: &Path) -> Result<Inputs> {
     Ok(inputs)
 }
 
-fn recheck(root: &Path, inputs: &Inputs) -> Result<()> {
+fn recheck(root: &Path, inputs: &Inputs, outputs: &hook::Outputs) -> Result<()> {
     ensure!(inputs.len() <= 4096, "too many local TeX inputs");
     for (name, digest) in inputs {
         let path = editor::scoped(root, name)?;
+        ensure!(
+            !outputs.contains_key(&path)
+                && !outputs.keys().any(|p| p
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&path.to_string_lossy())),
+            "TeX input overlaps an output: {}",
+            name.display()
+        );
         ensure!(
             hash(bytes(&path)?) == *digest,
             "local TeX input changed: {}",
@@ -254,7 +262,9 @@ pub(super) fn run(root: &Path, engine: Option<&str>) -> Result<i32> {
             !protected.contains(&pdf) && seen.insert(pdf.to_string_lossy().to_lowercase()),
             "conflicting PDF target"
         );
-        let key = format!("pdf:{name}");
+        // The historical pdf:{name} stamp contains only the configured
+        // command's exit status. Keep its lifecycle separate from ownership.
+        let key = format!("typeset:{name}");
         let stamp = editor::scoped(
             &paper,
             Path::new(&format!(".build-stamps/{}.json", hash(&key))),
@@ -309,7 +319,11 @@ pub(super) fn run(root: &Path, engine: Option<&str>) -> Result<i32> {
                 "outdated PDF: {}",
                 target.key
             );
-            recheck(&root, &serde_json::from_value(record["inputs"].clone())?)?;
+            recheck(
+                &root,
+                &serde_json::from_value(record["inputs"].clone())?,
+                &outputs,
+            )?;
             verified.push(json!({"path":record["path"],"engine":record["engine"],"pages":pages,"sha256":digest}));
         }
         ensure!(h.source_hash()? == source, "writing inputs changed, retry");
@@ -325,14 +339,22 @@ pub(super) fn run(root: &Path, engine: Option<&str>) -> Result<i32> {
         .map(|t| compile(&root, engine, &t.text))
         .collect::<Result<Vec<_>>>()?;
     for result in &compiled {
-        recheck(&root, &result.inputs)?;
+        recheck(&root, &result.inputs, &outputs)?;
     }
     ensure!(h.source_hash()? == source, "writing inputs changed, retry");
-    let (_, latest) = hook::snapshot(&h, &source)?;
-    ensure!(
-        latest.iter().all(|(p, d)| outputs.get(p) == Some(d)),
-        "outputs changed during typesetting"
-    );
+    let (_, mut latest) = hook::snapshot(&h, &source)?;
+    // Recheck the entire set before publishing the first TeX, HTML or PDF.
+    // Per-file publication checks still guard changes after this point.
+    for target in &targets {
+        let path = editor::scoped(&root, target.pdf.strip_prefix(&root)?)?;
+        let digest = if path.try_exists()? {
+            Some(hash(bytes(&path)?))
+        } else {
+            None
+        };
+        latest.insert(path, digest);
+    }
+    ensure!(latest == outputs, "outputs changed during typesetting");
     h.hook_outputs = Some(outputs);
     if !current {
         for t in &targets {

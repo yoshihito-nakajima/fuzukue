@@ -648,3 +648,67 @@ fn checked_typesetting_verifies_each_output_and_local_input_without_a_builder() 
     assert_eq!(f.read("reviews/frozen/README.md"), "A previous review.\n");
     assert_eq!(f.read(CARD_PATH), CARD);
 }
+
+#[cfg(unix)]
+#[test]
+fn checked_typesetting_preserves_ownership_and_validates_all_destinations_before_publishing() {
+    use std::os::unix::fs::PermissionsExt;
+    if fuzukue_reading::external::executable("pdflatex").is_none() {
+        return;
+    }
+    let f = Fixture::new();
+    f.write(
+        "harness.toml",
+        "[build]\ntex=['full.tex','last.tex']\npdf_command=['false']\n",
+    );
+    let build = ["build", "--typeset", "pdflatex"];
+    let verify = ["build", "--verify-pdf"];
+    let result = f.run(&build, "");
+    assert!(result.status.success(), "{result:?}");
+    let checked = response(f.run(&verify, ""), 0);
+    // Legacy command failure leaves both PDFs untouched.
+    let failed = f.run(&["build"], "");
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("pdf:last.tex: FAILED"));
+    assert_eq!(response(f.run(&verify, ""), 0), checked);
+    let original = fs::read(f.root.join("paper/last.pdf")).unwrap();
+    let paths = [
+        "paper/full.pdf",
+        "paper/full.tex",
+        "paper/last.tex",
+        "html/index.html",
+        "html/read.html",
+    ];
+    let unchanged = paths.map(|p| fs::read(f.root.join(p)).unwrap());
+
+    // Open a previously generated output as input. TeX's recorder must
+    // detect the overlap even though the source uses a relative filename.
+    let prose = f.read("cards/expl/prose.md");
+    f.write(
+        "cards/expl/prose.md",
+        &format!(
+            "{prose}\n{}",
+            r"\newread\reviewfile\openin\reviewfile=paper/last.pdf\relax\closein\reviewfile"
+        ),
+    );
+    rejected(f.run(&build, ""), "TeX input overlaps an output");
+    assert_eq!(paths.map(|p| fs::read(f.root.join(p)).unwrap()), unchanged);
+
+    assert_eq!(fs::read(f.root.join("paper/last.pdf")).unwrap(), original);
+
+    // The test-only wrapper simulates another writer editing the last PDF
+    // once TeX has started, after the initial ownership checks.
+    f.write("cards/expl/prose.md", &format!("{prose}\nA revision.\n"));
+    let tools = tempfile::tempdir().unwrap();
+    let engine = tools.path().join("pdflatex");
+    fs::write(&engine, "#!/bin/sh\nprintf 'annotated' > paper/last.pdf\nPATH=${PATH#*:}\nexport PATH\nexec pdflatex \"$@\"\n").unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = f.command(&build);
+    command.env("PATH", tools.path());
+    rejected(
+        start(command, b"").wait_with_output().unwrap(),
+        "outputs changed during typesetting",
+    );
+    assert_eq!(f.read("paper/last.pdf"), "annotated");
+    assert_eq!(paths.map(|p| fs::read(f.root.join(p)).unwrap()), unchanged);
+}
