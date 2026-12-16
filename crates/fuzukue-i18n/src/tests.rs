@@ -69,6 +69,7 @@ struct Literals {
     strings: BTreeSet<String>,
     translation_keys: BTreeSet<String>,
     skip_tests: bool,
+    skip_inline_fixtures: bool,
 }
 
 impl Literals {
@@ -106,8 +107,9 @@ impl<'ast> Visit<'ast> for Literals {
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
 
     fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
-        // Inline unit tests use the same fixture policy as test modules.
-        if !self.skip_tests || !function.attrs.iter().any(|a| a.path().is_ident("test")) {
+        // Localized examples in inline tests exercise real catalog entries.
+        // Only the UI source scan should exclude their Japanese fixture text.
+        if !self.skip_inline_fixtures || !function.attrs.iter().any(|a| a.path().is_ident("test")) {
             syn::visit::visit_item_fn(self, function);
         }
     }
@@ -406,6 +408,7 @@ fn ui_source_has_no_new_japanese_literals() {
         }
         let mut literals = Literals {
             skip_tests: true,
+            skip_inline_fixtures: true,
             ..Default::default()
         };
         literals.visit_file(&syn::parse_file(&fs::read_to_string(&path).unwrap()).unwrap());
