@@ -387,6 +387,7 @@ impl Viewer {
     }
 
     pub(crate) fn release_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_study_pdf(window, cx);
         self.release_reference(window, cx);
         self.release_remote(window, cx);
         self.close_origin(window, cx);
@@ -764,7 +765,7 @@ impl Viewer {
             w.reference_error.is_some()
                 || w.reference
                     .as_ref()
-                    .is_some_and(|v| v.read(cx).read_failed())
+                    .is_some_and(|v| v.read(cx).remote_read_failed())
         })
     }
 
