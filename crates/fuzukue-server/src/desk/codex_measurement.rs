@@ -7,7 +7,56 @@ const LIMIT: usize = 64;
 const MAX_BYTES: u64 = 64 * 1024;
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 
+// Count distinct, attributable last-call reports only. The provider total can
+// include prior turns. Use it solely as an increasing sequence marker.
+#[derive(Default)]
+struct Observed {
+    watermark: Option<u64>,
+    calls: u64,
+    input: u64,
+    cached: u64,
+    output: u64,
+    invalid: bool,
+}
+
+impl Observed {
+    fn add(&mut self, usage: &Value, input: u64, output: u64, cached: Option<u64>) {
+        let Some(marker) = usage["total"]["totalTokens"].as_u64() else {
+            self.invalid = true;
+            return;
+        };
+        if self.watermark.is_some_and(|prior| prior >= marker) { return; }
+        self.watermark = Some(marker);
+        let Some(cached) = cached.filter(|&n| n <= input) else {
+            self.invalid = true;
+            return;
+        };
+        if input.checked_add(output).is_none_or(|n| n > marker) {
+            self.invalid = true;
+            return;
+        }
+        self.calls += 1;
+        self.input = self.input.saturating_add(input);
+        self.cached = self.cached.saturating_add(cached);
+        self.output = self.output.saturating_add(output);
+    }
+
+    fn record(&self) -> Value {
+        if self.invalid || self.calls == 0 { return Value::Null; }
+        json!({"calls":self.calls,"input":self.input,"cached":self.cached,
+               "uncached":self.input-self.cached,"output":self.output})
+    }
+
+    fn sanitize(row: &Value) -> Value {
+        let (Some(calls),Some(input),Some(cached),Some(output)) =
+            (row["calls"].as_u64(),row["input"].as_u64(),row["cached"].as_u64(),row["output"].as_u64())
+        else { return Value::Null };
+        Self { calls, input, cached, output, invalid: cached > input, watermark: None }.record()
+    }
+}
+
 pub(super) struct TurnMeasurement {
+    observed: Observed,
     path: PathBuf,
     started: Instant,
     pub(super) turn_text_bytes: Option<usize>,
@@ -27,7 +76,7 @@ impl TurnMeasurement {
     }
 
     fn at(path: PathBuf) -> Self {
-        Self { path, started: Instant::now(), turn_text_bytes: None, first_response_ms: None,
+        Self { observed: Observed::default(), path, started: Instant::now(), turn_text_bytes: None, first_response_ms: None,
             last_input_tokens: None, last_cached_input_tokens: None, last_output_tokens: None,
             steer_started: None, steers_submitted: 0, steers_confirmed: 0, max_steer_confirm_ms: None }
     }
@@ -63,7 +112,8 @@ impl TurnMeasurement {
                 if let (Some(input), Some(output)) = (last["inputTokens"].as_u64(), last["outputTokens"].as_u64()) {
                     self.last_input_tokens = Some(input);
                     self.last_output_tokens = Some(output);
-                    self.last_cached_input_tokens = last["cachedInputTokens"].as_u64();
+                    self.last_cached_input_tokens = last["cachedInputTokens"].as_u64().filter(|&n| n <= input);
+                    self.observed.add(&params["tokenUsage"], input, output, self.last_cached_input_tokens);
                 }
             }
             _ => {}
@@ -79,6 +129,7 @@ impl TurnMeasurement {
             "max_steer_confirm_ms":self.max_steer_confirm_ms,
             "first_response_scope":"turn/start request to first nonempty agent message delta or completed agent message",
             "usage_scope": if self.last_input_tokens.is_some() { "last_reported_invocation" } else { "unknown" },
+            "observed_calls":self.observed.record(),
             "last_input_tokens":self.last_input_tokens,
             "last_cached_input_tokens":self.last_cached_input_tokens,
             "last_output_tokens":self.last_output_tokens})
@@ -99,6 +150,7 @@ impl TurnMeasurement {
                     "first_response_ms":row["first_response_ms"].as_u64(),
                     "first_response_scope":"turn/start request to first nonempty agent message delta or completed agent message",
                     "usage_scope": if row["usage_scope"] == "last_reported_invocation" { "last_reported_invocation" } else { "unknown" },
+                    "observed_calls":Observed::sanitize(&row["observed_calls"]),
                     "last_input_tokens":row["last_input_tokens"].as_u64(),
                     "last_cached_input_tokens":row["last_cached_input_tokens"].as_u64(),
                     "last_output_tokens":row["last_output_tokens"].as_u64()}))
@@ -121,6 +173,28 @@ impl Drop for TurnMeasurement {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn repeated_and_unattributed_reports_do_not_inflate_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records.json");
+        let mut m = TurnMeasurement::at(path.clone());
+        for (turn, marker, input, cached) in [("other", 900, 800, 0), ("t", 150, 21, 11),
+            ("t", 150, 21, 11), ("t", 172, 17, 5), ("t", 150, 21, 11)] {
+            m.observe(&json!({"method":"thread/tokenUsage/updated", "params":{"turnId":turn,
+               "tokenUsage":{"total":{"totalTokens":marker},"last":{"inputTokens":input,
+                    "cachedInputTokens":cached,"outputTokens":5}}}}), "t");
+        }
+        drop(m);
+        drop(TurnMeasurement::at(path.clone()));
+        let rows: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(rows[1]["observed_calls"],json!({"calls":2,"input":38,"cached":16,"uncached":22,"output":10}));
+        for cached in [None, Some(12)] {
+            let mut observed = Observed::default();
+            observed.add(&json!({"total":{"totalTokens":99}}), 10, 1, cached);
+            assert!(observed.record().is_null());
+        }
+    }
 
     #[test]
     fn multiple_updates_keep_only_last_reported_invocation() {
