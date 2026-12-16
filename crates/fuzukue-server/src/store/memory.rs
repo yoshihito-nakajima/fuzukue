@@ -8,6 +8,7 @@ use std::collections::HashSet;
 
 const MAX_TITLE: usize = 160;
 const MAX_BODY: usize = 2048;
+pub(crate) const MAX_READ_IDS: usize = 8;
 const INDEX_BYTES: usize = 3072;
 const INDEX_ROOTS: u32 = 20;
 const TIDY_ITEMS: i64 = 80;
@@ -119,6 +120,32 @@ impl Store {
 
     pub(crate) fn memory_read(&self, id: i64) -> Result<Item> {
         self.read(|conn| item(conn, id))
+    }
+
+    pub(crate) fn memory_read_many(&self, ids: &[i64]) -> Result<Vec<Item>> {
+        ensure!(
+            (1..=MAX_READ_IDS).contains(&ids.len())
+                && ids.iter().enumerate().all(|(i, id)| *id > 0 && !ids[..i].contains(id)),
+            "Supply 1 to {MAX_READ_IDS} distinct positive memory IDs"
+        );
+        // Like a single desk read, include preserved originals. Resolve all IDs
+        // in a single snapshot, preserving the caller's order and missing IDs.
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT m.id, m.scope, m.parent_id, m.title, m.body, m.worker_shared,
+                        m.created_at, m.updated_at, m.archived_at, m.replaced_by
+                 FROM json_each(?1) request LEFT JOIN memory_items m ON m.id = request.value
+                 ORDER BY request.key",
+            )?;
+            let mut rows = stmt.query([serde_json::to_string(ids)?])?;
+            let mut items = Vec::with_capacity(ids.len());
+            for id in ids {
+                let row = rows.next()?.context("Incomplete memory read")?;
+                ensure!(row.get::<_, Option<i64>>(0)? == Some(*id), "Unknown memory item {id}");
+                items.push(item_row(row)?);
+            }
+            Ok(items)
+        })
     }
 
     pub(crate) fn memory_list(&self, filter: List) -> Result<Page> {
@@ -383,12 +410,16 @@ fn item(conn: &Connection, id: i64) -> Result<Item> {
         "SELECT id, scope, parent_id, title, body, worker_shared, created_at, updated_at, archived_at, replaced_by
          FROM memory_items WHERE id = ?1",
         [id],
-        |row| Ok(Item {
-            id: row.get(0)?, scope: row.get(1)?, parent_id: row.get(2)?, title: row.get(3)?,
-            body: row.get(4)?, worker_shared: row.get(5)?, created_at: row.get(6)?, updated_at: row.get(7)?,
-            archived_at: row.get(8)?, replaced_by: row.get(9)?,
-        }),
+        item_row,
     ).optional()?.with_context(|| format!("Unknown memory item {id}"))
+}
+
+fn item_row(row: &Row<'_>) -> rusqlite::Result<Item> {
+    Ok(Item {
+        id: row.get(0)?, scope: row.get(1)?, parent_id: row.get(2)?, title: row.get(3)?,
+        body: row.get(4)?, worker_shared: row.get(5)?, created_at: row.get(6)?, updated_at: row.get(7)?,
+        archived_at: row.get(8)?, replaced_by: row.get(9)?,
+    })
 }
 
 fn active_item(conn: &Connection, id: i64) -> Result<Item> {
