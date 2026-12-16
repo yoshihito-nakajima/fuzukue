@@ -407,3 +407,422 @@ fn inhibitor_case_rejects_malformed_passages_and_size_limits() {
     assert!(failed(run(root.path(), &["plan", "demo"])).contains("256 KiB"));
     assert!(!root.path().join("collections").exists());
 }
+
+fn lecture() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../docs/examples/inhibitor-case/inhibitors/lecture.json"
+    ))
+    .unwrap()
+}
+
+fn has_gap(plan: &Value, code: &str) -> bool {
+    plan["missing_evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|gap| gap["code"] == code)
+}
+
+fn second_paper(value: &mut Value) {
+    let mut other = value["sources"][2].clone();
+    other["id"] = json!("other");
+    other["title"] = json!("別の架空論文");
+    other["pmid"] = Value::Null;
+    other["tocris"] = Value::Null;
+    other["experiments"][0]["use_evidence"] = json!("other-use-z");
+    for e in other["evidence"].as_array_mut().unwrap() {
+        e["id"] = json!(format!("other-{}", e["id"].as_str().unwrap()));
+    }
+    value["sources"].as_array_mut().unwrap().insert(2, other);
+}
+
+#[test]
+fn inhibitor_case_selected_lecture_and_auditable_report() {
+    let root = case_root();
+    let value = lecture();
+    put(root.path(), &value);
+    let first = plan(root.path());
+    let primary = &first["selection"]["primary"];
+    assert_eq!(primary["source_id"], "invented");
+    assert_eq!(primary["experiment_id"], "bud");
+    assert_eq!(
+        primary["comparison"],
+        value["sources"][2]["experiments"][0]["comparison"]
+    );
+    assert!(primary["listing"].as_str().unwrap().contains("第イ項"));
+    assert_eq!(first["readiness"], json!({"mrna":true,"phenotype":true}));
+    let out = save(root.path(), &first);
+    let data = study(&out);
+    let section = data["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "evidence-use-z")
+        .unwrap();
+    let chapter = fs::read_to_string(out.join(STAGES[3]).join("README.md")).unwrap();
+    for phrase in [
+        "主論文の講義",
+        "図イ A 説明 第2文",
+        "色の意味",
+        "著者の解釈",
+        "口頭で伝えるなら",
+        "横線は平均",
+        "講義メモ",
+        "記載なし",
+    ] {
+        assert!(
+            chapter.contains(phrase) && section["lecture"].as_str().unwrap().contains(phrase),
+            "{phrase}"
+        );
+    }
+    assert!(section["translation"].as_str().unwrap().contains("\n\n"));
+    let report = fs::read_to_string(out.join(STAGES[7]).join("README.md")).unwrap();
+    for phrase in [
+        "PMID 000000000",
+        "12 分前",
+        "パネル A",
+        "補足表ロ 行ニ",
+        "減少方向",
+        "Q の働き",
+        "架空の掲載欄",
+    ] {
+        assert!(
+            report.contains(phrase)
+                && data["sections"][7]["lecture"]
+                    .as_str()
+                    .unwrap()
+                    .contains(phrase),
+            "{phrase}"
+        );
+    }
+}
+
+#[test]
+fn inhibitor_case_prefer_verified_tocris_then_same_comparison_deg() {
+    let root = case_root();
+    let mut v = lecture();
+    second_paper(&mut v);
+    put(root.path(), &v);
+    assert_eq!(
+        plan(root.path())["selection"]["primary"]["source_id"],
+        "invented"
+    );
+    for field in ["verified", "product", "page"] {
+        let mut changed = v.clone();
+        changed["sources"][3]["tocris"][field] = match field {
+            "verified" => json!(false),
+            "page" => json!("https://www.tocris.com.example.invalid/products/fake"),
+            _ => json!("別薬"),
+        };
+        put(root.path(), &changed);
+        let fallback = plan(root.path());
+        assert_eq!(fallback["selection"]["primary"]["source_id"], "other");
+        assert!(has_gap(&fallback, "listing_unconfirmed"));
+        assert_eq!(fallback["readiness"]["mrna"], false);
+    }
+    v["sources"][3]["tocris"] = Value::Null;
+    v["sources"][2]["evidence"][3]["deg"] = json!({"status":"unreported"});
+    put(root.path(), &v);
+    assert_eq!(
+        plan(root.path())["selection"]["primary"]["source_id"],
+        "invented"
+    );
+    v["sources"][3]["evidence"][3]["deg"] = json!({"status":"unreported"});
+    put(root.path(), &v);
+    assert!(has_gap(&plan(root.path()), "deg_missing"));
+}
+
+#[test]
+fn inhibitor_case_no_cross_paper_or_experiment_or_group_splice() {
+    let root = case_root();
+    for mode in [
+        "paper",
+        "experiment",
+        "treated",
+        "control",
+        "minute",
+        "unchecked",
+        "protein",
+    ] {
+        let mut v = lecture();
+        let mut extra = v["sources"][2]["evidence"][3].clone();
+        extra["id"] = json!("foreign");
+        extra["summary"] = json!("FOREIGN_OBSERVATION");
+        extra.as_object_mut().unwrap().remove("deg");
+        v["report"]["links"][3]["reasoning"] = json!("FOREIGN_DRAFT");
+        v["report"]["links"][3]["evidence"] = json!(["rna", "foreign"]);
+        match mode {
+            "paper" => second_paper(&mut v),
+            "experiment" => {
+                let mut exp = v["sources"][2]["experiments"][0].clone();
+                exp["id"] = json!("later");
+                exp["use_evidence"] = Value::Null;
+                v["sources"][2]["experiments"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(exp);
+                extra["experiment"] = json!("later");
+            }
+            "unchecked" => extra["verified"] = json!(false),
+            "protein" => {
+                extra["measure"] = json!("protein");
+                v["report"]["links"][3]["strength"] = json!("inference");
+                v["report"]["links"][3]["evidence"] = json!(["foreign"]);
+            }
+            "minute" => extra["comparison"]["minute"] = json!(31),
+            field => extra["comparison"][field] = json!("異なる群"),
+        }
+        v["sources"][2]["evidence"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra);
+        put(root.path(), &v);
+        let planned = plan(root.path());
+        assert_eq!(planned["readiness"]["mrna"], false, "{mode}");
+        let data = study(&save(root.path(), &planned));
+        for n in [6, 7] {
+            let body = data["sections"][n]["lecture"].as_str().unwrap();
+            assert!(!body.contains("FOREIGN_DRAFT"), "{mode}");
+            if mode != "protein" {
+                assert!(!body.contains("FOREIGN_OBSERVATION"), "{mode}");
+            }
+        }
+    }
+}
+
+#[test]
+fn inhibitor_case_wrong_compound_and_missing_legend_are_not_primary() {
+    let root = case_root();
+    for path in [
+        "/product/compound",
+        "/sources/2/experiments/0/conditions/drug/value",
+        "/sources/2/experiments/0/comparison/drug",
+    ] {
+        let mut v = lecture();
+        *v.pointer_mut(path).unwrap() = json!("別の架空薬");
+        put(root.path(), &v);
+        let held = plan(root.path());
+        assert!(held["selection"]["primary"].is_null());
+        assert_eq!(held["readiness"]["mrna"], false);
+    }
+    let mut v = lecture();
+    v["sources"][2]["evidence"][0]["panel"]
+        .as_object_mut()
+        .unwrap()
+        .remove("legend");
+    put(root.path(), &v);
+    let held = plan(root.path());
+    assert!(has_gap(&held, "panel_unchecked"));
+    assert!(held["selection"]["primary"].is_null());
+    assert_eq!(held["readiness"]["mrna"], false);
+}
+
+#[test]
+fn inhibitor_case_timing_difference_is_readable_but_not_transferable() {
+    let root = case_root();
+    let mut v = lecture();
+    v["current"]["addition_minute"]["value"] = json!(-20);
+    v["current"]["duration_minutes"]["value"] = json!(50);
+    put(root.path(), &v);
+    let held = plan(root.path());
+    assert_eq!(held["selection"]["primary"]["source_id"], "invented");
+    assert_eq!(held["readiness"]["mrna"], false);
+    let data = study(&save(root.path(), &held));
+    let report = data["sections"][7]["lecture"].as_str().unwrap();
+    assert!(report.contains("8 分早く") && report.contains("mRNA：方向の判断を保留"));
+    assert!(!report.contains("今回も少なく"));
+}
+
+#[test]
+fn inhibitor_case_deg_direction_locator_and_gene_checks() {
+    let root = case_root();
+    for (field, value) in [
+        ("effect", json!(1)),
+        ("locator", json!("")),
+        ("statistics", json!("")),
+    ] {
+        let mut v = lecture();
+        v["sources"][2]["evidence"][3]["deg"]["value"][0][field] = value;
+        put(root.path(), &v);
+        failed(run(root.path(), &["plan", "demo"]));
+    }
+    let mut v = lecture();
+    v["sources"][2]["evidence"][3]["deg"]["value"][0]["comparison"]["minute"] = json!(35);
+    put(root.path(), &v);
+    assert!(failed(run(root.path(), &["plan", "demo"])).contains("DEG comparison"));
+    for (field, value) in [("gene", "別遺伝子"), ("direction", "increase")] {
+        let mut v = lecture();
+        v["report"]["mrna"][field] = json!(value);
+        put(root.path(), &v);
+        assert_eq!(plan(root.path())["readiness"]["mrna"], false);
+    }
+}
+
+#[test]
+fn inhibitor_case_panel_rights_and_unverified_evidence() {
+    let root = case_root();
+    let mut v = lecture();
+    let paper = &mut v["sources"][2];
+    paper["rights"] = json!("restricted");
+    paper["evidence"][0]["panel"]["oral"]["value"]["text"] = json!("HIDDEN_ORAL");
+    paper["evidence"][0]["blocks"][0]["original"] = json!("HIDDEN_BLOCK");
+    paper["evidence"][0]["lecture_notes"] = json!("HIDDEN_NOTES");
+    paper["evidence"][3]["verified"] = json!(false);
+    paper["evidence"][3]["deg"]["value"][0]["locator"] = json!("HIDDEN_DEG");
+    v["report"]["links"][3]["strength"] = json!("indirect");
+    put(root.path(), &v);
+    let held = plan(root.path());
+    assert_eq!(held["readiness"]["mrna"], false);
+    let out = save(root.path(), &held);
+    for file in held["files"].as_array().unwrap() {
+        assert!(
+            !fs::read_to_string(out.join(file["path"].as_str().unwrap()))
+                .unwrap()
+                .contains("HIDDEN")
+        );
+    }
+}
+
+fn legacy() -> Value {
+    let mut v = lecture();
+    let source = &mut v["sources"][2];
+    source.as_object_mut().unwrap().remove("tocris");
+    let experiment = source["experiments"][0].as_object_mut().unwrap();
+    experiment.remove("use_evidence");
+    experiment.remove("comparison");
+    for evidence in source["evidence"].as_array_mut().unwrap() {
+        for key in ["comparison", "gene", "panel", "deg", "deg_search"] {
+            evidence.as_object_mut().unwrap().remove(key);
+        }
+    }
+    v["report"]["mrna"].as_object_mut().unwrap().remove("gene");
+    v
+}
+
+#[test]
+fn inhibitor_case_legacy_requires_unambiguous_use_and_control() {
+    let root = case_root();
+    let v = legacy();
+    put(root.path(), &v);
+    let initial = plan(root.path());
+    assert!(has_gap(&initial, "legacy_comparison"));
+    assert_eq!(initial["readiness"]["mrna"], true);
+    for (key, value) in [
+        ("drug", json!("別薬")),
+        ("control", json!("別薬")),
+        ("sampling_minutes", json!([30, 60])),
+        ("sampling_minutes", json!([-30])),
+    ] {
+        let mut changed = v.clone();
+        changed["sources"][2]["experiments"][0]["conditions"][key]["value"] = value;
+        changed["sources"][2]["experiments"][0]["fit"] = json!("partial");
+        put(root.path(), &changed);
+        let held = plan(root.path());
+        assert!(held["selection"]["primary"].is_null(), "{key}");
+        assert_eq!(held["readiness"]["mrna"], false);
+    }
+}
+
+#[test]
+fn inhibitor_case_legacy_split_chain_cannot_pass() {
+    let root = case_root();
+    for across_papers in [true, false] {
+        let mut v = legacy();
+        if across_papers {
+            second_paper(&mut v);
+            v["sources"][2]["experiments"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("use_evidence");
+            v["report"]["links"][3]["evidence"] = json!(["other-rna"]);
+        } else {
+            let mut second = v["sources"][2]["experiments"][0].clone();
+            second["id"] = json!("second");
+            v["sources"][2]["experiments"]
+                .as_array_mut()
+                .unwrap()
+                .push(second);
+            v["sources"][2]["evidence"][3]["experiment"] = json!("second");
+        }
+        put(root.path(), &v);
+        let held = plan(root.path());
+        assert!(held["selection"]["primary"].is_null());
+        assert_eq!(held["readiness"]["mrna"], false);
+    }
+}
+
+#[test]
+fn inhibitor_case_unchecked_and_contradictory_readings() {
+    let root = case_root();
+    let mut v = lecture();
+    v["sources"][2]["evidence"][2]["gene"] = json!("別の架空遺伝子");
+    put(root.path(), &v);
+    assert_eq!(plan(root.path())["readiness"]["mrna"], false);
+    let mut v = lecture();
+    v["sources"][2]["experiments"][0]["conditions"]["addition_minute"] =
+        json!({"status":"not_checked"});
+    put(root.path(), &v);
+    assert!(plan(root.path())["selection"]["primary"].is_null());
+    let mut v = lecture();
+    v["sources"][2]["experiments"][0]["conditions"]["removal_minute"] =
+        json!({"status":"observed","value":20});
+    put(root.path(), &v);
+    assert!(failed(run(root.path(), &["plan", "demo"])).contains("duration_minutes"));
+    let mut v = lecture();
+    v["sources"][2]["evidence"][0]["panel"]["legend"]["value"]["locator"] = json!("");
+    put(root.path(), &v);
+    failed(run(root.path(), &["plan", "demo"]));
+}
+
+#[test]
+fn inhibitor_case_deg_optional_but_direct_gene_identification_required() {
+    let root = case_root();
+    let mut v = lecture();
+    v["sources"][2]["evidence"][3]["deg"] = json!({"status":"unreported"});
+    put(root.path(), &v);
+    let without_deg = plan(root.path());
+    assert!(has_gap(&without_deg, "deg_missing"));
+    assert_eq!(without_deg["readiness"]["mrna"], true);
+    let mut indirect = v["sources"][2]["evidence"][3].clone();
+    indirect["id"] = json!("mention");
+    indirect["strength"] = json!("indirect");
+    v["sources"][2]["evidence"]
+        .as_array_mut()
+        .unwrap()
+        .push(indirect);
+    v["sources"][2]["evidence"][3]
+        .as_object_mut()
+        .unwrap()
+        .remove("gene");
+    v["report"]["links"][3]["evidence"] = json!(["rna", "mention"]);
+    put(root.path(), &v);
+    let held = plan(root.path());
+    assert!(has_gap(&held, "mrna_outcome_unconfirmed"));
+    assert_eq!(held["readiness"]["mrna"], false);
+    let mut v = lecture();
+    v["sources"][2]["evidence"][3]["deg"]["status"] = json!("not_checked");
+    put(root.path(), &v);
+    failed(run(root.path(), &["plan", "demo"]));
+}
+
+#[test]
+fn inhibitor_case_background_preference_and_eligibility() {
+    let root = case_root();
+    let mut v = lecture();
+    second_paper(&mut v);
+    v["sources"][3]["role"] = json!("background");
+    v["sources"][3]["experiments"][0]["fit"] = json!("partial");
+    put(root.path(), &v);
+    let listed = plan(root.path());
+    assert!(listed["selection"]["primary"]["listing"]
+        .as_str()
+        .unwrap()
+        .contains("Background References"));
+    assert_eq!(listed["readiness"]["mrna"], false);
+    v["sources"][3]["experiments"][0]["conditions"]["drug"]["value"] = json!("別薬");
+    put(root.path(), &v);
+    let fallback = plan(root.path());
+    assert_eq!(fallback["selection"]["primary"]["source_id"], "other");
+    assert!(has_gap(&fallback, "listing_unconfirmed"));
+    assert_eq!(fallback["readiness"]["mrna"], false);
+}

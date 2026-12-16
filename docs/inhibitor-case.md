@@ -1,5 +1,39 @@
 # 阻害剤 1 製品の比較と報告書 01
 
+## 一つの比較を読むための入力
+
+最初に [主論文と図を読む合成例 lecture.json](examples/inhibitor-case/inhibitors/lecture.json) を開いてください。下の手順で `demo` を `lecture` に置き換えると、主論文の選定から口頭説明、報告書まで確認できます。製品ページのパス、掲載箇所、文献番号、数値はすべて説明用の架空の値です。外部照会は行いません。空の `init` から始める場合も、この例の `sources[2]` と `report` が記入見本です。
+
+1. 製品の表示名は `product.label` に残します。品番やウェル名を含むときは薬剤名を `product.compound` に別記します。省略時はラベル全体を使います。`current.drug`、実験の `conditions.drug`、比較の `drug` を同じ表記にそろえます。標的名だけの一致や部分一致は採用しません。
+2. 一次論文は `kind: primary`。製品ページで実際に掲載を確かめたら、その論文の `tocris` に `product`（薬剤名）、`page`（Tocris 製品ページの HTTPS URL）、`locator`（欄内の項目番号など）、`verified: true` を記録します。`role` は Background References なら `background`、Citations なら `citation`。掲載確認と論文中の使用確認は別です。
+3. 一つの比較につき一つの `experiments[]` を作り、`comparison` に `drug`、`treated`（処置群名）、`control`（対照群名）、`minute`（誘導開始基準の採取時刻）を指定します。対照は `conditions.control`、時刻は `sampling_minutes` の中の一点と一致させ、`addition_minute` も記入します。`use_evidence` はこの薬剤を実際に使った Methods と結果を確認した直接根拠の ID です。各根拠に `experiment` と同じ `comparison` を記録します。図を使わない測定は `location.methods` と `location.results` を記録します。
+4. 図では `location.figure` と `location.panel` に加えて `evidence[].panel` に読解を記録します。`search` に探した範囲・手順を書き、各項目は `{"status":"observed","value":{"text":"自分の言葉での説明","locator":"図イ A 説明 第2文"}}` とします。確認して記載なしは `unreported`、未確認は `not_checked`（省略時）、該当なしは `not_applicable`。この三つでは値を入れません。少なくとも `legend`、`groups`、`observation` が確認できるまで、その図は報告の根拠に使いません。
+5. 遺伝子ごとの mRNA 予想には転写・mRNA の根拠と `report.mrna` に同じ `gene` を記録します。DEG の行で遺伝子を特定できる mRNA 根拠は行の `gene` で照合できます。任意の差次的発現（DEG）は直接測定した mRNA の根拠に `deg_search` と `deg` を置きます。`observed` の `value` は行の配列で、各行に `gene`、同一の `comparison`、`metric`（`log2_fold_change` または `fold_change`）、数値の `effect`、`direction`（`increase` または `decrease`）、`statistics`、`locator`（表・行・列など）が必要です。対照を基準にした処置群の値です。DEG がなくても mRNA 量の直接測定は記録できます。
+
+### 選定と予想の読み分け
+
+`plan` の `selection.primary` は採用した資料 ID・実験 ID・比較・薬剤使用の根拠 ID・掲載箇所です。選べなければ `null` になります。`selection.reason` と `selection.candidates` に採用・保留の理由が残ります。05 には候補ごとの比較と主論文の講義への案内、02〜04 には「主論文の講義」と「参考資料」の見出しがあります。06 で各接続を、07 で添加時期、測定、今回に当てはめられる範囲を確認できます。
+
+選定の順序は、同じ薬剤を使った確認済みの一次研究に限って、Tocris 掲載確認、条件の一致度、同じ比較の DEG の有無、直接測定の種類数、各項目を確認できた図の数です。同順位なら入力順です。掲載の優先対象は `https://www.tocris.com/products/…` または `https://tocris.com/products/…` で、掲載欄と薬剤名が対応する場合です。掲載が不明でも候補に残ります。掲載・処置・測定は入力者が原資料で確かめた記録を使います。自由記述の内容や数値を原資料と自動照合する機能はありません。
+
+同じ薬剤を使っていても、たとえば誘導前の添加時刻が違えば、主論文の実測を読めても今回の予想は保留です。`readiness` は、製品表示の確認、比較条件の一致、各段階の直接測定と適用評価、予想の記入を別途チェックします。根拠 ID が一つでも主比較から外れればその接続は保留になります。別論文の補足表、同一論文の別群・別時点、タンパク質量だけで転写や mRNA の穴は埋められません。
+
+旧 v1 の比較指定がない実験は、同じ薬剤の使用を条件と直接測定の Methods・結果から確かめられ、対照・採取時点が一意で候補が競合しない場合に限って読み込みます。旧例の互換のため、条件が全面一致し、採取内容を記録して数値時刻を `not_applicable` とした場合は、対照も双方 `not_applicable` の記録を許容します。個別照合できない点は `legacy_comparison` として表示します。新しい記録では必ず群と採取時刻を指定してください。
+
+### 図の項目
+
+| 確かめること | `panel` 内のフィールド |
+| --- | --- |
+| 問い、目的、群 | `question`、`purpose`、`groups` |
+| 軸、値、単位、記号、色、尺度 | `x_axis`、`y_axis`、`values`、`units`、`symbols`、`color_key`、`scale_reference` |
+| 正規化、標本数、統計、判定基準 | `normalization`、`sample_size`、`statistics`、`cutoffs` |
+| 本文、図説明、補足資料 | `methods`、`results`、`legend`、`supplement_figure`、`supplement_table`、`supplement_row` |
+| 観察、著者の解釈、限界、口頭説明 | `observation`、`interpretation`、`limitations`、`oral` |
+
+観察と解釈は自分の言葉で別々に書きます。引用・訳は下記の `blocks` に限ります。`oral` は講義メモと同じ収録制限を受けます。未確認の根拠の図解・DEG・講義メモは出力されません。
+
+## 比較を保留する例
+
 [合成例の全入力 JSON](examples/inhibitor-case/inhibitors/demo.json) に、増殖中に薬剤を添加した今回の実験と、同じ細胞モデルで培地だけを切り替えた架空の一次研究を収録しています。試料・ラン ID、文献、製品はすべて架空です。例ではキナーゼ活性とタンパク質を測定した箇所を追えます。今回の曝露と mRNA の方向は保留になります。
 
 ## 合成例から始める

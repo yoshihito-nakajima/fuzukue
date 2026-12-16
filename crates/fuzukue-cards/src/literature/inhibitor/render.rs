@@ -65,9 +65,9 @@ pub(super) fn files(
         overview(case, Role::Background),
         overview(case, Role::Citation),
         overview(case, Role::Basic),
-        comparison(case),
+        comparison(case, assessment),
         mechanism(case, index, assessment),
-        report(case, index, assessment),
+        report(case, assessment),
     ];
     let mut files = BTreeMap::new();
     let mut sections = Vec::new();
@@ -90,7 +90,7 @@ pub(super) fn files(
                     markdown(&source_details(source))
                 )?;
                 for evidence in &source.evidence {
-                    let section = evidence_section(source, evidence);
+                    let section = evidence_section(source, evidence, assessment);
                     writeln!(
                         md,
                         "### {}\n\n{}\n",
@@ -131,11 +131,12 @@ pub(super) fn files(
             notes: None,
         });
     }
-    sections.extend(
-        case.sources
+    sections.extend(case.sources.iter().flat_map(|source| {
+        source
+            .evidence
             .iter()
-            .flat_map(|source| source.evidence.iter().map(|e| evidence_section(source, e))),
-    );
+            .map(|e| evidence_section(source, e, assessment))
+    }));
     let study = Study {
         version: 1,
         id: name,
@@ -209,6 +210,9 @@ fn product(case: &Case, index: &EvidenceIndex<'_>) -> String {
     };
     let mut body = format!("製品ラベル：{}\n製造元：{}\n表示・検討対象の標的：{}\n\n製造元の記載と研究の根拠を個別にたどる。実験のストック濃度・最終濃度は条件欄に記録した値を用いる。",
         show(&case.product.label), show(&case.product.manufacturer), show(&case.product.target));
+    if let Some(compound) = &case.product.compound {
+        write!(body, "\n照合に使う薬剤名：{compound}").unwrap();
+    }
     if case.product.claims.is_empty() {
         body.push_str("\n\n製造元の記載に紐づく根拠は未登録。");
     }
@@ -330,9 +334,21 @@ fn trace(source: &Source, evidence: &Evidence) -> String {
     )
 }
 
-fn evidence_section(source: &Source, evidence: &Evidence) -> Section {
+fn evidence_section(source: &Source, evidence: &Evidence, assessment: &Assessment<'_>) -> Section {
+    let selected = assessment
+        .selection
+        .primary
+        .as_ref()
+        .is_some_and(|p| p.contains(source, evidence));
+    let scope = if selected {
+        "主論文の講義"
+    } else if source.kind == SourceKind::Manufacturer {
+        "製品表示"
+    } else {
+        "参考資料（主比較の外）"
+    };
     let mut lecture = format!(
-        "{}\n\n{}\n\n評価対象：{}",
+        "{scope}\n{}\n\n{}\n\n評価対象：{}",
         trace(source, evidence),
         source_details(source),
         evidence.measure.label()
@@ -346,12 +362,38 @@ fn evidence_section(source: &Source, evidence: &Evidence) -> Section {
         .unwrap();
     }
     if evidence.verified {
+        if let Some(c) = &evidence.comparison {
+            write!(lecture, "\n{}", c.display()).unwrap();
+        }
         write!(
             lecture,
             "\n\n要約（入力者の言葉）\n{}",
             present(&evidence.summary).unwrap()
         )
         .unwrap();
+        if let Some(panel) = &evidence.panel {
+            write!(
+                lecture,
+                "\n\n図を読む\n{}",
+                panel.display(evidence.may_reproduce(source))
+            )
+            .unwrap();
+        }
+        if let Some(gene) = &evidence.gene {
+            write!(lecture, "\n遺伝子　{gene}").unwrap();
+        }
+        if evidence.measure == Measure::Mrna {
+            let rows = evidence.deg.show(|rows| {
+                rows.iter()
+                    .map(|row| row.display())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+            write!(lecture, "\n差次的発現（DEG）　{rows}").unwrap();
+            if let Some(search) = &evidence.deg_search {
+                write!(lecture, "\n調べた範囲　{search}").unwrap();
+            }
+        }
     } else {
         lecture.push_str("\n\n本文確認待ち。");
     }
@@ -402,8 +444,8 @@ fn evidence_section(source: &Source, evidence: &Evidence) -> Section {
     );
     Section {
         id: format!("evidence-{}", evidence.id),
-        chapter: format!("根拠資料／{}", source.role.label()),
-        title: format!("{} ［{}］", evidence.measure.label(), evidence.id),
+        chapter: format!("{scope}／{}", source.role.label()),
+        title: format!("{scope}　{} ［{}］", evidence.measure.label(), evidence.id),
         source: StudySource {
             title: attribution,
             location: evidence.location.display(),
@@ -438,13 +480,47 @@ fn drug_comparison(a: &Conditions, b: &Conditions) -> &'static str {
     }
 }
 
-fn comparison(case: &Case) -> String {
-    let mut body = String::from("時刻は分化誘導開始を 0 分とする。負の値は誘導前、正の値は誘導後。曝露時間は長さ。\n比較は入力値の表記に基づく。洗浄・除去や継続曝露は、それぞれの記録を参照。");
+fn comparison(case: &Case, assessment: &Assessment<'_>) -> String {
+    let mut body = assessment.selection.description();
+    if let Some(primary) = &assessment.selection.primary {
+        write!(body, "\n\n主論文の講義は「{}」にあります。まず薬剤を加えた時刻と対照群を確かめてから、図の左右や色がどの群を表すかを読みます。", primary.source.role.label()).unwrap();
+        for e in primary.evidence() {
+            write!(
+                body,
+                "\n［{}］{}　{}",
+                e.id,
+                e.measure.label(),
+                e.location.display()
+            )
+            .unwrap();
+        }
+    }
+    body.push_str("\n\n選んだ理由と候補ごとの確認結果\n掲載確認、条件の一致度、同じ比較の DEG、直接測定の種類、確認済みの図の順に比べました。");
+    for candidate in &assessment.selection.candidates {
+        write!(
+            body,
+            "\n［{}／{}］{}",
+            candidate.source_id, candidate.experiment_id, candidate.reason
+        )
+        .unwrap();
+    }
+    body.push_str("\n\n");
+    body.push_str("時刻は分化誘導開始を 0 分とする。負の値は誘導前、正の値は誘導後。曝露時間は長さ。\n比較は入力値の表記に基づく。洗浄・除去や継続曝露は、それぞれの記録を参照。");
     let current = case.current.rows();
     let mut count = 0;
     for source in &case.sources {
         for exp in &source.experiments {
             count += 1;
+            let selected = assessment
+                .selection
+                .primary
+                .as_ref()
+                .is_some_and(|p| p.source.id == source.id && p.exp.id == exp.id);
+            body.push_str(if selected {
+                "\n\n主論文の比較"
+            } else {
+                "\n\n参考資料の条件"
+            });
             let paper = exp.conditions.rows();
             let assessed = fit(&case.current, exp);
             write!(
@@ -496,6 +572,7 @@ fn comparison(case: &Case) -> String {
 
 fn mechanism(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>) -> String {
     let mut body = String::from("報告書 01 の根拠の連鎖\n製品表示、標的活性、下流応答、タンパク質、転写、mRNA 量、分化の表現型はそれぞれ測定・記載の対象が異なる。根拠の強さは各資料内の測定と今回への適用で個別に示す。");
+    write!(body, "\n\n{}", assessment.selection.description()).unwrap();
     for step in Step::ORDER {
         let checked = &assessment.links[&step];
         write!(body, "\n\n{}", step.label()).unwrap();
@@ -509,14 +586,31 @@ fn mechanism(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>
             if !checked.trace_ready && link.strength != Strength::Unknown {
                 write!(body, "（入力時の評価：{}）", link.strength.label()).unwrap();
             }
-            if checked.show_reasoning && (checked.trace_ready || link.strength != Strength::Direct)
-            {
+            if checked.trace_ready {
                 if let Some(reasoning) = present(&link.reasoning) {
                     write!(body, "\n{reasoning}").unwrap();
                 }
             }
             for id in &link.evidence {
                 let (source, evidence) = index[id.as_str()];
+                if !assessment
+                    .selection
+                    .primary
+                    .as_ref()
+                    .is_some_and(|p| p.contains(source, evidence))
+                {
+                    if let Some(exp) = experiment(source, evidence) {
+                        write!(
+                            body,
+                            "\n採用外［{id}］今回への適用：{}",
+                            fit(&case.current, exp).label()
+                        )
+                        .unwrap();
+                    } else {
+                        write!(body, "\n採用外［{id}］実験の対応が未確認").unwrap();
+                    }
+                    continue;
+                }
                 write!(
                     body,
                     "\n{}／対象：{}",
@@ -565,50 +659,54 @@ fn mechanism(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>
     body
 }
 
-fn report(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>) -> String {
+fn report(case: &Case, assessment: &Assessment<'_>) -> String {
     let mut body = format!("報告書 01　{}", case.title);
     for (label, id) in [("試料 ID", &case.sample_id), ("実験ラン ID", &case.run_id)] {
         if let Some(id) = present(id) {
             write!(body, "\n{label}：{id}").unwrap();
         }
     }
-    write!(body, "\n\n今回の処置。{}", treatment(&case.current)).unwrap();
+    write!(body, "\n\n今回の処置\n{}", treatment(&case.current)).unwrap();
     let current_rows = case.current.rows();
-    let primary = index
-        .values()
-        .filter(|(source, evidence)| {
-            source.kind == SourceKind::Primary
-                && evidence.verified
-                && evidence.location.traceable()
-                && experiment(source, evidence).is_some()
-        })
-        .min_by_key(|(source, evidence)| {
-            let comparable_model = experiment(source, evidence).is_some_and(|exp| {
-                model_comparison(&current_rows, &exp.conditions.rows()) == "モデル条件は一致"
-            });
-            (
-                evidence.measure != Measure::TargetActivity,
-                !comparable_model,
-            )
-        });
-    if let Some((source, evidence)) = primary {
-        let exp = experiment(source, evidence).unwrap();
+    write!(
+        body,
+        "\n{}\n\n{}",
+        addition(&case.current),
+        assessment.selection.description()
+    )
+    .unwrap();
+    if let Some(primary) = &assessment.selection.primary {
+        let (source, exp, evidence) = (primary.source, primary.exp, primary.anchor);
+        if let Some(listing) = &primary.listing {
+            write!(body, "\n掲載箇所　{listing}").unwrap();
+        }
         write!(
             body,
-            "\n\n先行実験。{} ［{}／{}］の {}（{}）。{}\n{}。測定：{}。",
-            source.title,
-            source.id,
-            evidence.id,
+            "\n\n先行実験　{}（{}）\n{}\n{}",
             exp.title,
-            evidence.location.display(),
-            treatment(&exp.conditions),
             attribution(source),
-            evidence.measure.label()
+            evidence.location.display(),
+            treatment(&exp.conditions)
         )
         .unwrap();
-        if let Some(summary) = present(&evidence.summary) {
-            let first_paragraph = summary.split("\n\n").next().unwrap_or(summary);
-            write!(body, "\n確認した内容：{first_paragraph}").unwrap();
+        write!(body, "\n先行実験では、{}", addition(&exp.conditions)).unwrap();
+        if present(&source.pmid).is_none() {
+            body.push_str("\nPMID は未確認です。");
+        }
+        if let (Some(now), Some(prior)) = (
+            case.current.addition_minute.observed(),
+            exp.conditions.addition_minute.observed(),
+        ) {
+            let difference = i64::from(*now) - i64::from(*prior);
+            if difference != 0 {
+                write!(
+                    body,
+                    "\n今回は先行実験より {} 分{}加えています。",
+                    difference.abs(),
+                    if difference < 0 { "早く" } else { "遅く" }
+                )
+                .unwrap();
+            }
         }
         let b = exp.conditions.rows();
         write!(
@@ -619,9 +717,7 @@ fn report(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>) -
             fit(&case.current, exp).label()
         )
         .unwrap();
-        let differences = differing_rows(&current_rows, &b)
-            .take(3)
-            .collect::<Vec<_>>();
+        let differences = differing_rows(&current_rows, &b).collect::<Vec<_>>();
         for (a, b) in &differences {
             write!(
                 body,
@@ -633,22 +729,65 @@ fn report(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>) -
         if !differences.is_empty() {
             body.push_str("\n全項目は 05 の比較を参照。");
         }
-        let measured: Vec<_> = source
-            .evidence
-            .iter()
-            .filter(|e| e.verified && e.experiment.as_deref() == Some(exp.id.as_str()))
-            .map(|e| format!("{} ［{}］", e.measure.label(), e.id))
-            .collect();
-        write!(
-            body,
-            "\nこの先行実験で確認した測定項目は {}。",
-            measured.join("、")
-        )
-        .unwrap();
+        body.push_str("\n\n同じ比較で確認したこと");
+        for e in primary.evidence() {
+            write!(
+                body,
+                "\n{}（{}）［{}／{}］　{}",
+                e.measure.label(),
+                e.strength.label(),
+                e.id,
+                e.location.display(),
+                present(&e.summary).unwrap()
+            )
+            .unwrap();
+            for row in e.deg.observed().into_iter().flatten() {
+                write!(body, "\nDEG の実測　{}", row.display()).unwrap();
+            }
+        }
+        if !primary.evidence().any(|e| e.deg.observed().is_some()) {
+            body.push_str("\nこの比較で示せる DEG はありません。発現差がないとは言えません。");
+        }
     } else {
-        body.push_str("\n\n比較対象として図または Methods に紐づけられる確認済みの一次研究実験は不足している。");
+        body.push_str("\n\n参考資料（先行実験の候補。報告の根拠には使いません）");
+        for source in case
+            .sources
+            .iter()
+            .filter(|s| s.kind == SourceKind::Primary)
+        {
+            for e in source
+                .evidence
+                .iter()
+                .filter(|e| e.verified && e.location.traceable())
+            {
+                write!(
+                    body,
+                    "\n{} ［{}］{}、{}。",
+                    attribution(source),
+                    e.id,
+                    e.location.display(),
+                    e.measure.label()
+                )
+                .unwrap();
+            }
+        }
     }
-    body.push_str("\n\n標的活性の測定から転写や mRNA 量の方向を判断するには下流応答と転写の根拠が要る。分化は表現型の測定を別にたどる。");
+    body.push_str("\n\n作用機序と今回への見通し");
+    for step in Step::ORDER {
+        let checked = &assessment.links[&step];
+        if let Some(link) = checked.link.filter(|_| checked.trace_ready) {
+            write!(
+                body,
+                "\n{}（{}）　{} ［{}］",
+                step.label(),
+                link.strength.label(),
+                present(&link.reasoning).unwrap(),
+                link.evidence.join("、")
+            )
+            .unwrap();
+        }
+    }
+    body.push_str("\n\n標的の働きやタンパク質の量だけでは、mRNA が増えるか減るかはわかりません。下流の反応、転写、残った mRNA の量を順に確かめます。分化については、細胞に現れた変化を別に見ます。");
     for (label, prediction, ready) in [
         ("mRNA", &case.report.mrna, assessment.mrna_ready),
         (
@@ -715,10 +854,24 @@ fn report(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>) -
     body
 }
 
+fn addition(conditions: &Conditions) -> String {
+    match conditions.addition_minute.observed().copied() {
+        Some(0) => "分化誘導の開始と同時に加えています。".into(),
+        Some(n) if n < 0 => format!("分化誘導を始める {} 分前に加えています。", n.unsigned_abs()),
+        Some(n) => format!("分化誘導を始めた {} 分後に加えています。", n),
+        None => "誘導開始から何分離れていたかは確定できません。".into(),
+    }
+}
+
 fn treatment(conditions: &Conditions) -> String {
     let keys = [
         "drug",
         "medium",
+        "control",
+        "final_concentration",
+        "duration_minutes",
+        "removal_minute",
+        "sampling_minutes",
         "addition_stage",
         "addition_timing",
         "addition_minute",
@@ -729,10 +882,15 @@ fn treatment(conditions: &Conditions) -> String {
         .rows()
         .into_iter()
         .filter(|row| keys.contains(&row.key))
-        .map(|row| format!("{}は{}", row.label, row.display))
+        .map(|row| {
+            format!(
+                "{}　{}",
+                row.label,
+                row.display.trim_start_matches("確認済み：")
+            )
+        })
         .collect::<Vec<_>>()
-        .join("、")
-        + "。"
+        .join("\n")
 }
 
 fn attribution(source: &Source) -> String {
@@ -787,6 +945,14 @@ fn gap_text(gap: &Gap) -> String {
         }
     };
     let detail = match gap.code {
+        "comparison_mismatch" => "実験の比較と対応しない",
+        "legacy_comparison" => "旧形式のため群と時点の個別照合なし",
+        "panel_unchecked" | "listing_unconfirmed" => "未確認",
+        "panel_unreported" => "確認した範囲に記載なし",
+        "panel_required" | "panel_missing" => "図の説明・群・観察の確認が必要",
+        "link_outside_comparison" => "主比較以外または確認不足の根拠を含む",
+        "mrna_outcome_unconfirmed" => "遺伝子または方向を実測と照合できない",
+        "deg_missing" => "この比較で使える差次的発現の記録なし",
         "condition_unreported" => "記載なし",
         "label_evidence_unverified" | "evidence_unverified" | "condition_unchecked" => "未確認",
         "link_has_unverified_evidence" => "未確認の資料を含む",
