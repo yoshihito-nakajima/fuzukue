@@ -126,7 +126,7 @@ pub(super) fn watch(
             return;
         };
         loop {
-            let reply = async {
+            let mut reply = async {
                 // Connect first. A final vote is made from fresh UI state and
                 // held only on this authenticated, short-lived connection.
                 let mut stream = restart::connect(address).await?;
@@ -185,6 +185,17 @@ pub(super) fn watch(
                 }
             }
             .await;
+            // Keep votes compatible with older relays. Only request an optional
+            // job ID while waiting, and never replace the vote with a poll.
+            if let Ok((_, state)) = &mut reply {
+                if state.work && (state.phase == Phase::Waiting || state.completed.is_some()) {
+                    if let Ok((_, detail)) = restart::poll_jobs(address).await {
+                        if detail.ticket == state.ticket && detail.challenge == state.challenge {
+                            state.waiting_job = detail.waiting_job;
+                        }
+                    }
+                }
+            }
             // Hosts predating the HEAD capability still offer normal updates.
             let current = match &reply {
                 Ok((image, _)) => Some(image.clone()),
@@ -216,6 +227,10 @@ pub(super) fn watch(
                                 notice.offer = Some(image.clone());
                                 apply = true;
                             }
+                        } else if progress.phase == Phase::Local {
+                            // A local action won the race with this HEAD request.
+                            notice.request = None;
+                            notice.message = Some("dev-head-local");
                         } else if request.ticket != progress.ticket
                             || image != &request.base
                             || (request.sent
@@ -295,15 +310,7 @@ impl Client {
             || self.selected.as_ref().and_then(|id| self.drafts.get(id))
                 .is_some_and(|draft| self.compacting(draft))
             || self.transcript.as_ref().is_some_and(|thread| thread.active)
-            || self.open_work["jobs"].as_array().is_some_and(|jobs| {
-                jobs.iter().any(|job| {
-                    job["open"] != false
-                        && matches!(
-                            job["state"].as_str(),
-                            Some("queued" | "waiting_dependency" | "dependency_held" | "running" | "cancelling" | "approval")
-                        )
-                })
-            })
+            || self.dev_waiting_job().is_some()
         {
             return Hold::Work;
         }
@@ -413,7 +420,7 @@ impl Client {
         let rollback = notice.offer.as_ref().is_some_and(|image| image.rollback);
         let title = self.locale.text(if notice.busy {
             "fuzukue-client-update-downloading"
-        } else if notice.message == Some("dev-head-current") {
+        } else if matches!(notice.message, Some("dev-head-current" | "dev-head-local")) {
             "dev-title"
         } else if notice.message == Some("dev-client-protected") {
             "fuzukue-client-update-deferred-title"
@@ -484,6 +491,7 @@ mod tests {
             peer: Hold::Offline,
             host: Hold::Offline,
             work: true,
+            waiting_job: None,
             commit: None,
             compiled: 0,
             errors: 0,

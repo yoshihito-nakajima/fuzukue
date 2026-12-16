@@ -319,6 +319,58 @@ pub(crate) async fn run_worker(server: &Server, job: &WorkerJob, pause: watch::R
     }
 }
 
+// Only reconcile a submission or follow a worker here. In particular, never
+// abandon an integration, integration retry or publication on a lost reply.
+async fn retry_cancellation(
+    server: &Server,
+    job: &WorkerJob,
+    remote_id: Option<&str>,
+    failures: &mut usize,
+    error: anyhow::Error,
+) -> Result<bool> {
+    const BACKOFF: [u64; 3] = [1, 2, 4];
+    let reason = if missing_job(&error) {
+        match remote_id {
+            Some(id) => format!("Cancelled locally because Toryo no longer has job {id} (NotFound)."),
+            None => "Cancelled locally because Toryo could not find the pending submission (NotFound).".into(),
+        }
+    } else {
+        if !bridge_unavailable(&error) || !server.store.worker_cancelled(&job.id)? {
+            return Err(error);
+        }
+        if let Some(&delay) = BACKOFF.get(*failures) {
+            *failures += 1;
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            return Ok(true);
+        }
+        format!(
+            "Cancelled locally after {} failed Toryo bridge attempts. Remote cancellation could not be confirmed ({}).",
+            BACKOFF.len() + 1, error.root_cause(),
+        )
+    };
+    complete(server, job, "cancelled", &reason, None, None, None)?;
+    eprintln!("fuzukue-server worker {}: {reason}", job.id);
+    Ok(false)
+}
+
+fn missing_job(error: &anyhow::Error) -> bool {
+    // A missing local executable or socket is a transport failure. Only
+    // Toryo can confirm that the remote job is absent.
+    error.downcast_ref::<RemoteError>().is_some_and(|e| e.kind() == "NotFound")
+}
+
+fn bridge_unavailable(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error.is::<tokio::time::error::Elapsed>()
+        || error.downcast_ref::<RemoteError>().is_some_and(|e| e.kind() == "Unavailable")
+        || error.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(
+            e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted | ErrorKind::ConnectionRefused
+                | ErrorKind::BrokenPipe | ErrorKind::TimedOut | ErrorKind::NotConnected
+                | ErrorKind::NotFound | ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable
+        ))
+}
+
 async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver<bool>) -> Result<()> {
     let turn = server.store.worker_origin(job)?;
     let spec: Delegate = serde_json::from_str(&job.spec)?;
@@ -326,7 +378,7 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
         serde_json::from_str(remote)?
     } else {
         if server.store.worker_cancelled(&job.id)? {
-            return complete(server, job, "cancelled", "", None, None, None);
+            return complete(server, job, "cancelled", "Cancelled before submission to Toryo.", None, None, None);
         }
         let mut automatic = None;
         let prepared = if job.resolves_job.is_some() {
@@ -463,14 +515,22 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
         // On restart or after a transfer, fence any obsolete request using
         // the same request ID. Reconcile a lost receipt without resubmitting.
         let receipt = if remote.submission_cancelled(&server.store, job)? {
-            route
-                .agent(remote.submission(true), "agent_submission")
-                .await?
+            let mut failures = 0;
+            loop {
+                match route.agent(remote.submission(true), "agent_submission").await {
+                    Ok(receipt) => break receipt,
+                    Err(error) => {
+                        if !retry_cancellation(server, job, None, &mut failures, error).await? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
         } else {
             route.agent(remote.submission(false), "accepted").await?
         };
         if receipt.is_null() {
-            return complete(server, job, "cancelled", "", None, None, None);
+            return complete(server, job, "cancelled", "Toryo confirmed the submission was absent.", None, None, None);
         }
         remote.overview.observe_state(&json!("Queued"));
         remote.job = Some(text_field(&receipt["accepted"], "id")?.to_owned());
@@ -494,12 +554,12 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
             return Ok(());
         }
         if !decision.current(&server.store, job)? {
-            cancel_remote(&route, &remote.request, &remote_id).await?;
+            send_cancel(&route, &remote.request, &remote_id).await?;
         } else if let Err(error) = route.agent(json!({
             "op":"start_directory_job", "job":remote_id, "directory":decision.scope,
         }), "directory_job_started").await {
             if error.is::<RemoteError>() && !retry(&error) {
-                cancel_remote(&route, &remote.request, &remote_id).await?;
+                send_cancel(&route, &remote.request, &remote_id).await?;
             }
             return Err(error);
         }
@@ -508,23 +568,33 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
         return integrate(server, job, &mut remote, &route, &remote_id).await;
     }
     if remote.publication_report.is_none() {
-        if !follow(server, &turn, job, &mut remote, &route, &remote_id, pause).await? {
-            return Ok(());
-        }
-        // Close admission before checking the queue. A racing instruction
-        // must either be counted or be refused to its sender.
-        remote.input_closed = true;
-        let mut receipts = Vec::new();
-        if !remote.pending_instructions.is_empty() {
-            // Stream expiry or a lost receipt can hide a delivery event.
-            if let Ok(status) = route.agent(json!({"op":"status","job":remote_id}), "agent_status").await {
-                receipts = remote.reconcile_inputs(&job.id, &status);
+        let mut failures = 0;
+        let result = loop {
+            let error = match follow(server, &turn, job, &mut remote, &route, &remote_id, pause.clone()).await {
+                Ok(false) => return Ok(()),
+                Ok(true) => {
+                    // Close admission before checking the queue. A racing instruction
+                    // must either be counted or be refused to its sender.
+                    remote.input_closed = true;
+                    let mut receipts = Vec::new();
+                    if !remote.pending_instructions.is_empty() {
+                        // Stream expiry or a lost receipt can hide a delivery event.
+                        if let Ok(status) = route.agent(json!({"op":"status","job":remote_id}), "agent_status").await {
+                            receipts = remote.reconcile_inputs(&job.id, &status);
+                        }
+                    }
+                    save(server, job, &remote, &receipts)?;
+                    match route.agent(json!({"op":"result","job":remote_id}), "agent_result").await {
+                        Ok(result) => break result,
+                        Err(error) => error,
+                    }
+                }
+                Err(error) => error,
+            };
+            if !retry_cancellation(server, job, Some(&remote_id), &mut failures, error).await? {
+                return Ok(());
             }
-        }
-        save(server, job, &remote, &receipts)?;
-        let result = route
-            .agent(json!({"op":"result","job":remote_id}), "agent_result")
-            .await?;
+        };
         let outcome = worker_outcome(&result);
         let had_saved_worker_output = remote.has_saved_worker_output;
         remote.has_saved_worker_output |= has_saved_worker_output(&result);
@@ -1125,14 +1195,14 @@ fn requires_test(configured: bool, changed: &Value) -> bool {
     configured && changed != false
 }
 
-async fn cancel_remote(route: &Toryo, request: &str, remote_id: &str) -> Result<()> {
-    let result = route.agent(json!({
+async fn send_cancel(route: &Toryo, request: &str, remote_id: &str) -> Result<()> {
+    match route.agent(json!({
         "op":"cancel","request":format!("{request}-cancel"),"job":remote_id,
-    }), "accepted").await;
-    if let Err(error) = result {
-        if !is_closed(&error) { return Err(error); }
+    }), "accepted").await {
+        Ok(_) => Ok(()),
+        Err(error) if is_closed(&error) => Ok(()),
+        Err(error) => Err(error),
     }
-    Ok(())
 }
 
 async fn follow(
@@ -1147,6 +1217,12 @@ async fn follow(
     if *pause.borrow() {
         return Ok(false);
     }
+    // A resumed stream can close before the first tick. Send the idempotent
+    // cancellation first, including for checkpoints from older servers.
+    let mut cancellation_sent = remote.submission_cancelled(&server.store, job)?;
+    if cancellation_sent {
+        send_cancel(route, &remote.request, remote_id).await?;
+    }
     let mut stream = route.events(remote_id, remote.after).await?;
     let pause = async move {
         if pause.wait_for(|&paused| paused).await.is_err() {
@@ -1157,7 +1233,6 @@ async fn follow(
     let mut tick = interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut controls = server.store.subscribe_worker_controls();
-    let mut cancellation_sent = false;
     let poll_reports = |delay| async move {
         tokio::time::sleep(delay).await;
         route.agent(json!({"op":"status","job":remote_id}), "agent_status").await
@@ -1188,12 +1263,16 @@ async fn follow(
                                     server.announce_changes();
                                 }
                             }
+                        } else if let Err(error) = status {
+                            if missing_job(&error) || (cancellation_sent && bridge_unavailable(&error)) {
+                                return Err(error);
+                            }
                         }
                         status_read.set(poll_reports(Duration::from_secs(2)));
                     }
                     _ = delivery::next_control(&mut controls, &mut tick, &job.id), if !cancellation_sent => {
                         if remote.submission_cancelled(&server.store, job)? {
-                            cancel_remote(route, &remote.request, remote_id).await?;
+                            send_cancel(route, &remote.request, remote_id).await?;
                             cancellation_sent = true;
                             continue;
                         }

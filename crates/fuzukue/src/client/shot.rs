@@ -252,7 +252,7 @@ impl Runner {
                 size: 1234, promotion: 7, rollback: false,
             }, Progress {
                 phase: Phase::Idle, detail: None, ticket: [7; 16], challenge: [8; 16], completed: None,
-                host: Hold::Offline, peer, work: true, commit: None, log: vec![], compiled: 0, errors: 0,
+                host: Hold::Offline, peer, work: true, waiting_job: None, commit: None, log: vec![], compiled: 0, errors: 0,
             }));
             cx.notify();
         })?;
@@ -282,7 +282,19 @@ impl Runner {
             (Phase::Idle, "dev-head-promoted.png"),
             (Phase::Failed, "dev-head-error.png"),
         ] {
-            self.update(cx, |view, _, cx| {
+            self.update(cx, |view, window, cx| {
+                const JOB: &str = "job-0123456789abcdef0123456789abcdef";
+                if phase == Phase::Waiting {
+                    view.work_watch = None;
+                    view.set_open_work(serde_json::json!({"jobs":[{
+                        "id": JOB, "text":"更新前のテストを実行", "state":"cancelling", "open":true
+                    }]}));
+                    assert_eq!(view.dev_hold(window, cx), Hold::Work);
+                } else {
+                    view.set_open_work(serde_json::json!({"jobs":[]}));
+                    assert_eq!(view.dev_hold(window, cx), Hold::Draft);
+                }
+                let peer = view.dev_hold(window, cx);
                 let notice = &mut view.client_update.dev;
                 if phase == Phase::Failed {
                     let snapshot = notice.snapshot.take();
@@ -293,7 +305,9 @@ impl Runner {
                 state.phase = phase;
                 state.completed = None;
                 state.host = Hold::Saving;
+                state.peer = peer;
                 state.work = true;
+                state.waiting_job = (phase == Phase::Waiting).then(|| JOB.into());
                 state.commit = Some("f28cc0a7".repeat(5));
                 state.compiled = 125;
                 state.errors = u32::from(phase == Phase::Failed);
@@ -325,7 +339,9 @@ impl Runner {
             state.errors = 0;
             state.host = view.dev_hold(window, cx);
             state.peer = Hold::Window;
-            let mut host = crate::developer::Panel::fixture("ready", "", Some("origin/main"));
+            state.waiting_job = Some("agent-0123456789abcdef".into());
+            let mut host =
+                crate::developer::Panel::fixture("ready", "", Some("origin/main"), "cfa33c124a");
             host.progress = Some(state);
             view.developer = Some(host);
             cx.notify();
@@ -357,6 +373,19 @@ impl Runner {
             cx.notify();
         })?;
         self.capture(cx, "dev-head-relay-local.png")?;
+        for (previous, file) in [
+            ("cfa33c124a", "dev-head-previous.png"),
+            ("", "dev-head-no-previous.png"),
+        ] {
+            self.update(cx, |view, _, cx| {
+                view.developer = Some(crate::developer::Panel::fixture(
+                    "running", "", Some("origin/main"), previous,
+                ));
+                cx.notify();
+            })?;
+            self.assert_visible(cx, "previous", true)?;
+            self.capture(cx, file)?;
+        }
         self.key(cx, "escape")?;
         ensure!(self.update(cx, |_, _, cx| input.read(cx).value() == "まだ送っていないメッセージ")?);
         self.update(cx, |view, window, cx| {
@@ -931,7 +960,9 @@ impl Runner {
         })?;
         self.capture(cx, "fuzukue-client-thread-switch.png")?;
         self.update(cx, |view, _, cx| {
-            view.developer = Some(crate::developer::Panel::fixture("running", "", Some("origin/main")));
+            view.developer = Some(crate::developer::Panel::fixture(
+                "running", "", Some("origin/main"), "cfa33c124a",
+            ));
             cx.notify();
         })?;
         self.assert_visible(cx, "developer-menu", false)?;

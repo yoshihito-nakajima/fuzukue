@@ -133,6 +133,8 @@ pub(crate) struct JobStatus {
     workspace: String,
     instruction: String,
     pub(crate) status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cancellation_reason: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     after: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -377,7 +379,8 @@ impl Store {
                         coalesce(json_extract(spec, '$.after'), '[]'),
                         coalesce(json_extract(remote, '$.blocked_by'), '[]'),
                         (SELECT json_extract(e.text, '$.text') FROM external_events e
-                         WHERE e.thread_id = job.thread_id AND e.event_key = char(0) || 'worker:overlap_warning-' || job.id)
+                         WHERE e.thread_id = job.thread_id AND e.event_key = char(0) || 'worker:overlap_warning-' || job.id),
+                        json_extract(remote, '$.cancellation_reason')
                  FROM worker_jobs job LEFT JOIN worker_job_drafts draft ON draft.job_id = job.id
                  WHERE job.thread_id = ?1 AND (?2 IS NULL OR job.id = ?2)
                  ORDER BY job.rowid DESC",
@@ -388,10 +391,10 @@ impl Store {
             let rows = stmt.query_map(params![thread, id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?, row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?, row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?, row.get::<_, String>(7)?, row.get(8)?))
+                    row.get::<_, String>(6)?, row.get::<_, String>(7)?, row.get(8)?, row.get(9)?))
             })?;
             rows.map(|row| {
-                let (job_id, workspace, instruction, status, integration, mut implementation, after, blocked, overlap_warning) = row?;
+                let (job_id, workspace, instruction, status, integration, mut implementation, after, blocked, overlap_warning, cancellation_reason) = row?;
                 let prompts = prompts.query_map([&job_id], |row| {
                     Ok(WorkerPrompt { prompt_id: row.get(0)?, kind: row.get(1)?, text: row.get(2)? })
                 })?.collect::<rusqlite::Result<_>>()?;
@@ -446,7 +449,7 @@ impl Store {
                     None
                 };
                 let worker_tests = view.as_ref().and_then(|state| state["worker_tests"].as_str()).map(str::to_owned);
-                Ok(JobStatus { job_id, workspace, instruction, status, prompts, handoff, followups,
+                Ok(JobStatus { job_id, workspace, instruction, status, cancellation_reason, prompts, handoff, followups,
                     after: serde_json::from_str(&after)?, blocked_by: serde_json::from_str(&blocked)?, overlap_warning,
                     implementation, worker_tests, integration: view,
                 })
@@ -1038,6 +1041,10 @@ impl Store {
             let completed_duration_ms = remote.as_ref()
                 .and_then(|remote| remote["overview"]["started_at_ms"].as_i64())
                 .map(|started| crate::jobs::overview::now_ms().saturating_sub(started).max(0));
+            // Keep the local reason even for resolution jobs, whose cancellation
+            // doesn't generate a desk notification. Never treat it as a result.
+            let cancellation_reason = (status == "cancelled" && result.is_none() && !report.is_empty())
+                .then_some(report);
             let Some(user_cancelled) = tx.query_row(
                 "UPDATE worker_jobs SET outcome = ?2, completed_duration_ms = ?3,
                  remote = CASE WHEN json_extract(remote, '$.integration.status') IN ('integrated', 'stopped', 'not_started')
@@ -1048,6 +1055,8 @@ impl Store {
                          'reported_outcome', json_extract(remote, '$.reported_outcome'),
                          'integration', json_remove(json_extract(remote, '$.integration'),
                              '$.report', '$.outcome', '$.legacy_failure'))
+                     WHEN ?4 IS NOT NULL THEN json_object('cancellation_reason', ?4,
+                         'reported_outcome', json_extract(remote, '$.reported_outcome'))
                      WHEN json_extract(remote, '$.reported_outcome') IS NOT NULL
                      THEN json_object('reported_outcome', json_extract(remote, '$.reported_outcome'),
                          'integration', json_object('status', 'not_applicable', 'reason', CASE
@@ -1057,7 +1066,7 @@ impl Store {
                              ELSE 'No successful, changed Git result was reported.' END))
                      ELSE NULL END
                  WHERE id = ?1 AND outcome IS NULL RETURNING cancelled",
-                params![job.id, status, completed_duration_ms],
+                params![job.id, status, completed_duration_ms, cancellation_reason],
                 |row| row.get::<_, bool>(0),
             ).optional()? else {
                 return Ok(false);
@@ -1102,7 +1111,13 @@ impl Store {
             };
             let current = !user_cancelled && !matches!(status, "cancelled" | "interrupted")
                 && followups.is_none() && !outcome.is_some_and(|o| o.kind == AgentOutcome::Blocked);
-            let may_close_todos = current && successful_result;
+            let has_worker_result = reported_outcome.is_some_and(|outcome| outcome != "unreported")
+                || snapshot.is_some()
+                || remote.as_ref().is_some_and(|checkpoint| {
+                    checkpoint["has_saved_worker_output"] == true
+                });
+            let may_close_todos = current && successful_result && cancellation_reason.is_none()
+                && (status != "failed" || has_worker_result);
             let completed_todos = todos::finish_worker_links(tx, &job.id, may_close_todos, &evidence)?;
             let open = tx.prepare(
                 "UPDATE worker_prompts SET closed = 1 WHERE job_id = ?1 AND closed = 0 RETURNING id",
@@ -2055,7 +2070,7 @@ mod tests {
         let spec = json!({"instruction": "work", "closes": [todo]});
         let (id, created) = db.delegate_with_start(&thread, "project", &spec, 4, false, None)?;
         assert!(created);
-        assert!(!db.pending_work(&Default::default(), &Default::default())?.workers);
+        assert!(db.pending_work(&Default::default(), &Default::default())?.worker.is_none());
         assert_eq!(
             db.delegate_with_start(&thread, "project", &spec, 4, false, None)?,
             (id.clone(), false),
@@ -2081,7 +2096,7 @@ mod tests {
         assert!(db.start_draft("other", &id, origin).is_err());
         assert!(db.start_draft(&thread, &id, turn.cursor).is_err());
         db.start_draft(&thread, &id, origin)?;
-        assert!(db.pending_work(&Default::default(), &Default::default())?.workers);
+        assert!(db.pending_work(&Default::default(), &Default::default())?.worker.is_some());
         assert!(db.start_draft(&thread, &id, origin).is_err());
         let job = db.active_workers()?.pop().unwrap();
         assert_eq!(db.worker_origin(&job)?.permission_mode, PermissionMode::Confirm);

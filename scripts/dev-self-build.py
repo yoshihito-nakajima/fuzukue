@@ -56,6 +56,14 @@ def private_file(path):
     return True
 
 
+def previous_version(state):
+    # Older supervisors could save two builds of one commit. Their IDs
+    # and hashes cannot tell us which different commit ran before them.
+    previous = state.get("previous")
+    if previous and previous["commit"] != (state.get("current") or {}).get("commit"):
+        return previous
+
+
 def output(*args, **kw):
     return sp.check_output(args, text=True, **kw).rstrip("\n")
 
@@ -372,6 +380,7 @@ ERROR_DETAILS = {CHECKOUT, *BUILD_ERRORS.values(), CHANGED, EXPIRED, WORKER_STOP
 # visible in the restored client's developer menu without exposing exceptions.
 SWITCH_ERRORS = {
     "queue": "Could not save the Dev restart request.",
+    "previous": "No different commit is available for rollback.",
     "verify": "Dev switch failed: build verification failed.",
     "toryo": "Dev switch failed: Toryo did not start. Check toryo.log.",
     "server": "Dev switch failed: the server did not start. Check server.log.",
@@ -518,6 +527,7 @@ class Update:
     """One session, one single-use offer. No remote input reaches request() or git()."""
     def __init__(self, dev, run, completed=None):
         self.dev = dev
+        self.run = run
         self.box = dev.box
         self.probes = [run / (name + ".probe") for name in ("fuzukue-server", "toryo-server")]
         self.phase = "local" if dev.state.get("pending") else "idle"
@@ -530,6 +540,7 @@ class Update:
         self.commit = None
         self.candidate = None
         self.work = True
+        self.waiting_job = None
         self.probe = None
         self.finished = False
         self.reserved = None
@@ -551,6 +562,7 @@ class Update:
             phase=self.phase, ticket=self.ticket, challenge=self.challenge,
             host=self.host, peer=self.peer, work=self.work, completed=self.completed,
             commit=self.commit, log=self.log, compiled=self.compiled, errors=self.errors,
+            **({"waiting_job": self.waiting_job} if self.waiting_job else {}),
             **({"detail": detail} if detail else {})))
 
     def release(self):
@@ -558,6 +570,18 @@ class Update:
             path.unlink(missing_ok=True)
         self.probe = self.reserved = None
         self.work = True
+        self.waiting_job = None
+
+    def blocking_job(self):
+        # Prefer the desk's job ID. Never forward instructions or log text.
+        for path in self.probes:
+            try:
+                with path.with_suffix(".busy").open("rb") as report:
+                    probe, _, job = report.read(128).decode("ascii").partition("\n")
+            except (OSError, UnicodeError):
+                continue
+            if probe == self.probe and re.fullmatch(r"job-[0-9a-f]{32}|(?:agent|job)-[0-9a-f]{16}", job):
+                return job
 
     def workers(self, now, reserve=False):
         # Nonces make old, missing, partial or stalled worker reports unsafe.
@@ -565,16 +589,22 @@ class Update:
             self.reserved = now
             self.probe = None
             self.work = True
+            self.waiting_job = None
         if self.probe:
             if all(path.with_suffix(".clear").is_file() and
                    path.with_suffix(".clear").read_text() == self.probe for path in self.probes):
                 self.work = False
+                self.waiting_job = None
                 if reserve:
                     return
                 self.probe = None
-            elif now - self.probe_time > 1:
-                self.work = True
-                self.probe = None
+            else:
+                job = self.blocking_job()
+                if job or now - self.probe_time > 1:
+                    self.waiting_job = job
+                    self.work = True
+                if now - self.probe_time > 1:
+                    self.probe = None
         if not self.probe:
             self.probe_time = now
             self.probe = ("hold:" if reserve else "poll:") + uuid.uuid4().hex
@@ -760,6 +790,7 @@ class Developer:
         self.head = ""
         self.remote = None
         self.queued = None
+        self.local_candidate = None
         self.update = None
         self.transition = None
         self.start_step = "verify"
@@ -801,6 +832,11 @@ class Developer:
         return "upstream" if "upstream" in names else None
 
     def status(self, phase, detail=""):
+        current = (self.state.get("current") or {}).get("commit", "")
+        previous = (previous_version(self.state) or {}).get("commit", "")
+        # The client also filters short IDs from legacy supervisors. Include
+        # enough digits to distinguish commits with the same ten-digit prefix.
+        digits = max(10, len(os.path.commonprefix([current, previous])) + 1)
         if self.update and self.update.phase not in ("idle", "failed", "local"):
             if phase in ("services", "client", "verify"):
                 self.update.show(phase)
@@ -814,7 +850,6 @@ class Developer:
             elif not detail.strip():
                 detail = UPDATE_FAILED
             elif detail in SWITCH_ERRORS.values():
-                current = (self.state.get("current") or {}).get("commit", "")
                 if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", current):
                     detail += f" Current build: {current[:10]}."
         print(phase, detail, flush=True)
@@ -822,7 +857,7 @@ class Developer:
             checkout=str(self.repo), branch=self.branch, head=self.head, source=self.source, phase=phase,
             detail=detail[:500], compiled=self.compiled, errors=self.errors, step=self.step,
             ready=(self.state.get("pending") or {}).get("commit", "")[:10],
-            previous=(self.state.get("previous") or {}).get("commit", "")[:10]))
+            previous=previous[:digits]))
 
     def inspect(self):
         self.remote = None
@@ -938,6 +973,22 @@ class Developer:
                 sp.check_call(["codesign", "--force", "--sign", "-", dest / name])
                 sp.check_call(["codesign", "--verify", dest / name])
 
+    def build_local_head(self):
+        # The profile lock and single mailbox reader serialize builds. A
+        # second click during Cargo reaches us after the first one finishes.
+        # Limit reuse to this session so a failed switch can be rebuilt.
+        candidate = self.local_candidate
+        if candidate and candidate == self.state.get("pending") and self.inspect()[1] == candidate["commit"]:
+            try:
+                self.verify(candidate)
+            except (OSError, RuntimeError):
+                pass  # A damaged candidate can still be rebuilt.
+            else:
+                self.status("ready", candidate["commit"])
+                return
+        self.build()
+        self.local_candidate = self.state["pending"]
+
     def build(self, merge=False, *, selected=None, expected_head=None):
         self.compiled = self.errors = 0
         self.step = ""
@@ -1051,17 +1102,20 @@ class Developer:
     def promote(self, version):
         old = self.state.get("current")
         if version != old:
-            # A promotion is a transition, even when rebuilding the same HEAD.
-            # Keep its direction across restarts and pending builds.
-            rollback = version == self.state.get("previous")
-            if old and not rollback and old["commit"] != version["commit"]:
+            # ZnO tracks each connected build (including new EXE hashes),
+            # while local rollback tracks changes of the full commit ID.
+            previous = previous_version(self.state)
+            same_commit = old is not None and old["commit"] == version["commit"]
+            rollback = version == previous
+            if old and not same_commit and not rollback:
                 # An older checkout or a divergent branch must not be described
                 # as a forward update. A missing history is also ambiguous.
                 try:
                     self.git("merge-base", "--is-ancestor", old["commit"], version["commit"])
                 except sp.CalledProcessError:
                     rollback = True
-            self.publish(current=version, previous=old, pending=None, next=None, switch_error=None,
+            self.publish(current=version, previous=previous if same_commit else old,
+                         pending=None, next=None, switch_error=None,
                          promotion=self.state.get("promotion", 0) + 1, rollback=rollback)
         elif self.state.get("next"):
             self.publish(next=None)
@@ -1086,16 +1140,25 @@ class Developer:
                                  rollback=self.state.get("rollback", False)))
 
     def request(self, action):
-        if self.queued:
+        if self.queued or (self.update and self.update.phase not in ("idle", "failed", "local")):
             return
+        if self.update:
+            # Keep automatic two-device consent separate from a local build.
+            # ZnO sees Local immediately, even while Cargo blocks the loop.
+            self.update.release()
+            self.update.detail = None
+            self.update.show("local")
         try:
             if action == "head":
-                self.build()
+                self.build_local_head()
             elif action in ("sync", "sync:upstream/main", "sync:origin/main"):
                 # Older clients always label their sync action upstream/main.
                 self.build(True, selected=action.partition(":")[2] or "upstream/main")
             elif action in ("pending", "previous"):
                 candidate = self.state.get(action)
+                if action == "previous" and not previous_version(self.state):
+                    self.status("error", SWITCH_ERRORS["previous"])
+                    return
                 self.step = "verify"
                 self.verify(candidate)
                 # A fresh Start Menu launch gets a new control directory and
@@ -1109,9 +1172,13 @@ class Developer:
                 self.status("close", candidate["commit"])
         except Exception as error:
             self.status("error", str(error))
+        finally:
+            if self.update and not self.queued:
+                self.update = Update(self, self.update.run)
 
     def session(self, version, *, background=False):
         self.step = ""
+        self.local_candidate = None
         self.start_step = "verify"
         folder = self.verify(version)
         instance = None
@@ -1300,14 +1367,8 @@ class Developer:
                     # consume an explicit switch on a clean exit, never a build.
                     allowed = not exited or (client is not None and client.returncode == 0
                                              and command in ("pending", "previous"))
-                    if allowed and (not self.update or self.update.phase in ("idle", "failed", "local")):
-                        if self.update:
-                            self.update.release()
-                            self.update.detail = None
-                            self.update.show("local")
+                    if allowed:
                         self.request(command)
-                        if self.update and not self.queued:
-                            self.update = Update(self, run)
                 if exited:
                     if not resident:
                         break
@@ -1396,7 +1457,12 @@ class Developer:
                 choice = "current"
         if not choice and not self.state.get("current") and not self.state.get("pending"):
             self.build()
+        if choice == "previous":
+            require(previous_version(self.state), SWITCH_ERRORS["previous"])
         choice = choice or self.state.get("next")
+        if choice == "previous" and not previous_version(self.state):
+            # An old queued duplicate must not prevent the normal launch.
+            choice = "current"
         version = self.state.get(choice) if choice else self.state.get("current") or self.state.get("pending")
         require(version, "No such developer build")
         while version and not (self.mac and self.mac.stopping()):
@@ -1436,7 +1502,7 @@ class Developer:
             # Undo an untried replacement first. Never overwrite a good version
             # until its replacement has acknowledged the connection.
             choice = "current" if self.state.get("next") in ("pending", "current") else "previous"
-            version = self.state.get(choice)
+            version = self.state.get("current") if choice == "current" else previous_version(self.state)
             require(version and launcher.is_file(), "No working developer build to roll back to")
             self.verify(version)
             print(f"Rollback on next start: {version['commit']} ({choice})")

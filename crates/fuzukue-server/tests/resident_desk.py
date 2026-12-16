@@ -872,6 +872,7 @@ project_model = "fixture-worker"
             nonlocal process
             process = subprocess.Popen([server_binary, "serve", "--home", home],
                                        env={**os.environ, "FUZUKUE_DEV_IDLE": str(dev_probe),
+                                            "FUZUKUE_MAIL_CONFIG": str(home / "mail.toml"),
                                             "PATH": str(home) + os.pathsep + os.environ["PATH"],
                                             "FUZUKUE_SERVER_CODEX": fixture.name,
                                             "FUZUKUE_SERVER_CLAUDE": str(claude)})
