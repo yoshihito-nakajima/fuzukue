@@ -45,7 +45,8 @@ The deck title is document metadata. Slide titles name PowerPoint slides and bec
 | --- | --- |
 | Coordinates | 960 × 540 points, origin at top left. Items paint in array order. Positive `rotate` turns clockwise around the box center. |
 | Style | Default background `#FFFFFF`, color `#000000`, fill `none`, size 20 pt, left aligned, regular. Colors use `#RRGGBB`. |
-| `text`, `math`, `raw` | Editable PowerPoint text and selectable PDF text. Mathematical and raw source appear literally, including any TeX commands. |
+| `text`, `raw` | Editable PowerPoint text and selectable PDF text. Raw source appears literally. |
+| `math` | Editable PowerPoint runs and selectable PDF text with smaller, raised or lowered scripts. Unsupported notation displays the whole item literally. PowerPoint keeps the exact input in the shape's alt text under `Math source`. |
 | `rect`, `arrow`, `highlight`, `note` | Native shapes with optional text. Unfilled shapes have a one-point color outline. Filled highlights use 40% opacity. Arrows point right before rotation. |
 | `group` | Each contiguous run with the same nonempty group becomes a PowerPoint group. Intervening items split a group to preserve stacking order. PDF paints the same sequence. |
 | `image` | Embedded PNG or JPEG, stretched to the box. `crop` removes fractions of the original on the left, top, right and bottom, rounded to 0.00001. An omitted or empty `src` produces an editable `[image unavailable]` label. Invalid supplied media or crop fails export. |
@@ -53,11 +54,19 @@ The deck title is document metadata. Slide titles name PowerPoint slides and bec
 
 ## Text and image fidelity
 
-PowerPoint requests Arial and Yu Gothic. The PDF uses a Japanese Type 0 font (HeiseiKakuGo-W5, Adobe-Japan1, UniJIS-UTF16-H) and an explicit ToUnicode map for search and copying. Neither output embeds font files. The viewer needs Japanese font and CMap support. Font substitution can change widths and baselines. Rare characters and emoji may be missing even when their Unicode text is recoverable. PDF bold uses a thin matching stroke.
+PowerPoint requests Arial and Yu Gothic. The PDF uses standard Helvetica for printable ASCII, standard Symbol for supported math symbols and a Japanese Type 0 font (HeiseiKakuGo-W5, Adobe-Japan1, UniJIS-UTF16-H) for other characters. Symbol and the Japanese font have explicit ToUnicode maps. Neither output embeds font files. The viewer needs Japanese font and CMap support. Font substitution can change appearance. Rare characters and emoji may be missing even when their Unicode text is recoverable. PDF bold uses a thin matching stroke.
 
-Both writers preserve explicit breaks, expand tabs to four spaces and wrap by estimated character widths. ASCII and half-width katakana take half an em, most other characters one em. Lines are 1.2 times the font size. This is character wrapping without word breaking rules, script shaping or Japanese punctuation adjustment. Text can overflow the box and content beyond the page edge may be invisible. Leave space for substituted fonts.
+Both writers preserve explicit breaks and expand tabs to four spaces. PDF wrapping and alignment use the Helvetica and Symbol font advances. PowerPoint estimates ASCII at half an em. Both estimate half-width katakana at half an em and most other characters at one em. Lines are 1.2 times the font size. This is character wrapping without word breaking rules, script shaping or Japanese punctuation adjustment. Text can overflow the box and content beyond the page edge may be invisible. Leave space for substituted fonts.
 
 Use `data:image/png;base64,...` or `data:image/jpeg;base64,...` with standard base64. PNG supports indexed, grayscale, RGB, transparency and Adam7. The writer checks chunk CRCs and limits inflation to the exact expected scanline length. It discards ancillary PNG metadata except transparency and rejects animation. PowerPoint retains the JPEG bytes, including any metadata. PDF uses decoded 8-bit RGB samples and a soft mask for transparency. Normalize orientation and color profiles before embedding for consistent appearance. Uncompressed streams and store-only ZIP can make the outputs large.
+
+## Math notation
+
+Set `kind` to `math` and put the formula in `text`, for example `"text":"x^2 + y^2 = r^2"`, `"text":"\\Delta h=h_1-h_2"` or `"text":"\\alpha_{i}"`. A base character or named symbol can take one `^` or `_` script containing a single character, a named symbol or a flat braced group such as `^{12}`. The base and script wrap together inside the same item. Spaces immediately after a named command delimit its name and are consumed.
+
+Supported commands are lowercase Greek names from `\alpha` through `\omega` that have TeX commands, plus `\varphi`, and the uppercase forms `\Gamma`, `\Delta`, `\Theta`, `\Lambda`, `\Xi`, `\Pi`, `\Sigma`, `\Upsilon`, `\Phi`, `\Psi` and `\Omega`. Operators include `\times`, `\div`, `\cdot`, `\pm`, `\le`/`\leq`, `\ge`/`\geq`, `\ne`/`\neq`, `\approx`, `\infty`, `\sum`, `\prod`, `\int`, `\partial`, `\in`, `\to`/`\rightarrow` and `\leftarrow`. Literal operators and Unicode symbols can also be entered directly. Copying from PDF gives the displayed characters in formula order, such as `x2 + y2 = r2`.
+
+The math parser reads at most 1,024 UTF-8 bytes per item. An unknown command, a malformed or nested group, combined scripts on one base, delimiters such as `$`, or an item over this limit triggers literal display for the entire item using normal text wrapping. Fractions, macro expansion, environments and equation layout are outside the subset. The exporter never runs TeX. Keep the JSON for editing the original notation and regenerating either output.
 
 ## Validation and limits
 
