@@ -176,3 +176,32 @@ fn missing_and_unrecognized_databases_never_created_or_upgraded() -> Result<()> 
     assert!(!f.path.try_exists()?);
     Ok(())
 }
+
+#[test]
+fn resolving_a_hold_requires_exact_waiting_state_and_current_spec() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.input["items"][1]["resolved_waiting"] = json!(true);
+    f.reject()?;
+    let db = Connection::open(&f.path)?;
+    db.execute(
+        "UPDATE thread_todos SET waiting=1, spec='changed' WHERE id=2",
+        [],
+    )?;
+    f.reject()?;
+    f.input["items"][1]["spec"] = json!("changed");
+    assert_eq!(f.run(false)?, 2);
+    assert!(
+        db.query_row("SELECT waiting FROM thread_todos WHERE id=2", [], |r| r
+            .get::<_, bool>(0))?
+    );
+    assert_eq!(f.run(true)?, 2);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM thread_todos WHERE NOT waiting AND state='done'",
+            [],
+            |r| r.get::<_, i32>(0)
+        )?,
+        2
+    );
+    f.reject()
+}

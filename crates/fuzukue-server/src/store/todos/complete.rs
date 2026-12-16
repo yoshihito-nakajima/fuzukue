@@ -29,6 +29,10 @@ struct Item {
     text: String,
     spec: String,
     evidence: String,
+    // Only when the user has explicitly resolved a previous hold. This
+    // expects a held row, it never grants permission to ignore state changes.
+    #[serde(default)]
+    resolved_waiting: bool,
 }
 
 pub fn dev_todo_complete() -> ExitCode {
@@ -145,13 +149,19 @@ fn complete(path: &Path, input: impl Read, apply: bool) -> Result<usize> {
         let mut matches = tx
             .prepare(
                 "SELECT EXISTS(SELECT 1 FROM thread_todos WHERE thread_id = ?1 AND id = ?2
-               AND text = ?3 AND spec = ?4 AND state = 'todo' AND waiting = 0)",
+               AND text = ?3 AND spec = ?4 AND state = 'todo' AND waiting = ?5)",
             )
             .context("TODO schema")?;
         for item in &batch.items {
             let ready: bool = matches
                 .query_row(
-                    params![batch.thread_id, item.id, item.text, item.spec],
+                    params![
+                        batch.thread_id,
+                        item.id,
+                        item.text,
+                        item.spec,
+                        item.resolved_waiting
+                    ],
                     |r| r.get(0),
                 )
                 .context("TODO lookup")?;
@@ -160,6 +170,12 @@ fn complete(path: &Path, input: impl Read, apply: bool) -> Result<usize> {
     }
     if apply {
         for item in &batch.items {
+            if item.resolved_waiting {
+                ensure!(tx.execute(
+                    "UPDATE thread_todos SET waiting=0 WHERE thread_id=?1 AND id=?2 AND waiting=1",
+                    params![batch.thread_id, item.id],
+                ).context("resolve hold")? == 1, "hold changed");
+            }
             set_state(&tx, &batch.thread_id, item.id, "done", Some(&item.evidence))
                 .context("TODO update")?;
         }
