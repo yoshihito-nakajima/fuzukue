@@ -76,8 +76,8 @@ fn run(args: &[OsString]) -> Result<i32> {
                 println!("{}", help.replace(&format!("fuzukue-cards [--root WORKSPACE] {group} "),
                     &format!("fuzukue-server research-harness {group} [--root WORKSPACE] ")));
             }
-            "writing" => println!("build --no-pdf | build --typeset pdflatex|lualatex|xelatex|uplatex|platex | build --verify-pdf"),
-            "literature" => println!("fetch crossref|openalex --query TEXT --out NAME [--limit 1..100] [--online]\nsearch QUERY [--limit N]\nimport SEARCH FILE [--openalex FILE | --crossref FILE | --pubmed FILE | --pmc FILE]\nscreen SEARCH --batch FILE\ndiagram CLAIM... | diagram --map ID [--audit|--svg|--html|--search TEXT|--suggest]\npaper CLAIM...\nsketch --check | sketch TERM [--html]\nclassification [--summary | [--map ID] [--html]]\nwording [--corpus DIR]\nexport [--method NS=PATH] [--writing NS=PATH] [--native-fingerprints [--method-input NS=DIR] | --fingerprints NS=PATH] [--watch]"),
+            "writing" => println!("build --no-pdf | build --typeset pdflatex|lualatex|xelatex|uplatex|platex [--incremental] | build --verify-pdf"),
+            "literature" => println!("{}\nsearch QUERY [--limit N]\nimport SEARCH FILE [--openalex FILE | --crossref FILE | --pubmed FILE | --pmc FILE]\nscreen SEARCH --batch FILE\ndiagram CLAIM... | diagram --map ID [--audit|--svg|--html|--search TEXT|--suggest]\npaper CLAIM...\nsketch --check | sketch TERM [--html]\nclassification [--summary | [--map ID] [--html]]\nwording [--corpus DIR]\nexport [--method NS=PATH] [--writing NS=PATH] [--native-fingerprints [--method-input NS=DIR] | --fingerprints NS=PATH] [--watch]", bibliography::HELP),
             _ => {}
         }
         return Ok(if args.is_empty() { 2 } else { 0 });

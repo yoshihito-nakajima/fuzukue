@@ -69,6 +69,8 @@ printf 'name = "Smoke corpus"\n' > "$stage/corpus/harness.toml"
     printf '%s\n' 'CLAIM example | ok' > corpus/check/report
     "$exe" research-harness literature --root corpus record-review --manifest check/manifest.json --report check/report
     [[ $(<corpus/pool/reviews.yaml) == *'"pass"'* ]]
+    plan=$("$exe" research-harness literature --root corpus fetch pmc --ids PMC12,PMC34 --out example)
+    [[ $plan == *'"online":false'* && $plan == *'"limit":2'* && ! -e corpus/example.json ]]
     "$exe" research-harness literature --root corpus status
     "$exe" research-harness literature --root corpus compare --json
     "$exe" research-harness literature --root corpus ledger --json

@@ -15,6 +15,10 @@ These commands run without Python. Method `run` executes the command recorded in
 
 The packaged `fuzukue-server research-harness` command also runs `book`, `slide` and `literature` in-process. Move the root flag after the family name, as in `fuzukue-server research-harness book --root WORKSPACE structure BOOK`. For Literature use a relative corpus root and consult the [Literature skill](../skills/literature-harness/SKILL.md) for the ledger operations. All five exported skills include the path to this executable.
 
+- For Book extracts, verify inherited page ranges against the donor's original version and confirmation record. For Method excerpts, use `--plan` to check a section, proof, equation or code line before rendering.
+- For trusted Writing decks, `build --typeset pdflatex --incremental` reuses verified PDFs per output. Rebuild without this flag after changes to external fonts, packages or other untracked inputs. See [outputs and editor](../skills/writing-harness/references/outputs-and-editor.md).
+- For Literature, `fetch crossref|openalex|pubmed|pmc --query TEXT --out NAME` and `fetch pubmed|pmc --ids ID[,ID...] --out NAME` only preview the request by default. A public selection needs explicit authorization and `--online`. Review the file and import separately.
+
 Use `method --root DIR run ID --preview` to inspect a selected run, then `run ID --approved-plan SHA256` only after approval of the exact command. The token covers the executable, working directory, cards, declared files, configuration and previous record. The unflagged form executes immediately. A separate `comment-layer PAGE --out COPY` requires a fresh destination.
 
 The standalone Book CLI exports ordered structure, course outlines and excerpts with card coordinates and manuscript hash status. Use `--route SLUG` for legacy pool cards and route outlines. Legacy body and owner edits require the inspected revision. A route copy requires a fresh destination. [Book reference](book-harness.md#構成抜粋講義ノートのための-cli)
