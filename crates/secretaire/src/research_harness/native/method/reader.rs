@@ -1,4 +1,5 @@
 pub(super) mod figures;
+mod lecture;
 mod original;
 mod print;
 pub(super) mod paths;
@@ -158,23 +159,30 @@ pub(super) fn command(path: &Path, args: &Args<'_>) -> Result<i32> {
     publish(&root, route, args, edition, artifacts)
 }
 
+fn edition_plan(route: &str, kind: &str, artifacts: &Artifacts) -> Result<serde_json::Value> {
+    let files: BTreeMap<_, _> = artifacts.iter().map(|(name, bytes)| (name, super::hash(bytes))).collect();
+    let mut plan = serde_json::json!({"schema":"method-edition-v1","route":route,"kind":kind,"files":files});
+    let id = super::hash(serde_json::to_vec(&plan)?);
+    plan["pin_id"] = serde_json::json!(id);
+    Ok(plan)
+}
+
 fn publish(root: &Root, route: &str, args: &Args<'_>, edition: paths::Edition, mut artifacts: Artifacts) -> Result<i32> {
     if args.flags.contains("--plan-pins") || args.get("--pin-new").is_some() {
         let kind = match edition {
             paths::Edition::Full => "reader",
             paths::Edition::RouteOnly => "route-only",
             paths::Edition::Textbook => "textbook",
+            paths::Edition::Lecture => "lecture",
             paths::Edition::Pinned => unreachable!(),
         };
-        let files: BTreeMap<_, _> = artifacts.iter().map(|(name, bytes)| (name, super::hash(bytes))).collect();
-        let mut plan = serde_json::json!({"schema":"method-edition-v1","route":route,"kind":kind,"files":files});
-        let id = super::hash(serde_json::to_vec(&plan)?);
-        plan["pin_id"] = serde_json::json!(id);
+        let plan = edition_plan(route, kind, &artifacts)?;
+        let id = plan["pin_id"].as_str().context("missing pin")?;
         if args.flags.contains("--plan-pins") {
             println!("{plan}");
             return Ok(0);
         }
-        ensure!(args.get("--pin-new") == Some(id.as_str()), "edition changed; inspect --plan-pins");
+        ensure!(args.get("--pin-new") == Some(id), "edition changed; inspect --plan-pins");
         artifacts.insert("edition.json".into(), serde_json::to_vec_pretty(&plan)?);
         let out = paths::out_path(&root.path, &format!("{route}-{kind}-{id}"), None, paths::Edition::Pinned)?;
         paths::publish(&out, &artifacts, paths::Edition::Pinned)?;

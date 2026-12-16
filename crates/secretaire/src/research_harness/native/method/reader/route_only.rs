@@ -124,6 +124,10 @@ pub(super) fn build(
         root.routes[route]["title"].as_str().unwrap_or(route)
     );
     let mut body = study.map_or_else(String::new, |study| study.guide.clone());
+    let lecture = study.and_then(|view| view.lecture.as_ref());
+    if let Some(lecture) = lecture {
+        body.push_str(&lecture.index(root)?);
+    }
     let mut placed = HashSet::new();
     let mut toc = String::new();
     for (index, (name, data)) in routes.into_iter().enumerate() {
@@ -147,6 +151,11 @@ pub(super) fn build(
             for item in sequence(&section["items"]) {
                 let id = item_id(item)?;
                 if !selected(id) {
+                    continue;
+                }
+                if let Some(lecture) = lecture {
+                    ensure!(placed.insert(id), "repeated lecture card {id}");
+                    lecture.article(&mut renderer, &mut body, id, &invalid_claims)?;
                     continue;
                 }
                 let gist = study.is_none() && item["show"].as_str().or(data["show"].as_str()) == Some("gist");
@@ -202,6 +211,11 @@ pub(super) fn build(
             }
             body.push_str("</section>");
         }
+    }
+    if lecture.is_some() {
+        ensure!(!renderer.warnings.iter().any(|message| message.starts_with("READER-WALKTHROUGH")
+            || message.starts_with("PASSAGE-ORDER") || message.starts_with("STALE-PASSAGE")),
+            "stale or incomplete lecture walkthrough");
     }
     let code = renderer.preview.evidence_page(&title, &ids)?;
     if renderer.preview.used_tex_fallback() {
@@ -454,7 +468,7 @@ fn render_card<'a>(
     Ok(())
 }
 
-fn render_passage<'a>(
+pub(super) fn render_passage<'a>(
     renderer: &mut Renderer<'a>,
     output: &mut String,
     data: &'a Yaml,

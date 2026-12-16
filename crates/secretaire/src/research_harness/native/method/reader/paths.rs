@@ -144,6 +144,7 @@ pub(super) enum Edition {
     Full,
     RouteOnly,
     Textbook,
+    Lecture,
     Pinned,
 }
 
@@ -153,6 +154,7 @@ impl Edition {
             Self::Full => ".method-reader.json",
             Self::RouteOnly => ".method-route-reader.json",
             Self::Textbook => ".method-textbook.json",
+            Self::Lecture => ".method-lecture.json",
             Self::Pinned => ".method-pinned.json",
         }
     }
@@ -160,7 +162,7 @@ impl Edition {
     pub(super) fn asset_dir(self) -> &'static str {
         match self {
             Self::Full => "assets/translation",
-            Self::RouteOnly | Self::Textbook => "assets/route",
+            Self::RouteOnly | Self::Textbook | Self::Lecture => "assets/route",
             Self::Pinned => unreachable!("pinned copies retain the original edition's assets"),
         }
     }
@@ -190,6 +192,7 @@ pub(super) fn out_path(
             Edition::Full => "reader",
             Edition::RouteOnly => "route-only",
             Edition::Textbook => "textbook",
+            Edition::Lecture => "lecture",
             Edition::Pinned => "pinned",
         };
         local(root, root, &format!("out/{route}-{suffix}"))?
@@ -204,7 +207,7 @@ pub(super) fn out_path(
     // An explicit full-reader destination must not be able to write into a pin either.
     for ancestor in destination.ancestors().skip(1) {
         if edition != Edition::Full || ancestor.starts_with(root.join("out")) {
-            for kind in [Edition::Full, Edition::RouteOnly, Edition::Textbook, Edition::Pinned] {
+            for kind in [Edition::Full, Edition::RouteOnly, Edition::Textbook, Edition::Lecture, Edition::Pinned] {
                 ensure!(
                     fs::symlink_metadata(ancestor.join(kind.manifest()))
                         .is_err_and(|error| error.kind() == ErrorKind::NotFound),
@@ -310,7 +313,7 @@ fn verify_previous(out: &Path, edition: Edition) -> Result<()> {
         if entry.file_type().is_dir() {
             ensure!(
                 ["assets", edition.asset_dir()].contains(&name.as_str())
-                    || (edition != Edition::Textbook && name == "assets/original-sections"),
+                    || (matches!(edition, Edition::Full | Edition::RouteOnly) && name == "assets/original-sections"),
                 "READER-OUT: unmanaged directory {name}"
             );
             continue;
@@ -322,7 +325,7 @@ fn verify_previous(out: &Path, edition: Edition) -> Result<()> {
         if name != edition.manifest() {
             let managed = matches!(name.as_str(), "index.html" | "code.html")
                 || (edition == Edition::Full && name == "faithful.html")
-                || (edition != Edition::Textbook && name.strip_prefix("assets/original-sections/")
+                || (matches!(edition, Edition::Full | Edition::RouteOnly) && name.strip_prefix("assets/original-sections/")
                     .is_some_and(|n| n.ends_with(".png") && !n.contains('/')))
                 || name
                     .strip_prefix(edition.asset_dir())
@@ -342,5 +345,43 @@ fn verify_previous(out: &Path, edition: Edition) -> Result<()> {
         seen == manifest.len(),
         "READER-OUT: previous edition is incomplete"
     );
+    Ok(())
+}
+
+/// Rebuild trust from the reviewed inputs, not from a manifest stored beside
+/// editable HTML. Extra files, directory links and replacement manifests fail.
+pub(super) fn verify_pinned(out: &Path, expected: &BTreeMap<String, Vec<u8>>) -> Result<()> {
+    use std::io::Read;
+    checked(out)?;
+    ensure!(out.is_dir(), "missing pinned edition");
+    let digests: BTreeMap<_,_> = expected.iter().map(|(name, bytes)| (name, hash(bytes))).collect();
+    let manifest = serde_json::to_vec(&digests)?;
+    let mut files = 0;
+    for entry in walkdir::WalkDir::new(out).min_depth(1) {
+        let entry = entry?;
+        let relative = entry.path().strip_prefix(out)?;
+        let name = super::super::super::portable_path(relative);
+        ensure!(relative.to_str().is_some(), "invalid edition filename");
+        if entry.file_type().is_dir() {
+            ensure!(expected.keys().any(|key| Path::new(key).starts_with(relative)),
+                    "unexpected edition directory {name}");
+            continue;
+        }
+        ensure!(entry.file_type().is_file(), "unsafe edition entry {name}");
+        let bytes = if name == Edition::Pinned.manifest() {
+            &manifest
+        } else {
+            expected.get(&name).with_context(|| format!("unexpected edition file {name}"))?
+        };
+        let mut input = fs::File::open(entry.path())?;
+        ensure!(input.metadata()?.len() == bytes.len() as u64, "edited edition file {name}");
+        let mut buf = [0u8; 32 * 1024];
+        for chunk in bytes.chunks(buf.len()) {
+            input.read_exact(&mut buf[..chunk.len()])?;
+            ensure!(&buf[..chunk.len()] == chunk, "edited edition file {name}");
+        }
+        files += 1;
+    }
+    ensure!(files == expected.len()+1, "incomplete pinned edition");
     Ok(())
 }

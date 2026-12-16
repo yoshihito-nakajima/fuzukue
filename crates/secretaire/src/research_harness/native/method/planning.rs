@@ -1,4 +1,4 @@
-//! Method planning. Only --reader publishes a previously selected excerpt.
+//! Read-only selection and review planning. Publication revalidates the selection.
 use super::{hash, json_tokens, reader, sequence, Args, Json, ID};
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
@@ -15,13 +15,7 @@ pub(super) fn command(command: &str, path: &Path, args: &Args<'_>) -> Result<i32
         pending(&root, args.get("--job").context("missing job")?)?
     } else {
         let project = reader::load_local(&root)?;
-        let plan = excerpt(&project, args)?;
-        if let Some(expected) = args.get("--reader") {
-            ensure!(plan["plan_id"] == expected, "excerpt changed; inspect a new --plan");
-            ensure!(plan["over_limit"] == false, "excerpt exceeds --max-cards");
-            return reader::textbook::excerpt(&project, &plan);
-        }
-        plan
+        return reader::textbook::publication::command(&project, args);
     };
     serde_json::to_writer(std::io::stdout().lock(), &data)?;
     println!();
@@ -186,31 +180,22 @@ fn pending(workspace: &Path, name: &str) -> Result<Json> {
 
 // A selection is a reading plan over the native route, not a publication receipt
 // for a fully typeset lecture. Keep candidates, selected cards and omissions apart.
-fn excerpt(root: &super::Root, args: &Args<'_>) -> Result<Json> {
+pub(super) fn selection(
+    root: &super::Root, route: &str, query: &str, mode: &str, limit: Option<usize>, suggest: bool,
+) -> Result<Json> {
     let path = &root.path;
-    let route = args.get("--route").context("missing route")?;
     ensure!(ID.is_match(route), "invalid route");
-    let query = args.get("--target").context("missing --target")?.trim();
+    let query = query.trim();
     let query = query
         .strip_prefix("[[")
         .and_then(|q| q.strip_suffix("]]"))
         .unwrap_or(query)
         .trim();
     ensure!(!query.is_empty() && query.len() <= 4096, "empty or oversized target");
-    let suggest = args.flags.contains("--suggest");
-    ensure!(
-        args.flags.len() + usize::from(args.get("--reader").is_some()) == 1,
-        "choose --suggest, --plan or --reader"
-    );
-    let mode = args.get("--mode").unwrap_or("standard");
     ensure!(
         matches!(mode, "standard" | "summary" | "detailed" | "implementation"),
         "invalid mode"
     );
-    let limit = args
-        .get("--max-cards")
-        .map(str::parse::<usize>)
-        .transpose()?;
     ensure!(limit != Some(0), "expected a positive --max-cards");
     ensure!(root.errors.is_empty(), "invalid or ambiguous Method cards");
     let routes = reader::ordered_routes(root, route)?;
@@ -249,15 +234,21 @@ fn excerpt(root: &super::Root, args: &Args<'_>) -> Result<Json> {
                 order.push(id);
                 let title = card.text("title", id);
                 candidates.push(json!({"kind":"card","focus":id,"ids":[id],"label":title}));
+                let mut labels = BTreeSet::new();
                 for (heading, text) in &card.sections {
                     if matches!(heading.as_str(), "証明" | "Proof") {
                         candidates.push(json!({"kind":"proof","focus":format!("proof:{id}"),"ids":[id],"label":format!("{title}の証明")}));
                     }
                     for m in equation.captures_iter(text) {
-                        candidates.push(
-                            json!({"kind":"equation","focus":&m[1],"ids":[id],"label":&m[1]}),
-                        );
+                        ensure!(labels.insert(m[1].to_owned()), "duplicate equation in {id}");
                     }
+                }
+                for key in card.refs("equations").into_iter().chain(card.refs("book_displays")) {
+                    ensure!(ID.is_match(key), "invalid equation name in {id}");
+                    labels.insert(format!("eq:{key}"));
+                }
+                for key in labels {
+                    candidates.push(json!({"kind":"equation","focus":key,"ids":[id],"label":key}));
                 }
                 let code = card.get("code");
                 if let (Some(file), Some(q)) = (code["file"].as_str(), line.captures(query)) {

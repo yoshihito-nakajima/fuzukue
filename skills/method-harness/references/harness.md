@@ -18,7 +18,9 @@ run RUN-ID [--preview | --approved-plan SHA256]
 html --route R [--name N] [--out PATH]
 reader --route R [--out DIR | --plan-pins | --pin-new SHA256] [--figure-root DIR ...]
 textbook --route R [--prerequisites | --blind STEP [--after STEP] | --trace STEP | --plan-pins | --pin-new SHA256] [--figure-root DIR ...]
-excerpt --route R --target QUERY (--suggest | --plan | --reader PLAN_ID) [--mode MODE] [--max-cards N]
+textbook --route R --lecture [--plan-pins | --pin-new SHA256] [--figure-root DIR ...]
+excerpt --route R --target QUERY (--suggest | --plan | --reader PLAN_ID | --bundle PLAN_ID) [--mode MODE] [--max-cards N] [--with-sources] [--check] [--compare-output RUN=FILE]
+excerpt --route R --catalog TEXTBOOK_PIN EDITION... [--check]
 rounds --job DIR
 list [--kind KIND] [--route R]
 search QUERY [--kind KIND]
@@ -432,6 +434,16 @@ Run `textbook --route R` for the local HTML lesson in `out/R-textbook/`. This us
 ### Keep a reading edition
 
 Run `reader --route R --plan-pins` or `textbook --route R --plan-pins`. Compare the returned file hashes with the reviewed HTML and assets. Use `--pin-new PIN_ID` on the same command with the same figure options. A change to a rendered file invalidates the ID. Publication creates `out/R-KIND-PIN_ID-pinned/` once and records `edition.json`. A subsequent build cannot replace that directory. Original cards, anchors and review receipts stay unchanged. Independently verify the versions of PDFs and other resources linked from the pages.
+
+### Lecture and verified excerpts
+
+Use `textbook --route R --lecture` to read a continuous numbered course with prerequisite links, proofs and an index of terms and equations. This has its own output and pin. Check the section order and the linked evidence before pinning. For adopted Book cards with unlabelled displays, supply `book_displays: [first, second]` in display order, omitting the `eq:` prefix. Check the resulting labels. Existing labels keep their names. Incomplete or unused mappings require review.
+
+Repeat the reviewed selection options, replacing `--plan` with `--bundle PLAN_ID` to package the selected code spans, their hashes, a reading guide and `code/checks.json`. For complete local Python sources, request `--plan --with-sources` separately. Check the file list, distribution rights and digests including any lines outside the excerpts. Use its new ID with `--bundle PLAN_ID --with-sources`. Only tracked files and current saved JSON results for supported runs qualify. This operation never executes a calculation. Keep the workbook local until reviewed.
+
+Repeat a reader or bundle publication with `--check` to rebuild in memory and verify the saved files. For a full source bundle add `--compare-output RUN=FILE` to that check to compare an independently obtained JSON result under the project root. The comparison uses absolute tolerance 1e-14 or relative tolerance 1e-12 for floating point numbers and compares integers exactly.
+
+Use `excerpt --route R --catalog TEXTBOOK_PIN PLAN_ID workbook:OTHER_PLAN_ID` to link a pinned textbook and the reviewed excerpts in that order. Supply one to 32 IDs. Prefix each workbook with `workbook:`. Repeat the same figure roots if needed for publication and verification. Check the catalog with the same command plus `--check`. Missing, modified or stale editions must be resolved before the catalog can be used. Keep linked directories together.
 
 ### Inspect a local review job
 

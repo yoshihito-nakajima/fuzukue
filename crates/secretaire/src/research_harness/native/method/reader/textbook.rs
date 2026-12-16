@@ -4,12 +4,15 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+pub(in super::super) mod publication;
 mod supplements;
+mod workbook;
 
 pub(super) struct Study<'a> {
     pub title: &'static str,
     pub cards: HashSet<&'a str>,
     pub guide: String,
+    pub lecture: Option<lecture::Outline>,
     supplements: BTreeMap<String, Card>,
 }
 
@@ -237,6 +240,7 @@ fn prepare<'a>(
         },
         cards: HashSet::new(),
         guide: String::new(),
+        lecture: None,
         supplements: BTreeMap::new(),
     };
     let mut order = Vec::new();
@@ -446,8 +450,12 @@ fn render(root: &Root, route: &str, study: &Study<'_>, inputs: &[&str]) -> Resul
 
 pub(in super::super) fn command(path: &Path, args: &Args<'_>) -> Result<i32> {
     let blind = args.get("--blind");
+    let lecture = args.flags.contains("--lecture");
+    ensure!(!lecture || (args.flags.iter().all(|flag| matches!(*flag, "--lecture" | "--plan-pins"))
+        && args.values.keys().all(|key|matches!(*key, "--route" | "--pin-new"))),
+        "--lecture expects a rendered edition");
     ensure!(
-        args.flags.len()
+        args.flags.len() - usize::from(lecture)
             + args
                 .values
                 .keys()
@@ -464,7 +472,7 @@ pub(in super::super) fn command(path: &Path, args: &Args<'_>) -> Result<i32> {
     );
     let route = args.get("--route").context("missing route")?;
     let root = load_local(path)?;
-    let (study, order, report) = prepare(&root, route, None)?;
+    let (mut study, order, report) = prepare(&root, route, None)?;
     if args.flags.contains("--tex") || args.flags.contains("--paper-report") || args.get("--verify-paper").is_some() {
         ensure!(args.multi.is_empty(), "--figure-root requires a rendered textbook");
         let expanded = supplements::expanded(&root, &study);
@@ -475,30 +483,14 @@ pub(in super::super) fn command(path: &Path, args: &Args<'_>) -> Result<i32> {
         let expanded = supplements::expanded(&root, &study);
         exercise(expanded.as_ref().unwrap_or(&root), &order, target, blind.is_some(), args.get("--after"))?;
     } else {
+        let kind = if lecture {
+            let expanded = supplements::expanded(&root, &study);
+            study.lecture = Some(lecture::Outline::new(expanded.as_ref().unwrap_or(&root), &order)?);
+            study.title = "連続講義";
+            paths::Edition::Lecture
+        } else { paths::Edition::Textbook };
         let artifacts = render(&root, route, &study, &args.multi)?;
-        return publish(&root, route, args, paths::Edition::Textbook, artifacts);
+        return publish(&root, route, args, kind, artifacts);
     }
-    Ok(0)
-}
-
-pub(in super::super) fn excerpt(root: &Root, selection: &Json) -> Result<i32> {
-    let route = selection["route"]
-        .as_str()
-        .context("missing excerpt route")?;
-    let (study, _, _) = prepare(root, route, Some(selection))?;
-    let mut artifacts = render(root, route, &study, &[])?;
-    artifacts.insert(
-        "selection.json".to_owned(),
-        serde_json::to_vec_pretty(selection)?,
-    );
-    let name = format!(
-        "{route}-excerpt-{}",
-        selection["plan_id"]
-            .as_str()
-            .context("missing selection ID")?
-    );
-    let out = paths::out_path(&root.path, &name, None, paths::Edition::Pinned)?;
-    paths::publish(&out, &artifacts, paths::Edition::Pinned)?;
-    println!("-> {}", out.join("index.html").display());
     Ok(0)
 }

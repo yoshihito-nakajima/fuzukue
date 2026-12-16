@@ -42,11 +42,15 @@ pub(super) fn bind(
     let mut books = Books::new(root, &config);
     let mut records = BTreeMap::new();
     let mut budget = 0usize;
+    let mut all_labels = HashSet::new();
     for &id in order.iter().filter(|id| study.cards.contains(**id)) {
         let card = root.card(id).context("missing lesson card")?;
         let marked = card.sections.iter().any(|(_, s)| s.contains("{{book:"));
         if card.get("book_basis").is_null() {
-            ensure!(!marked, "{id}: missing explicit book_basis");
+            ensure!(
+                !marked && card.get("book_displays").is_null(),
+                "{id}: missing explicit book_basis"
+            );
             continue;
         }
         let (ids, plan) = plans
@@ -133,6 +137,7 @@ pub(super) fn bind(
             };
             links.insert(src.as_str(), link);
         }
+        let mut labels = Vec::new();
         if basis.mode == "inline" {
             let form = card.get("form").as_str().unwrap_or("");
             let valid = match kind {
@@ -149,6 +154,12 @@ pub(super) fn bind(
                 statement.len() + proof.len() <= 8 * 1024 * 1024,
                 "Book source exceeds 8 MiB"
             );
+            let displays = card.get("book_displays");
+            ensure!(
+                displays.is_null() || displays.is_sequence(),
+                "{id}: expected a list of book_displays"
+            );
+            let mut names = displays.as_sequence().into_iter().flatten();
             let mut adopted = card.clone();
             let mut placed = (false, false);
             for (heading, content) in &mut adopted.sections {
@@ -171,7 +182,9 @@ pub(super) fn bind(
                         continue;
                     }
                 };
-                *content = inline_text(text, &links)?;
+                let expanded = inline_text(text, &links)?;
+                *content = display_labels(&expanded, &mut names, &mut labels)
+                    .with_context(|| format!("{id}: invalid Book equation"))?;
                 budget += content.len();
                 ensure!(budget <= 8 * 1024 * 1024, "Book lesson exceeds 8 MiB");
             }
@@ -179,10 +192,17 @@ pub(super) fn bind(
                 placed.0 && (proof.trim().is_empty() || placed.1),
                 "{id}: missing Book statement or proof marker"
             );
+            ensure!(names.next().is_none(), "{id}: unused book_displays");
+            ensure!(
+                labels.iter().all(|name| all_labels.insert(name.clone())),
+                "duplicate Book equation label"
+            );
             study.supplements.insert(id.to_owned(), adopted);
         } else {
             ensure!(
-                !marked && body(card, &["内容", "Statement"]),
+                !marked
+                    && card.get("book_displays").is_null()
+                    && body(card, &["内容", "Statement"]),
                 "{id}: provide a local statement"
             );
             if basis.mode == "compare" {
@@ -216,7 +236,8 @@ pub(super) fn bind(
             escape(&basis.reason)
         )?;
         records.insert(id.to_owned(),json!({"ref":reference,"version":version,"title":title,
-            "mode":basis.mode,"reason":basis.reason,"proof":proof_id,"direct":direct,"bridge":basis.bridge}));
+            "mode":basis.mode,"reason":basis.reason,"proof":proof_id,"direct":direct,"bridge":basis.bridge,
+            "equations":labels}));
     }
     Ok(records)
 }
@@ -238,4 +259,62 @@ fn inline_text(text: &str, links: &BTreeMap<&str, String>) -> Result<String> {
     }
     out.push_str(rest);
     Ok(out)
+}
+
+// Consume names only for unlabelled displays, in reading order, across both
+// the statement and its selected proof. Do not change the source Book.
+fn display_labels<'a>(
+    text: &str,
+    names: &mut impl Iterator<Item = &'a Yaml>,
+    labels: &mut Vec<String>,
+) -> Result<String> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static DISPLAY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)\\\[(.*?)\\\]|\\begin\{equation\}(.*?)\\end\{equation\}").unwrap()
+    });
+    static LABEL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\\label\{eq:([a-z][a-z0-9-]*)\}").unwrap());
+    static UNSUPPORTED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\\(?:(?:begin|end)\{(?:equation|align|gather|multline)|\[|\]|cref|eqref)")
+            .unwrap()
+    });
+    let mut out = String::new();
+    let mut pos = 0;
+    for row in DISPLAY.captures_iter(text) {
+        let full = row.get(0).unwrap();
+        let source = row.get(1).or_else(|| row.get(2)).unwrap().as_str().trim();
+        ensure!(!source.is_empty(), "empty Book equation");
+        out.push_str(&text[pos..full.start()]);
+        let explicit = LABEL.captures(source);
+        let key = if let Some(ref c) = explicit {
+            ensure!(
+                source.matches(r"\label").count() == 1,
+                "multiple equation labels"
+            );
+            c[1].to_string()
+        } else {
+            ensure!(!source.contains(r"\label"), "unsupported Book label");
+            names
+                .next()
+                .and_then(Yaml::as_str)
+                .filter(|name| ID.is_match(name))
+                .context("missing or invalid book_displays entry")?
+                .to_owned()
+        };
+        out.push_str("\n\n$$");
+        out.push_str(source);
+        if explicit.is_none() {
+            write!(out, r"\label{{eq:{key}}}")?;
+        }
+        out.push_str("$$\n\n");
+        labels.push(key);
+        pos = full.end();
+    }
+    out.push_str(&text[pos..]);
+    ensure!(
+        !UNSUPPORTED.is_match(&out),
+        "unsupported or unmatched Book display or reference"
+    );
+    Ok(out.trim().to_owned())
 }
