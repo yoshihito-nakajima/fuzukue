@@ -5,3 +5,4 @@ pub mod html;
 pub mod prose;
 pub mod reader;
 pub mod review;
+pub mod study;

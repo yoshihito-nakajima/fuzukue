@@ -5,6 +5,7 @@ mod companion;
 mod language;
 mod proof;
 mod section;
+mod study_command;
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +15,7 @@ use anyhow::{bail, ensure, Context, Result};
 use fuzukue_reading::{html, prose, review, review::Language};
 
 const USAGE: &str = "reading-companion build_companion SPEC --out HTML [--template HTML]
+reading-companion study INPUT.study.md --out OUTPUT.html
 reading-companion check_companion SPEC HTML [--workspace ROOT] [--max-kb N] [--no-dom] [--allow-pending]
 reading-companion check_outline SPEC
 reading-companion build_section_page RECORD --out DIR [--base DIR] [--original PDF]
@@ -40,6 +42,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<bool> {
     let command = args.next().unwrap_or_else(|| "--help".into());
     let command = command.replace('-', "_");
     let (options, switches, count): (&[&str], &[&str], _) = match command.as_str() {
+        "study" => (&["out"], &[], 1),
         "build_companion" => (&["out", "template"], &[], 1),
         "check_companion" => (&["workspace", "max-kb"], &["no-dom", "allow-pending"], 2),
         "check_outline" | "check_section_record" | "indicator" => (&[], &[], 1),
@@ -97,6 +100,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<bool> {
     let required = |key: &str| path(key).with_context(|| format!("--{key} is required"));
 
     match command.as_str() {
+        "study" => study_command::build(input, required("out")?),
         "build_companion" => companion::build(input, required("out")?, path("template")),
         "check_companion" => companion::check(
             input,
