@@ -121,6 +121,30 @@ Toryo の Linux テストで出力先を省略した場合、エディタのシ�
 
 サーバー再起動をまたぐタブの動作は `bash scripts/shot.sh --fuzukue-client-restart <出力先>` で確認できます。ハーネスがフィクスチャサーバーと実サーバー（Toryo フィクスチャ付き）を起動・停止し、再起動後の会話の履歴と結果、メモ、文書の検索、Ctrl+Shift+T での復元、未保存時の確認を検証します。続いてウィンドウごとに接続を切り、下書きや保存中のタブが保護されること、最終利用を 8 日前にしたほかのタブが切断中の再起動で閉じること、切断中に初めて入力した下書きが元の ID で復旧すること、明示して閉じたタブが閉じたままになること、保存後に新しいクライアントプロセスで復元できることを確かめます。隔離した実サーバーのデータベースは `python3` で読み書きし、Toryo の Unix ソケットは `/tmp` に置きます。
 
+## スライド編集
+
+Linux では Files のフィクスチャに新規スライドの操作を追加できます。言語ごとに別の出力先を指定します。
+
+```sh
+FUZUKUE_SHOT_FILES=1 FUZUKUE_SHOT_SLIDES=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client /tmp/slides-ja
+FUZUKUE_SHOT_FILES=1 FUZUKUE_SHOT_SLIDES=1 FUZUKUE_HARNESS_LANG=en bash scripts/shot.sh --fuzukue-client /tmp/slides-en
+```
+
+架空の見出しを直接入力した状態を `slides-typing.png`、図形を追加して複製し、選択枠を表示した状態を `slides-workspace.png`、狭い画面を `slides-compact.png` に保存します。
+
+macOS では study-window-check の隔離ウィンドウに架空の潮位データを読み込めます。実際のクライアント設定やサーバーは使いません。出力先には未使用の PNG 名を指定してください。
+
+```sh
+FUZUKUE_SHOT_SLIDES=1 FUZUKUE_HARNESS_LANG=ja cargo run --locked --offline --manifest-path crates/fuzukue/Cargo.toml --features study-window-check --bin fuzukue-client -- --study-window-check /tmp/slides-mac.png
+```
+
+Windows 実機では [スライド編集](slide-editor.md) のサンプルで次の項目を確認します。
+
+- 100%、150%、200% の表示倍率と狭いペインで選択、ドラッグ、青い角でのサイズ変更、Shift＋クリック、整列、グループ化、取り消しとやり直し。
+- 日本語 IME の変換候補の位置、変換中の Ctrl+S 抑止、確定、ノート、ペンとタッチの操作。
+- 元原稿のソース編集と自分用コピーの分離、PDF 背景、自分の端末で選んだ大きな PNG、日本語名での保存、競合、再オープン、未保存時の終了確認。
+- ホストのパスを端末で解決しないこと、リンクを押す前に外部に移動しないこと、既存の書き出し先が変化しないこと。PDF と PowerPoint で文字、図、ノートの有無とリンクを確認し、Beamer の画像と復元用コメントを確認します。
+
 ## Linux の準備
 
 Debian / Ubuntu では、通常の Rust・C ビルド環境に加えて次のパッケージが必要です。
