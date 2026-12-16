@@ -216,11 +216,19 @@ impl Package {
             let r = rels.add("hyperlink", &item.link);
             format!(r#"<a:hlinkClick r:id="rId{r}"/>"#)
         };
+        let mut description = item.description();
+        if item.kind == "math" && !item.text.is_empty() {
+            if !description.is_empty() {
+                description.push('\n');
+            }
+            description.push_str("Math source: ");
+            description.push_str(&item.text);
+        }
         let nv = format!(
             r#"<p:cNvPr id="{id}" name="{} {}" descr="{}">{click}</p:cNvPr>"#,
             item.kind,
             xml(&item.id),
-            xml(&item.description())
+            xml(&description)
         );
         let geom = if item.kind == "arrow" {
             "rightArrow"
@@ -320,12 +328,23 @@ fn text_body(item: &Item) -> String {
     let height = (item.font_size * 120.).round() as u32;
     let bold = u8::from(item.bold);
     let color = fill(&item.color, false);
-    if item.lines.is_empty() {
+    let line_count = item.math.as_ref().map_or(item.lines.len(), Vec::len);
+    if line_count == 0 {
         body.push_str("<a:p/>");
     }
-    for line in &item.lines {
+    for i in 0..line_count {
         write!(body,r#"<a:p><a:pPr algn="{align}"><a:lnSpc><a:spcPts val="{height}"/></a:lnSpc><a:spcBef><a:spcPts val="0"/></a:spcBef><a:spcAft><a:spcPts val="0"/></a:spcAft><a:buNone/></a:pPr>
-<a:r><a:rPr lang="ja-JP" sz="{size}" b="{bold}">{color}{FONT}</a:rPr><a:t>{}</a:t></a:r><a:endParaRPr sz="{size}"/></a:p>"#,xml(line)).unwrap();
+"#).unwrap();
+        if let Some(math) = &item.math {
+            for run in &math[i].runs {
+                let run_size = (run.script.size(item.font_size) * 100.).round() as u32;
+                let baseline = run.script.baseline();
+                write!(body, r#"<a:r><a:rPr lang="ja-JP" sz="{run_size}" b="{bold}" baseline="{baseline}">{color}{FONT}</a:rPr><a:t>{}</a:t></a:r>"#, xml(&run.text)).unwrap();
+            }
+        } else {
+            write!(body, r#"<a:r><a:rPr lang="ja-JP" sz="{size}" b="{bold}">{color}{FONT}</a:rPr><a:t>{}</a:t></a:r>"#, xml(&item.lines[i])).unwrap();
+        }
+        write!(body, r#"<a:endParaRPr sz="{size}"/></a:p>"#).unwrap();
     }
     body.push_str("</p:txBody>");
     body

@@ -5,6 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 
 mod inflate;
+mod math;
 mod pdf;
 mod picture;
 mod pptx;
@@ -14,12 +15,12 @@ mod zip;
 
 /// Write an editable, store-only PowerPoint package without external resources.
 pub fn pptx(json: &str) -> Result<Vec<u8>> {
-    pptx::write(&prepare(json)?)
+    pptx::write(&prepare(json, advance, advance)?)
 }
 
 /// Write a landscape PDF using the viewer's Japanese CID font support.
 pub fn pdf(json: &str) -> Result<Vec<u8>> {
-    pdf::write(&prepare(json)?)
+    pdf::write(&prepare(json, pdf::advance, pdf::math_advance)?)
 }
 
 // Private projection only. Unknown metadata is skipped, never interpreted.
@@ -78,6 +79,8 @@ struct Item {
     picture: Option<picture::Picture>,
     #[serde(skip)]
     lines: Vec<String>,
+    #[serde(skip)]
+    math: Option<Vec<math::Line>>,
 }
 
 fn default_size() -> f64 {
@@ -173,7 +176,7 @@ fn uri(s: &str) -> Result<String> {
     Ok(out)
 }
 
-fn prepare(json: &str) -> Result<Input> {
+fn prepare(json: &str, advance: fn(char) -> f64, math_advance: fn(char) -> f64) -> Result<Input> {
     ensure!(json.len() <= 32 * 1024 * 1024, "deck exceeds 32 MiB");
     let mut input: Input = serde_json::from_str(json).context("invalid slides JSON")?;
     ensure!(input.version == 1, "unsupported slides version");
@@ -227,8 +230,21 @@ fn prepare(json: &str) -> Result<Input> {
             ensure!(bytes <= 1024 * 1024, "deck text exceeds 1 MiB");
             check_string(&item.description())?;
             if item.picture.is_none() {
-                item.lines = wrap(&item.text, item.w / item.font_size, MAX_LINES - lines)?;
-                lines += item.lines.len();
+                if item.kind == "math" {
+                    item.math = math::layout(&item.text, item.w, item.font_size, math_advance);
+                }
+                if let Some(layout) = &item.math {
+                    lines += layout.len();
+                    ensure!(lines <= MAX_LINES, "deck exceeds 32768 lines");
+                } else {
+                    item.lines = wrap(
+                        &item.text,
+                        item.w / item.font_size,
+                        MAX_LINES - lines,
+                        advance,
+                    )?;
+                    lines += item.lines.len();
+                }
             }
         }
         ensure!(bytes <= 1024 * 1024, "deck text exceeds 1 MiB");
@@ -312,8 +328,7 @@ impl Item {
     }
 }
 
-// Both writers use the same explicit breaks. Half-width Latin and katakana,
-// full-width Japanese. Never truncate at the box's bottom edge.
+// Estimated non-Helvetica widths in ems.
 fn advance(c: char) -> f64 {
     match c {
         '\u{300}'..='\u{36f}' | '\u{3099}' | '\u{309a}' | '\u{fe00}'..='\u{fe0f}' => 0.,
@@ -322,7 +337,14 @@ fn advance(c: char) -> f64 {
     }
 }
 
-fn wrap(text: &str, width: f64, remaining: usize) -> Result<Vec<String>> {
+fn normalize_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ")
+}
+
+// Both writers use the same explicit breaks and allow overflow at the bottom.
+fn wrap(text: &str, width: f64, remaining: usize, advance: fn(char) -> f64) -> Result<Vec<String>> {
     if text.is_empty() {
         return Ok(vec![]);
     }
@@ -330,12 +352,7 @@ fn wrap(text: &str, width: f64, remaining: usize) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     let mut line = String::new();
     let mut used = 0.;
-    for c in text
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace('\t', "    ")
-        .chars()
-    {
+    for c in normalize_text(text).chars() {
         let next = advance(c);
         if c == '\n' || (used > 0. && next > 0. && used + next > width) {
             ensure!(lines.len() + 1 < remaining, "deck exceeds 32768 lines");

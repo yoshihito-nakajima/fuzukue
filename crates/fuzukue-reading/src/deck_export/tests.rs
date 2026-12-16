@@ -390,7 +390,7 @@ fn deck_export_png_limits_corruption_and_expansion() {
 
 #[test]
 fn deck_export_literal_content_and_image_placeholder() {
-    for kind in ["math", "raw", "image"] {
+    for kind in ["text", "raw", "rect", "image"] {
         let mut obj = item(kind);
         obj["text"] = json!(r"\alpha");
         obj["w"] = json!(500);
@@ -400,6 +400,130 @@ fn deck_export_literal_content_and_image_placeholder() {
         assert!(xml.contains(r"\alpha"));
         assert_eq!(xml.contains("[image unavailable]"), kind == "image");
         let bytes = pdf(&input).unwrap();
-        assert!(String::from_utf8_lossy(&bytes).contains("005C0061006C007000680061> Tj"));
+        assert!(String::from_utf8_lossy(&bytes).contains("5C616C706861> Tj"));
     }
+}
+
+#[test]
+fn deck_export_math_rich_runs_and_metadata() {
+    let mut obj = item("math");
+    obj["text"] = json!("x^2 + y^2 = r^2\r\n\\Delta h=h_1-h_2\n\\alpha_{i} \\leq \\beta \\times 3");
+    obj["rotate"] = json!(90);
+    obj["align"] = json!("center");
+    obj["bold"] = json!(true);
+    obj["link"] = json!("https://example.org/math");
+    obj["source"] = json!("Attribution <A>");
+    let input = deck(&obj);
+    let package = pptx(&input).unwrap();
+    let parts = unzip(&package);
+    let slide = std::str::from_utf8(parts["ppt/slides/slide1.xml"]).unwrap();
+    assert!(slide.contains(r#"descr="Attribution &lt;A&gt;&#10;Math source: x^2 + y^2 = r^2&#13;&#10;\Delta h=h_1-h_2&#10;\alpha_{i} \leq \beta \times 3""#));
+    assert!(slide.contains(r#"rot="5400000""#));
+    assert!(slide.contains(r#"<a:pPr algn="ctr">"#));
+    assert_eq!(
+        slide.matches(r#"sz="1300" b="1" baseline="50000""#).count(),
+        3
+    );
+    assert_eq!(
+        slide
+            .matches(r#"sz="1300" b="1" baseline="-27000""#)
+            .count(),
+        3
+    );
+    assert!(slide.contains("<a:t>Δh=h</a:t>"));
+    assert!(slide.contains("<a:t> ≤β×3</a:t>"));
+    assert!(slide.contains("<a:hlinkClick"));
+    assert!(
+        std::str::from_utf8(parts["ppt/slides/_rels/slide1.xml.rels"])
+            .unwrap()
+            .contains("https://example.org/math")
+    );
+
+    let bytes = pdf(&input).unwrap();
+    let data = String::from_utf8_lossy(&bytes);
+    assert!(data.contains("q 0.00000000 -1.00000000 1.00000000 0.00000000 70.00000 580.00000 cm"));
+    assert!(data.contains("/Rect [70.00000 380.00000 150.00000 580.00000]"));
+    assert!(data.contains("/URI (https://example.org/math)"));
+    assert_eq!(
+        data.matches("/F2 13.0000 Tf 6.50000 Ts\n<32> Tj").count(),
+        3
+    );
+    assert!(data.contains("/F2 13.0000 Tf -3.51000 Ts\n<69> Tj"));
+    assert!(data.contains("/F2 20.0000 Tf 0.00000 Ts\n<202B2079> Tj"));
+    assert!(data.contains(" 60.00000 Tm <78> Tj"));
+    assert!(data.contains(" 36.00000 Tm <0394> Tj"));
+    assert!(data.contains(" 12.00000 Tm <61> Tj"));
+    assert!(data.contains("/BaseFont /Symbol /ToUnicode "));
+    assert!(data.contains("/ActualText <FEFF007800320020002B0020007900320020003D002000720032>"));
+    for mapping in ["<0394> <0394>", "<61> <03B1>", "<A3> <2264>", "<B4> <00D7>"] {
+        assert!(data.contains(mapping));
+    }
+}
+
+#[test]
+fn deck_export_math_wrap_keeps_base_and_script_together() {
+    let mut obj = item("math");
+    obj["text"] = json!("y x^{23}\nx_i");
+    obj["w"] = json!(30);
+    for measure in [advance, pdf::advance] {
+        let prepared = prepare(&deck(&obj), measure, measure).unwrap();
+        let layout = prepared.slides[0].items[0].math.as_ref().unwrap();
+        let runs: Vec<Vec<&str>> = layout
+            .iter()
+            .map(|l| l.runs.iter().map(|r| r.text.as_str()).collect())
+            .collect();
+        assert_eq!(runs, [vec!["y "], vec!["x", "23"], vec!["x", "i"]]);
+    }
+}
+
+#[test]
+fn deck_export_math_unsupported_is_wholly_literal() {
+    let long = "x^2 ".repeat(257);
+    for formula in [
+        r"x^2 + \frac{a}{b}",
+        "x^{2",
+        "x^",
+        "x_1^2",
+        "x^{y_1}",
+        "$x^2$",
+        &long,
+    ] {
+        let mut obj = item("math");
+        obj["text"] = json!(formula);
+        obj["w"] = json!(100_000);
+        let input = deck(&obj);
+        let package = pptx(&input).unwrap();
+        let parts = unzip(&package);
+        let slide = std::str::from_utf8(parts["ppt/slides/slide1.xml"]).unwrap();
+        assert!(slide.contains(&format!("<a:t>{formula}</a:t>")));
+        assert!(!slide.contains(" baseline="));
+        let bytes = pdf(&input).unwrap();
+        let code: String = formula.bytes().map(|b| format!("{b:02X}")).collect();
+        assert!(String::from_utf8_lossy(&bytes).contains(&format!("<{code}> Tj")));
+    }
+}
+
+#[test]
+fn deck_export_pdf_latin_widths_wrap_and_align_mixed_text() {
+    let input = json!({"version":1,"slides":[{"id":"s","items":[
+        {"id":"wrap","kind":"text","x":0,"y":0,"w":30,"h":80,"text":"WW\niiii"},
+        {"id":"align","kind":"text","x":0,"y":80,"w":100,"h":80,"align":"right","text":"Wi日本"},
+        {"id":"title","kind":"text","x":0,"y":160,"w":500,"h":80,"text":"Sky Garden Journal (fiction)\nDay 1"}
+    ]}]}).to_string();
+    let bytes = pdf(&input).unwrap();
+    let data = String::from_utf8_lossy(&bytes);
+    assert!(data.contains("/BaseFont /Helvetica /Encoding /WinAnsiEncoding"));
+    assert!(data.contains("0.00000 60.00000 Tm <57> Tj"));
+    assert!(data.contains("0.00000 36.00000 Tm <57> Tj"));
+    assert!(data.contains("0.00000 12.00000 Tm <69696969> Tj"));
+    assert!(
+        data.contains("36.68000 60.00000 Tm <5769> Tj\n/F1 20.0000 Tf 0.00000 Ts\n<65E5672C> Tj")
+    );
+    assert!(data.contains("<65E5> <65E5>"));
+    assert!(data.contains("<536B792047617264656E204A6F75726E616C202866696374696F6E29> Tj"));
+    assert!(data.contains("<4461792031> Tj"));
+    let package = pptx(&input).unwrap();
+    let parts = unzip(&package);
+    let slide = std::str::from_utf8(parts["ppt/slides/slide1.xml"]).unwrap();
+    assert!(slide.contains("<a:t>WW</a:t>"));
 }
