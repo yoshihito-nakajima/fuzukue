@@ -23,7 +23,7 @@ def bridge(root):
     def emit(kind, value=None):
         print(json.dumps({"type": kind, "value": value}), flush=True)
 
-    # Advertise a clean preflight so warnings do not start extra desk turns during the fixture.
+    # Advertise preflight but only warn when the test explicitly requests it.
     hello = dict(protocol_current=3, protocol_min=1, protocol_max=3, capabilities=["integration_preflight"])
     print(json.dumps({"type": "authenticated", "hello": hello}), flush=True)
     assert json.loads(sys.stdin.readline())["op"] == "hello"
@@ -37,7 +37,7 @@ def bridge(root):
     call = frame["call"]
     op = call["op"]
     if op == "integration_preflight":
-        emit("integration_preflight")
+        emit("integration_preflight", "Fixture preflight warning" if (root / "warn-preflight").exists() else None)
         return
     if op == "check_settings":
         assert call["model"] == "fixture-consult" and call["fast"] is True
@@ -79,17 +79,19 @@ def bridge(root):
 
         job = call["job"]
         task = db.execute("SELECT task FROM jobs WHERE id = ?", (job,)).fetchone()[0]
-        db.execute("CREATE TABLE IF NOT EXISTS inputs(id INTEGER PRIMARY KEY, job TEXT, request TEXT UNIQUE)")
+        db.execute("CREATE TABLE IF NOT EXISTS inputs(id INTEGER, job TEXT, request TEXT UNIQUE, PRIMARY KEY(job,id))")
         if op == "input":
-            cursor = db.execute("INSERT INTO inputs(job, request) VALUES (?, ?)", (job, call["request"]))
-            input_id = cursor.lastrowid
+            # Input 1 is the original instruction. Follow-ups start at 2 in
+            # each job, regardless of prompts answered for other workers.
+            input_id, = db.execute(
+                "INSERT INTO inputs(id, job, request) SELECT coalesce(max(id), 1)+1, ?1, ?2 "
+                "FROM inputs WHERE job=?1 RETURNING id", (job, call["request"])
+            ).fetchone()
             db.commit()
             value = call["input"]
             if value["type"] == "instruction":
-                assert value.get("steer") is True
+                assert value.get("steer") is True and input_id == 2
                 (root / f"{task}-follow-up").write_text(value["text"])
-                emit("agent_input", {"accepted": {"job": job, "input": 2}})
-                return
             elif value["type"] == "answer":
                 db.execute("UPDATE jobs SET response = ? WHERE id = ?", (value["answers"]["option"][0], job))
                 db.commit()
@@ -336,7 +338,8 @@ timeout = 10000
                 "PLAN_JOB": [delegated["model"], delegated["effort"], True],
                 "TEST_GATE": [delegated["model"], delegated["effort"], False],
             }))
-        ask("delegate", "Fixture delegate WAIT_ALPHA,WAIT_BETA ASAP",
+        (gate / "warn-preflight").touch()
+        ask("delegate", "Fixture delegate WAIT_ALPHA,WAIT_BETA\nASAP",
             "Call the delegate tool twice now. Use exactly WAIT_ALPHA as the first instruction "
             "and exactly WAIT_BETA as the second. These are running-job fixtures. "
             "Give a short acknowledgment and end your turn.")
@@ -344,7 +347,7 @@ timeout = 10000
         if mock_desk:
             settings = request(address, op="get_role_model_settings", thread_id=thread)
             assert settings["last_auto"] == {
-                "bulk": dict(selection=delegated, reason="delegated", fast_reason="delegated")
+                "bulk": dict(selection=delegated, reason="delegated", fast_reason="urgent")
             }, settings
             assert settings["overrides"]["bulk"] == bulk
         alpha, beta = ((gate / name).read_text() for name in ("WAIT_ALPHA", "WAIT_BETA"))
@@ -384,8 +387,8 @@ timeout = 10000
         start()
         events = snapshot()["events"]
         notifications = [e for e in events if e["type"] == "worker_event"]
-        # The synthetic bridge lacks integration_preflight. Each job warns once,
-        # in either order, and neither warning is replayed on restart.
+        # The synthetic bridge warned once per job. Neither warning is replayed on restart.
+        (gate / "warn-preflight").unlink()
         preflight = [e for e in notifications if e["status"] == "integration_preflight"]
         assert sorted(e["job_id"] for e in preflight) == sorted([alpha, beta]), notifications
         results = [e for e in notifications if e["status"] != "integration_preflight"]
