@@ -17,6 +17,8 @@ mod i18n;
 #[path = "../test_app.rs"]
 #[allow(dead_code)]
 mod test_app;
+#[cfg(test)]
+mod pdf_render;
 mod alerts;
 mod appearance;
 mod client_push;
