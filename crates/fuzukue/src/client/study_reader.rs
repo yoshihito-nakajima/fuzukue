@@ -54,21 +54,34 @@ pub(crate) struct Related { pub title: String, pub path: String }
 // Use a platform-independent rule: a Windows path must not become safe just
 // because the client happens to run on Unix, or vice versa.
 fn relative_path(path: &str) -> bool {
-    !path.is_empty() && !path.contains('\\') && !path.contains(':') &&
-        path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+    !path.contains(['\\', ':', '%', '?', '#', '<', '>', '"', '|', '*'])
+        && !path.contains(char::is_control)
+        && path.split('/').all(|part| !part.trim().is_empty() && !part.ends_with(['.', ' ']))
 }
 
 pub(crate) fn parse(input: &str) -> Result<Study, String> {
+    let input = input.replace("\r\n", "\n");
     let body = input.strip_prefix("```fuzukue-study\n")
         .and_then(|s| s.strip_suffix("\n```\n").or_else(|| s.strip_suffix("\n```")))
         .ok_or("expected a single fuzukue-study fenced block")?;
-    let study: Study = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    let mut study: Study = serde_json::from_str(body).map_err(|e| e.to_string())?;
     if study.version != 1 { return Err("unsupported study version".into()); }
     if study.id.trim().is_empty() || study.title.trim().is_empty() || study.sections.is_empty() {
         return Err("study id, title and sections are required".into());
     }
     let mut ids = HashSet::new();
-    for section in &study.sections {
+    for section in &mut study.sections {
+        // The HTML editor serializes omitted strings as "". Keep every
+        // non-empty reference intact for the safety checks below.
+        let source = &mut section.source;
+        for field in [
+            &mut source.pdf, &mut source.url, &mut source.quote, &mut source.original,
+            &mut section.notes, &mut section.translation, &mut section.figure,
+        ] {
+            if field.as_deref() == Some("") {
+                *field = None;
+            }
+        }
         if [&section.id, &section.chapter, &section.title, &section.lecture, &section.source.title,
             &section.source.location, &section.source.rights].iter().any(|s| s.trim().is_empty()) ||
             !ids.insert(&section.id) {

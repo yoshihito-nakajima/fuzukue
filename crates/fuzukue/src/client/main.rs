@@ -1892,6 +1892,11 @@ fn client_state_dir() -> PathBuf {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(target_os = "macos", any(test, feature = "study-window-check")))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--study-window-check")) {
+        let png = std::env::args_os().nth(2).context("Supply a new PNG path")?;
+        return rich_document::study_window_check::run(png.into());
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--build-id")) {
         if cfg!(all(windows, target_arch = "x86_64", feature = "dev-relay"))
             && std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--dev-update"))

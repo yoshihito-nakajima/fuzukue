@@ -433,8 +433,14 @@ impl FilesTab {
                 relative_path: row.key.path.clone(),
             },
         });
-        if let Some(index) = file.as_ref().filter(|file| super::literature::is_index(&file.locator.relative_path)) {
-            let id = index.id.clone();
+        // The plain preview cannot display a PDF or a study's linked panes.
+        if let Some(document) = file.as_ref().filter(|file| {
+            let path = &file.locator.relative_path;
+            super::literature::is_index(path)
+                || path.ends_with(".study.md")
+                || matches!(file.media(), Media::Pdf)
+        }) {
+            let id = document.id.clone();
             let _ = self.client.update(cx, |client, cx| client.open_document_id(id, window, cx));
             return;
         }

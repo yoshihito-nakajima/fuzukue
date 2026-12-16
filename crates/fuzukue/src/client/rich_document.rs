@@ -9,6 +9,9 @@ mod remote;
 #[cfg(all(target_os = "linux", feature = "headless-shot"))]
 pub(super) mod shot;
 mod study;
+mod study_bridge;
+#[cfg(all(target_os = "macos", any(test, feature = "study-window-check")))]
+pub(crate) mod study_window_check;
 mod synctex_navigation;
 mod tex;
 mod workspace;

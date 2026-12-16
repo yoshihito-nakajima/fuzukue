@@ -416,6 +416,13 @@ impl Runner {
                         Some(super::figures::Figure::Ready(_) | super::figures::Figure::Unavailable)
                     ))
                 }).await?;
+                if self.read(cx, |view| view.study.is_some())? {
+                    cx.update_window(self.handle, |_, window, _| {
+                        ensure!(window.shot_element_bounds("study-edit-export").is_some(),
+                            "Missing study export action in {layout} layout");
+                        Ok::<_, anyhow::Error>(())
+                    })??;
+                }
                 capture(cx, self.handle, &self.output.join(format!("{stem}-{layout}.png")))?;
                 if self.read(cx, Viewer::reader_review_toolbar)? {
                     self.verify_review_focus(cx, &stem, layout).await?;

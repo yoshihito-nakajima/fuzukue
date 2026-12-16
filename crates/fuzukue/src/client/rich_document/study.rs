@@ -319,7 +319,8 @@ impl State {
         &self.study.sections[self.section]
     }
 
-    #[cfg(any(test, all(target_os = "linux", feature = "headless-shot")))]
+    #[cfg(any(test, all(target_os = "linux", feature = "headless-shot"),
+        all(target_os = "macos", feature = "study-window-check")))]
     pub(super) fn panes_ready(&self, wide: bool) -> bool {
         let left = self.original.scroll.bounds();
         let right = self.commentary.scroll.bounds();
@@ -849,6 +850,12 @@ impl Viewer {
                             cx.notify();
                         }
                     })),
+            )
+            .child(
+                touch_button("study-edit-export")
+                    .label(locale.text("editor-study-export"))
+                    .primary()
+                    .on_click(cx.listener(|this, _, window, cx| this.export_study(window, cx))),
             )
             .child(
                 touch_button("study-memo")
@@ -1623,6 +1630,60 @@ mod tests {
                 })
                 .unwrap();
             }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn study_bridge_native_export_dialog_and_private_memo() {
+        let app = gpui_kit::TestAppContext::single();
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("lesson.html");
+        let (handle, view) = app.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                cx.new(|_| {
+                    let mut view = Viewer::from_source(
+                        "C:/other-host/garden.study.md".into(), px(0.), PDF_FIXTURE.into(),
+                    );
+                    view.study.as_mut().unwrap().progress.memos
+                        .insert("dawn".into(), "private-memo-sentinel".into());
+                    view
+                })
+            }).unwrap()
+        });
+        let export = || app.update(|cx| {
+            handle.update(cx, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                view.update(cx, |viewer, cx| {
+                    assert!(viewer.study.as_ref().unwrap().panes_ready(viewer.reader_wide(window)));
+                    viewer.export_study(window, cx);
+                    viewer.locale()
+                })
+            }).unwrap()
+        });
+        let locale = export();
+        app.simulate_prompt_answer(locale.text("fuzukue-client-cancel"));
+        app.run_until_parked();
+        assert!(!app.did_prompt_for_new_path());
+        export();
+        app.simulate_prompt_answer(locale.text("editor-study-save-html"));
+        app.run_until_parked();
+        app.simulate_new_path_selection(|initial| {
+            assert!(!initial.to_string_lossy().contains("other-host"));
+            Some(destination.clone())
+        });
+        app.run_until_parked();
+        let html = std::fs::read_to_string(destination).unwrap();
+        assert!(html.contains("source.pdf"));
+        assert!(!html.contains("private-memo-sentinel") && !html.contains("other-host"));
+        assert_eq!(app.pending_prompt().unwrap().0, locale.text("editor-study-saved"));
+        app.simulate_prompt_answer(locale.text("editor-study-done"));
+        app.run_until_parked();
+        app.update(|cx| {
+            let viewer = view.read(cx);
+            assert_eq!(viewer.document.source, PDF_FIXTURE);
+            assert_eq!(viewer.study.as_ref().unwrap().progress.memos["dawn"], "private-memo-sentinel");
         });
     }
 

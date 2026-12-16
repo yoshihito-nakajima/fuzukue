@@ -1,6 +1,6 @@
 # 講義をオフラインで読み、編集して配布する
 
-`reading-companion study` は UTF-8 の原稿から、スクリプト・スタイル・教材を一つに収めた**個人用 HTML** を作る。外部サービスやサーバーは不要。デスクトップアプリへの組み込みは別作業。
+`reading-companion study` は UTF-8 の原稿から、スクリプト・スタイル・教材を一つに収めた**個人用 HTML** を作る。外部サービスやサーバーは不要。[Files の「編集・出力」](study-reader.md#個人用の写しを編集する)でも同じ Rust API を使える。
 
 ```sh
 reading-companion study crates/fuzukue-reading/examples/tide.study.md --out tide.html

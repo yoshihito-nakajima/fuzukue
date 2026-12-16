@@ -27,6 +27,7 @@ pub(super) struct Remote {
     view_text: Option<Entity<EditorState>>,
     latest: Option<DocumentSnapshot>,
     pub(super) pdf: Option<Entity<gpui_pdf::PdfView>>,
+    pub(super) study_selection: Option<(usize, String)>,
     pub(super) annotations: Option<pdf_annotation::Annotations>,
     pub(super) pending_pdf: Option<Content>,
     pub(super) navigation: synctex_navigation::Navigation,
@@ -109,6 +110,7 @@ impl Viewer {
             view_text: None,
             latest: None,
             pdf: None,
+            study_selection: None,
             annotations: None,
             pending_pdf: None,
             navigation: Default::default(),
@@ -142,7 +144,8 @@ impl Viewer {
     pub(super) fn locale(&self) -> Locale {
         self.remote.as_ref().map_or_else(
             || {
-                #[cfg(all(target_os = "linux", feature = "headless-shot"))]
+                #[cfg(any(all(target_os = "linux", feature = "headless-shot"),
+                    all(target_os = "macos", feature = "study-window-check")))]
                 if let Some(locale) = std::env::var("FUZUKUE_HARNESS_LANG")
                     .ok()
                     .as_deref()
@@ -372,7 +375,12 @@ impl Viewer {
                 }
                 pdf
             });
-            cx.subscribe_in(&pdf, window, |this, _, event: &gpui_pdf::PdfEvent, window, cx| {
+            remote.study_selection = None;
+            cx.subscribe_in(&pdf, window, |this, pdf, event: &gpui_pdf::PdfEvent, window, cx| {
+                if this.remote_pdf() != Some(pdf) {
+                    return;
+                }
+                this.track_study_selection(event);
                 this.on_remote_pdf_event(event, window, cx);
             }).detach();
             pdf_annotation::bind(&pdf, remote.locale, cx);
@@ -470,6 +478,9 @@ impl Viewer {
         if let Some(pdf) = &remote.pdf {
             return Some(self.located_source(cx).unwrap_or_else(|| {
                 column().size_full()
+                    .when(!self.read_only || remote.fragment.is_none(), |panel| {
+                        panel.child(self.pdf_study_action(cx))
+                    })
                     .children(self.pdf_annotation_panel(cx))
                     .child(div().flex_1().min_h_0().child(pdf.clone()))
                     .into_any_element()
