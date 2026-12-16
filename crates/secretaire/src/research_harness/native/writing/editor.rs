@@ -16,7 +16,15 @@ use super::{
 pub(super) fn spec(command: &str) -> Option<Spec> {
     Some(match command {
         "inspect" => Spec::new("ID", 1, 1, &[], &[]),
-        "preview-edit" | "save-edit" => Spec::new(
+        "preview-edit" => Spec::new(
+            "ID --revision SHA256 [--review] < draft.md",
+            1,
+            1,
+            &["--revision"],
+            &["--review"],
+        )
+        .requiring("--revision"),
+        "save-edit" => Spec::new(
             "ID --revision SHA256 < draft.md",
             1,
             1,
@@ -45,8 +53,9 @@ pub(super) fn run(command: &str, root: Option<&Path>, args: &Args<'_>) -> Result
         return save_comments(&root, name, &stdin_text()?);
     }
 
-    let cfg = toml::from_str(&source_text(&config)?)
+    let mut cfg = toml::from_str(&source_text(&config)?)
         .with_context(|| format!("parse {}", config.display()))?;
+    super::normalize_method_sources(&mut cfg);
     let harness = Harness {
         workspace: root.clone(),
         hook_outputs: None,
@@ -144,11 +153,56 @@ pub(super) fn run(command: &str, root: Option<&Path>, args: &Args<'_>) -> Result
     if draft_card.kind == "explanation" {
         prose.insert(name);
     }
-    write_json(&json!({
+    let mut report = json!({
         "id": name, "path": relative, "revision": revision, "draft_revision": proposed_revision,
         "valid": valid, "diagnostics": diagnostics, "affected_facts": facts, "affected_prose": prose,
-    }))?;
+    });
+    if args.flags.contains("--review") {
+        report["change"] = changed_lines(&original, &draft);
+        if valid {
+            report["html"] =
+                super::html::draft(&draft_card, &cards, &structure.unwrap_or_default())?.into();
+        }
+    }
+    write_json(&report)?;
     Ok(i32::from(!valid))
+}
+
+// A single replacement span. Compare complete lines, including their exact
+// terminators, without allocating a line index for a potentially large draft.
+fn changed_lines(original: &str, draft: &str) -> serde_json::Value {
+    if original == draft {
+        return serde_json::Value::Null;
+    }
+    let mut offset = 0;
+    let mut line = 1;
+    for (a, b) in original
+        .split_inclusive('\n')
+        .zip(draft.split_inclusive('\n'))
+    {
+        if a != b {
+            break;
+        }
+        offset += a.len();
+        line += 1;
+    }
+    let (before, after) = (&original[offset..], &draft[offset..]);
+    let mut suffix = 0;
+    for (a, b) in before
+        .split_inclusive('\n')
+        .rev()
+        .zip(after.split_inclusive('\n').rev())
+    {
+        if a != b {
+            break;
+        }
+        suffix += a.len();
+    }
+    json!({
+        "line": line,
+        "before": &before[..before.len()-suffix],
+        "after": &after[..after.len()-suffix],
+    })
 }
 
 pub(super) fn checked_revision(name: &str, text: &str, expected: Option<&str>) -> Result<String> {

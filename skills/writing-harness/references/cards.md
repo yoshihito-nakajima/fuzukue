@@ -127,6 +127,8 @@ Prose and facts that describe code, a run's numbers or a figure kept by another
 harness (for example a method harness) list it under `evidence` as `ns:id`. Point the namespace at a local method harness.
 The writing tool reads its current fingerprints once per check.
 
+Older evidence entries containing only `command = ["{python}", "-B", ".../method-harness/scripts/method.py", "--root", "relative-dir", "fingerprints"]` also work with or without `-B`. The native tool treats the directory as `method_root` in memory without running the script or changing the file. The evidence directory must resolve inside the workspace. Use explicit `method_root` for new entries. Other commands are unsupported.
+
 ```toml
 [evidence.method]
 method_root = "../../method"
@@ -229,7 +231,7 @@ impact ID...
 terms [FILE] [--assumed profile.json] [--json]
 new KIND ID [--title T] [--requires A,B] [--explains X,Y]
 inspect ID
-preview-edit ID --revision SHA256 < draft.md
+preview-edit ID --revision SHA256 [--review] < draft.md
 save-edit ID --revision SHA256 < draft.md
 save-comments NAME < comments.md
 ```

@@ -452,10 +452,126 @@ fn new_explanations_keep_numeric_fingerprints_as_strings() {
 fn fact_fingerprints_exclude_explanations_and_reject_ambiguous_cards() {
     let deck = Fixture::new();
     let output = response(deck.run(&["fingerprints"], ""), 0);
-    assert_eq!(output["toy"], &format!("{:x}", Sha256::digest(b"A synthetic set."))[..8]);
+    assert_eq!(
+        output["toy"],
+        &format!("{:x}", Sha256::digest(b"A synthetic set."))[..8]
+    );
     assert_eq!(output.as_object().unwrap().len(), 2);
     assert!(output.get("prose").is_none());
     deck.write("cards/def/other.md", CARD);
     assert!(!deck.run(&["fingerprints"], "").status.success());
     assert!(!deck.run(&["watch"], "").status.success());
+}
+
+#[test]
+fn review_reports_minimal_lines_and_reader_fragment_without_publication() {
+    let f = Fixture::new();
+    let info = f.inspect("toy");
+    let args = [
+        "preview-edit",
+        "toy",
+        "--revision",
+        revision(&info),
+        "--review",
+    ];
+    let unchanged = response(f.run(&args, CARD), 0);
+    assert!(unchanged["change"].is_null());
+    let text = CARD.replace("A synthetic set.", "A <script>図</script> set.");
+    let result = response(f.run(&args, text), 0);
+    assert_eq!(
+        result["change"],
+        json!({"line":8,"before":"A synthetic set.\r\n","after":"A <script>図</script> set.\r\n"})
+    );
+    let html = result["html"].as_str().unwrap();
+    assert!(
+        html.contains("Definition 1.1") && html.contains("&lt;script&gt;図&lt;/script&gt;"),
+        "{html}"
+    );
+    assert!(!html.contains("<script>"));
+    assert_eq!(f.read(CARD_PATH), CARD);
+    assert!(!f.root.join("html").exists());
+}
+
+#[test]
+fn legacy_method_command_is_read_as_data_in_check_preview_save_and_anchor() {
+    let f = Fixture::new();
+    f.write("survey/harness.toml", "");
+    f.write(
+        "survey/pool/toy.md",
+        "---\nid: toy\nkind: definition\n---\n## Statement\nOriginal.\n",
+    );
+    let with_evidence = CARD.replace("status: stated", "status: stated\r\nevidence: [survey:toy]");
+    f.write(CARD_PATH, &with_evidence);
+    let command = "['{python}', '-B', 'missing/method-harness/scripts/method.py', '--root', 'survey', 'fingerprints']";
+    let config = format!("[evidence.survey]\ncommand = {command}\n");
+    let info = f.inspect("toy");
+    for declaration in [config.clone(), config.replace("'-B', ", "")] {
+        f.write("harness.toml", &declaration);
+        response(f.run(&["check", "--json"], ""), 0);
+        let preview = response(
+            f.run(
+                &["preview-edit", "toy", "--revision", revision(&info)],
+                &with_evidence,
+            ),
+            0,
+        );
+        assert!(preview["diagnostics"]["warnings"]
+            .to_string()
+            .contains("deferred to check"));
+    }
+    f.write("harness.toml", &config);
+    let saved = response(
+        f.run(
+            &["save-edit", "toy", "--revision", revision(&info)],
+            with_evidence.replace("synthetic", "changed"),
+        ),
+        0,
+    );
+    let anchored = f.run(&["anchor", "toy", "--revision", revision(&saved)], "");
+    assert!(anchored.status.success(), "{anchored:?}");
+    assert!(f.read(CARD_PATH).contains("evidence_anchors"));
+    assert_eq!(f.read("harness.toml"), config);
+    for invalid in [
+        config.replace("method.py", "run.py"),
+        config.replace("fingerprints", "run"),
+        config.replace("'survey'", "'/outside'"),
+        config.replace("'survey'", "'../outside'"),
+        format!("{config}extra=true\n"),
+    ] {
+        f.write("harness.toml", &invalid);
+        let result = response(f.run(&["check", "--json"], ""), 1);
+        assert!(result["errors"].to_string().contains("survey"));
+    }
+}
+
+#[test]
+fn save_receipt_and_watch_share_safe_output_ownership() {
+    let f = Fixture::new();
+    let info = f.inspect("toy");
+    let receipt = f.run(
+        &["save-edit", "toy", "--revision", revision(&info)],
+        draft(),
+    );
+    assert!(receipt.status.success(), "{receipt:?}");
+    let hook = ["hook", "--no-pdf"];
+    let once = ["watch", "--no-pdf", "--once"];
+    let first = f.run(&hook, &receipt.stdout);
+    assert!(first.status.success(), "{first:?}");
+    assert!(f.read("html/read.html").contains("mildly generic"));
+    let second = f.run(&once, "");
+    assert!(
+        second.status.success() && second.stdout.is_empty(),
+        "{second:?}"
+    );
+    f.write("style.toml", "# new rules\n");
+    let style = f.run(&hook, r#"{"paths":["style.toml"]}"#);
+    assert!(
+        style.status.success() && !style.stdout.is_empty(),
+        "{style:?}"
+    );
+    f.write(CARD_PATH, CARD);
+    rejected(f.run(&hook, &receipt.stdout), "EDIT-CONFLICT");
+    f.write("html/read.html", "Hand-edited.");
+    rejected(f.run(&once, ""), "output edited");
+    assert_eq!(f.read("html/read.html"), "Hand-edited.");
 }

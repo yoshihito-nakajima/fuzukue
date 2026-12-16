@@ -44,6 +44,30 @@ struct Harness {
     hook_outputs: Option<hook::Outputs>,
 }
 
+// Recognize only the historical Method fingerprint invocation. Convert
+// it to data, never execute the configured interpreter or script. The
+// existing method_root resolver still applies the workspace boundary.
+fn normalize_method_sources(cfg: &mut toml::Table) {
+    let Some(sources) = cfg.get_mut("evidence").and_then(toml::Value::as_table_mut) else { return };
+    for source in sources.iter_mut().filter_map(|(_, value)| value.as_table_mut()) {
+        if source.len() != 1 { continue; }
+        let Some(argv) = source.get("command").and_then(toml::Value::as_array) else { continue };
+        let Some(words) = argv.iter().map(toml::Value::as_str).collect::<Option<Vec<_>>>() else { continue };
+        let (script, dir) = match words.as_slice() {
+            ["{python}", "-B", script, "--root", dir, "fingerprints"]
+            | ["{python}", script, "--root", dir, "fingerprints"] => (*script, *dir),
+            _ => continue,
+        };
+        if !Path::new(script).ends_with("method-harness/scripts/method.py")
+            || dir.is_empty() || Path::new(dir).is_absolute() || dir.starts_with('-') {
+            continue;
+        }
+        let value = toml::Value::String(dir.to_owned());
+        source.remove("command");
+        source.insert("method_root".into(), value);
+    }
+}
+
 impl Harness {
     fn load(root: Option<&Path>) -> Result<Self> {
         let root = match root.filter(|path| !path.as_os_str().is_empty()) {
@@ -53,7 +77,8 @@ impl Harness {
                 .context("no harness.toml here or above; pass --root or run \x60secretaire research-harness writing init DIR\x60")?,
         };
         let config = root.join("harness.toml");
-        let cfg: toml::Table = if config.exists() { read_toml(&config)? } else { toml::Table::new() };
+        let mut cfg: toml::Table = if config.exists() { read_toml(&config)? } else { toml::Table::new() };
+        normalize_method_sources(&mut cfg);
         let workspace = match cfg.get("workspace").and_then(toml::Value::as_str).filter(|value| !value.is_empty()) {
             Some(path) => resolve(&root.join(path))?,
             None => root.ancestors().find(|path| path.join("fuzukue.toml").is_file())
@@ -176,7 +201,7 @@ impl Harness {
     fn source_hash(&self) -> Result<String> {
         let mut paths = self.card_files()?;
         for (key, default) in [
-            ("structure", "structure.yaml"), ("", "harness.toml"),
+            ("structure", "structure.yaml"), ("", "harness.toml"), ("", "style.toml"),
             ("preamble", ""), ("macros", "macros.tex"), ("bibliography", ""),
         ] {
             let path = self.path(key, default);
@@ -335,7 +360,8 @@ pub(super) fn spec(command: &str) -> Option<Spec> {
         "check" => Spec::new("[--json]", 0, 0, &[], &["--json"]),
         "render" => Spec::new("[--sections N] [--out NAME]", 0, 0, &["--sections", "--out"], &[]),
         "build" => Spec::new("[--no-pdf]", 0, 0, &[], &["--no-pdf"]),
-        "watch" | "hook" => Spec::new("--no-pdf", 0, 0, &[], &["--no-pdf"]),
+        "watch" => Spec::new("--no-pdf [--once]", 0, 0, &[], &["--no-pdf", "--once"]),
+        "hook" => Spec::new("--no-pdf", 0, 0, &[], &["--no-pdf"]),
         "anchor" => Spec::new("ID [--revision SHA256]", 1, 1, &["--revision"], &[]),
         "load" => Spec::new("[--json]", 0, 0, &[], &["--json"]),
         "exemplar" => Spec::new("[FILES...] [-n N] [--min COUNT]", 0, usize::MAX, &["-n", "--min"], &[]),
@@ -366,12 +392,12 @@ pub(super) fn run(command: &str, root: Option<&Path>, args: &Args<'_>) -> Result
             "use an explicit --root and hook --no-pdf for a trusted writing project");
         return hook::run(root);
     }
-    let h = Harness::load(root)?;
     if command == "watch" {
         ensure!(root.is_some() && args.flags.contains("--no-pdf"),
             "use an explicit --root and watch --no-pdf for a trusted writing project");
-        return build::watch(&h);
+        return hook::watch(root, args.flags.contains("--once"));
     }
+    let h = Harness::load(root)?;
     if command == "terms" {
         return terms(&h, args);
     }
