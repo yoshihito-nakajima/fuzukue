@@ -1,6 +1,7 @@
 //! The study reader is a projection of the current document, never an editor
 //! for its JSON. Reading preferences and section memos stay on the client.
 use std::{
+    cell::Cell,
     collections::HashMap,
     net::SocketAddr,
     ops::Range,
@@ -13,15 +14,16 @@ use fuzukue_server_protocol::DocumentLocator;
 use gpui_kit::{
     base::{Selectable as _, StyledExt as _},
     component::{
-        button::ButtonVariants as _,
+        button::{Button, ButtonVariants as _},
         input::{InputEvent, Textarea, TextareaState},
         tooltip::Tooltip,
         ActiveTheme as _,
     },
     div,
     prelude::*,
-    px, relative, Context, Div, Entity, Focusable as _, HighlightStyle, InteractiveText, ScrollHandle,
-    SharedString, StyledText, Task, WeakEntity, Window,
+    px, relative, AnyElement, App, Bounds, Context, Div, Element, ElementId, Entity, FocusHandle,
+    Focusable as _, GlobalElementId, HighlightStyle, InspectorElementId, InteractiveText, LayoutId,
+    Pixels, ScrollHandle, SharedString, Stateful, StyledText, Task, WeakEntity, Window,
 };
 use gpui_pdf::{Highlight, PdfEvent, PdfView, ReadingPosition};
 use serde::{Deserialize, Serialize};
@@ -34,6 +36,9 @@ use crate::{
     sizes::touch_button,
     study_reader::{self, Section, Study, Term},
 };
+
+#[cfg(all(target_os = "macos", feature = "study-window-check"))]
+mod capture;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 enum Tab {
@@ -61,9 +66,27 @@ enum Side {
     Commentary,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    Pdf,
+    Material,
+    #[default]
+    Compare,
+}
+
+impl Mode {
+    const ALL: [Self; 3] = [Self::Pdf, Self::Material, Self::Compare];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Progress {
+    mode: Mode,
     section: String,
     tab: Tab,
     active: Side,
@@ -74,6 +97,7 @@ struct Progress {
     independent: bool,
     swapped: bool,
     split: usize,
+    size: usize,
     hide_terms: bool,
     show_pdf: bool,
     pdf: Option<SavedPdf>,
@@ -127,6 +151,8 @@ enum PdfSource {
     Remote(SocketAddr, DocumentLocator, Locale),
     #[cfg(all(target_os = "linux", feature = "headless-shot"))]
     Fixture(PathBuf),
+    #[cfg(all(target_os = "macos", feature = "study-window-check"))]
+    Capture,
 }
 
 pub(super) struct PdfPane {
@@ -136,6 +162,8 @@ pub(super) struct PdfPane {
     view: Option<Entity<Viewer>>,
     pdf: Option<WeakEntity<PdfView>>,
     anchor: Option<(usize, Option<String>)>,
+    section: Option<String>,
+    mode: Option<Mode>,
     unavailable: bool,
 }
 
@@ -207,9 +235,9 @@ impl Glossary {
                 while let Some(first) = rest.chars().next() {
                     let hit = show_terms
                         .then(|| {
-                            self.names
-                                .get(&first)
-                                .and_then(|group| group.iter().find(|(name, _)| rest.starts_with(name)))
+                            self.names.get(&first).and_then(|group| {
+                                group.iter().find(|(name, _)| rest.starts_with(name))
+                            })
                         })
                         .flatten();
                     if let Some((name, index)) = hit {
@@ -236,6 +264,175 @@ impl Glossary {
 struct TextPane {
     paragraphs: Vec<Paragraph>,
     scroll: ScrollHandle,
+    position: Rc<Cell<TextScrollPosition>>,
+}
+
+#[derive(Clone, Copy)]
+enum TextScrollTarget {
+    Reveal(usize),
+    Anchor(usize, Pixels),
+}
+
+impl TextScrollTarget {
+    fn index(self) -> usize {
+        match self {
+            Self::Reveal(index) | Self::Anchor(index, _) => index,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct TextScrollPosition {
+    target: Option<TextScrollTarget>,
+    offset: Pixels,
+}
+
+impl TextPane {
+    fn request_scroll(&self, target: TextScrollTarget) {
+        self.position.set(TextScrollPosition {
+            target: Some(target),
+            offset: self.scroll.offset().y,
+        });
+    }
+
+    fn scroll_target(&self) -> Option<TextScrollTarget> {
+        let position = self.position.get();
+        if self.scroll.bounds().size.height > px(0.) && self.clamp_scroll() != position.offset {
+            let (index, inset) = self.scroll.logical_scroll_top();
+            Some(TextScrollTarget::Anchor(index, inset))
+        } else {
+            position.target
+        }
+    }
+
+    fn clamp_scroll(&self) -> Pixels {
+        // Input can move the raw offset beyond an edge before GPUI lays out again.
+        let mut offset = self.scroll.offset();
+        let y = offset.y.clamp(-self.scroll.max_offset().y, px(0.));
+        if offset.y != y {
+            offset.y = y;
+            self.scroll.set_offset(offset);
+        }
+        y
+    }
+}
+
+// GPUI's queued item scroll combines current child bounds with the previous viewport.
+// Capture the target row's layout ID so we can restore using one layout, before GPUI
+// clamps the offset and prepaints the native scroll body and its hitboxes.
+struct TextScrollElement {
+    inner: AnyElement,
+    layout: TextScrollLayout,
+}
+
+type TextRowLayout = Rc<Cell<Option<LayoutId>>>;
+
+enum TextScrollLayout {
+    Row(TextRowLayout),
+    Viewport {
+        target: Option<TextScrollTarget>,
+        row: TextRowLayout,
+        scroll: ScrollHandle,
+        position: Rc<Cell<TextScrollPosition>>,
+    },
+}
+
+impl IntoElement for TextScrollElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for TextScrollElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let id = self.inner.request_layout(window, cx);
+        if let TextScrollLayout::Row(row) = &self.layout {
+            row.set(Some(id));
+        }
+        (id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let TextScrollLayout::Viewport {
+            target,
+            row,
+            scroll,
+            position,
+        } = &self.layout
+        else {
+            self.inner.prepaint(window, cx);
+            return;
+        };
+        if bounds.size.height <= px(0.) || bounds.size.width <= px(0.) {
+            self.inner.prepaint(window, cx);
+            return;
+        }
+
+        let mut retained = None;
+        if let Some((target, id)) = target.zip(row.get()) {
+            let item = window.layout_bounds(id);
+            let mut offset = scroll.offset();
+            let top = bounds.top() - item.top();
+            offset.y = match target {
+                TextScrollTarget::Reveal(_) => {
+                    let bottom = bounds.bottom() - item.bottom();
+                    offset.y.min(bottom).max(top)
+                }
+                TextScrollTarget::Anchor(_, inset) => {
+                    // Keep the anchor even if the larger viewport clamps this offset.
+                    retained = Some(target);
+                    top + inset.max(-item.size.height)
+                }
+            };
+            scroll.set_offset(offset);
+        }
+        self.inner.prepaint(window, cx);
+        let (index, inset) = scroll.logical_scroll_top();
+        position.set(TextScrollPosition {
+            target: Some(retained.unwrap_or(TextScrollTarget::Anchor(index, inset))),
+            offset: scroll.offset().y,
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner.paint(window, cx);
+    }
 }
 
 pub(super) struct State {
@@ -250,9 +447,11 @@ pub(super) struct State {
     contents: bool,
     details: bool,
     reveal_pdf: bool,
-    size: usize,
     definition: Option<usize>,
     memo: Option<Entity<TextareaState>>,
+    mode_focus: Option<[FocusHandle; 3]>,
+    #[cfg(all(target_os = "macos", feature = "study-window-check"))]
+    capture: Option<capture::Capture>,
 }
 
 impl State {
@@ -265,9 +464,13 @@ impl State {
             return None;
         }
         let study = study_reader::parse(source).ok()?;
-        let path =
-            file.map(|file| settings_path(&crate::client_state_dir(), &file.locator.toryo_id, &file.id));
-        Some(Self::new(study, path))
+        let path = file.map(|file| {
+            settings_path(&crate::client_state_dir(), &file.locator.toryo_id, &file.id)
+        });
+        let state = Self::new(study, path);
+        #[cfg(all(target_os = "macos", feature = "study-window-check"))]
+        let state = capture::configure(state);
+        Some(state)
     }
 
     fn new(study: Study, path: Option<PathBuf>) -> Self {
@@ -283,6 +486,7 @@ impl State {
             })
             .unwrap_or_default();
         progress.split %= 3;
+        progress.size %= 3;
         let section = study
             .sections
             .iter()
@@ -307,9 +511,11 @@ impl State {
             contents: false,
             details: false,
             reveal_pdf: false,
-            size: 0,
             definition: None,
             memo: None,
+            mode_focus: None,
+            #[cfg(all(target_os = "macos", feature = "study-window-check"))]
+            capture: None,
         };
         state.load_section();
         state
@@ -319,11 +525,23 @@ impl State {
         &self.study.sections[self.section]
     }
 
-    #[cfg(any(test, all(target_os = "linux", feature = "headless-shot"),
-        all(target_os = "macos", feature = "study-window-check")))]
+    #[cfg(any(
+        test,
+        all(target_os = "linux", feature = "headless-shot"),
+        all(target_os = "macos", feature = "study-window-check")
+    ))]
     pub(super) fn panes_ready(&self, wide: bool) -> bool {
+        #[cfg(all(target_os = "macos", feature = "study-window-check"))]
+        if let Some(capture) = &self.capture {
+            if self.wants_pdf() {
+                return capture.pdf_ready.get();
+            }
+        }
         let left = self.original.scroll.bounds();
         let right = self.commentary.scroll.bounds();
+        if self.progress.mode == Mode::Material {
+            return right.size.width > px(0.) && right.size.height > px(0.);
+        }
         left.size.width > px(0.)
             && right.size.width > px(0.)
             && left.size.height > px(0.)
@@ -344,13 +562,17 @@ impl State {
         self.load_paragraphs();
         self.definition = None;
         self.memo = None;
-        self.align(true);
+        self.position_paragraphs(true, false);
+        self.restore_text_scroll();
+    }
+
+    fn restore_text_scroll(&self) {
         for (pane, top) in [
             (&self.original, self.progress.original_top),
             (&self.commentary, self.progress.commentary_top),
         ] {
             if let Some(top) = top.filter(|top| *top < pane.paragraphs.len()) {
-                pane.scroll.scroll_to_top_of_item(top);
+                pane.request_scroll(TextScrollTarget::Anchor(top, px(0.)));
             }
         }
     }
@@ -358,9 +580,10 @@ impl State {
     fn load_paragraphs(&mut self) {
         let section = &self.study.sections[self.section];
         let show_terms = !self.progress.hide_terms;
-        self.original.paragraphs = self
-            .glossary
-            .paragraphs(section.source.original.as_deref().unwrap_or_default(), show_terms);
+        self.original.paragraphs = self.glossary.paragraphs(
+            section.source.original.as_deref().unwrap_or_default(),
+            show_terms,
+        );
         self.commentary.paragraphs = self
             .glossary
             .paragraphs(self.progress.tab.text(section).unwrap(), show_terms);
@@ -375,6 +598,9 @@ impl State {
             self.progress.original_top = None;
             self.progress.commentary_top = None;
             self.progress.tab = Tab::Lecture;
+            self.reveal_pdf = false;
+            self.original = TextPane::default();
+            self.commentary = TextPane::default();
             self.load_section();
         }
     }
@@ -383,8 +609,9 @@ impl State {
         if self.progress.independent {
             return;
         }
-        let matches_page =
-            |section: &Section| section.source.pdf.as_deref() == Some(path) && pdf_anchor(section).0 == page;
+        let matches_page = |section: &Section| {
+            section.source.pdf.as_deref() == Some(path) && pdf_anchor(section).0 == page
+        };
         if !matches_page(self.current()) {
             if let Some(index) = self.study.sections.iter().position(matches_page) {
                 self.select(index);
@@ -392,11 +619,26 @@ impl State {
         }
     }
 
+    fn wants_pdf(&self) -> bool {
+        match self.progress.mode {
+            Mode::Pdf => true,
+            Mode::Material => false,
+            Mode::Compare => self.progress.show_pdf,
+        }
+    }
+
     fn pdf_path(&self) -> Option<&str> {
-        self.progress
-            .show_pdf
+        self.wants_pdf()
             .then(|| self.current().source.pdf.as_deref())
             .flatten()
+    }
+
+    fn pdf_fallback_label(&self) -> &'static str {
+        if self.current().source.pdf.is_none() {
+            "editor-study-pdf-unspecified"
+        } else {
+            "editor-study-pdf-unavailable"
+        }
     }
 
     fn saved_pdf_position(&self, path: &str) -> Option<ReadingPosition> {
@@ -409,7 +651,8 @@ impl State {
 
     fn should_follow_pdf(&self, path: &str) -> bool {
         self.progress.pdf.as_ref().is_none_or(|saved| {
-            saved.path != path || (!self.progress.independent && saved.section != self.progress.section)
+            saved.path != path
+                || (!self.progress.independent && saved.section != self.progress.section)
         })
     }
 
@@ -424,7 +667,7 @@ impl State {
     }
 
     fn navigate(&mut self, side: Side, index: usize) {
-        let sync_text = !self.progress.independent && self.pdf_path().is_none();
+        let sync_text = self.sync_text();
         self.progress.active = side;
         match side {
             Side::Original => {
@@ -444,7 +687,14 @@ impl State {
     }
 
     fn align(&mut self, restore: bool) {
-        let sync_text = !self.progress.independent && self.pdf_path().is_none();
+        self.position_paragraphs(restore, self.sync_text());
+    }
+
+    fn sync_text(&self) -> bool {
+        self.progress.mode == Mode::Compare && !self.progress.independent && !self.wants_pdf()
+    }
+
+    fn position_paragraphs(&mut self, restore: bool, sync_text: bool) {
         let p = &mut self.progress;
         if sync_text {
             match p.active {
@@ -458,7 +708,7 @@ impl State {
         ] {
             *index = (*index).min(pane.paragraphs.len().saturating_sub(1));
             if restore || (sync_text && side != p.active) {
-                pane.scroll.scroll_to_item(*index);
+                pane.request_scroll(TextScrollTarget::Reveal(*index));
             }
         }
     }
@@ -481,6 +731,7 @@ impl State {
             Side::Commentary => (&self.commentary, &mut self.progress.commentary_top),
         };
         if !pane.paragraphs.is_empty() {
+            pane.clamp_scroll();
             let current = Some(pane.scroll.top_item());
             if *top != current {
                 *top = current;
@@ -504,7 +755,34 @@ impl Viewer {
 
     #[cfg(all(target_os = "linux", feature = "headless-shot"))]
     pub(super) fn shot_study_section(&self, id: &str) -> bool {
-        self.study.as_ref().is_some_and(|state| state.current().id == id)
+        self.study_section_id() == Some(id)
+    }
+
+    pub(super) fn study_section_id(&self) -> Option<&str> {
+        Some(&self.study.as_ref()?.current().id)
+    }
+
+    /// Resume the existing reader by stable section ID after leaving it.
+    pub(super) fn return_to_study_section(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let same_section = self.study_section_id() == Some(id);
+        let Some(state) = &mut self.study else {
+            return false;
+        };
+        let Some(index) = state
+            .study
+            .sections
+            .iter()
+            .position(|section| section.id == id)
+        else {
+            return false;
+        };
+        state.select(index);
+        if !same_section {
+            state.reveal_pdf = !state.progress.independent && state.current().source.pdf.is_some();
+        }
+        state.persist();
+        cx.notify();
+        true
     }
 
     pub(super) fn refresh_study(&mut self) {
@@ -517,12 +795,20 @@ impl Viewer {
 
     fn study_pdf_source(&self) -> Option<PdfSource> {
         let path = self.study.as_ref()?.pdf_path()?;
+        self.study_pdf_source_for(path)
+    }
+
+    fn study_pdf_source_for(&self, path: &str) -> Option<PdfSource> {
         if let Some(remote) = &self.remote {
             return Some(PdfSource::Remote(
                 remote.address,
                 pdf_locator(&remote.file.locator, path)?,
                 remote.locale,
             ));
+        }
+        #[cfg(all(target_os = "macos", feature = "study-window-check"))]
+        if self.study.as_ref()?.capture.is_some() && path == "source.pdf" {
+            return Some(PdfSource::Capture);
         }
         #[cfg(all(target_os = "linux", feature = "headless-shot"))]
         return super::figures::fixture_path(&self.path, path).map(PdfSource::Fixture);
@@ -539,21 +825,45 @@ impl Viewer {
     }
 
     pub(super) fn sync_study_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.study {
+            state
+                .mode_focus
+                .get_or_insert_with(|| std::array::from_fn(|_| cx.focus_handle()));
+        }
         let source = self.study_pdf_source();
-        if self.study_pdf.as_ref().map(|pane| &pane.source) != source.as_ref() {
+        let retained = self.study_pdf.as_ref().and_then(|_| {
+            self.study_pdf_source_for(self.study.as_ref()?.current().source.pdf.as_deref()?)
+        });
+        if self.study_pdf.as_ref().map(|pane| &pane.source) != retained.as_ref() {
             self.release_study_pdf(window, cx);
+        }
+        if self.study_pdf.is_none() {
             if let Some(source) = source {
                 self.load_study_pdf(source, window, cx);
             }
         }
-        let Some(pane) = &mut self.study_pdf else { return };
-        let Some(view) = pane.view.as_ref() else { return };
+        let Some(pane) = &mut self.study_pdf else {
+            return;
+        };
+        let Some(state) = &mut self.study else { return };
+        if !state.wants_pdf() {
+            if pane.unavailable {
+                self.release_study_pdf(window, cx);
+            } else {
+                pane.mode = None;
+            }
+            return;
+        }
+        let Some(view) = pane.view.as_ref() else {
+            return;
+        };
         let Some(pdf) = view.read(cx).remote_pdf().cloned() else {
             return;
         };
-        let state = self.study.as_mut().unwrap();
         let anchor = pdf_anchor(state.current());
         let new_view = pane.pdf.as_ref() != Some(&pdf.downgrade());
+        let section_changed = pane.section.as_deref() != Some(&state.progress.section);
+        let layout_changed = pane.mode != Some(state.progress.mode);
         let reveal = std::mem::take(&mut state.reveal_pdf);
         let path = state.pdf_path().unwrap();
         if new_view {
@@ -561,15 +871,24 @@ impl Viewer {
                 this.study_pdf_event(pdf, event, cx);
             })
             .detach();
+            #[cfg(all(target_os = "macos", feature = "study-window-check"))]
+            if state.capture.is_some() {
+                cx.observe(&pdf, |_, _, cx| cx.notify()).detach();
+            }
             pane.pdf = Some(pdf.downgrade());
         }
-        if new_view || reveal || pane.anchor.as_ref() != Some(&anchor) {
+        if new_view
+            || reveal
+            || section_changed
+            || layout_changed
+            || pane.anchor.as_ref() != Some(&anchor)
+        {
             let (page, quote) = &anchor;
             let saved = state.saved_pdf_position(path);
             let jump = reveal || (new_view && state.should_follow_pdf(path));
             let color = cx.theme().primary.opacity(0.25);
             pdf.update(cx, |pdf, cx| {
-                if jump || new_view {
+                if jump || new_view || layout_changed {
                     let fallback = ReadingPosition {
                         page: *page,
                         x: 0.,
@@ -603,6 +922,10 @@ impl Viewer {
             });
             pane.anchor = Some(anchor);
         }
+        if section_changed {
+            pane.section = Some(state.progress.section.clone());
+        }
+        pane.mode = Some(state.progress.mode);
     }
 
     fn load_study_pdf(&mut self, source: PdfSource, window: &mut Window, cx: &mut Context<Self>) {
@@ -615,16 +938,23 @@ impl Viewer {
             view: None,
             pdf: None,
             anchor: None,
+            section: None,
+            mode: None,
             unavailable: false,
         };
         match source {
+            #[cfg(all(target_os = "macos", feature = "study-window-check"))]
+            PdfSource::Capture => pane.view = Some(capture::pdf_view(self.locale(), cx)),
             PdfSource::Remote(address, locator, locale) => {
                 pane.task = Some(cx.spawn_in(window, async move |view, cx| {
                     let result = DocumentFile::resolve(address, locator).await;
                     let _ = view.update_in(cx, |this, window, cx| {
-                        let desired = this.study_pdf_source();
+                        let desired = this.study.as_ref().and_then(|state| {
+                            this.study_pdf_source_for(state.current().source.pdf.as_deref()?)
+                        });
                         let Some(pane) = this.study_pdf.as_mut().filter(|pane| {
-                            Rc::ptr_eq(&pane.request, &token) && desired.as_ref() == Some(&pane.source)
+                            Rc::ptr_eq(&pane.request, &token)
+                                && desired.as_ref() == Some(&pane.source)
                         }) else {
                             return;
                         };
@@ -640,7 +970,8 @@ impl Viewer {
                                     window,
                                     cx,
                                 );
-                                cx.observe_in(&view, window, |_, _, _, cx| cx.notify()).detach();
+                                cx.observe_in(&view, window, |_, _, _, cx| cx.notify())
+                                    .detach();
                                 pane.view = Some(view);
                             }
                             Err(_) => pane.unavailable = true,
@@ -692,8 +1023,15 @@ impl Viewer {
 
     fn study_pdf_event(&mut self, pdf: &Entity<PdfView>, event: &PdfEvent, cx: &mut Context<Self>) {
         let Some(pane) = &self.study_pdf else { return };
-        if pane.view.as_ref().and_then(|view| view.read(cx).remote_pdf()) != Some(pdf)
+        let Some(state) = &self.study else { return };
+        if pane
+            .view
+            .as_ref()
+            .and_then(|view| view.read(cx).remote_pdf())
+            != Some(pdf)
             || self.study_pdf_source().as_ref() != Some(&pane.source)
+            || pane.mode != Some(state.progress.mode)
+            || pane.section.as_deref() != Some(&state.progress.section)
         {
             return;
         }
@@ -703,8 +1041,11 @@ impl Viewer {
             PdfEvent::ReadingPositionChanged if !state.reveal_pdf => {
                 if let Some(position) = pdf.read(cx).reading_position() {
                     if state.saved_pdf_position(&path) != Some(position) {
-                        state.progress.pdf =
-                            Some(SavedPdf::new(path, state.progress.section.clone(), position));
+                        state.progress.pdf = Some(SavedPdf::new(
+                            path,
+                            state.progress.section.clone(),
+                            position,
+                        ));
                         state.persist();
                     }
                 }
@@ -716,7 +1057,13 @@ impl Viewer {
                 ..
             } if !state.reveal_pdf => {
                 state.select_from_pdf(&path, page);
-                if let Some(saved) = state.progress.pdf.as_mut().filter(|saved| saved.path == path) {
+                self.study_pdf.as_mut().unwrap().section = Some(state.progress.section.clone());
+                if let Some(saved) = state
+                    .progress
+                    .pdf
+                    .as_mut()
+                    .filter(|saved| saved.path == path)
+                {
                     saved.section.clone_from(&state.progress.section);
                 }
                 state.persist();
@@ -733,6 +1080,48 @@ impl Viewer {
             state.persist();
             cx.notify();
         }
+    }
+
+    fn remember_study_pdf_position(&mut self, cx: &Context<Self>) {
+        let Some(state) = &mut self.study else { return };
+        // The PDF viewport will be resized or unmounted. Keep its normalized anchor.
+        if let Some((path, position)) = state.pdf_path().zip(
+            self.study_pdf
+                .as_ref()
+                .filter(|pane| {
+                    pane.mode == Some(state.progress.mode)
+                        && pane.section.as_deref() == Some(&state.progress.section)
+                })
+                .and_then(|pane| pane.pdf.as_ref()?.upgrade())
+                .and_then(|pdf| pdf.read(cx).reading_position()),
+        ) {
+            state.progress.pdf = Some(SavedPdf::new(
+                path.into(),
+                state.progress.section.clone(),
+                position,
+            ));
+        }
+    }
+
+    fn set_study_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .study
+            .as_ref()
+            .is_none_or(|state| state.progress.mode == mode)
+        {
+            return;
+        }
+        self.remember_study_pdf_position(cx);
+        let state = self.study.as_mut().unwrap();
+        state.progress.mode = mode;
+        if let Some(pane) = &mut self.study_pdf {
+            pane.mode = None;
+        }
+        if let Some(focus) = &state.mode_focus {
+            focus[mode.index()].focus(window, cx);
+        }
+        state.persist();
+        cx.notify();
     }
 
     fn toggle_study_memo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -766,12 +1155,80 @@ impl Viewer {
         cx.notify();
     }
 
-    pub(super) fn study_reader(&self, state: &State, wide: bool, cx: &Context<Self>) -> impl IntoElement {
+    /// Host actions with working handlers can join the reading modes on this strip.
+    pub(super) fn study_mode_strip(
+        &self,
+        state: &State,
+        actions: impl IntoIterator<Item = Button>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let locale = self.locale();
+        div()
+            .id("study-modes")
+            .role(gpui_kit::Role::Group)
+            .aria_label(locale.text("editor-study-modes"))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .children(
+                Mode::ALL
+                    .into_iter()
+                    .zip([
+                        ("study-mode-pdf", "editor-study-pdf"),
+                        ("study-mode-material", "editor-study-mode-material"),
+                        ("study-mode-compare", "editor-study-mode-compare"),
+                    ])
+                    .map(|(mode, (id, label))| {
+                        let label = locale.text(label);
+                        let selected = state.progress.mode == mode;
+                        let button = touch_button(id)
+                            .label(label)
+                            .outline()
+                            .selected(selected)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_study_mode(mode, window, cx)
+                            }));
+                        let button = if selected {
+                            let mut args = fuzukue_i18n::FluentArgs::new();
+                            args.set("mode", label);
+                            button.accessibility_label(
+                                locale.format("editor-study-mode-current", &args),
+                            )
+                        } else {
+                            button
+                        };
+                        button.when_some(state.mode_focus.as_ref(), |button, focus| {
+                            button.track_focus(&focus[mode.index()])
+                        })
+                    }),
+            )
+            .children(actions)
+    }
+
+    pub(super) fn study_reader(
+        &self,
+        state: &State,
+        wide: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        self.study_reader_with_mode_actions(state, wide, [], cx)
+    }
+
+    pub(super) fn study_reader_with_mode_actions(
+        &self,
+        state: &State,
+        wide: bool,
+        actions: impl IntoIterator<Item = Button>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let locale = self.locale();
         let section = state.current();
         let source = &section.source;
         let split = [50, 60, 40][state.progress.split];
+        let compare = state.progress.mode == Mode::Compare;
+        let show_material = state.progress.mode != Mode::Pdf;
         let tools = div()
             .flex()
             .flex_wrap()
@@ -789,81 +1246,93 @@ impl Viewer {
                         }
                     })),
             )
-            .child(
-                touch_button("study-sync")
-                    .label(locale.text("editor-study-sync"))
-                    .outline()
-                    .selected(!state.progress.independent)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.change_study(cx, |s| {
-                            s.progress.independent = !s.progress.independent;
-                            if !s.progress.independent {
-                                s.align(false);
-                                s.reveal_pdf = s.pdf_path().is_some();
-                            }
-                        })
-                    })),
-            )
-            .child(
-                touch_button("study-swap")
-                    .label("⇄")
-                    .ghost()
-                    .tooltip(locale.text("editor-swap-sides"))
-                    .accessibility_label(locale.text("editor-swap-sides"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.change_study(cx, |s| s.progress.swapped = !s.progress.swapped);
-                    })),
-            )
-            .child(
-                touch_button("study-split")
-                    .label(format!("{split}/{}", 100 - split))
-                    .ghost()
-                    .tooltip(locale.text("editor-study-split"))
-                    .accessibility_label(locale.text("editor-study-split"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.change_study(cx, |s| s.progress.split = (s.progress.split + 1) % 3);
-                    })),
-            )
-            .child(
-                touch_button("study-terms")
-                    .label(locale.text("editor-study-terms"))
-                    .ghost()
-                    .selected(!state.progress.hide_terms)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.change_study(cx, |s| {
-                            s.progress.hide_terms = !s.progress.hide_terms;
-                            s.definition = None;
-                            s.load_paragraphs();
-                        });
-                    })),
-            )
-            .child(
-                touch_button("study-size")
-                    .label(["A", "A+", "A++"][state.size])
-                    .ghost()
-                    .tooltip(locale.text("editor-reader-text-size"))
-                    .accessibility_label(locale.text("editor-reader-text-size"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(s) = &mut this.study {
-                            s.size = (s.size + 1) % 3;
-                            s.align(true);
-                            cx.notify();
-                        }
-                    })),
-            )
+            .when(compare || state.progress.mode == Mode::Pdf, |tools| {
+                tools.child(
+                    touch_button("study-sync")
+                        .label(locale.text("editor-study-sync"))
+                        .outline()
+                        .selected(!state.progress.independent)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.change_study(cx, |s| {
+                                s.progress.independent = !s.progress.independent;
+                                if !s.progress.independent {
+                                    s.align(false);
+                                    s.reveal_pdf = s.pdf_path().is_some();
+                                }
+                            })
+                        })),
+                )
+            })
+            .when(compare, |tools| {
+                tools
+                    .child(
+                        touch_button("study-swap")
+                            .label("⇄")
+                            .ghost()
+                            .tooltip(locale.text("editor-swap-sides"))
+                            .accessibility_label(locale.text("editor-swap-sides"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.change_study(cx, |s| s.progress.swapped = !s.progress.swapped);
+                            })),
+                    )
+                    .child(
+                        touch_button("study-split")
+                            .label(format!("{split}/{}", 100 - split))
+                            .ghost()
+                            .tooltip(locale.text("editor-study-split"))
+                            .accessibility_label(locale.text("editor-study-split"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.change_study(cx, |s| {
+                                    s.progress.split = (s.progress.split + 1) % 3
+                                });
+                            })),
+                    )
+            })
+            .when(show_material, |tools| {
+                tools
+                    .child(
+                        touch_button("study-terms")
+                            .label(locale.text("editor-study-terms"))
+                            .ghost()
+                            .selected(!state.progress.hide_terms)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.change_study(cx, |s| {
+                                    s.progress.hide_terms = !s.progress.hide_terms;
+                                    s.definition = None;
+                                    s.load_paragraphs();
+                                });
+                            })),
+                    )
+                    .child(
+                        touch_button("study-size")
+                            .label(["A", "A+", "A++"][state.progress.size])
+                            .ghost()
+                            .tooltip(locale.text("editor-reader-text-size"))
+                            .accessibility_label(locale.text("editor-reader-text-size"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.change_study(cx, |s| {
+                                    s.progress.size = (s.progress.size + 1) % 3;
+                                })
+                            })),
+                    )
+            })
             .child(
                 touch_button("study-edit-export")
                     .label(locale.text("editor-study-export"))
                     .primary()
                     .on_click(cx.listener(|this, _, window, cx| this.export_study(window, cx))),
             )
-            .child(
-                touch_button("study-memo")
-                    .label(locale.text("editor-study-memo"))
-                    .outline()
-                    .selected(state.memo.is_some())
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_study_memo(window, cx))),
-            );
+            .when(show_material, |tools| {
+                tools.child(
+                    touch_button("study-memo")
+                        .label(locale.text("editor-study-memo"))
+                        .outline()
+                        .selected(state.memo.is_some())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_study_memo(window, cx)),
+                        ),
+                )
+            });
         let location = match (&section.figure, source.page) {
             (Some(figure), Some(page)) => format!("{figure} · p. {page}"),
             (None, Some(page)) => format!("p. {page}"),
@@ -931,6 +1400,7 @@ impl Viewer {
                     .py_2()
                     .border_b_1()
                     .border_color(theme.border)
+                    .child(self.study_mode_strip(state, actions, cx))
                     .child(tools)
                     .child(info)
                     .when(state.details, |header| {
@@ -941,12 +1411,15 @@ impl Viewer {
                                 .overflow_y_scroll()
                                 .text_sm()
                                 .child(div().font_semibold().child(state.study.title.clone()))
-                                .child(div().child(format!("{} · {}", source.title, source.location)))
+                                .child(
+                                    div().child(format!("{} · {}", source.title, source.location)),
+                                )
                                 .child(div().text_color(theme.muted_foreground).child(format!(
                                     "{} · {}",
                                     locale.text("editor-study-rights"),
                                     source.rights
-                                ))),
+                                )))
+                                .children((!compare).then(|| browser.take()).flatten()),
                         )
                     }),
             )
@@ -962,16 +1435,23 @@ impl Viewer {
                     .bg(theme.muted)
                     .p_2()
                     .children(state.study.sections.iter().enumerate().map(|(i, section)| {
+                        let id = section.id.clone();
                         div().child(
                             touch_button(format!("study-section-{i}"))
                                 .ghost()
                                 .label(format!("{}   {}", section.chapter, section.title))
                                 .selected(i == state.section)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.change_study(cx, |s| {
-                                        s.select(i);
-                                        s.reveal_pdf = !s.progress.independent && s.pdf_path().is_some();
-                                    });
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.return_to_study_section(&id, cx) {
+                                        if let Some(state) = &mut this.study {
+                                            state.reveal_pdf |= !state.progress.independent
+                                                && state.pdf_path().is_some();
+                                            if let Some(focus) = &state.mode_focus {
+                                                focus[state.progress.mode.index()]
+                                                    .focus(window, cx);
+                                            }
+                                        }
+                                    }
                                 })),
                         )
                     }))
@@ -996,7 +1476,7 @@ impl Viewer {
                     })),
             );
         }
-        if let Some(index) = state.definition {
+        if let Some(index) = state.definition.filter(|_| show_material) {
             let term = &state.study.terms[index];
             reader = reader.child(
                 div()
@@ -1028,7 +1508,7 @@ impl Viewer {
                     ),
             );
         }
-        if let Some(input) = &state.memo {
+        if let Some(input) = state.memo.as_ref().filter(|_| show_material) {
             reader = reader.child(
                 div().h(px(104.)).flex_none().p_2().child(
                     Textarea::new(input)
@@ -1037,28 +1517,48 @@ impl Viewer {
                 ),
             );
         }
-        let mut panes = div()
+        let panes = div()
             .flex()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .when(!wide, |panes| panes.flex_col());
-        let mut sides = [Side::Original, Side::Commentary];
-        if state.progress.swapped {
-            sides.reverse();
-        }
-        for (side, weight) in sides.into_iter().zip([split, 100 - split]) {
-            let browser = if side == Side::Original {
-                browser.take()
-            } else {
-                None
+        let panes =
+            match state.progress.mode {
+                Mode::Pdf => panes.child(
+                    div()
+                        .id("study-pdf-only")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .child(self.study_pdf_body(state, cx).unwrap_or_else(|| {
+                            self.study_pdf_fallback(state.pdf_fallback_label(), cx)
+                        })),
+                ),
+                Mode::Material => {
+                    panes.child(self.study_pane(state, Side::Commentary, None, cx).flex_1())
+                }
+                Mode::Compare => {
+                    let mut sides = [Side::Original, Side::Commentary];
+                    if state.progress.swapped {
+                        sides.reverse();
+                    }
+                    panes.children(sides.into_iter().zip([split, 100 - split]).map(
+                        |(side, weight)| {
+                            let browser = if side == Side::Original {
+                                browser.take()
+                            } else {
+                                None
+                            };
+                            self.study_pane(state, side, browser, cx)
+                                .flex_1()
+                                .flex_grow(weight as f32)
+                        },
+                    ))
+                }
             };
-            panes = panes.child(
-                self.study_pane(state, side, browser, cx)
-                    .flex_1()
-                    .flex_grow(weight as f32),
-            );
-        }
         reader.child(panes)
     }
 
@@ -1066,7 +1566,7 @@ impl Viewer {
         &self,
         state: &State,
         side: Side,
-        browser: Option<gpui_kit::component::button::Button>,
+        browser: Option<Button>,
         cx: &Context<Self>,
     ) -> Div {
         let locale = self.locale();
@@ -1084,26 +1584,38 @@ impl Viewer {
                 &state.original,
                 state.progress.original,
                 header
-                    .child(div().px_2().font_semibold().child(locale.text("editor-original")))
-                    .when(state.current().source.pdf.is_some(), |header| {
-                        header.children([(false, "editor-study-text"), (true, "editor-study-pdf")].map(
-                            |(pdf, label)| {
-                                touch_button(label)
-                                    .label(locale.text(label))
-                                    .ghost()
-                                    .selected(state.progress.show_pdf == pdf)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.change_study(cx, |s| {
-                                            s.progress.show_pdf = pdf;
-                                            if !pdf {
-                                                s.reveal_pdf = false;
-                                                s.align(true);
-                                            }
-                                        });
-                                    }))
-                            },
-                        ))
-                    })
+                    .child(
+                        div()
+                            .px_2()
+                            .font_semibold()
+                            .child(locale.text("editor-original")),
+                    )
+                    .when(
+                        state.current().source.pdf.is_some() || state.progress.show_pdf,
+                        |header| {
+                            header.children(
+                                [(false, "editor-study-text"), (true, "editor-study-pdf")].map(
+                                    |(pdf, label)| {
+                                        touch_button(label)
+                                            .label(locale.text(label))
+                                            .ghost()
+                                            .selected(state.progress.show_pdf == pdf)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !pdf {
+                                                    this.remember_study_pdf_position(cx);
+                                                }
+                                                this.change_study(cx, |s| {
+                                                    s.progress.show_pdf = pdf;
+                                                    if !pdf {
+                                                        s.reveal_pdf = false;
+                                                    }
+                                                });
+                                            }))
+                                    },
+                                ),
+                            )
+                        },
+                    )
                     .children(browser),
             ),
             Side::Commentary => {
@@ -1130,19 +1642,23 @@ impl Viewer {
                                         }))
                                 }),
                         )
-                        .when(state.current().source.pdf.is_some(), |header| {
-                            header.child(
-                                touch_button("study-follow")
-                                    .label(locale.text("editor-study-follow"))
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.change_study(cx, |s| {
-                                            s.progress.show_pdf = true;
-                                            s.reveal_pdf = true;
-                                        })
-                                    })),
-                            )
-                        }),
+                        .when(
+                            state.progress.mode == Mode::Compare
+                                && state.current().source.pdf.is_some(),
+                            |header| {
+                                header.child(
+                                    touch_button("study-follow")
+                                        .label(locale.text("editor-study-follow"))
+                                        .ghost()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.change_study(cx, |s| {
+                                                s.progress.show_pdf = true;
+                                                s.reveal_pdf = true;
+                                            })
+                                        })),
+                                )
+                            },
+                        ),
                 )
             }
         };
@@ -1154,30 +1670,15 @@ impl Viewer {
             .border_1()
             .border_color(theme.border)
             .child(header);
-        if side == Side::Original && state.pdf_path().is_some() {
-            if let Some(pdf) = &self.study_pdf {
-                if let Some(view) = &pdf.view {
-                    let loaded = view.read(cx);
-                    if loaded
-                        .remote_pdf()
-                        .is_some_and(|pdf| pdf.read(cx).load_error().is_none())
-                        || (loaded.remote_pdf().is_none() && !loaded.remote_read_failed())
-                    {
-                        return panel.child(div().flex_1().min_h_0().overflow_hidden().child(view.clone()));
-                    }
-                } else if !pdf.unavailable {
-                    return panel.child(div().p_2().child(locale.text("fuzukue-client-folder-loading")));
-                }
+        if side == Side::Original && state.wants_pdf() {
+            if let Some(pdf) = self.study_pdf_body(state, cx) {
+                return panel.child(pdf);
             }
-            panel = panel.child(
-                div()
-                    .id("study-pdf-unavailable")
-                    .p_2()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(locale.text("editor-study-pdf-unavailable")),
-            );
+            panel = panel.child(self.study_pdf_fallback(state.pdf_fallback_label(), cx));
         }
+        let show_pdf = state.progress.show_pdf;
+        let target = pane.scroll_target();
+        let target_row = Rc::new(Cell::new(None));
         let body = div()
             .id(id)
             .flex_1()
@@ -1189,11 +1690,14 @@ impl Viewer {
                 let Some(state) = &this.study else { return };
                 let section = state.progress.section.clone();
                 let tab = state.progress.tab;
+                let mode = state.progress.mode;
                 let view = cx.weak_entity();
                 window.defer(cx, move |_, cx| {
                     let _ = view.update(cx, |this, _| {
                         if let Some(s) = &mut this.study {
                             if s.progress.section == section
+                                && s.progress.mode == mode
+                                && (side != Side::Original || s.progress.show_pdf == show_pdf)
                                 && (side == Side::Original || s.progress.tab == tab)
                             {
                                 s.record_scroll(side);
@@ -1203,7 +1707,7 @@ impl Viewer {
                 });
             }))
             .p_2()
-            .text_size(px([16., 19., 22.][state.size]))
+            .text_size(px([16., 19., 22.][state.progress.size]))
             .line_height(relative(1.6))
             .when(pane.paragraphs.is_empty(), |body| {
                 body.child(
@@ -1213,40 +1717,120 @@ impl Viewer {
                         .child(locale.text("editor-study-no-original")),
                 )
             })
-            .children(pane.paragraphs.iter().enumerate().map(|(index, paragraph)| {
-                div()
-                    .id(format!("{id}-{index}"))
-                    .px_3()
-                    .py_2()
-                    .mb_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme.muted))
-                    .when(index == selected, |row| {
-                        row.bg(theme.primary.opacity(0.09))
-                            .border_l_2()
-                            .border_color(theme.primary)
-                    })
-                    .child(self.study_text(paragraph, format!("{id}-text-{index}"), cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.change_study(cx, |s| {
-                            s.navigate(side, index);
-                            if side == Side::Commentary && !s.progress.independent && s.pdf_path().is_some() {
-                                s.reveal_pdf = true;
+            .children(
+                pane.paragraphs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, paragraph)| {
+                        let paragraph = div()
+                            .id(format!("{id}-{index}"))
+                            .px_3()
+                            .py_2()
+                            .mb_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.muted))
+                            .when(index == selected, |row| {
+                                row.bg(theme.primary.opacity(0.09))
+                                    .border_l_2()
+                                    .border_color(theme.primary)
+                            })
+                            .child(self.study_text(paragraph, format!("{id}-text-{index}"), cx))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.change_study(cx, |s| {
+                                    s.navigate(side, index);
+                                    if side == Side::Commentary
+                                        && !s.progress.independent
+                                        && s.pdf_path().is_some()
+                                    {
+                                        s.reveal_pdf = true;
+                                    }
+                                })
+                            }));
+                        if target.is_some_and(|target| target.index() == index) {
+                            TextScrollElement {
+                                inner: paragraph.into_any_element(),
+                                layout: TextScrollLayout::Row(target_row.clone()),
                             }
-                        })
-                    }))
-            }));
-        panel.child(body)
+                            .into_any_element()
+                        } else {
+                            paragraph.into_any_element()
+                        }
+                    }),
+            );
+        panel.child(TextScrollElement {
+            inner: body.into_any_element(),
+            layout: TextScrollLayout::Viewport {
+                target,
+                row: target_row,
+                scroll: pane.scroll.clone(),
+                position: pane.position.clone(),
+            },
+        })
     }
 
-    fn study_text(&self, paragraph: &Paragraph, id: String, cx: &Context<Self>) -> gpui_kit::AnyElement {
+    fn study_pdf_body(&self, state: &State, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        state.pdf_path()?;
+        let pane = self.study_pdf.as_ref()?;
+        if let Some(view) = &pane.view {
+            let loaded = view.read(cx);
+            if loaded.remote_read_failed() {
+                return None;
+            }
+            #[cfg(all(target_os = "macos", feature = "study-window-check"))]
+            if let Some(capture) = &state.capture {
+                capture.pdf_ready.set(
+                    loaded
+                        .remote_pdf()
+                        .is_some_and(|pdf| pdf.read(cx).page_ready(pdf_anchor(state.current()).0)),
+                );
+            }
+            let reading = loaded
+                .remote_pdf()
+                .is_none_or(|pdf| pdf.read(cx).load_error().is_none());
+            return reading.then(|| {
+                div()
+                    .id("study-pdf-view")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(view.clone())
+            });
+        }
+        (!pane.unavailable).then(|| {
+            div()
+                .id("study-pdf-loading")
+                .p_2()
+                .child(self.locale().text("fuzukue-client-folder-loading"))
+        })
+    }
+
+    fn study_pdf_fallback(&self, label: &'static str, cx: &Context<Self>) -> Stateful<Div> {
+        #[cfg(all(target_os = "macos", feature = "study-window-check"))]
+        if let Some(capture) = self.study.as_ref().and_then(|state| state.capture.as_ref()) {
+            capture.pdf_ready.set(capture.missing);
+        }
+        div()
+            .id("study-pdf-unavailable")
+            .p_2()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(self.locale().text(label))
+    }
+
+    fn study_text(
+        &self,
+        paragraph: &Paragraph,
+        id: String,
+        cx: &Context<Self>,
+    ) -> gpui_kit::AnyElement {
         if paragraph.marks.is_empty() {
             return paragraph.text.clone().into_any_element();
         }
         let muted = cx.theme().muted_foreground;
-        let text = StyledText::new(paragraph.text.clone()).with_highlights(paragraph.marks.iter().map(
-            |(range, _)| {
+        let text = StyledText::new(paragraph.text.clone()).with_highlights(
+            paragraph.marks.iter().map(|(range, _)| {
                 (
                     range.end - '⁎'.len_utf8()..range.end,
                     HighlightStyle {
@@ -1254,15 +1838,17 @@ impl Viewer {
                         ..Default::default()
                     },
                 )
-            },
-        ));
+            }),
+        );
         let marks = paragraph.marks.clone();
         let viewer = cx.weak_entity();
         let tooltip_viewer = viewer.clone();
         let tooltip_marks = marks.clone();
         InteractiveText::new(id, text)
             .tooltip(move |offset, window, cx| {
-                let (_, index) = tooltip_marks.iter().find(|(range, _)| range.contains(&offset))?;
+                let (_, index) = tooltip_marks
+                    .iter()
+                    .find(|(range, _)| range.contains(&offset))?;
                 let view = tooltip_viewer.upgrade()?;
                 let term = view.read(cx).study.as_ref()?.study.terms.get(*index)?;
                 Some(
@@ -1287,13 +1873,18 @@ impl Viewer {
 }
 
 #[cfg(test)]
+mod tests_modes;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::document_content::{Content, DocumentFile};
     use fuzukue_server_protocol::{DocumentLocator, DocumentSnapshot};
 
-    const FIXTURE: &str = include_str!("../../../../../tests/fixtures/study-reader/garden.study.md");
-    const PDF_FIXTURE: &str = include_str!("../../../../../tests/fixtures/study-reader/garden-pdf.study.md");
+    pub(super) const FIXTURE: &str =
+        include_str!("../../../../../tests/fixtures/study-reader/garden.study.md");
+    const PDF_FIXTURE: &str =
+        include_str!("../../../../../tests/fixtures/study-reader/garden-pdf.study.md");
 
     #[test]
     fn study_reader_pdf_resolves_only_a_relative_file_in_the_current_root() {
@@ -1336,7 +1927,10 @@ mod tests {
         state.select_from_pdf("source.pdf", 1);
         assert_eq!(state.current().id, "noon");
         assert_eq!(pdf_anchor(state.current()).0, 1);
-        assert!(!state.reveal_pdf, "A page click must not jump the PDF again");
+        assert!(
+            !state.reveal_pdf,
+            "A page click must not jump the PDF again"
+        );
         state.select_from_pdf("source.pdf", 4);
         assert_eq!(state.current().id, "noon");
         state.progress.independent = true;
@@ -1348,10 +1942,18 @@ mod tests {
     fn study_reader_pdf_restore_keeps_layout_and_file_scoped_position() {
         let dir = tempfile::tempdir().unwrap();
         let path = settings_path(dir.path(), "host", "garden-pdf");
-        let open = || State::new(study_reader::parse(PDF_FIXTURE).unwrap(), Some(path.clone()));
+        let open = || {
+            State::new(
+                study_reader::parse(PDF_FIXTURE).unwrap(),
+                Some(path.clone()),
+            )
+        };
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"section":"noon","show_pdf":true}"#).unwrap();
         let mut state = open();
-        state.select(1);
-        state.progress.show_pdf = true;
+        assert_eq!(state.progress.mode, Mode::Compare);
+        assert_eq!(state.pdf_path(), Some("source.pdf"));
+        state.progress.mode = Mode::Material;
         state.progress.swapped = true;
         state.progress.split = 2;
         state.progress.hide_terms = true;
@@ -1367,6 +1969,9 @@ mod tests {
 
         let mut restored = open();
         assert_eq!(restored.current().id, "noon");
+        assert_eq!(restored.progress.mode, Mode::Material);
+        assert_eq!(restored.pdf_path(), None);
+        restored.progress.mode = Mode::Compare;
         assert_eq!(restored.pdf_path(), Some("source.pdf"));
         assert_eq!(restored.saved_pdf_position("source.pdf"), Some(position));
         assert!(!restored.should_follow_pdf("source.pdf"));
@@ -1417,7 +2022,8 @@ mod tests {
                     // Inject the bytes at the existing document watch boundary.
                     let source = viewer.study_pdf_source().unwrap();
                     let locator =
-                        pdf_locator(&viewer.remote.as_ref().unwrap().file.locator, "source.pdf").unwrap();
+                        pdf_locator(&viewer.remote.as_ref().unwrap().file.locator, "source.pdf")
+                            .unwrap();
                     let child = cx.new(|_| {
                         Viewer::remote(
                             address,
@@ -1432,7 +2038,8 @@ mod tests {
                     child.update(cx, |child, cx| {
                         let bytes = fuzukue_reading::deck_export::pdf(include_str!(
                             "../../../../../tests/fixtures/study-reader/pages.slides.json"
-                        )).unwrap();
+                        ))
+                        .unwrap();
                         child.receive_content(
                             Ok(Content::Pdf {
                                 revision: format!("{:x}", Sha256::digest(&bytes)),
@@ -1451,6 +2058,8 @@ mod tests {
                         view: Some(child),
                         pdf: None,
                         anchor: None,
+                        section: None,
+                        mode: None,
                         unavailable: false,
                     });
                     viewer.sync_study_pdf(window, cx);
@@ -1460,25 +2069,57 @@ mod tests {
                         Some((1, Some("The roof tiles had dried.".into())))
                     );
 
-                    let click = |secondary| PdfEvent::PageClicked {
-                        page: 0,
+                    let click = |page, secondary| PdfEvent::PageClicked {
+                        page,
                         x: 0.5,
                         y: 0.5,
                         position: Default::default(),
                         secondary,
                         click_count: 1,
                     };
-                    viewer.study_pdf_event(&pdf, &click(true), cx);
+                    viewer.study_pdf_event(&pdf, &click(0, true), cx);
                     assert_eq!(viewer.study.as_ref().unwrap().current().id, "noon");
-                    viewer.study_pdf_event(&pdf, &click(false), cx);
+                    viewer.study_pdf_event(&pdf, &click(0, false), cx);
                     viewer.sync_study_pdf(window, cx);
                     assert_eq!(viewer.study.as_ref().unwrap().current().id, "dawn");
                     assert_eq!(pdf.read(cx).reading_position().unwrap().page, 1);
 
+                    let position = ReadingPosition {
+                        page: 1,
+                        x: 0.25,
+                        y: 0.3,
+                        zoom: Some(1.5),
+                        fit_page: false,
+                    };
+                    pdf.update(cx, |pdf, cx| pdf.restore_reading_position(position, cx));
+                    for mode in [Mode::Pdf, Mode::Material, Mode::Compare] {
+                        viewer.set_study_mode(mode, window, cx);
+                        viewer.sync_study_pdf(window, cx);
+                        let pane = viewer.study_pdf.as_ref().unwrap();
+                        assert_eq!(pane.pdf.as_ref().unwrap().upgrade(), Some(pdf.clone()));
+                        assert_eq!(pdf.read(cx).reading_position(), Some(position));
+                        if mode == Mode::Material {
+                            viewer.study_pdf_event(&pdf, &click(1, false), cx);
+                            assert_eq!(viewer.study_section_id(), Some("dawn"));
+                            assert!(viewer
+                                .study_pdf_body(viewer.study.as_ref().unwrap(), cx)
+                                .is_none());
+                        }
+                    }
+
                     // A late event from the outgoing view must be ignored.
-                    viewer.study.as_mut().unwrap().select(2);
-                    viewer.study_pdf_event(&pdf, &click(false), cx);
+                    assert!(viewer.return_to_study_section("evening", cx));
+                    viewer.study_pdf_event(&pdf, &click(0, false), cx);
                     assert_eq!(viewer.study.as_ref().unwrap().current().id, "evening");
+                    viewer.release_study_pdf(window, cx);
+                    let source = viewer.study_pdf_source().unwrap();
+                    viewer.load_study_pdf(source, window, cx);
+                    let pane = viewer.study_pdf.as_mut().unwrap();
+                    pane.task = None;
+                    pane.unavailable = true;
+                    assert!(viewer
+                        .study_pdf_body(viewer.study.as_ref().unwrap(), cx)
+                        .is_none());
                     viewer.release_study_pdf(window, cx);
                 })
             })
@@ -1498,9 +2139,11 @@ mod tests {
         assert!(viewer.study.is_none());
         viewer.update_document(FIXTURE.into());
         assert!(viewer.study.is_some());
-        assert!(Viewer::from_source("ordinary.md".into(), px(0.), FIXTURE.into())
-            .study
-            .is_none());
+        assert!(
+            Viewer::from_source("ordinary.md".into(), px(0.), FIXTURE.into())
+                .study
+                .is_none()
+        );
     }
 
     #[test]
@@ -1523,7 +2166,9 @@ mod tests {
             ["霧雨⁎", "霧⁎", "mist⁎", "mist⁎"]
         );
         assert_eq!(paragraphs[1].marks.len(), 1);
-        assert!(Glossary::new(&[]).paragraphs("text", true)[0].marks.is_empty());
+        assert!(Glossary::new(&[]).paragraphs("text", true)[0]
+            .marks
+            .is_empty());
     }
 
     #[test]
@@ -1586,10 +2231,12 @@ mod tests {
                 };
                 let (handle, view) = gpui_kit::open_window(
                     gpui_kit::WindowOptions {
-                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                            Default::default(),
-                            gpui_kit::size(px(width), px(900.)),
-                        ))),
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(
+                            gpui_kit::Bounds::new(
+                                Default::default(),
+                                gpui_kit::size(px(width), px(900.)),
+                            ),
+                        )),
                         show: false,
                         ..Default::default()
                     },
@@ -1645,24 +2292,39 @@ mod tests {
             gpui_kit::open_window(Default::default(), cx, |_, cx| {
                 cx.new(|_| {
                     let mut view = Viewer::from_source(
-                        "C:/other-host/garden.study.md".into(), px(0.), PDF_FIXTURE.into(),
+                        "C:/other-host/garden.study.md".into(),
+                        px(0.),
+                        PDF_FIXTURE.into(),
                     );
-                    view.study.as_mut().unwrap().progress.memos
+                    view.study
+                        .as_mut()
+                        .unwrap()
+                        .progress
+                        .memos
                         .insert("dawn".into(), "private-memo-sentinel".into());
                     view
                 })
-            }).unwrap()
+            })
+            .unwrap()
         });
-        let export = || app.update(|cx| {
-            handle.update(cx, |_, window, cx| {
-                window.draw(cx).clear(cx);
-                view.update(cx, |viewer, cx| {
-                    assert!(viewer.study.as_ref().unwrap().panes_ready(viewer.reader_wide(window)));
-                    viewer.export_study(window, cx);
-                    viewer.locale()
-                })
-            }).unwrap()
-        });
+        let export = || {
+            app.update(|cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear(cx);
+                        view.update(cx, |viewer, cx| {
+                            assert!(viewer
+                                .study
+                                .as_ref()
+                                .unwrap()
+                                .panes_ready(viewer.reader_wide(window)));
+                            viewer.export_study(window, cx);
+                            viewer.locale()
+                        })
+                    })
+                    .unwrap()
+            })
+        };
         let locale = export();
         app.simulate_prompt_answer(locale.text("fuzukue-client-cancel"));
         app.run_until_parked();
@@ -1678,17 +2340,23 @@ mod tests {
         let html = std::fs::read_to_string(destination).unwrap();
         assert!(html.contains("source.pdf"));
         assert!(!html.contains("private-memo-sentinel") && !html.contains("other-host"));
-        assert_eq!(app.pending_prompt().unwrap().0, locale.text("editor-study-saved"));
+        assert_eq!(
+            app.pending_prompt().unwrap().0,
+            locale.text("editor-study-saved")
+        );
         app.simulate_prompt_answer(locale.text("editor-study-done"));
         app.run_until_parked();
         app.update(|cx| {
             let viewer = view.read(cx);
             assert_eq!(viewer.document.source, PDF_FIXTURE);
-            assert_eq!(viewer.study.as_ref().unwrap().progress.memos["dawn"], "private-memo-sentinel");
+            assert_eq!(
+                viewer.study.as_ref().unwrap().progress.memos["dawn"],
+                "private-memo-sentinel"
+            );
         });
     }
 
-    fn with_study_app(check: impl FnOnce(&mut gpui_kit::App) + 'static) {
+    pub(super) fn with_study_app(check: impl FnOnce(&mut gpui_kit::App) + 'static) {
         let check = move |cx: &mut gpui_kit::App| {
             gpui_kit::init(cx);
             check(cx);

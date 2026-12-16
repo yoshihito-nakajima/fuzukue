@@ -1,13 +1,15 @@
 # Files で教材を読む
 
-[架空の教材](../tests/fixtures/study-reader/garden.study.md)を Files から文書タブに開くと、左に原文、右に講義が表示されます。「目次」で節を選び、右側で講義・訳文・注記を切り替えます。収録されていない訳文や注記のタブは表示されません。「出典と権利」で教材名、出典、権利情報を展開できます。出典に URL があれば「サイトを開く ↗」からブラウザーで開けます。
+[架空の教材](../tests/fixtures/study-reader/garden.study.md)を Files から文書タブに開くと、最初は「比較」で左に原文、右に講義が表示されます。上部の「PDF」「資料」「比較」で、その節の読み方を切り替えられます。各モードは Tab で選び、Enter または Space で開けます。
 
-- PDF が指定されている節では、左ペインの「原文」「PDF」で切り替えられます。PDF を開けない場合は左ペインに案内と収録された原文を表示します。
+- 「PDF」は出典 PDF を表示します。「資料」は講義・訳文・注記を表示します。収録されていない訳文や注記のタブは表示されません。「比較」では両方のペインを使い、出典側の「原文」「PDF」で表示内容を選べます。
+- 「目次」で節を選び、「出典と権利」で教材名、出典、権利情報を展開できます。出典に URL があれば「サイトを開く ↗」からブラウザーで開けます。「編集・出力」はどのモードからも利用できます。
+- 出典 PDF の指定がない節や、PDF を開けない節では案内を表示します。「比較」では収録された原文を読めます。「PDF」では出典 PDF の状態だけを表示します。
 - 「出典ページを表示」で、節や図に対応するページを開きます。引用が指定されており、そのページのテキストから見つかれば、引用を強調して表示位置を合わせます。画像だけのページや引用を照合できないページでは、指定ページを表示します。PDF 注釈の保存先と SyncTeX の操作は通常の PDF ビューアーと共通です。
 - 同期中は、PDF 表示で目次から節を選ぶと出典ページに移動します。PDF のページをクリックすると、同じ PDF とページ番号を持つ節を開きます。複数の節が同じページを指す場合は、該当する現在の節を優先し、それ以外は目次の先頭から探します。ページをスクロールしながら講義を読めます。同期を切ると、同じ PDF を参照する節を切り替えても PDF の位置が維持されます。
 - 原文表示では、段落をクリックすると、同期中は反対側の同じ番号の段落に移動します。対応する番号がなければ末尾に移動します。
-- 「⇄」で入れ替え、比率のボタンで配分、「A」で文字サイズを変更できます。狭い画面では上下に並びます。用語の小さな「⁎」は「用語」で切り替えられます。用語にポインターを重ねると定義が表示され、クリックすると固定できます。
-- 選択した節やタブ、位置、原文・PDF の切り替え、同期、入れ替え、比率、用語マーカー、節ごとのローカルメモを端末のクライアント設定内の `study-reader/` に文書別に保存します。教材の内容を編集するには通常の「⟨/⟩」を使います。
+- 「比較」では「⇄」で入れ替え、比率のボタンで配分を変更できます。狭い画面では上下に並びます。「A」で文字サイズを変更できます。用語の小さな「⁎」は「用語」で切り替えられます。用語にポインターを重ねると定義が表示され、クリックすると固定できます。
+- 選択した節やタブ、段落と PDF の表示位置、表示モード、比較の出典側の選択、同期、入れ替え、比率、文字サイズ、用語マーカー、節ごとのローカルメモを端末のクライアント設定内の `study-reader/` に文書別に保存します。教材の内容を編集するには通常の「⟨/⟩」を使います。
 
 ## 個人用の写しを編集する
 
@@ -33,12 +35,20 @@ cargo run --locked -p fuzukue-reading --bin reading-companion -- slides export t
 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --rich-document-reader-corpus "$fixture" /tmp/study-reader
 ```
 
-macOS の GUI セッションでは、次の機能を有効にしたビルドで GPUI の Metal ウィンドウを撮影できます。通常の接続・設定読み込みの前に架空の教材だけで起動し、両ペインの配置後に新規 PNG を出力して終了します。
+macOS の GUI セッションでは、次の機能を有効にしたビルドで GPUI の Metal ウィンドウを撮影できます。通常の接続・設定読み込みの前に、架空の教材と PDF で起動します。出力先には未使用の PNG 名を指定します。`FUZUKUE_STUDY_CHECK` を省略すると比較の原文表示を撮影します。
 
 ```sh
-FUZUKUE_HARNESS_LANG=ja cargo run --locked --offline --manifest-path crates/fuzukue/Cargo.toml --features study-window-check --bin fuzukue-client -- --study-window-check /tmp/study-window.png
+for mode in pdf material compare-pdf missing; do
+  FUZUKUE_STUDY_CHECK="$mode" FUZUKUE_HARNESS_LANG=ja cargo run --locked --offline \
+    --manifest-path crates/fuzukue/Cargo.toml --features study-window-check \
+    --bin fuzukue-client -- --study-window-check "study-mac-$mode.png"
+done
 ```
 
-Windows 実機では高 DPI・狭幅で「編集・出力」の折り返し、タッチでの PDF 選択とページ番号、引用を含めない保存、保存ダイアログのキャンセル・同名拒否を確認します。Edge で日本語 IME 入力後に別名の原稿を保存し、Files で元の PDF のページ、訳文、用語、権利、原本のメモが保たれることを確認します。
+Windows 実機では、高 DPI・狭幅でモード操作と「編集・出力」の折り返しを確認します。Tab と Enter／Space でモードを切り替え、フォーカスが表示中の操作に残ること、比較に戻ると入れ替え・比率・翻訳タブ・PDF のページと拡大率が復元されることを確認します。タッチでの PDF 選択、引用を含めない保存、保存ダイアログのキャンセル・同名拒否を確認します。Edge で日本語 IME 入力後に別名の原稿を保存し、Files で元の PDF のページ、訳文、用語、権利、原本のメモが保たれることを確認します。
 
 架空の PDF フィクスチャで、原文表示（`garden-pdf.study-wide.png`、`garden-pdf.study-narrow.png`）、PDF 表示（`garden-pdf.study-pdf-wide.png`、`garden-pdf.study-pdf-narrow.png`）、欠落時の原文表示（`garden-pdf.study-pdf-missing.png`）を確認します。PDF 表示のシナリオは、目次で 2 ページ目へ進み、1 ページ目をクリックして第 1 講へ戻ることを検査します。ホスト QA では PNG で引用の位置とメタデータの折りたたみを確認します。Windows 実機ではタッチ、高 DPI、ペインの入れ替えやリサイズ後のページクリック、注釈と SyncTeX の操作も確認します。
+
+## ネイティブ編集・発表との連携
+
+同じ `Viewer` を保持して、`study_reader_with_mode_actions` の `actions` にハンドラー付きのボタンを渡すと、読書モードと同じ操作列に追加できます。移動前に `study_section_id()` の ID を控え、戻るときに `return_to_study_section(id, cx)` を呼びます。現在と同じ節に戻ると、開いているタブ、段落位置、PDF の位置、ローカルメモを保ちます。ID が消えていた場合は `false` を返し、現在の節を保ちます。
