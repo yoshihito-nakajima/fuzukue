@@ -728,6 +728,28 @@ fn checked_typesetting_preserves_ownership_and_validates_all_destinations_before
     assert_eq!(paths.map(|p| fs::read(f.root.join(p)).unwrap()), unchanged);
 }
 
+fn write_blank_pdf(f: &Fixture) {
+    // Produce a real single-page PDF without depending on a TeX installation.
+    let mut pdf = "%PDF-1.4\n".to_string();
+    let mut xref = String::from("xref\n0 4\n0000000000 65535 f \n");
+    for (i, obj) in [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 40] /Resources << >> >>",
+    ]
+    .iter()
+    .enumerate()
+    {
+        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.push_str(&format!("{} 0 obj\n{obj}\nendobj\n", i + 1));
+    }
+    pdf.push_str(&format!(
+        "{xref}trailer\n<< /Root 1 0 R /Size 4 >>\nstartxref\n{}\n%%EOF\n",
+        pdf.len()
+    ));
+    f.write("blank.pdf", &pdf);
+}
+
 #[test]
 fn incremental_typesetting_reuses_only_tracked_targets_and_guards_the_whole_batch() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -737,19 +759,7 @@ fn incremental_typesetting_reuses_only_tracked_targets_and_guards_the_whole_batc
     f.write("intro.txt", "opening");
     f.write("full.txt", "extra");
 
-    // Produce a real single-page PDF without depending on a TeX installation.
-    let mut pdf = "%PDF-1.4\n".to_string();
-    let mut xref = String::from("xref\n0 4\n0000000000 65535 f \n");
-    for (i, obj) in [
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 40] /Resources << >> >>",
-    ].iter().enumerate() {
-        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
-        pdf.push_str(&format!("{} 0 obj\n{obj}\nendobj\n", i+1));
-    }
-    pdf.push_str(&format!("{xref}trailer\n<< /Root 1 0 R /Size 4 >>\nstartxref\n{}\n%%EOF\n", pdf.len()));
-    f.write("blank.pdf", &pdf);
+    write_blank_pdf(&f);
     let tools = tempfile::tempdir().unwrap();
     let script = r#"#!/bin/sh
 set -eu
@@ -828,4 +838,109 @@ fi
     rejected(run(true), "outputs changed during typesetting");
     assert_eq!(f.read(&stamp), "edited");
     assert_eq!(fs::metadata(&full).unwrap().ino(), old);
+}
+
+#[test]
+fn incremental_japanese_typesetting_checks_the_driver_and_its_inputs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    f.write(
+        "harness.toml",
+        "language='ja'\n[build]\ntex=['draft.tex']\n",
+    );
+    write_blank_pdf(&f);
+    let tools = tempfile::tempdir().unwrap();
+    let config = tools.path().join("texmf/dvipdfmx.cfg");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "").unwrap();
+    let install = |name: &str, script: &str| {
+        let path = tools.path().join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    for engine in ["uplatex", "platex"] {
+        install(
+            engine,
+            r#"#!/bin/sh
+set -eu
+for arg in "$@"; do
+  case "$arg" in -output-directory=*) out=${arg#*=} ;; esac
+done
+echo engine >> runs
+echo "INPUT $out/draft.tex" > "$out/draft.fls"
+if test -e external; then echo "INPUT $EXTERNAL" >> "$out/draft.fls"; fi
+: > "$out/draft.log"
+/bin/cp page.dvi "$out/draft.dvi"
+"#,
+        );
+    }
+    let driver = r#"#!/bin/sh
+set -eu
+echo driver >> runs
+/bin/cp blank.pdf "$2"
+if test "${KPATHSEA_DEBUG:-}" = 4 && ! test -e missing; then
+  echo "kdebug:fopen($CONFIG, rb) => 0x100"
+  echo "kdebug:fopen($3, rb) => 0x200"
+  if test -e local.map; then echo '[1kdebug:fopen(./local.map, rb) => 0x300'; fi
+fi
+"#;
+    install("dvipdfmx", driver);
+    let page = |special: &[u8]| {
+        // DVI preamble, one page with a four-byte special length, postamble.
+        let mut dvi = vec![247, 2];
+        dvi.resize(15, 0);
+        dvi.push(139);
+        dvi.extend([0; 44]);
+        dvi.push(242);
+        dvi.extend((special.len() as u32).to_be_bytes());
+        dvi.extend(special);
+        dvi.extend([140, 248]);
+        dvi.extend([0; 28]);
+        dvi.extend([249, 0, 0, 0, 0, 2, 223, 223, 223, 223]);
+        fs::write(f.root.join("page.dvi"), dvi).unwrap();
+    };
+    let check = |engine: &str, reuse: bool| {
+        f.write("runs", "");
+        let mut command = f.command(&["build", "--typeset", engine, "--incremental"]);
+        command
+            .env("PATH", tools.path())
+            .env("CONFIG", &config)
+            .env("EXTERNAL", tools.path().join("note.tex"));
+        let output = start(command, b"").wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let expected = if reuse { "" } else { "engine\ndriver\n" };
+        assert_eq!(f.read("runs"), expected, "{output:?}");
+    };
+
+    page(b"pdf:dest (page.1) [@thispage /XYZ @xpos @ypos null]");
+    check("uplatex", false);
+    check("uplatex", true);
+    install("dvipdfmx", &format!("{driver}\n# upgraded\n"));
+    check("uplatex", false);
+    check("uplatex", true);
+    check("platex", false);
+    check("platex", true);
+
+    // Force a fresh build. None of these cases may leave a receipt.
+    fs::write(tools.path().join("note.tex"), "external").unwrap();
+    f.write("external", "");
+    f.write("style.toml", "# external input\n");
+    check("platex", false);
+    check("platex", false);
+    fs::remove_file(f.root.join("external")).unwrap();
+    f.write("missing", "");
+    check("platex", false);
+    check("platex", false);
+    fs::remove_file(f.root.join("missing")).unwrap();
+    f.write("local.map", "");
+    check("platex", false);
+    check("platex", false);
+    fs::remove_file(f.root.join("local.map")).unwrap();
+    page(b"pdf:image (unrecorded.pdf)");
+    check("platex", false);
+    check("platex", false);
+    f.write("page.dvi", "truncated");
+    check("platex", false);
+    check("platex", false);
 }

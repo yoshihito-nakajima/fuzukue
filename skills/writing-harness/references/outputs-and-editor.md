@@ -70,15 +70,21 @@ Use these commands for trusted sources after the author requests a PDF. A build 
 
 ### Repeat PDF builds
 
-When the author needs updated PDFs and the external inputs are stable, run:
+When the author needs updated PDFs and the external inputs are stable, choose the engine matching the manuscript.
 
 ```sh
 "$SECRETAIRE" research-harness writing --root "$harness" build --typeset pdflatex --incremental
+# For the included Japanese preamble
+"$SECRETAIRE" research-harness writing --root "$harness" build --typeset uplatex --incremental
 ```
 
 The command checks all targets before publishing. It leaves a verified target and its stamp untouched and prints `reused, 0 passes`. A change to a recorded local input rebuilds only the targets that read it. A change to a card or another shared source invalidates the entire deck. An edited or untracked PDF blocks the batch. No auxiliary files or duplicate PDFs are kept between builds.
 
-Reuse requires current TeX and HTML outputs, a matching PDF fingerprint and page count, and a stamp covering the source, rendered TeX, local inputs, selected engine executable and search paths. Only pdfLaTeX can reuse a PDF. Older stamps, LuaLaTeX, XeLaTeX, separate bibliography tools and DVI conversion require fresh typesetting because their input records may be incomplete. For changed system fonts, packages, external data, newly added optional files, newly shadowed files or time-dependent content, omit `--incremental` to force a full rebuild. The option requires `--typeset ENGINE`. It never starts the configured `pdf_command`.
+Reuse requires current TeX and HTML outputs, a matching PDF fingerprint and page count, and a stamp covering the source, rendered TeX, local inputs, selected engine executable and search paths.
+
+- pdfLaTeX, upLaTeX and pLaTeX support reuse. The Japanese engines also check the `dvipdfmx` executable. Plain DVI pages and the standard Japanese template's links and metadata qualify when the converter records only the staged DVI and installed TeX resources. Image specials, unfamiliar DVI commands, local font maps or missing converter traces trigger fresh typesetting. The DVI and trace are temporary.
+- LuaLaTeX, XeLaTeX, separate bibliography tools and manuscript inputs recorded outside the deck require fresh typesetting. An older receipt triggers a rebuild on the first run under these checks.
+- For changed system fonts, packages, external data, newly added optional files, newly shadowed files or time-dependent content, omit `--incremental` to force a full rebuild. The option requires `--typeset ENGINE`. It never starts the configured `pdf_command`.
 
 ## Build the writing preview
 

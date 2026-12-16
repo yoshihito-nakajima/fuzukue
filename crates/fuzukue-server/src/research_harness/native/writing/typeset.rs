@@ -55,26 +55,46 @@ fn tool_paths(root: &Path) -> Vec<PathBuf> {
 // Resolve the same external engine as invoke, without running a probe. An
 // unreadable or ambiguous installation may still build, but cannot be reused.
 fn engine_identity(root: &Path, engine: Engine) -> Option<Vec<u8>> {
-    use std::os::unix::fs::PermissionsExt;
-    // Lua I/O and the XeTeX/DVI drivers can open files outside the recorder.
-    if !matches!(engine, Engine::PdfLaTeX) {
+    // Lua I/O and XeTeX can open files outside the recorder.
+    if matches!(engine, Engine::LuaLaTeX | Engine::XeLaTeX) {
         return None;
     }
     let paths = tool_paths(root);
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    if matches!(engine, Engine::UpLaTeX | Engine::PLaTeX) {
+        digest_tool(&mut digest, root, &paths, "dvipdfmx")?;
+        for key in [
+            "TEXMF",
+            "TEXMFHOME",
+            "TEXMFCNF",
+            "TEXFONTMAPS",
+            "DVIPDFMXINPUTS",
+        ] {
+            digest.update(env::var_os(key).unwrap_or_default().as_encoded_bytes());
+            digest.update(&[0]);
+        }
+    }
+    digest_tool(&mut digest, root, &paths, tex_build::engine_program(engine))?;
+    Some(digest.finish().as_ref().to_vec())
+}
+
+fn digest_tool(
+    digest: &mut ring::digest::Context,
+    root: &Path,
+    paths: &[PathBuf],
+    name: &str,
+) -> Option<()> {
+    use rustix::fs::{access, Access};
     let program = paths
         .iter()
-        .map(|dir| dir.join(tex_build::engine_program(engine)))
-        .find(|path| {
-            path.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })?;
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file() && access(path, Access::EXEC_OK).is_ok())?;
     let file = program.canonicalize().ok()?;
     if file.starts_with(root) {
         return None;
     }
     // Stream even large engines through the accelerated implementation in
     // debug builds. Retain only the 32-byte digest for the current batch.
-    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     for item in [
         file.as_os_str(),
         env::join_paths(paths).ok()?.as_os_str(),
@@ -92,10 +112,10 @@ fn engine_identity(root: &Path, engine: Engine) -> Option<Vec<u8>> {
         }
         digest.update(&buffer[..n]);
     }
-    (reader.limit() > 0).then(|| digest.finish().as_ref().to_vec())
+    (reader.limit() > 0).then_some(())
 }
 
-fn invoke(root: &Path, mut command: Command) -> Result<()> {
+fn invoke(root: &Path, mut command: Command) -> Result<fs::File> {
     let paths = tool_paths(root);
     ensure!(!paths.is_empty(), "no external TeX tool directories");
     let program = command.get_program().to_string_lossy().into_owned();
@@ -112,7 +132,7 @@ fn invoke(root: &Path, mut command: Command) -> Result<()> {
     loop {
         if let Some(status) = child.try_wait()? {
             if status.success() {
-                return Ok(());
+                return Ok(log);
             }
             let start = log.metadata()?.len().saturating_sub(2048);
             log.seek(SeekFrom::Start(start))?;
@@ -131,11 +151,23 @@ fn invoke(root: &Path, mut command: Command) -> Result<()> {
 
 type Inputs = BTreeMap<PathBuf, String>;
 
+fn installed_tex_resource(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        && path.iter().any(|part| {
+            part.to_str()
+                .is_some_and(|s| s == "texmf" || s.starts_with("texmf-") || s == "texmf.cnf")
+        })
+}
+
 // Account for local figures and included files beyond the configured sources.
 // System packages and fonts are local build environment, not manuscript files.
 fn dependencies(root: &Path, recorder: &Path) -> Result<(Inputs, bool)> {
     let mut inputs = Inputs::new();
     let mut recorded = false;
+    let mut external = false;
     for line in String::from_utf8(bytes(recorder)?)?.lines() {
         let Some(name) = line.strip_prefix("INPUT ") else {
             continue;
@@ -143,6 +175,9 @@ fn dependencies(root: &Path, recorder: &Path) -> Result<(Inputs, bool)> {
         let path = root.join(name);
         recorded |= path == recorder.with_extension("tex");
         let Ok(relative) = path.strip_prefix(root) else {
+            // Absolute manuscript inputs outside the deck cannot be rechecked.
+            external |= !path.starts_with(recorder.parent().context("missing TeX stage")?)
+                && !installed_tex_resource(&path);
             continue;
         };
         let relative = relative
@@ -155,7 +190,7 @@ fn dependencies(root: &Path, recorder: &Path) -> Result<(Inputs, bool)> {
             inputs.insert(relative, hash(bytes(&file)?));
         }
     }
-    Ok((inputs, recorded))
+    Ok((inputs, recorded && !external))
 }
 
 fn recheck(root: &Path, inputs: &Inputs, outputs: &hook::Outputs) -> Result<()> {
@@ -177,6 +212,116 @@ fn recheck(root: &Path, inputs: &Inputs, outputs: &hook::Outputs) -> Result<()> 
         );
     }
     Ok(())
+}
+
+// The TeX recorder misses files loaded by DVI specials, including images
+// named by macros. Walk the actual DVI instructions, accepting only plain
+// typesetting and the metadata/link specials emitted by the Japanese template.
+// An unknown opcode or incomplete file only disables reuse.
+fn plain_dvi(mut data: &[u8]) -> Option<()> {
+    if !data.starts_with(&[247, 2]) {
+        return None;
+    }
+    data = data.get(15 + usize::from(*data.get(14)?)..)?;
+    let mut post = false;
+    loop {
+        let (&op, rest) = data.split_first()?;
+        data = rest;
+        let n = usize::from(op);
+        let skip = match op {
+            0..=127 | 138 | 140..=142 | 147 | 152 | 161 | 166 | 171..=234 => 0,
+            128..=131 => n - 127,
+            132 | 137 => 8,
+            133..=136 => n - 132,
+            139 => 44,
+            143..=146 => n - 142,
+            148..=151 => n - 147,
+            153..=156 => n - 152,
+            157..=160 => n - 156,
+            162..=165 => n - 161,
+            167..=170 => n - 166,
+            235..=238 => n - 234,
+            239..=242 => {
+                let (size, rest) = data.split_at_checked(n - 238)?;
+                let len = size.iter().fold(0usize, |v, &b| (v << 8) | usize::from(b));
+                let (special, rest) = rest.split_at_checked(len)?;
+                if special != b"dvipdfmx:config C 0x0010"
+                    && special != b"pdf:eann"
+                    && ![
+                        "pdf:docinfo<<",
+                        "pdf:docview<<",
+                        "pdf:dest (",
+                        "pdf:outline ",
+                        "pdf:bann<<",
+                        "pdf:majorversion ",
+                        "pdf:minorversion ",
+                    ]
+                    .iter()
+                    .any(|prefix| special.starts_with(prefix.as_bytes()))
+                {
+                    return None;
+                }
+                data = rest;
+                continue;
+            }
+            243..=246 => {
+                // Font definition: number, checksum, scale, design size, area and name.
+                let head = n - 242 + 12;
+                head + 2 + usize::from(*data.get(head)?) + usize::from(*data.get(head + 1)?)
+            }
+            248 if !post => {
+                post = true;
+                28
+            }
+            249 if post => {
+                let padding = data.get(5..)?;
+                return (data[4] == 2 && padding.len() >= 4 && padding.iter().all(|b| *b == 223))
+                    .then_some(());
+            }
+            _ => return None,
+        };
+        data = data.get(skip..)?;
+    }
+}
+
+// dvipdfmx can also find local font maps, virtual fonts and configuration
+// without any specials. Require Kpathsea's file-open trace and decline reuse
+// for anything outside the staged DVI and the installed TeX trees.
+fn converter_tracked(root: &Path, dvi: &Path, mut log: fs::File) -> Option<()> {
+    const MAX_TRACE: u64 = 4 * 1024 * 1024;
+    log.rewind().ok()?;
+    let mut trace = String::new();
+    log.take(MAX_TRACE + 1).read_to_string(&mut trace).ok()?;
+    if trace.len() as u64 > MAX_TRACE {
+        return None;
+    }
+    let mut recorded = false;
+    let mut config = false;
+    for line in trace.lines() {
+        // Progress characters such as "[1" may precede the trace.
+        let Some((_, open)) = line.split_once("kdebug:fopen(") else {
+            continue;
+        };
+        let (path, mode) = open.split_once(") => ")?.0.rsplit_once(", ")?;
+        match mode {
+            "wb" | "w" => continue,
+            "rb" | "r" => (),
+            _ => return None,
+        }
+        let path = Path::new(path);
+        if path == dvi {
+            recorded = true;
+            continue;
+        }
+        if !installed_tex_resource(path)
+            || path.starts_with(root)
+            || path.canonicalize().ok()?.starts_with(root)
+        {
+            return None;
+        }
+        config |= path.ends_with("dvipdfmx.cfg");
+    }
+    (recorded && config).then_some(())
 }
 
 struct Compiled {
@@ -239,9 +384,14 @@ fn compile(root: &Path, engine: Engine, tex: &str) -> Result<Compiled> {
             break;
         }
     }
-    if let Some(converter) = build.converter_command() {
-        tracked = false;
-        invoke(root, converter)?;
+    if let Some(mut converter) = build.converter_command() {
+        let dvi = out.join("draft.dvi");
+        tracked = tracked && bytes(&dvi).ok().and_then(|data| plain_dvi(&data)).is_some();
+        if tracked {
+            converter.env("KPATHSEA_DEBUG", "4");
+        }
+        let log = invoke(root, converter)?;
+        tracked = tracked && converter_tracked(root, &dvi, log).is_some();
     }
     let pdf = out.join("draft.pdf");
     let data = bytes(&pdf)?;
@@ -273,7 +423,7 @@ struct Target {
 fn receipt(record: &Value, identity: &[u8]) -> String {
     hash(
         json!([
-            "writing-typeset-v1",
+            "writing-typeset-v2",
             identity,
             record["engine"],
             record["source"],
