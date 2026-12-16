@@ -168,6 +168,13 @@ impl Runner for MacosSeatbeltRunner {
         self.execute(context, Some(output), None, false)
     }
 
+    fn configured_test_start_error(&self, program: &str) -> Option<String> {
+        // Only bare names use the fixed, absolute system PATH. A job script
+        // may still change while the request waits for a shared build slot.
+        (!program.contains('/') && !test_executable_exists(program, Path::new("/")))
+            .then(|| missing_test_executable(program))
+    }
+
     fn run_configured_test(
         &self,
         context: RunContext<'_>,
@@ -204,15 +211,7 @@ impl MacosSeatbeltRunner {
                 return RunOutcome::StartFailed;
             };
             if !test_executable_exists(program, context.cwd) {
-                let _ = fs::write(
-                    context.stderr,
-                    format!(
-                        "Configured test command {program:?} was not found or is not executable. \
-                         Bare commands are searched on the job's PATH ({}). \
-                         For tools outside that PATH, such as in ~/.cargo/bin, configure an absolute executable path.\n",
-                        launch::SANDBOX_PATH,
-                    ),
-                );
+                let _ = fs::write(context.stderr, missing_test_executable(program));
                 return RunOutcome::StartFailed;
             }
         }
@@ -266,6 +265,16 @@ impl MacosSeatbeltRunner {
         })
         .collect()
     }
+}
+
+fn missing_test_executable(program: &str) -> String {
+    format!(
+        "Configured test command {program:?} was not found or is not executable. \
+         Bare commands are searched on the job's PATH ({}). \
+         Report this to the owner before retrying run_tests. Configure ./script for a project script \
+         or an absolute executable path for tools outside that PATH, such as in ~/.cargo/bin.\n",
+        launch::SANDBOX_PATH,
+    )
 }
 
 fn test_executable_exists(program: &str, cwd: &Path) -> bool {
@@ -332,10 +341,22 @@ fn configured_test_reports_a_command_missing_from_the_job_path() {
         stop: &StopToken::default(),
     };
     let runner = MacosSeatbeltRunner { unavailable: None };
+    assert!(runner.configured_test_start_error("sh").is_none());
+    assert!(
+        runner
+            .configured_test_start_error("./missing-script")
+            .is_none()
+    );
     let (outcome, elapsed) = runner.run_configured_test_timed(context, work, work);
     assert_eq!(outcome, RunOutcome::StartFailed);
     assert!(elapsed.is_none());
     let diagnostic = fs::read_to_string(stderr).unwrap();
+    assert_eq!(
+        runner.configured_test_start_error(program).unwrap(),
+        diagnostic
+    );
+    assert!(diagnostic.contains("./script"));
+    assert!(!diagnostic.contains(work.to_string_lossy().as_ref()));
     assert!(diagnostic.contains(program));
     assert!(diagnostic.contains(launch::SANDBOX_PATH));
     assert!(diagnostic.contains("~/.cargo/bin"));

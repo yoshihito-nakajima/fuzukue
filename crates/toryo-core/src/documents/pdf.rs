@@ -53,6 +53,7 @@ async fn extract(file: fs::File, first: u32, last: u32) -> Result<Vec<String>, E
     {
         // A seekable descriptor lets Poppler skip unrelated content in large PDFs.
         command.stdin(file).args(["/dev/fd/0", "-"]);
+        #[cfg(not(target_os = "macos"))]
         // SAFETY: only change the child's resource limit before exec.
         unsafe {
             command.pre_exec(|| {
@@ -81,17 +82,22 @@ async fn extract(file: fs::File, first: u32, last: u32) -> Result<Vec<String>, E
         tokio::io::copy(&mut tokio::fs::File::from_std(file), &mut stdin).await?;
         job
     };
-    let mut output = Vec::new();
-    child
-        .stdout
-        .take()
-        .ok_or(Error::Unavailable)?
-        .take(DOCUMENT_CHUNK_BYTES as u64 + 1)
-        .read_to_end(&mut output)
-        .await?;
-    if output.len() > DOCUMENT_CHUNK_BYTES {
-        return Err(Error::DocumentTooLarge);
-    }
+    let stdout = child.stdout.take().ok_or(Error::Unavailable)?;
+    let read = async {
+        let mut output = Vec::new();
+        stdout
+            .take(DOCUMENT_CHUNK_BYTES as u64 + 1)
+            .read_to_end(&mut output)
+            .await?;
+        if output.len() > DOCUMENT_CHUNK_BYTES {
+            return Err(Error::DocumentTooLarge);
+        }
+        Ok(output)
+    };
+    #[cfg(target_os = "macos")]
+    let (output, ()) = tokio::try_join!(read, monitor_decoder(&mut child, DECODER_BYTES))?;
+    #[cfg(not(target_os = "macos"))]
+    let output = read.await?;
     if !child.wait().await?.success() {
         return Err(Error::InvalidInput);
     }
@@ -102,4 +108,46 @@ async fn extract(file: fs::File, first: u32, last: u32) -> Result<Vec<String>, E
         return Err(Error::InvalidInput);
     }
     Ok(pages)
+}
+
+// Darwin rejects RLIMIT_AS and RLIMIT_DATA below the inherited VM mappings.
+// Inspect the decoder's resident memory and peak physical footprint until exit,
+// including the final sample before wait() reaps it. A failed probe aborts the
+// extraction, and kill_on_drop also covers timeout and cancellation.
+#[cfg(target_os = "macos")]
+async fn monitor_decoder(child: &mut tokio::process::Child, limit: usize) -> Result<(), Error> {
+    let pid = child.id().ok_or(Error::Unavailable)? as libc::pid_t;
+    loop {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+        // SAFETY: the buffer matches the requested V4 record, and its contents
+        // are read only after Darwin successfully fills it.
+        let usage = unsafe {
+            if libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast()) != 0 {
+                return Err(Error::Unavailable);
+            }
+            usage.assume_init()
+        };
+        let peak = usage.ri_lifetime_max_phys_footprint;
+        if usage.ri_resident_size.max(peak) > limit as u64 {
+            let _ = child.kill().await;
+            return Err(Error::DocumentTooLarge);
+        }
+        if usage.ri_proc_exit_abstime != 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn pdf_decoder_stops_a_live_child_over_its_memory_limit() {
+    let mut child = Command::new("/bin/sleep")
+        .arg("30")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let result = timeout(Duration::from_secs(2), monitor_decoder(&mut child, 1)).await;
+    assert_eq!(result.unwrap(), Err(Error::DocumentTooLarge));
+    assert!(!child.try_wait().unwrap().unwrap().success());
 }

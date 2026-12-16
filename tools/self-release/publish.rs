@@ -374,6 +374,18 @@ fn publish_packages(
         promoted_protocol(repo, &selected)?;
     }
     let release = combine_release(repo, &selected, release, other)?;
+    // Native install tests also need Mac artifacts in the signed manifest.
+    // stage_release reads every non-Linux artifact from the second package.
+    #[cfg(target_os = "macos")]
+    let release = {
+        let mut release = release;
+        release.artifacts.extend(tests::fixture_artifacts(
+            windows,
+            &release.revision,
+            Platform::native()?,
+        ));
+        release
+    };
     let updater_carrier = updater_carrier(repo, &release)?;
     let bytes = serde_json::to_vec(&release)?;
     let manifest_sha256 = hash(&bytes);

@@ -737,7 +737,7 @@ impl ToryoCore {
                     .as_ref()
                     .is_some_and(|agent| agent.test_network()),
             )?;
-            test_copy = Some(copy);
+            test_copy = copy;
             if stop.reason().is_some() {
                 return Ok(());
             }

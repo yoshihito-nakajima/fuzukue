@@ -219,7 +219,7 @@ impl Inner {
         test: &TestSpec,
         stop: &StopToken,
         allow_network: bool,
-    ) -> Result<(BuildReport, build_copies::BuildCopy<'_>), Error> {
+    ) -> Result<(BuildReport, Option<build_copies::BuildCopy<'_>>), Error> {
         test.validate()?;
         let runtime = self.lock()?;
         let workspace = runtime.state.workspace(&entry.job.actor, &entry.job.ws)?;
@@ -239,6 +239,36 @@ impl Inner {
             .prefix("test-")
             .tempdir_in(logs)?
             .keep();
+        let cmd = test.command();
+        let stdout = directory.join("stdout");
+        let stderr = directory.join("stderr");
+        let allow_network = allow_network && execution.policy.allow_network;
+        let save = |outcome: RunOutcome, queue_ms, source_copy_ms, elapsed: Option<Duration>| {
+            let report = BuildReport {
+                windows_test_runner: self.windows_test_capabilities(allow_network),
+                passed: outcome == RunOutcome::Exit(0),
+                outcome: format!("{outcome:?}"),
+                started,
+                finished: now(),
+                timing: Some(BuildTiming {
+                    timeout_ms: cmd.timeout,
+                    queue_ms,
+                    source_copy_ms,
+                    command_ms: elapsed.map(millis),
+                    total_ms: millis(began.elapsed()),
+                }),
+                stdout: preview(&stdout)?,
+                stderr: preview(&stderr)?,
+                log_directory: directory.clone(),
+            };
+            store::write_json(&directory.join("result.json"), &report)?;
+            Ok::<_, Error>(report)
+        };
+        if let Some(error) = self.runner.configured_test_start_error(&cmd.argv[0]) {
+            fs::write(&stderr, error)?;
+            return Ok((save(RunOutcome::StartFailed, 0, 0, None)?, None));
+        }
+
         let queued = Instant::now();
         let mut copy = self
             .build_copies
@@ -249,10 +279,6 @@ impl Inner {
         copy_sources(source, Path::new(""), &work)?;
         copy.record_source(&work)?;
         let source_copy_ms = millis(admitted.elapsed());
-        let cmd = test.command();
-        let stdout = directory.join("stdout");
-        let stderr = directory.join("stderr");
-        let allow_network = allow_network && execution.policy.allow_network;
         let output = copy.path.join("output");
         fs::create_dir(&output)?;
         let (outcome, elapsed) = self.run_with_cache(
@@ -276,29 +302,12 @@ impl Inner {
             &output,
             true,
         );
-        let windows_test_runner = self.windows_test_capabilities(allow_network);
         if matches!(outcome, RunOutcome::Unknown { .. }) {
             copy.keep();
         }
-        let report = BuildReport {
-            windows_test_runner,
-            passed: outcome == RunOutcome::Exit(0),
-            outcome: format!("{outcome:?}"),
-            started,
-            finished: now(),
-            timing: Some(BuildTiming {
-                timeout_ms: cmd.timeout,
-                queue_ms: millis(admitted.duration_since(queued)),
-                source_copy_ms,
-                command_ms: elapsed.map(millis),
-                total_ms: millis(began.elapsed()),
-            }),
-            stdout: preview(&stdout)?,
-            stderr: preview(&stderr)?,
-            log_directory: directory.clone(),
-        };
-        store::write_json(&directory.join("result.json"), &report)?;
-        Ok((report, copy))
+        let queue_ms = millis(admitted.duration_since(queued));
+        let report = save(outcome, queue_ms, source_copy_ms, elapsed)?;
+        Ok((report, Some(copy)))
     }
 }
 
@@ -339,5 +348,5 @@ fn preview(path: &Path) -> Result<String, Error> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod timeout_tests;
