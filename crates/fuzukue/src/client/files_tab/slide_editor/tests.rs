@@ -80,6 +80,115 @@ fn slide_editor_selection_group_move_resize() -> Result<()> {
 }
 
 #[test]
+fn slide_editor_copies_rich_objects_in_order_and_round_trips() -> Result<()> {
+    use deck::{Item, Slide};
+
+    let dir = tempfile::tempdir()?;
+    let image_path = dir.path().join("swatch.png");
+    image::RgbImage::from_pixel(8, 8, image::Rgb([9, 65, 124])).save(&image_path)?;
+    let mut image = storage::picture(&image_path)?;
+    [image.x, image.y, image.w, image.h] = [900., 480., 60., 60.];
+    image.group = "source-group".into();
+    image.crop = Some([0.05, 0., 0.25, 0.]);
+    image.link = "https://example.org/image".into();
+    image.source = "架空図 1".into();
+    image
+        .extra
+        .insert("provenance".into(), serde_json::json!({"figure": 1}));
+    let mut arrow = Item::new("arrow", "arrow", [840., 490., 120., 40.]);
+    arrow.rotate = 90.;
+    arrow.group = image.group.clone();
+    let mut text = Item::new("text", "text", [60., 50., 160., 40.]);
+    text.text = "架空の注釈".into();
+    let mut background = image.clone();
+    background.id = "locked".into();
+    background
+        .extra
+        .insert("pdf_background".into(), true.into());
+
+    let mut deck = blank(Locale::JAPANESE);
+    deck.slides[0].notes = "資料側のノート".into();
+    let mut target = Slide::new("destination", "貼り付け先");
+    target.notes = "貼り付け先のノート".into();
+    deck.slides[0].items = vec![background, image, text, arrow];
+    deck.slides.push(target);
+    let mut m = Model::new(deck.clone(), false)?;
+    m.select(3, false);
+    m.select(2, true);
+    assert_eq!(m.selected, [1, 3, 2]);
+    m.apply(CopyObjects)?;
+    m.apply(SelectAll)?;
+    assert_eq!(m.selected, [1, 2, 3]);
+    assert_eq!(m.deck(), &deck);
+    assert!(!m.dirty);
+    m.apply(Undo)?;
+    assert_eq!(m.selected, [1, 2, 3]);
+
+    m.apply(DuplicateObjects)?;
+    assert_eq!(m.page, 0);
+    assert_eq!(m.selected, [4, 5, 6]);
+    let (dx, dy) = (-16., -16.);
+    let duplicated = m.deck().clone();
+    let copies = &m.slide().items[4..];
+    assert_eq!(copies[0].group, copies[2].group);
+    assert_ne!(copies[0].group, "source-group");
+    assert!(copies[1].group.is_empty());
+    for (copy, source) in copies.iter().zip(&deck.slides[0].items[1..]) {
+        assert_eq!((copy.x, copy.y), (source.x + dx, source.y + dy));
+        assert_ne!(copy.id, source.id);
+        let mut normalized = copy.clone();
+        (normalized.x, normalized.y) = (source.x, source.y);
+        normalized.group.clone_from(&source.group);
+        normalized.id.clone_from(&source.id);
+        assert_eq!(&normalized, source);
+    }
+    m.apply(Undo)?;
+    assert_eq!(m.deck(), &deck);
+    m.apply(Redo)?;
+    assert_eq!(m.deck(), &duplicated);
+
+    m.apply(Go(1))?;
+    assert!(m.paste(|_| anyhow::bail!("preview rejected")).is_err());
+    assert!(m.selected.is_empty());
+    assert_eq!(m.deck(), &duplicated);
+    m.paste(|d| {
+        assert_eq!(storage::pictures(d, Pictures::new())?.len(), 1);
+        Ok(())
+    })?;
+    assert_eq!(m.selected, [0, 1, 2]);
+    assert_eq!(m.page, 1);
+    assert_eq!(m.slide().notes, deck.slides[1].notes);
+    assert_eq!(m.deck().slides[0], duplicated.slides[0]);
+    let pasted = m.deck().clone();
+    let copies = &m.slide().items;
+    assert_eq!(copies[0].group, copies[2].group);
+    assert_ne!(copies[0].group, duplicated.slides[0].items[4].group);
+    for ((copy, source), duplicate) in copies
+        .iter()
+        .zip(&deck.slides[0].items[1..])
+        .zip(&duplicated.slides[0].items[4..])
+    {
+        assert_ne!(copy.id, source.id);
+        assert_ne!(copy.id, duplicate.id);
+        let mut normalized = copy.clone();
+        normalized.group.clone_from(&source.group);
+        normalized.id.clone_from(&source.id);
+        assert_eq!(&normalized, source);
+    }
+    m.apply(Undo)?;
+    assert_eq!(m.page, 1);
+    assert_eq!(m.deck(), &duplicated);
+    m.apply(Redo)?;
+    assert_eq!(m.deck(), &pasted);
+    let path = dir.path().join("pasted.slides.json");
+    storage::output(m.deck(), Format::Json, &path, None)?;
+    let (reopened, _) = storage::local(path)?;
+    assert_eq!(reopened, pasted);
+    assert!(!Model::new(reopened, false)?.can_paste());
+    Ok(())
+}
+
+#[test]
 fn slide_editor_scaled_drag() {
     for (w, h, scale) in [(988., 568., 1.), (508., 600., 0.5), (980., 163., 0.25)] {
         assert_eq!(view::scale([w, h]), scale);
@@ -286,10 +395,170 @@ fn slide_editor_bilingual_labels() {
             "slides-private",
             "slides-host",
             "slides-discard",
+            "slides-copy-objects",
+            "slides-paste-objects",
+            "slides-duplicate-objects",
+            "slides-select-all",
+            "slides-nudge-left",
+            "slides-nudge-up",
+            "slides-nudge-down",
+            "slides-nudge-right",
         ] {
             assert_ne!(locale.text(name), "�", "{lang}: {name}");
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn slide_editor_dispatches_selection_keys_and_keeps_text_clipboard_separate() -> Result<()> {
+    use gpui_kit::{size, ClipboardItem, EntityInputHandler, Keystroke};
+
+    let mut deck = blank(Locale::JAPANESE);
+    deck.slides[0].items = vec![
+        deck::Item::new("one", "rect", [100., 200., 100., 80.]),
+        deck::Item::new("two", "rect", [260., 300., 120., 80.]),
+    ];
+    deck.slides.push(deck::Slide::new("second", "別ページ"));
+    let loaded = Loaded::new(deck, None)?;
+    let app = gpui_kit::TestAppContext::single();
+    let (handle, workspace) = app.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(Default::default(), cx, |_, cx| {
+            cx.new(|cx| Workspace::new(loaded, Locale::JAPANESE, cx))
+        })
+    })?;
+    let dispatch = |window: &mut Window, cx: &mut App, key: &'static str| {
+        window.draw(cx).clear(cx);
+        window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+    };
+    #[cfg(debug_assertions)]
+    let mut visual = gpui_kit::VisualTestContext::from_window(handle, &app);
+    for (width, page) in [(1200., 0), (420., 1)] {
+        app.simulate_window_resize(handle, size(px(width), px(680.)));
+        app.run_until_parked();
+        app.update(|cx| {
+            handle.update(cx, |_, w, cx| {
+                workspace.update(cx, |v, cx| {
+                    v.focus.focus(w, cx);
+                    if page > 0 {
+                        v.model.apply(Go(page)).unwrap();
+                    }
+                    cx.notify();
+                });
+                if page == 0 {
+                    cx.write_to_clipboard(ClipboardItem::new_string("文字用".into()));
+                    for key in ["cmd-a", "cmd-g", "ctrl-c", "right", "shift-up"] {
+                        dispatch(w, cx, key);
+                    }
+                    let slide = workspace.read(cx).model.slide();
+                    assert_eq!((slide.items[0].x, slide.items[0].y), (101., 190.));
+                    assert!(!slide.items[0].group.is_empty());
+                    assert_eq!(slide.items[0].group, slide.items[1].group);
+                    dispatch(w, cx, "cmd-z");
+                    assert_eq!(workspace.read(cx).model.slide().items[0].y, 200.);
+                    dispatch(w, cx, "ctrl-y");
+                    assert_eq!(workspace.read(cx).model.slide().items[0].y, 190.);
+                    dispatch(w, cx, "cmd-a");
+                    dispatch(w, cx, "cmd-shift-g");
+                    assert!(workspace.read(cx).model.slide().items[0].group.is_empty());
+                    dispatch(w, cx, "cmd-d");
+                    assert_eq!(workspace.read(cx).model.slide().items.len(), 4);
+                    dispatch(w, cx, "cmd-z");
+                    dispatch(w, cx, "cmd-shift-z");
+                    assert_eq!(workspace.read(cx).model.page, 0);
+                    assert_eq!(workspace.read(cx).model.slide().items.len(), 4);
+                } else {
+                    dispatch(w, cx, "cmd-v");
+                    let slide = workspace.read(cx).model.slide();
+                    assert_eq!(slide.items.len(), 2);
+                    assert_eq!((slide.items[0].x, slide.items[0].y), (100., 200.));
+                    assert!(!slide.items[0].group.is_empty());
+                    assert_eq!(slide.items[0].group, slide.items[1].group);
+                    w.draw(cx).clear(cx);
+                }
+            })
+        })?;
+        #[cfg(debug_assertions)]
+        {
+            let controls = [
+                "slides-copy-objects",
+                "slides-paste-objects",
+                "slides-duplicate-objects",
+                "slides-select-all",
+                "slides-group",
+                "slides-ungroup",
+                "slides-undo",
+                "slides-redo",
+                "slides-nudge-left",
+                "slides-nudge-up",
+                "slides-nudge-down",
+                "slides-nudge-right",
+            ];
+            let mut previous: Option<gpui_kit::Bounds<Pixels>> = None;
+            for id in controls {
+                let bounds = visual
+                    .debug_bounds(id)
+                    .unwrap_or_else(|| panic!("Missing {id}"));
+                assert!(
+                    bounds.left() >= px(0.) && bounds.right() <= px(width),
+                    "{id}: {bounds:?}"
+                );
+                if let Some(b) = previous {
+                    assert!(
+                        bounds.top() >= b.bottom() || bounds.left() >= b.right(),
+                        "{id}: {bounds:?}"
+                    );
+                }
+                previous = Some(bounds);
+            }
+            if page == 1 {
+                visual.simulate_click(previous.unwrap().center(), Default::default());
+                app.update(|cx| {
+                    let v = workspace.read(cx);
+                    assert_eq!(v.model.page, 1);
+                    assert_eq!(v.model.slide().items[0].x, 101.);
+                });
+            }
+        }
+        if page == 1 {
+            app.update(|cx| {
+                handle.update(cx, |_, w, cx| {
+                    assert_eq!(
+                        cx.read_from_clipboard().unwrap().text().as_deref(),
+                        Some("文字用")
+                    );
+
+                    let before = workspace.read(cx).model.deck().clone();
+                    let input = workspace.update(cx, |v, cx| {
+                        v.start(Field::Notes, w, cx);
+                        v.field.as_ref().unwrap().1.clone()
+                    });
+                    dispatch(w, cx, "cmd-v");
+                    assert_eq!(input.read(cx).value().as_ref(), "文字用");
+                    for key in ["cmd-a", "cmd-c", "left", "cmd-z"] {
+                        dispatch(w, cx, key);
+                    }
+                    assert!(input.read(cx).value().is_empty());
+                    input.update(cx, |i, cx| {
+                        i.replace_and_mark_text_in_range(None, "へんかん", Some(4..4), w, cx)
+                    });
+                    for key in ["cmd-d", "cmd-g", "cmd-s"] {
+                        dispatch(w, cx, key);
+                    }
+                    let v = workspace.read(cx);
+                    assert_eq!(v.model.deck(), &before);
+                    assert!(v.field.is_some());
+                    assert!(!v.busy);
+                    assert_eq!(
+                        v.notice.as_deref(),
+                        Some("スライドの操作に失敗しました。 先に文字の変換を確定してください。")
+                    );
+                })
+            })?;
+        }
+    }
+    Ok(())
 }
 
 // AppKit is restricted to the main thread. Exercise GPUI with the isolated

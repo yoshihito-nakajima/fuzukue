@@ -30,6 +30,7 @@ fn short(s: &str) -> String {
 #[derive(Clone, Copy)]
 enum Tool {
     Change(Action),
+    PasteObjects,
     Edit(Field),
     Apply,
     Cancel,
@@ -43,9 +44,25 @@ enum Tool {
 }
 
 impl Workspace {
+    fn tool_enabled(&self, tool: Tool) -> bool {
+        use Action::*;
+        let selecting = self.field.is_none() && self.drag.is_none();
+        !self.busy
+            && match tool {
+                Tool::PasteObjects => selecting && self.model.can_paste(),
+                Tool::Change(CopyObjects | DuplicateObjects | Nudge(..)) => {
+                    selecting && !self.model.selected.is_empty()
+                }
+                Tool::Change(SelectAll) => selecting && self.model.has_editable_items(),
+                Tool::Change(Group(group)) => selecting && self.model.can_group(group),
+                Tool::Change(Undo | Redo) => selecting,
+                _ => true,
+            }
+    }
+
     fn run(&mut self, tool: Tool, w: &mut Window, cx: &mut Context<Self>) {
         use Tool::*;
-        if self.busy {
+        if !self.tool_enabled(tool) {
             return;
         }
         self.notice = None;
@@ -60,8 +77,7 @@ impl Workspace {
                 .as_ref()
                 .is_none_or(|(_, i)| !crate::composing(i, w, cx))
             {
-                self.field = None;
-                self.focus.focus(w, cx);
+                self.end_field(w, cx);
             }
             return;
         }
@@ -73,6 +89,11 @@ impl Workspace {
         match tool {
             Change(action) => {
                 if let Err(e) = self.action(action, w, cx) {
+                    self.fail(e, cx)
+                }
+            }
+            PasteObjects => {
+                if let Err(e) = self.paste(w, cx) {
                     self.fail(e, cx)
                 }
             }
@@ -109,6 +130,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> AnyElement {
         let label = label.into();
+        let enabled = self.tool_enabled(tool);
         let primary = matches!(tool, Tool::Save(Format::Json, false) | Tool::Apply);
         let hover = if primary {
             rgb(0x1d4ed8).into()
@@ -121,17 +143,23 @@ impl Workspace {
         };
         h_flex()
             .id(format!("slides-{name}"))
+            .debug_selector(|| format!("slides-{name}"))
             .role(gpui_kit::Role::Button)
-            .aria_label(label.clone())
+            .aria_label(if matches!(tool, Tool::Change(Action::Nudge(..))) {
+                self.label(name).to_string()
+            } else {
+                label.clone()
+            })
             .flex_none()
             .min_h(px(30.))
             .min_w(px(28.))
             .px_2()
             .justify_center()
             .rounded_md()
-            .cursor_pointer()
             .text_sm()
-            .hover(move |style| style.bg(hover))
+            .when(enabled, |b| {
+                b.cursor_pointer().hover(move |style| style.bg(hover))
+            })
             .when(primary, |b| b.bg(rgb(BLUE)).text_color(rgb(0xffffff)))
             .when(
                 self.model.first().is_some_and(|item| match tool {
@@ -144,12 +172,15 @@ impl Workspace {
                 |b| b.border_1().border_color(rgb(BLUE)).bg(cx.theme().accent),
             )
             .when_some(color, |b, c| b.text_color(c).bg(rgb(0xcbd5e1)).text_lg())
+            .when(!enabled, |b| b.opacity(0.52))
             .child(label)
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if event.standard_click() {
-                    this.run(tool, window, cx)
-                }
-            }))
+            .when(enabled, |b| {
+                b.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if event.standard_click() {
+                        this.run(tool, window, cx)
+                    }
+                }))
+            })
             .into_any_element()
     }
     fn tool(&self, name: &str, tool: Tool, cx: &Context<Self>) -> AnyElement {
@@ -217,8 +248,6 @@ impl Workspace {
                     .child(self.label(if dirty { "draft" } else { "saved" })),
             )
             .child(self.tool("copy", Save(Format::Json, true), cx))
-            .child(self.tool("undo", Change(Undo), cx))
-            .child(self.tool("redo", Change(Redo), cx))
             .child(div().flex_1())
             .child(self.button("pdf", "PDF", Save(Format::Pdf, true), cx))
             .child(self.button("pptx", "PPTX", Save(Format::Pptx, true), cx))
@@ -240,6 +269,7 @@ impl Workspace {
             .w_full()
             .child(header)
             .child(tools)
+            .child(self.selection_tools(cx))
             .when(self.busy || self.notice.is_some(), |v| {
                 v.child(
                     div()
@@ -258,6 +288,42 @@ impl Workspace {
                 )
             })
             .into_any_element()
+    }
+
+    fn selection_tools(&self, cx: &Context<Self>) -> impl IntoElement {
+        use Action::*;
+        use Tool::*;
+        h_flex()
+            .id("slides-selection-tools")
+            .w_full()
+            .flex_none()
+            .flex_wrap()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(self.tool("copy-objects", Change(CopyObjects), cx))
+            .child(self.tool("paste-objects", PasteObjects, cx))
+            .child(self.tool("duplicate-objects", Change(DuplicateObjects), cx))
+            .child(self.tool("select-all", Change(SelectAll), cx))
+            .child(self.tool("group", Change(Group(true)), cx))
+            .child(self.tool("ungroup", Change(Group(false)), cx))
+            .child(self.tool("undo", Change(Undo), cx))
+            .child(self.tool("redo", Change(Redo), cx))
+            .child(
+                h_flex().flex_none().gap_1().children(
+                    [
+                        ("nudge-left", "←", -1., 0.),
+                        ("nudge-up", "↑", 0., -1.),
+                        ("nudge-down", "↓", 0., 1.),
+                        ("nudge-right", "→", 1., 0.),
+                    ]
+                    .map(|(name, label, dx, dy)| {
+                        self.button(name, label, Change(Nudge(dx, dy)), cx)
+                    }),
+                ),
+            )
     }
 
     fn rail(&self, compact: bool, cx: &Context<Self>) -> AnyElement {
@@ -412,26 +478,20 @@ impl Workspace {
                         .child(control("delete", Delete)),
                 );
             if self.model.selected.len() > 1 || !i.group.is_empty() {
-                pane = pane
-                    .child(
-                        row()
-                            .child(control("group", Group(true)))
-                            .child(control("ungroup", Group(false))),
-                    )
-                    .child(
-                        row().children(
-                            [
-                                ("left", Alignment::Left),
-                                ("center", Alignment::Center),
-                                ("right", Alignment::Right),
-                                ("top", Alignment::Top),
-                                ("middle", Alignment::Middle),
-                                ("bottom", Alignment::Bottom),
-                            ]
-                            .into_iter()
-                            .map(|(k, a)| control(k, Align(a))),
-                        ),
-                    );
+                pane = pane.child(
+                    row().children(
+                        [
+                            ("left", Alignment::Left),
+                            ("center", Alignment::Center),
+                            ("right", Alignment::Right),
+                            ("top", Alignment::Top),
+                            ("middle", Alignment::Middle),
+                            ("bottom", Alignment::Bottom),
+                        ]
+                        .into_iter()
+                        .map(|(k, a)| control(k, Align(a))),
+                    ),
+                );
             }
             if i.kind == "arrow" {
                 pane = pane.child(control("rotate-arrow", RotateArrow));
@@ -779,20 +839,29 @@ impl Workspace {
     }
 
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        use Action::*;
         let k = &e.keystroke;
-        let cmd = k.modifiers.platform || k.modifiers.control;
+        let mods = k.modifiers;
+        let cmd = (mods.platform || mods.control) && !mods.alt && !mods.function;
+        let plain = !mods.platform && !mods.control && !mods.alt && !mods.function;
+        let step = if mods.shift { 10. } else { 1. };
         let tool = match k.key.as_str() {
-            "s" if cmd => Tool::Save(Format::Json, k.modifiers.shift),
+            "s" if cmd => Tool::Save(Format::Json, mods.shift),
             "escape" if self.field.is_some() => Tool::Cancel,
-            _ if self.field.is_some() => return,
-            "z" if cmd => Tool::Change(if k.modifiers.shift {
-                Action::Redo
-            } else {
-                Action::Undo
-            }),
-            "y" if cmd => Tool::Change(Action::Redo),
-            "backspace" | "delete" if !self.model.selected.is_empty() => {
-                Tool::Change(Action::Delete)
+            _ if self.field.is_some() || !self.focus.is_focused(w) => return,
+            "a" if cmd && !mods.shift => Tool::Change(SelectAll),
+            "c" if cmd && !mods.shift => Tool::Change(CopyObjects),
+            "v" if cmd && !mods.shift => Tool::PasteObjects,
+            "d" if cmd && !mods.shift => Tool::Change(DuplicateObjects),
+            "g" if cmd => Tool::Change(Group(!mods.shift)),
+            "z" if cmd => Tool::Change(if mods.shift { Redo } else { Undo }),
+            "y" if cmd && !mods.shift => Tool::Change(Redo),
+            "left" if plain => Tool::Change(Nudge(-step, 0.)),
+            "right" if plain => Tool::Change(Nudge(step, 0.)),
+            "up" if plain => Tool::Change(Nudge(0., -step)),
+            "down" if plain => Tool::Change(Nudge(0., step)),
+            "backspace" | "delete" if plain && !self.model.selected.is_empty() => {
+                Tool::Change(Delete)
             }
             _ => return,
         };
@@ -806,10 +875,11 @@ impl gpui_kit::Render for Workspace {
         let compact = self.width < 640.;
         let show = self.width >= 900. || self.panel;
         let m = &self.model;
-        let locked =
-            m.deck().slides.iter().flat_map(|s| &s.items).any(|i| {
-                (i.rotate != 0. && i.kind != "arrow") || (i.kind == "image" && i.src.is_empty()) || i.kind == "raw"
-            });
+        let locked = m.deck().slides.iter().flat_map(|s| &s.items).any(|i| {
+            (i.rotate != 0. && i.kind != "arrow")
+                || (i.kind == "image" && i.src.is_empty())
+                || i.kind == "raw"
+        });
         let bar = h_flex()
             .id("slides-strip")
             .w_full()

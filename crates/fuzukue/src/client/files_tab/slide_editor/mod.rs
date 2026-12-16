@@ -305,10 +305,17 @@ impl Workspace {
             );
             self.model
                 .edit(*field, input.read(cx).value().to_string())?;
-            self.field = None;
-            self.focus.focus(window, cx);
+            self.end_field(window, cx);
         }
         Ok(())
+    }
+    fn end_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((Field::Text, _)) = self.field.take() {
+            if let Some(&index) = self.model.selected.first() {
+                self.model.select(index, false);
+            }
+        }
+        self.focus.focus(window, cx);
     }
     fn start(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.model.value(field).to_owned();
@@ -346,6 +353,19 @@ impl Workspace {
         }
         if matches!(action, Action::Insert("text" | "note" | "math")) {
             self.start(Field::Text, window, cx)
+        }
+        Ok(())
+    }
+
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let mut next = None;
+        self.model.paste(|deck| {
+            // The source image may have been removed since copying it.
+            next = Some(storage::pictures(deck, self.pictures.clone())?);
+            Ok(())
+        })?;
+        if let Some(next) = next {
+            self.replace_pictures(next, Some(window), cx);
         }
         Ok(())
     }
@@ -393,8 +413,9 @@ impl Workspace {
                             Ok(())
                         })?;
                         this.model.dirty = true;
-                        this.model.selected =
-                            vec![index.unwrap_or(this.model.slide().items.len() - 1)];
+                        this.model.selected.clear();
+                        this.model
+                            .select(index.unwrap_or(this.model.slide().items.len() - 1), false);
                         this.panel = false;
                         this.replace_pictures(pictures, None, cx);
                     }
@@ -505,14 +526,28 @@ pub(crate) fn capture(png: std::path::PathBuf) -> Result<()> {
         )?,
         None,
     )?;
-    loaded.0.select(1, false);
+    loaded.0.select(2, false);
+    loaded.0.apply(Action::CopyObjects)?;
+    loaded.0.select(1, true);
     let locale = std::env::var("FUZUKUE_HARNESS_LANG")
         .ok()
         .and_then(|s| Locale::supported(&s))
         .unwrap_or(Locale::JAPANESE);
+    let narrow = std::env::var_os("FUZUKUE_SHOT_SLIDES_NARROW").is_some();
+    let ready: fn(&Workspace, &mut Window) -> bool = if narrow {
+        |v, window| {
+            if window.viewport_size().width > px(420.) {
+                window.resize(gpui_kit::size(px(420.), px(680.)));
+                return false;
+            }
+            v.width > 0. && v.width < 640. && v.area[0] > 360.
+        }
+    } else {
+        |v, _| v.width > 900. && v.area[0] > 500.
+    };
     crate::rich_document::study_window_check::capture(
         png,
         move |cx| Workspace::new(loaded, locale, cx),
-        |v, _| v.width > 900. && v.area[0] > 500.,
+        ready,
     )
 }

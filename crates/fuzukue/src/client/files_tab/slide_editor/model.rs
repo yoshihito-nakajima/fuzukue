@@ -1,6 +1,7 @@
 use super::new_id;
 use anyhow::{ensure, Result};
 use fuzukue_reading::deck::{Alignment, Deck, Editor, Item, Slide, HEIGHT, WIDTH};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Field {
@@ -33,6 +34,10 @@ pub(super) enum Action {
     Shift(isize),
     Insert(&'static str),
     Delete,
+    CopyObjects,
+    DuplicateObjects,
+    SelectAll,
+    Nudge(f64, f64),
     Group(bool),
     Align(Alignment),
     Front,
@@ -52,10 +57,58 @@ pub(super) struct Model {
     pub page: usize,
     pub selected: Vec<usize>,
     pub dirty: bool,
+    clipboard: Option<ObjectClipboard>,
+}
+
+struct ObjectClipboard {
+    page_id: String,
+    items: Vec<Item>,
 }
 
 pub(super) fn background(item: &Item) -> bool {
     item.kind == "image" && item.extra.get("pdf_background").and_then(|v| v.as_bool()) == Some(true)
+}
+
+fn keep_in_reach<'a>(items: impl Iterator<Item = &'a Item>, dx: f64, dy: f64) -> (f64, f64) {
+    items.fold((dx, dy), |(dx, dy), i| {
+        // Leave a visible grip where possible and accept objects already off the page.
+        let clamp = |delta: f64, position: f64, size: f64, extent: f64| {
+            delta.clamp(
+                (1. - position - size).min(0.).max(-4096. - position),
+                (extent - position - 1.).max(0.).min(4096. - position),
+            )
+        };
+        (clamp(dx, i.x, i.w, WIDTH), clamp(dy, i.y, i.h, HEIGHT))
+    })
+}
+
+fn fresh_copies(mut items: Vec<Item>, offset: bool) -> Vec<Item> {
+    let (dx, dy) = if offset {
+        const STEP: f64 = 16.;
+        let x = if items.iter().any(|i| i.x + i.w + STEP > WIDTH) {
+            -STEP
+        } else {
+            STEP
+        };
+        let y = if items.iter().any(|i| i.y + i.h + STEP > HEIGHT) {
+            -STEP
+        } else {
+            STEP
+        };
+        keep_in_reach(items.iter(), x, y)
+    } else {
+        (0., 0.)
+    };
+    let mut groups = HashMap::new();
+    for i in &mut items {
+        i.id = new_id();
+        i.x += dx;
+        i.y += dy;
+        if !i.group.is_empty() {
+            i.group = groups.entry(i.group.clone()).or_insert_with(new_id).clone();
+        }
+    }
+    items
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -88,6 +141,7 @@ impl Model {
             page: 0,
             selected: vec![],
             dirty,
+            clipboard: None,
         })
     }
     pub fn deck(&self) -> &Deck {
@@ -98,6 +152,28 @@ impl Model {
     }
     pub fn first(&self) -> Option<&Item> {
         self.selected.first().map(|i| &self.slide().items[*i])
+    }
+    pub fn can_paste(&self) -> bool {
+        self.clipboard.is_some()
+    }
+    pub fn has_editable_items(&self) -> bool {
+        self.slide().items.iter().any(|i| !background(i))
+    }
+    pub fn can_group(&self, group: bool) -> bool {
+        if group {
+            self.selected.len() > 1
+                && self.first().is_some_and(|first| {
+                    first.group.is_empty()
+                        || self
+                            .selected
+                            .iter()
+                            .any(|&i| self.slide().items[i].group != first.group)
+                })
+        } else {
+            self.selected
+                .iter()
+                .any(|&i| !self.slide().items[i].group.is_empty())
+        }
     }
     pub fn select(&mut self, index: usize, shift: bool) {
         let item = &self.slide().items[index];
@@ -167,6 +243,45 @@ impl Model {
         self.dirty = true;
         Ok(())
     }
+    fn selected_items(&self) -> Vec<Item> {
+        // The slide array determines stacking order, regardless of click order.
+        self.slide()
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(n, i)| self.selected.contains(n) && !background(i))
+            .map(|(_, i)| i.clone())
+            .collect()
+    }
+    fn insert_copies(
+        &mut self,
+        items: Vec<Item>,
+        check: impl FnOnce(&Deck) -> Result<()>,
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let page = self.page;
+        let start = self.slide().items.len();
+        let end = start + items.len();
+        self.editor.change(|deck| {
+            deck.slides[page].items.extend(items);
+            check(deck)
+        })?;
+        self.selected = (start..end).collect();
+        self.dirty = true;
+        Ok(())
+    }
+    pub fn paste(&mut self, check: impl FnOnce(&Deck) -> Result<()>) -> Result<()> {
+        let Some(clipboard) = &self.clipboard else {
+            return Ok(());
+        };
+        let items = fresh_copies(
+            clipboard.items.clone(),
+            clipboard.page_id == self.slide().id,
+        );
+        self.insert_copies(items, check)
+    }
     fn modify(&mut self, change: impl Fn(&mut Item)) -> Result<()> {
         let selected = &self.selected;
         let page = self.page;
@@ -181,20 +296,12 @@ impl Model {
         Ok(())
     }
     pub fn motion(&mut self, mut motion: Motion) -> Result<()> {
-        if motion.dx == 0. && motion.dy == 0. {
-            return Ok(());
-        }
         if !motion.resize {
-            // Keep a grip on every visible object when dragging past the page.
-            for &index in &self.selected {
-                let i = &self.slide().items[index];
-                motion.dx = motion
-                    .dx
-                    .clamp((1. - i.x - i.w).min(0.), (WIDTH - i.x - 1.).max(0.));
-                motion.dy = motion
-                    .dy
-                    .clamp((1. - i.y - i.h).min(0.), (HEIGHT - i.y - 1.).max(0.));
-            }
+            let items = self.selected.iter().map(|&i| &self.slide().items[i]);
+            (motion.dx, motion.dy) = keep_in_reach(items, motion.dx, motion.dy);
+        }
+        if self.selected.is_empty() || (motion.dx == 0. && motion.dy == 0.) {
+            return Ok(());
         }
         self.modify(|i| [i.x, i.y, i.w, i.h] = motion.geometry(i))
     }
@@ -204,6 +311,34 @@ impl Model {
         let id = self.slide().id.clone();
         let count = self.deck().slides.len();
         match action {
+            CopyObjects => {
+                let items = self.selected_items();
+                if !items.is_empty() {
+                    self.clipboard = Some(ObjectClipboard { page_id: id, items });
+                }
+                return Ok(());
+            }
+            DuplicateObjects => {
+                let items = fresh_copies(self.selected_items(), true);
+                return self.insert_copies(items, |_| Ok(()));
+            }
+            SelectAll => {
+                self.selected = self
+                    .slide()
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(n, i)| (!background(i)).then_some(n))
+                    .collect();
+                return Ok(());
+            }
+            Nudge(dx, dy) => {
+                return self.motion(Motion {
+                    resize: false,
+                    dx,
+                    dy,
+                })
+            }
             Go(to) => {
                 ensure!(to < count, "Missing page");
                 self.page = to;
@@ -296,6 +431,9 @@ impl Model {
                 }
             }
             Align(_) | Group(_) => {
+                if matches!(action, Group(group) if !self.can_group(group)) {
+                    return Ok(());
+                }
                 let ids: Vec<_> = self
                     .selected
                     .iter()
