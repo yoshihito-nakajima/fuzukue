@@ -19,6 +19,14 @@ impl<'a> Layer<'a> {
     }
 }
 
+pub(super) fn source_version(card: &review::Item) -> Result<String> {
+    let mut meta = card.meta.clone();
+    let fields = meta.as_object_mut().context("invalid joined metadata")?;
+    fields.remove("status");
+    fields.remove("reviews");
+    Ok(pin(&json!([meta, card.body])))
+}
+
 // One already-joined route, with its prerequisite cards materialized locally.
 // The old checked edition hashes the normalized route, sequence, assembly
 // report, and every source version, even for cards omitted from the reader.
@@ -122,11 +130,7 @@ pub(super) fn material(
     let mut versions = BTreeMap::new();
     for id in scope {
         let card = book.items.get(id).context("missing joined source")?;
-        let mut meta = card.meta.clone();
-        let fields = meta.as_object_mut().context("invalid joined metadata")?;
-        fields.remove("status");
-        fields.remove("reviews");
-        versions.insert(id, pin(&json!([meta, card.body])));
+        versions.insert(id, source_version(card)?);
     }
     Ok((pin(&json!([route, seq, detail, versions])), groups))
 }
@@ -239,6 +243,7 @@ pub(super) fn replay(
     sections: &BTreeMap<&str, &Json>,
     edges: &Edges,
     cards: &Json,
+    donors: &[maps::Donor],
 ) -> Result<Json> {
     let bundle = &child.bundle;
     ensure!(
@@ -319,36 +324,9 @@ pub(super) fn replay(
             ensure!(bytes(&file)? == text.as_bytes(), "changed excerpt {name}");
         }
     }
-    let mut maps = json!({});
-    for (id, card) in book.items.iter().filter(|(_, c)| c.kind() == "C2") {
-        let original = list(&card.meta, "maps_to")?;
-        let rows = original
-            .iter()
-            .filter(|row| {
-                row["card"]
-                    .as_str()
-                    .is_some_and(|key| chosen.contains_key(key))
-            })
-            .collect::<Vec<_>>();
-        if rows.is_empty() {
-            continue;
-        }
-        let omitted = card
-            .refs("requires")?
-            .into_iter()
-            .filter(|key| !chosen.contains_key(*key))
-            .collect::<Vec<_>>();
-        let name = if original.len() != rows.len() || !omitted.is_empty() {
-            format!("extract-map-{}", &pin(&json!([id, rows, omitted]))[..24])
-        } else {
-            id.clone()
-        };
-        let targets = rows.iter().map(|row| &row["card"]).collect::<Vec<_>>();
-        maps[name] = json!({"parent":id,"targets":targets,"parent_only_glue":omitted});
-    }
     ensure!(
-        sel["mappings"] == maps,
-        "changed mapping provenance or unsupported inherited map"
+        sel["mappings"] == maps::project(book, donors, &chosen, |_, _, _| Ok(()))?,
+        "changed mapping provenance"
     );
     Ok(sel)
 }

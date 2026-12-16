@@ -1954,6 +1954,15 @@ fn public_locator_digest_expands_prose_but_not_formula_or_private_fields() {
 
 #[test]
 fn checked_ancestry_replays_multiple_excerpts_and_rejects_tampering() {
+    checked_ancestry(false);
+}
+
+#[test]
+fn inherited_maps_materialize_only_verified_ranges_and_recheck_the_donor_on_replay() {
+    checked_ancestry(true);
+}
+
+fn checked_ancestry(inherit: bool) {
     use serde_json::json;
     let tmp = tempfile::tempdir_in(".").unwrap();
     let root = tmp.path();
@@ -1966,26 +1975,76 @@ fn checked_ancestry_replays_multiple_excerpts_and_rejects_tampering() {
     fs::create_dir_all(bundle.join("book/route/r")).unwrap();
     fs::create_dir_all(bundle.join("book/pool/math")).unwrap();
     let outline="title: Title\nchapters: {part: {title: Part}}\nsections:\n- id: first\n  chapter: part\n  title: First\n  items: [def]\n";
-    let source = "---\nid: def\nkind: A1\n---\n## 定義\nA term.\n";
+    let mut def = json!({"kind":"A1","id":"def"});
+    if inherit {
+        def["sources"] = json!([{"src":"src","loc":"§2 印刷 4–5 頁、PDF 8–9 頁"}]);
+    }
+    let source = format!(
+        "---\n{}---\n## 定義\nA term.\n",
+        serde_yaml::to_string(&def).unwrap()
+    );
     fs::write(bundle.join("book/route/r/route.yaml"), outline).unwrap();
-    fs::write(bundle.join("book/pool/math/def.md"), source).unwrap();
-    let inventory = json!({"route/r/route.yaml":hash(outline.as_bytes()),"pool/math/def.md":hash(source.as_bytes())});
+    fs::write(bundle.join("book/pool/math/def.md"), &source).unwrap();
+    let mut inventory = json!({"route/r/route.yaml":hash(outline.as_bytes()),"pool/math/def.md":hash(source.as_bytes())});
+    let mut versions = json!({"def":pin(&json!([def,"## 定義\nA term.\n"]))});
+    let src = "---\nid: src\nkind: C1\nedition: first\n---\n## 書誌\nBook\n";
+    if inherit {
+        fs::create_dir_all(bundle.join("book/src")).unwrap();
+        fs::write(bundle.join("book/src/src.md"), src).unwrap();
+        inventory["src/src.md"] = json!(hash(src.as_bytes()));
+        versions["src"] = json!(pin(
+            &json!([{"id":"src","kind":"C1","edition":"first"},"## 書誌\nBook\n"])
+        ));
+    }
     let mut join = json!({"schema":1,"name":"r","lists":{},"editions":{},"files":pin(&inventory)});
     for name in ["math.txt", "source.txt", "text.txt"] {
         fs::write(bundle.join(name), "def").unwrap();
         join["lists"][name] = json!(hash(b"def"));
     }
+    join["versions"] = versions.clone();
     join["sha256"] = json!(pin(&join));
     write("join/join.json", &join);
     let public = hash("---\nid: def\nkind: A1\n---\n## 定義\n\nA term.".as_bytes());
-    let cfg = json!({"reading_plan":{"chapters":[{"id":"intro","title":"Intro","sections":[{"id":"topic","title":"Topic","question":"Which?","outcome":"A term","focus":["def"],"parts":[{"from":["first"]}]}]}]},
+    let mut cfg = json!({"reading_plan":{"chapters":[{"id":"intro","title":"Intro","sections":[{"id":"topic","title":"Topic","question":"Which?","outcome":"A term","focus":["def"],"parts":[{"from":["first"]}]}]}]},
         "step_references":{"rows":{},"pins":{"def":public}},"works":{}});
     let plan = json!([{"id":"topic","title":"Topic","question":"Which?","outcome":"A term","focus":["def"],"exercises":[],"source_sections":["first"],"placed":["def"]}]);
     let route = json!({"slug":"r","title":"Title","sections":[{"id":"first","title":"First","items":[{"card":"def"}],"chapter":{"id":"part","title":"Part","appendix":false},"origin":["r","Title"],"work_units":[],"preface":false}],"appendix":[],"strict_borrows":true,"hierarchical":true});
     let seq = json!([{"id":"def","role":"item","section":0}]);
     let detail = json!({"local":1,"inserted":0,"roots":{},"links":{},"supplements":[]});
-    let revision = pin(&json!([{"kind":"A1","id":"def"},"## 定義\nA term.\n"]));
-    let material = pin(&json!([route,seq,detail,{"def":revision}]));
+    let material = pin(&json!([route, seq, detail, versions]));
+    let donor = root.join("donor");
+    let receipt = "donor/book/route/r/share/all.json";
+    let mut prior = join.clone();
+    let reviewed = json!({"src":"src","loc":"§2 印刷 3–6 頁、PDF 7–10 頁"});
+    let decision = json!({"id":"map","kind":"C2","maps_to":[{"card":"def"}],"reviews":[{"kind":"source"}],
+        "sources":[reviewed,{"src":"src","loc":"§3 印刷 7 頁、PDF 11 頁"}]});
+    let write_map = |map: &Value, prior: &mut Value| {
+        let text = format!(
+            "---\n{}---\n## 原著との差\nNew.\n",
+            serde_yaml::to_string(map).unwrap()
+        );
+        fs::write(donor.join("book/route/r/map/map.md"), &text).unwrap();
+        let mut files = inventory.clone();
+        files["route/r/map/map.md"] = json!(hash(text.as_bytes()));
+        prior["files"] = json!(pin(&files));
+        prior.as_object_mut().unwrap().remove("sha256");
+        prior["sha256"] = json!(pin(prior));
+        write("donor/join.json", prior);
+    };
+    if inherit {
+        for (path, data) in snapshot(&bundle) {
+            let target = donor.join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, data).unwrap();
+        }
+        for dir in ["share", "map"] {
+            fs::create_dir_all(donor.join("book/route/r").join(dir)).unwrap();
+        }
+        write(receipt, &json!({"cards":{"def":public}}));
+        write_map(&decision, &mut prior);
+        cfg["works"]["src"] = json!({"verify_maps":true});
+        cfg["inherited_maps"] = json!([{"bundle":donor.canonicalize().unwrap(),"sha256":prior["sha256"],"cards":["def"]}]);
+    }
     let edition = |name: &str, manifest: &Value, refs: &Value, reading: &Value| {
         let dir = root.join(name);
         fs::create_dir_all(dir.join("final")).unwrap();
@@ -2045,6 +2104,28 @@ fn checked_ancestry_replays_multiple_excerpts_and_rejects_tampering() {
         fs::read_to_string(root.join("one/pairs.txt")).unwrap(),
         format!("def {public}\n")
     );
+    if inherit {
+        let key = format!(
+            "extract-map-{}",
+            &pin(&json!([
+                "map",
+                decision["maps_to"],
+                [],
+                prior["sha256"],
+                [reviewed]
+            ]))[..24]
+        );
+        let sel = read("one/selection.json");
+        assert_eq!(
+            sel["mappings"][&key],
+            json!({"bundle":prior["sha256"],"parent":"map","parent_only_glue":[],"targets":["def"]})
+        );
+        let text =
+            fs::read_to_string(root.join(format!("one/book/route/excerpt/map/{key}.md"))).unwrap();
+        assert!(text.contains("§2 印刷 3–6 頁"));
+        assert!(!text.contains("§3") && !text.contains("reviews"));
+        assert!(read("one/references.json").get("inherited_maps").is_none());
+    }
     let checked = |folder: &str, name: &str| {
         let manifest = read(&format!("{folder}/selection.json"));
         let refs = read(&format!("{folder}/references.json"));
@@ -2080,6 +2161,10 @@ fn checked_ancestry_replays_multiple_excerpts_and_rejects_tampering() {
     };
     assert!(!draft(&args[..7], "missing").status.success());
     assert!(!draft(&args, "parent/wrong").status.success());
+    if inherit {
+        assert!(!draft(&args, "donor/new").status.success());
+        assert!(!donor.join("new").exists());
+    }
     let result = draft(&args, "two");
     assert!(
         result.status.success(),
@@ -2111,6 +2196,43 @@ fn checked_ancestry_replays_multiple_excerpts_and_rejects_tampering() {
             "accepted {file} {field}"
         );
         write(file, &original);
+    }
+    if inherit {
+        let original = read(receipt);
+        write(receipt, &json!({"cards":{}}));
+        assert!(!cli(root, &args).status.success());
+        write(receipt, &original);
+        let mut changed = decision.clone();
+        changed["sources"][0]["loc"] = json!("§2 印刷 3–6 頁、PDF 8–11 頁");
+        write_map(&changed, &mut prior);
+        assert!(!cli(root, &args).status.success());
+        // Re-pin both joins and the checked parent to isolate location checks.
+        cfg["inherited_maps"][0]["sha256"] = prior["sha256"].clone();
+        let updated = edition(
+            "repinned",
+            &json!({"material":material,"cards":{"def":public}}),
+            &cfg,
+            &plan,
+        );
+        let rejected = cli(
+            root,
+            &[
+                "book",
+                "extract-reader",
+                "repinned",
+                "--bundle",
+                "join",
+                "--expected",
+                &updated,
+                "--catalog",
+            ],
+        );
+        assert!(!rejected.status.success());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains("missing verified donor location"),
+            "{}",
+            String::from_utf8_lossy(&rejected.stderr)
+        );
     }
     assert_eq!(source_before, snapshot(&bundle));
     assert!(!root.join("parent/wrong").exists());

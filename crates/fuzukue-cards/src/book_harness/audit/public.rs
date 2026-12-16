@@ -130,6 +130,10 @@ fn prose(text: &str) -> Result<String> {
 }
 
 pub(super) fn version(book: &review::Book, id: &str) -> Result<String> {
+    Ok(digest(markdown(book, id)?.as_bytes()))
+}
+
+pub(super) fn markdown(book: &review::Book, id: &str) -> Result<String> {
     let card = book.items.get(id).context("unknown public card")?;
     // Preserve mapping order inside index and source attribution fields.
     let source = book
@@ -155,5 +159,5 @@ pub(super) fn version(book: &review::Book, id: &str) -> Result<String> {
         serde_yaml::to_string(&meta)?,
         sections.join("\n\n")
     );
-    Ok(digest(markdown.as_bytes()))
+    Ok(markdown)
 }

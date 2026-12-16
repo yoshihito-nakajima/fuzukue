@@ -3,6 +3,7 @@
 use super::*;
 use std::collections::VecDeque;
 use walkdir::WalkDir;
+mod maps;
 mod origin;
 
 fn compact(value: &Json) -> String {
@@ -329,9 +330,9 @@ pub(super) fn run(root: &Path, parent: &str, args: &[String]) -> Result<bool> {
         rest = tail;
     }
     layers.push(origin::Layer::new(root, parent, bundle, expected)?);
-    let protected = layers
+    let mut protected = layers
         .iter()
-        .flat_map(|l| [l.checked.as_path(), l.bundle.as_path()])
+        .flat_map(|l| [l.checked.clone(), l.bundle.clone()])
         .collect::<Vec<_>>();
     let mut seen = BTreeSet::new();
     let mut selection: Option<Json> = None;
@@ -376,6 +377,7 @@ pub(super) fn run(root: &Path, parent: &str, args: &[String]) -> Result<bool> {
         // Early native drafts used a flat reference plan and file-only pins.
         // They may be inspected but cannot serve as links in an ancestry chain.
         let strict = layers.len() > 1
+            || refs.get("inherited_maps").is_some()
             || checks.get("reader_cards").is_some()
             || !refs["reading_plan"].is_array()
             || rest.first().is_some_and(|r| r == "--verify-edition");
@@ -388,12 +390,14 @@ pub(super) fn run(root: &Path, parent: &str, args: &[String]) -> Result<bool> {
             );
             origin::versions(&book, &order)?
         };
+        let donors = maps::verify(root, &book, &join, &refs, &cards)?;
+        protected.extend(donors.iter().map(|d| d.path.clone()));
         if let Some(prior) = prior_order.take() {
             ensure!(prior == order, "reordered excerpt");
         }
         if let Some(next) = layers.get(n + 1) {
             let child = origin::replay(
-                next, &book, &join, expected, &order, &sections, &edges, &cards,
+                next, &book, &join, expected, &order, &sections, &edges, &cards, &donors,
             )?;
             if let Some(hash) = child.get("references_sha256") {
                 ensure!(*hash == pin(&refs), "changed source reference digest");
@@ -416,13 +420,14 @@ pub(super) fn run(root: &Path, parent: &str, args: &[String]) -> Result<bool> {
         return project(
             root,
             rest,
-            &protected,
+            &protected.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
             Verified {
                 plan,
                 sections,
                 order,
                 edges,
                 book,
+                donors,
                 join,
                 expected,
                 refs,
@@ -441,6 +446,7 @@ struct Verified<'a> {
     order: Vec<String>,
     edges: Edges,
     book: review::Book<'a>,
+    donors: Vec<maps::Donor>,
     join: Json,
     expected: &'a str,
     refs: Json,
@@ -461,6 +467,7 @@ fn project(
         order,
         edges,
         book,
+        donors,
         join,
         expected,
         refs,
@@ -652,71 +659,21 @@ fn project(
         };
         files.insert(format!("book/{dir}/{id}.md"), text);
     }
-    let mut mappings = BTreeMap::new();
-    for (id, item) in &book.items {
-        if item.kind() != "C2" {
-            continue;
-        }
-        let original = list(&item.meta, "maps_to")?;
-        let rows = original
-            .iter()
-            .filter(|row| {
-                row["card"]
-                    .as_str()
-                    .is_some_and(|key| chosen.contains_key(key))
-            })
-            .collect::<Vec<_>>();
-        if rows.is_empty() {
-            continue;
-        }
-        let omitted = item
-            .refs("requires")?
-            .into_iter()
-            .filter(|key| !chosen.contains_key(*key))
-            .collect::<Vec<_>>();
-        ensure!(
-            omitted.iter().all(|key| book
-                .items
-                .get(*key)
-                .is_some_and(|card| card.kind().starts_with('B'))),
-            "mapping {id} needs an omitted fact"
-        );
-        let mut meta = item.meta.clone();
-        let fields = meta.as_object_mut().context("invalid map")?;
-        fields.remove("reviews");
-        fields.remove("status");
-        let key = if original.len() != rows.len() || !omitted.is_empty() {
-            let stamp = pin(&json!([id, rows, omitted]));
-            let key = format!("extract-map-{}", &stamp[..24]);
-            meta["id"] = json!(key);
-            meta["maps_to"] = json!(rows);
-            if let Some(req) = meta["requires"].as_array_mut() {
-                req.retain(|r| r.as_str().is_some_and(|k| chosen.contains_key(k)));
-            }
-            if let Some(anchors) = meta["anchors"].as_object_mut() {
-                anchors.retain(|k, _| chosen.contains_key(k));
-            }
-            key
-        } else {
-            id.clone()
-        };
-        ensure!(
-            valid_id(&key) && mappings.insert(key.clone(), json!({"parent":id,"targets":rows.iter().map(|v|&v["card"]).collect::<Vec<_>>(),"parent_only_glue":omitted})).is_none(),
-            "duplicate projected map"
-        );
-        for row in list(&meta, "sources")? {
+    let mappings = maps::project(&book, &donors, &chosen, |key, meta, body| {
+        for row in list(meta, "sources")? {
             sources.insert(string(row, "src")?.to_owned());
         }
-        let body = crate::markdown::card_sections(&item.body)
+        let body = crate::markdown::card_sections(body)
             .filter(|(name, _)| review::section_key("C2", name).is_some())
             .map(|(name, text)| format!("## {name}\n{text}"))
             .collect::<Vec<_>>()
             .join("\n");
         files.insert(
             format!("book/route/{slug}/map/{key}.md"),
-            format!("---\n{}---\n{body}", serde_yaml::to_string(&meta)?),
+            format!("---\n{}---\n{body}", serde_yaml::to_string(meta)?),
         );
-    }
+        Ok(())
+    })?;
     for source in &sources {
         ensure!(valid_id(source), "unsafe source name");
         let source_card = book
