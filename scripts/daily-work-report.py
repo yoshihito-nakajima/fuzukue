@@ -13,8 +13,10 @@ import os
 from pathlib import Path
 import runpy
 import sqlite3
+from statistics import median
 import sys
 from tempfile import TemporaryDirectory
+import time
 
 
 # Share the local turn report's parsing, model allowlist and first-response timing.
@@ -212,6 +214,17 @@ def session_turns(lines, start, end, stats):
                 turn["tools"] += int(payload.get("type") in TOOLS)
                 if origin == "Fuzukue" and not turn["kind"]:
                     turn["kind"] = request_kind(payload)
+            elif event == "item_completed" and origin == "Fuzukue" and level == "親":
+                # Concurrent calls can complete out of order. Keep the start
+                # and finish of the same earliest invocation, even on failure.
+                item = payload.get("item")
+                if (isinstance(item, dict) and item.get("type") == "McpToolCall"
+                        and item.get("server") == "fuzukue_memory" and item.get("tool") in ("delegate", "delegate_batch")):
+                    began = number(payload.get("started_at_ms"))
+                    ended = number(payload.get("completed_at_ms"))
+                    if (began is not None and ended is not None and turn["start"] <= began <= ended
+                            and ("dispatch" not in turn or began < turn["dispatch"][0])):
+                        turn["dispatch"] = (began, ended)
             elif kind == "token_usage_record":
                 # Never add turn_token_usage or thread_token_usage; both are cumulative.
                 call = string(payload.get("response_id")) or index
@@ -249,6 +262,8 @@ def read_sessions(home, start, end, stats):
                     turns[turn["key"]] = turn
     timing, calls = [], []
     for t in sorted(turns.values(), key=lambda item: item["start"]):
+        if "dispatch" in t and t["kind"] == "ユーザー":
+            stats["dispatch"][t["key"]] = tuple(ms - t["start"] for ms in t["dispatch"])
         usage = list(t["calls"].values())
         for seq, call in enumerate(usage, 1):
             calls.append((t["key"], seq, *call))
@@ -285,15 +300,24 @@ def summary(day, tables, stats):
         groups[row[4:7]][row[7]] += 1
     for (origin, level, kind), counts in sorted(groups.items()):
         lines.append(f"| {origin} | {level} | {kind or '—'} | {counts['完了']} | {counts['中断']} | {counts['終了記録なし']} |")
+    dispatch = stats["dispatch"]
+    starts = [start for start, _ in dispatch.values()]
+    ends = [end for _, end in dispatch.values()]
     lines.extend([
         "", "## Fuzukue で本人が依頼したターン", "",
-        "| 開始（JST） | モデル | 強度 | 初回テキスト | 完了まで | 入力 | キャッシュ済み | 出力 | 呼出 |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|",
+        f"最初の委任ツール呼び出しを記録した{len(dispatch)}件。ターン開始から呼び出し開始までの中央値は"
+        f"{fmt(median(starts)) + ' ms' if starts else '—'}、同じ呼び出しが終了するまでは"
+        f"{fmt(median(ends)) + ' ms' if ends else '—'}。"
+        "委任は delegate・delegate_batch の終了イベントで計測。失敗も含み、作業役の実行開始は未計測。", "",
+        "| 開始（JST） | モデル | 強度 | 初回テキスト | 初回委任の開始 | 初回委任の終了 | 完了まで | 入力 | キャッシュ済み | 出力 | 呼出 |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for row in tables[3]:
         if row[4:7] == ("Fuzukue", "親", "ユーザー"):
             duration = seconds(row[13]) if row[7] == "完了" else row[7]
-            lines.append(f"| {row[2][11:19]} | {row[8]} | {row[9]} | {seconds(row[11])} | {duration} | "
+            start, end = dispatch.get(row[0], (None, None))
+            lines.append(f"| {row[2][11:19]} | {row[8]} | {row[9]} | {seconds(row[11])} | "
+                         f"{seconds(start)} | {seconds(end)} | {duration} | "
                          f"{fmt(row[16])} | {fmt(row[17])} | {fmt(row[19])} | {fmt(row[15])} |")
     lines.extend([
         "", "## 範囲と読み方", "",
@@ -324,14 +348,45 @@ def publish(staging, dest):
         raise OSError(ctypes.get_errno(), "publish failed")
 
 
-def export(day, output, db_path, codex_home):
+def active_turns(db, start, end):
+    # Bind the optional follow-up to this snapshot, never to a later request.
+    return [tuple(row) for row in db.execute("""
+        SELECT t.thread_id, t.cursor, t.started_at_ms
+        FROM turns t JOIN events e ON t.thread_id=e.thread_id AND t.cursor=e.cursor
+        WHERE t.finished=0 AND t.started_at_ms>=? AND t.started_at_ms<?
+          AND CASE WHEN json_valid(e.body) THEN json_extract(e.body, '$.type')='user_message' END
+        LIMIT 2
+    """, (start, end))]
+
+
+def wait_for_turn(db_path, target, seconds):
+    deadline = time.monotonic() + seconds
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        while True:
+            row = db.execute("""
+                SELECT finished FROM turns WHERE thread_id=? AND cursor=? AND started_at_ms=?
+            """, target).fetchone()
+            if row is None:
+                return "gone"
+            if row[0] == 1:
+                return "finished"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "timeout"
+            time.sleep(min(1, remaining))
+
+
+def export(day, output, db_path, codex_home, follow=False):
     if os.path.lexists(output):
         raise FileExistsError
     start = int(datetime.combine(day, datetime.min.time(), JST).timestamp()) * 1000
     end = start + 86400000
-    stats = dict(files=0, invalid=0, stamp=datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S"))
+    stats = dict(files=0, invalid=0, dispatch={}, stamp=datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S"))
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         history = read_history(db, start, end)
+        active = active_turns(db, start, end) if follow else []
     tables = (*history, *read_sessions(codex_home, start, end, stats))
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".daily-work-", dir=output.parent) as temp:
@@ -345,8 +400,11 @@ def export(day, output, db_path, codex_home):
         sums = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in sorted(stage.iterdir()))
         (stage / "SHA256SUMS").write_text(sums, encoding="utf-8")
         publish(stage, output)
-    return dict(zip(("receipts", "events", "jobs", "turns", "calls"), map(len, tables)),
-                files=stats["files"], invalid=stats["invalid"])
+    counts = dict(zip(("receipts", "events", "jobs", "turns", "calls"), map(len, tables)),
+                  files=stats["files"], invalid=stats["invalid"])
+    if follow:
+        counts["follow"] = ("no_active", "watching", "ambiguous")[len(active)]
+    return counts, active[0] if len(active) == 1 else None
 
 
 class Parser(argparse.ArgumentParser):
@@ -362,7 +420,11 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, metavar="DIR", help="新規作成する出力先（省略時は ~/Fuzukue-Reports 内に作成）")
     parser.add_argument("--db", type=Path, default=Path.home() / ".fuzukue-dev/server/conversations.sqlite3")
     parser.add_argument("--codex-home", type=Path, default=Path.home() / ".codex")
+    parser.add_argument("--follow-current", type=int, metavar="SECONDS",
+                        help="未完了のユーザー受付が1件なら、終了を待って別名で1回再集計（1〜3600秒）")
     args = parser.parse_args()
+    if args.follow_current is not None and not 1 <= args.follow_current <= 3600:
+        parser.error("timeout")
     try:
         now = datetime.now(JST)
         day = now.date() if args.today else date.fromisoformat(args.date)
@@ -373,11 +435,22 @@ if __name__ == "__main__":
     os.umask(0o077)
     try:
         folder = f"{day}-{now:%H%M%S-%f}"
-        output = args.output or Path.home() / "Fuzukue-Reports" / folder
-        result = export(day, output.expanduser(), args.db.expanduser(), args.codex_home.expanduser())
+        output = args.output.expanduser() if args.output else Path.home() / "Fuzukue-Reports" / folder
+        db, home = args.db.expanduser(), args.codex_home.expanduser()
+        result, target = export(day, output, db, home, args.follow_current)
         if not args.output:
             result["directory"] = f"~/Fuzukue-Reports/{folder}"
-        print(json.dumps(result))
+        print(json.dumps(result), flush=True)
+        if target is not None:
+            status = wait_for_turn(db, target, args.follow_current)
+            final = {}
+            if status == "finished":
+                final, _ = export(day, output.with_name(output.name + "-final"), db, home)
+                if not args.output:
+                    final["directory"] = f"~/Fuzukue-Reports/{folder}-final"
+            print(json.dumps(dict(final, follow=status)))
+    except KeyboardInterrupt:
+        parser.exit(130, "集計または待機を中止。\n")
     except FileExistsError:
         parser.exit(1, "出力先がすでに存在する。新しいディレクトリを指定してね。\n")
     except (OSError, sqlite3.Error, ValueError, OverflowError, RuntimeError):

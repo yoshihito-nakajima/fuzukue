@@ -29,6 +29,7 @@ class DailyReport(unittest.TestCase):
         self.output = self.root / "report"
         self.path = self.root / "private ?#history.sqlite"
         db = sqlite3.connect(self.path)
+        self.db = db
         self.addCleanup(db.close)
         db.executescript("""
             CREATE TABLE turns(thread_id, cursor, started_at_ms, finished, cancel_cursor);
@@ -145,6 +146,77 @@ class DailyReport(unittest.TestCase):
         self.assertEqual([child["親系列ID"], child["区分"], child["状態"]], [main["計測ID"], "補助", "中断"])
         self.assertEqual([missing["状態"], missing["使用量レコード数"]], ["終了記録なし", ""])
         self.assertEqual([row["計測ID"] for row in self.rows(5)], [main["計測ID"]] * 2)
+
+    def test_dispatch_uses_structured_first_start_and_corresponding_end(self):
+        def call(tool, start, end, server="fuzukue_memory"):
+            return line("event_msg", type="item_completed", started_at_ms=START + start, completed_at_ms=START + end,
+                        item=dict(type="McpToolCall", server=server, tool=tool, arguments="private", result="private"))
+
+        rows = [
+            line("session_meta", originator="fuzukue-server"),
+            line("event_msg", type="task_started", turn_id="private-main"),
+            line("response_item", type="message", role="user", content=[dict(text='{"request_source":"user"}')]),
+            line("response_item", type="custom_tool_call", name="exec", input="private delegate_batch"),
+            call("delegate", 5, 20, server="private"), call("other", 10, 11), call("delegate", 100, 50),
+            call("delegate", 5000, 5010), call("delegate_batch", 3210, 6250),
+        ]
+        (self.root / "sessions/private.jsonl").write_text("\n".join(rows), encoding="utf-8")
+        self.invoke()
+        report = (self.output / "一覧.md").read_text(encoding="utf-8")
+        self.assertIn("3,210 ms", report)
+        self.assertIn("6,250 ms", report)
+        self.assertIn("3.21秒 | 6.25秒", report)
+        self.assertNotIn("5.01秒", report)
+        self.assertEqual(len(self.rows(4)[0]), 23)
+
+    def test_follow_once_keeps_first_export_and_tracks_only_original(self):
+        self.db.execute("UPDATE turns SET finished=0 WHERE cursor=1")
+        self.db.execute("DELETE FROM events WHERE cursor=4")
+        self.db.commit()
+        command = [sys.executable, "-I", "-B", str(SCRIPT), "--date", DAY, "--db", str(self.path),
+                   "--output", str(self.output), "--codex-home", str(self.root), "--follow-current", "5"]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+            first = child.stdout.readline()
+            self.assertEqual(json.loads(first)["follow"], "watching")
+            self.assertEqual(self.rows(1)[0]["受付状態"], "進行中")
+            self.db.execute("UPDATE turns SET finished=1 WHERE cursor=1")
+            self.db.execute("INSERT INTO events VALUES ('private-thread',4,?)",
+                            (json.dumps(dict(type="turn_finished", outcome="completed")),))
+            self.db.execute("INSERT INTO turns VALUES ('private-other',1,?,0,NULL)", (START + 10,))
+            self.db.execute("INSERT INTO events VALUES ('private-other',1,?)", (json.dumps(dict(type="user_message")),))
+            self.db.commit()
+            final, error = child.communicate(timeout=8)
+            self.assertEqual(child.returncode, 0, error)
+            self.assertNotIn("private", first + final + error)
+            self.assertEqual(json.loads(final)["follow"], "finished")
+        self.assertEqual(self.rows(1)[0]["受付状態"], "進行中")
+        self.output = self.root / "report-final"
+        self.assertEqual(self.rows(1)[0]["受付状態"], "completed")
+        self.assertEqual(len(self.rows(1)), 2)
+
+    def test_follow_requires_one_unfinished_user_turn_and_a_bounded_timeout(self):
+        for value in ("0", "3601"):
+            self.invoke("--follow-current", value, ok=False)
+        self.assertEqual(self.invoke("--follow-current", "1")["follow"], "no_active")
+        self.db.execute("UPDATE turns SET finished=0 WHERE cursor=1")
+        self.db.execute("INSERT INTO turns VALUES ('private-other',1,?,0,NULL)", (START + 1,))
+        self.db.execute("INSERT INTO events VALUES ('private-other',1,?)", (json.dumps(dict(type="user_message")),))
+        self.db.commit()
+        self.output = self.root / "ambiguous"
+        self.assertEqual(self.invoke("--follow-current", "1")["follow"], "ambiguous")
+        self.assertFalse((self.root / "ambiguous-final").exists())
+
+    def test_follow_timeout_keeps_only_initial_snapshot(self):
+        self.db.execute("UPDATE turns SET finished=0 WHERE cursor=1")
+        self.db.execute("DELETE FROM events WHERE cursor=4")
+        self.db.commit()
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPT), "--date", DAY, "--db", str(self.path),
+             "--output", str(self.output), "--codex-home", str(self.root), "--follow-current", "1"],
+            capture_output=True, text=True, check=True, timeout=5)
+        self.assertEqual([json.loads(line)["follow"] for line in result.stdout.splitlines()], ["watching", "timeout"])
+        self.assertEqual(self.rows(1)[0]["受付状態"], "進行中")
+        self.assertFalse((self.root / "report-final").exists())
 
     def test_errors_leave_no_output_and_do_not_echo_arguments(self):
         self.invoke("--date", "private", ok=False)

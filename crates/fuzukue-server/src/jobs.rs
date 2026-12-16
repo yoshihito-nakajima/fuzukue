@@ -20,6 +20,8 @@ use tokio::{
 };
 use toryo_core::AgentOutcome;
 
+#[cfg(target_os = "macos")]
+mod daily_report;
 mod delivery;
 mod directory;
 mod document_edits;
@@ -105,6 +107,10 @@ pub async fn run_desk(server: &Arc<Server>, mut turn: Turn) -> Result<()> {
             Event::ReplyDelta { text, document_edit: None },
             Event::TurnFinished { outcome: "completed".into() },
         ]);
+    }
+    #[cfg(target_os = "macos")]
+    if daily_report::try_run(server, &turn).await? {
+        return Ok(());
     }
     let result = desk_reply(server, &mut turn).await;
     if server.store.cancel_requested(&turn)? {
