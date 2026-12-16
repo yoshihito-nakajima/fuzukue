@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 mod print;
+pub(crate) mod slides;
 pub use print::render_print;
 
 #[derive(Deserialize, Serialize)]

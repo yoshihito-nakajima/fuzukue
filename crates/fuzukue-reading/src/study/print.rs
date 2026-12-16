@@ -91,7 +91,7 @@ fn field(html: &mut String, label: &str, text: &str) {
     }
 }
 
-fn permits_excerpts(rights: &str) -> bool {
+pub(super) fn permits_excerpts(rights: &str) -> bool {
     const PERMITTED: &str = "原文・訳文の収録可";
     let rights = rights.trim();
     // Inhibitor v1 appends its rights basis in full-width parentheses.
