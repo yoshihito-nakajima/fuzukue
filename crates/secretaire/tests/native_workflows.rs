@@ -262,9 +262,17 @@ fn direct_deck_fingerprints_match_exported_maps_and_detect_changes() {
         "---\nid: figure\nkind: figure\nimage: ../illustrations/test.png\n---\n",
     );
     put(&root, "illustrations/test.png", "synthetic asset");
-    put(&root, "survey/src/code.md", "---\nid: code\nkind: source\ncode_root: local\n---\n");
+    put(
+        &root,
+        "survey/src/code.md",
+        "---\nid: code\nkind: source\ncode_root: local\n---\n",
+    );
     put(&root, "survey/local/toy.txt", "local");
-    put(&root, "survey/pool/run.md", "---\nid: run\nkind: run\nsrc: code\nfiles: [toy.txt, ../../illustrations/plot.txt]\n---\n");
+    put(
+        &root,
+        "survey/pool/run.md",
+        "---\nid: run\nkind: run\nsrc: code\nfiles: [toy.txt, ../../illustrations/plot.txt]\n---\n",
+    );
     put(&root, "illustrations/plot.txt", "plot data");
     let scoped = args(&[
         "--native-fingerprints",
@@ -290,7 +298,12 @@ fn direct_deck_fingerprints_match_exported_maps_and_detect_changes() {
     }
     fs::remove_file(root.join("survey/pool/figure.md")).unwrap();
     for flags in [
-        &["--native-fingerprints", "--watch"][..],
+        &[
+            "--native-fingerprints",
+            "--watch",
+            "--method-input",
+            "survey=..",
+        ][..],
         &[
             "--native-fingerprints",
             "--fingerprints",
@@ -300,4 +313,244 @@ fn direct_deck_fingerprints_match_exported_maps_and_detect_changes() {
     ] {
         invoke(&root, &args(flags), "", false);
     }
+}
+
+#[test]
+fn native_watcher_rechecks_granted_figure_without_a_card_edit() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct Watch(std::process::Child);
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    put(&root, "fuzukue.toml", "");
+    put(&root, "lit/harness.toml", "");
+    put(
+        &root,
+        "lit/pool/claims/reading.md",
+        "---\nid: reading\next: [study:figure]\n---\nReading.\n",
+    );
+    put(&root, "study/harness.toml", "");
+    put(
+        &root,
+        "study/pool/figure.md",
+        "---\nid: figure\nkind: figure\nimage: ../figures/example.png\n---\n",
+    );
+    put(&root, "figures/example.png", "first");
+    let original: Value =
+        serde_json::from_str(&ok(&root, &["method", "--root", "study", "fingerprints"])).unwrap();
+    let anchors = format!("reading:\n  study:figure: {}\n", original["figure"]);
+    put(&root, "lit/pool/anchors.yaml", &anchors);
+    let args = [
+        "literature",
+        "--root",
+        "lit",
+        "export",
+        "--native-fingerprints",
+        "--method",
+        "study=study",
+        "--method-input",
+        "study=../figures",
+    ];
+    let mut child = Watch(
+        Command::new(env!("CARGO_BIN_EXE_secretaire"))
+            .current_dir(&root)
+            .arg("research-harness")
+            .args(args)
+            .arg("--watch")
+            .env("PATH", "")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (send, recv) = mpsc::channel();
+    let stdout = child.0.stdout.take().unwrap();
+    let stderr = child.0.stderr.take().unwrap();
+    let errors = send.clone();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if errors.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let next = || recv.recv_timeout(Duration::from_secs(20)).unwrap();
+    let first: Value = serde_json::from_str(&next()).unwrap();
+    assert_eq!(first["published"], true);
+    let manifest = root.join("lit.fuzukue-literature.json");
+    let before = fs::read(&manifest).unwrap();
+    fs::remove_file(root.join("figures/example.png")).unwrap();
+    assert!(next().contains("Literature refresh failed"));
+    assert_eq!(fs::read(&manifest).unwrap(), before);
+    put(&root, "figures/example.png", "other");
+    let second: Value = serde_json::from_str(&next()).unwrap();
+    assert_ne!(second["generation"], first["generation"]);
+    let now: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(now["generation"], second["generation"]);
+    assert!(now["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == "lit:reading" && row["impacted"] == true));
+    assert_eq!(
+        fs::read_to_string(root.join("lit/pool/anchors.yaml")).unwrap(),
+        anchors
+    );
+    drop(child);
+    assert_eq!(
+        serde_json::from_str::<Value>(&ok(&root, &args)).unwrap()["written_files"],
+        0
+    );
+}
+
+#[test]
+fn read_batch_reuses_the_cli_and_refuses_mutations_before_the_first_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    put(&root, "method/harness.toml", "");
+    put(&root, "lit/harness.toml", "");
+    ok(&root, &["writing", "init", "paper"]);
+    let first = [
+        "read-batch",
+        "method",
+        "--root",
+        "method",
+        "fingerprints",
+        "::",
+    ];
+    let mut args = first.to_vec();
+    args.extend([
+        "writing",
+        "--root",
+        "paper",
+        "fingerprints",
+        "::",
+        "literature",
+        "--root",
+        "lit",
+        "status",
+    ]);
+    let output = ok(&root, &args);
+    for label in [
+        "1 method fingerprints",
+        "2 writing fingerprints",
+        "3 literature status",
+    ] {
+        assert!(output.contains(label), "{output}");
+    }
+    for extra in [
+        &["writing", "--root", "paper", "graph"][..],
+        &["writing", "--root", "paper", "build"],
+        &["method", "--root", "method", "run", "x"],
+        &["method", "--root", "method", "show", "x", "--out", "bad"],
+        &["slide", "--root", ".", "check", "a", "--pdf", "a.pdf"],
+        &["literature", "--root", "lit", "export", "--watch"],
+        &["read-batch", "--root", "paper", "status"],
+        &[],
+    ] {
+        let mut args = first.to_vec();
+        args.extend_from_slice(extra);
+        assert_eq!(invoke(&root, &args, "", false), "");
+    }
+    assert!(!root.join("paper/dependencies.yaml").exists());
+}
+
+#[test]
+fn method_resolves_only_registered_external_evidence_inside_the_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    put(&root, "fuzukue.toml", "");
+    put(&root, "lit/harness.toml", "");
+    put(
+        &root,
+        "lit/pool/claims/reader.md",
+        "---\nid: reader\n---\nA claim.\n",
+    );
+    let config = "[literature_harnesses]\nlit = '../lit'\n";
+    let content = "---\nid: toy\nkind: claim\ntitle: Toy\nreferences: [lit:reader]\n---\n## 内容\nEvidence.\n";
+    let check = ["method", "--root", "method", "check"];
+    put(&root, "method/pool/toy.md", content);
+    put(&root, "method/harness.toml", "");
+    assert!(ok(&root, &check).contains("UNVERIFIED-LITERATURE"));
+    put(&root, "method/harness.toml", config);
+    assert!(!ok(&root, &check).contains("UNVERIFIED-LITERATURE"));
+    put(
+        &root,
+        "method/pool/toy.md",
+        &content.replace("lit:reader", "lit:missing"),
+    );
+    assert!(invoke(&root, &check, "", false).contains("MISSING-LITERATURE"));
+    put(
+        &root,
+        "method/pool/toy.md",
+        &content.replace("references", "requires"),
+    );
+    assert!(invoke(&root, &check, "", false).contains("UNKNOWN-REF"));
+    put(&root, "method/pool/toy.md", content);
+    put(
+        &root,
+        "method/harness.toml",
+        &config.replace("../lit", "../../lit"),
+    );
+    invoke(&root, &check, "", false);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("lit"), root.join("alias")).unwrap();
+        put(
+            &root,
+            "method/harness.toml",
+            &config.replace("../lit", "../alias"),
+        );
+        invoke(&root, &check, "", false);
+    }
+}
+
+#[test]
+fn print_edition_is_literal_and_aux_labels_bind_card_versions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    put(&root, "harness.toml", "");
+    put(
+        &root,
+        "route/basic/route.yaml",
+        "sections:\n- items: [toy]\n",
+    );
+    let body = "---\nid: toy\nkind: claim\ntitle: '100%_#'\n---\n## 内容\n\\input{bad} ^^41\n";
+    put(&root, "pool/toy.md", body);
+    let mut args = vec![
+        "method", "--root", ".", "textbook", "--route", "basic", "--tex",
+    ];
+    let source = ok(&root, &args);
+    assert!(source.contains(r"100\%\_\#"));
+    assert!(!source.contains(r"\input") && !source.contains("^^"));
+    args[6] = "--paper-report";
+    let report: Value = serde_json::from_str(&ok(&root, &args)).unwrap();
+    let key = report["cards"][0]["label"].as_str().unwrap();
+    assert!(source.contains(key));
+    let label = format!("\\newlabel{{{key}}}{{{{1}}{{2}}{{}}{{section.1}}{{}}}}\n");
+    put(&root, "book.aux", &label);
+    args[6] = "--verify-paper";
+    args.push("book.aux");
+    let report: Value = serde_json::from_str(&ok(&root, &args)).unwrap();
+    assert_eq!(report["cards"][0]["page"], 2);
+    put(&root, "book.aux", &label.repeat(2));
+    invoke(&root, &args, "", false);
+    put(&root, "book.aux", &label);
+    put(&root, "pool/toy.md", &body.replace("41", "42"));
+    invoke(&root, &args, "", false);
 }

@@ -7,15 +7,17 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 
+mod batch;
 mod method;
 mod writing;
 
 pub(super) const USAGE: &str = "Usage: secretaire research-harness <command>\n\
+    \x20 read-batch FAMILY --root DIR READ [ARGS] [:: FAMILY --root DIR READ [ARGS] ...]\n\
     \x20 export-worker-skills <new-dir> [--launcher ABSOLUTE_PATH]\n\
     \x20 guide <family> [references/NAME.md]\n\
     \x20 export-skills <new-dir>\n\
     \x20 cards <workspace> <deck>\n\
-    \x20 book [--root WORKSPACE] <structure|excerpt|course-structure|save|set-owner|sync|plan-lesson|preflight|compare-readers|split-reader|check-truth-tables>\n\
+    \x20 book [--root WORKSPACE] <structure|excerpt|course-structure|save|set-owner|sync|plan-lesson|preflight|compare-readers|split-reader|check-truth-tables|check-fitch|fitch-labels|split-html|reader-progress|import-tex|verify-import>\n\
     \x20 literature [--root DIR] <status|check|compare --json|ledger|import|screen|record|queue|show|search|diagram|search-diff|review-input|record-review|impact|closure|fingerprints|export>\n\
     \x20 slide [--root WORKSPACE] <check|anchor|export|map|preview>\n\
     \x20 method [--root DIR] <init|check|status|anchor|set-status|run|html|reader|textbook|list|show|search|new|excerpt|rounds|closure|impact|graph|fingerprints>\n\
@@ -33,6 +35,13 @@ pub(super) fn dispatch(args: &[OsString]) -> i32 {
 }
 
 fn run(args: &[OsString]) -> Result<i32> {
+    if args.first().is_some_and(|arg| arg == "read-batch") {
+        if args.len() == 2 && args[1] == "--help" {
+            println!("{USAGE}");
+            return Ok(0);
+        }
+        return batch::read_batch(&args[1..]);
+    }
     let Some(args) = args.iter().map(|arg| arg.to_str()).collect::<Option<Vec<_>>>() else {
         eprintln!("{USAGE}\nArguments must be UTF-8.");
         return Ok(2);
@@ -60,7 +69,7 @@ fn run(args: &[OsString]) -> Result<i32> {
                 println!("{}", help.replace(&format!("fuzukue-cards [--root WORKSPACE] {group} "),
                     &format!("secretaire research-harness {group} [--root WORKSPACE] ")));
             }
-            "literature" => println!("search QUERY [--limit N]\ndiagram CLAIM...\nexport [--method NS=PATH] [--writing NS=PATH] [--native-fingerprints [--method-input NS=DIR] | --fingerprints NS=PATH] [--watch]"),
+            "literature" => println!("search QUERY [--limit N]\nimport SEARCH FILE [--openalex FILE | --crossref FILE]\nscreen SEARCH --batch FILE\ndiagram CLAIM... | diagram --map ID [--audit]\nexport [--method NS=PATH] [--writing NS=PATH] [--native-fingerprints [--method-input NS=DIR] | --fingerprints NS=PATH] [--watch]"),
             _ => {}
         }
         return Ok(if args.is_empty() { 2 } else { 0 });
