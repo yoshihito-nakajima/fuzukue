@@ -50,6 +50,8 @@ mod memo;
 mod preferences;
 mod replay;
 mod rich_document;
+#[allow(dead_code)] // The reader integration is still being developed.
+mod study_reader;
 mod sidebar;
 #[path = "../sidebar_flyout.rs"]
 mod sidebar_flyout;
