@@ -1,8 +1,10 @@
 //! Explicit local inhibitor case snapshots. No corpus scan or network access.
 mod assessment;
 mod model;
+mod panel;
 mod publish;
 mod render;
+mod selection;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -128,6 +130,7 @@ fn prepare(root: &Path, name: &str, input: &Path) -> Result<Prepared> {
         },
         "readiness": {"mrna": assessment.mrna_ready, "phenotype": assessment.phenotype_ready},
         "missing_evidence": assessment.gaps,
+        "selection": assessment.selection,
     });
     Ok(Prepared {
         seal,
@@ -161,6 +164,12 @@ fn redact_json(error: serde_json::Error) -> anyhow::Error {
 fn check_shape(node: &Value, key: &str) -> Result<()> {
     match node {
         Value::Object(map) => {
+            if let Some(status) = map.get("status") {
+                ensure!(
+                    status == "observed" || map.len() == 1,
+                    "only observed readings can contain a value"
+                );
+            }
             for (key, value) in map {
                 check_shape(value, key)?;
             }
@@ -195,7 +204,7 @@ fn check_shape(node: &Value, key: &str) -> Result<()> {
 fn template(name: &str) -> Result<String> {
     let value = json!({
         "version": 1, "title": name, "sample_id": null, "run_id": null,
-        "product": { "label": "", "manufacturer": "", "target": "", "claims": [] },
+        "product": { "label": "", "compound": null, "manufacturer": "", "target": "", "claims": [] },
         "current": Conditions::default(),
         "sources": [], "glossary": [],
         "report": {

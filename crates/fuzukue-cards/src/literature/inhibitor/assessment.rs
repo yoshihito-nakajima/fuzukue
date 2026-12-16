@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use super::model::*;
+use super::selection::Selection;
 
 #[derive(Serialize)]
 pub(super) struct Gap {
@@ -15,10 +16,10 @@ pub(super) struct CheckedLink<'a> {
     pub link: Option<&'a Link>,
     pub trace_ready: bool,
     pub primary_match: bool,
-    pub show_reasoning: bool,
 }
 
 pub(super) struct Assessment<'a> {
+    pub selection: Selection<'a>,
     pub gaps: Vec<Gap>,
     pub links: BTreeMap<Step, CheckedLink<'a>>,
     pub mrna_ready: bool,
@@ -91,6 +92,7 @@ pub(super) fn experiment<'a>(source: &'a Source, evidence: &Evidence) -> Option<
 impl<'a> Assessment<'a> {
     pub fn new(case: &'a Case, index: &EvidenceIndex<'a>) -> Self {
         let mut result = Self {
+            selection: Selection::new(case),
             gaps: Vec::new(),
             links: BTreeMap::new(),
             mrna_ready: false,
@@ -132,7 +134,33 @@ impl<'a> Assessment<'a> {
             result.gap("product", "verified_label_missing", "claims");
         }
         result.conditions("current", &case.current);
-        let mut primary = false;
+        match result.selection.primary.as_ref() {
+            None => result.gap("report", "primary_evidence_missing", "sources"),
+            Some(primary) => {
+                let legacy = primary.exp.comparison.is_none();
+                let fallback = primary.listing.is_none();
+                let no_deg = !primary.evidence().any(|e| e.deg.observed().is_some());
+                let no_pmid = present(&primary.source.pmid).is_none();
+                let no_figure = !primary
+                    .evidence()
+                    .any(|e| present(&e.location.figure).is_some());
+                if legacy {
+                    result.gap("report", "legacy_comparison", "comparison");
+                }
+                if fallback {
+                    result.gap("report", "listing_unconfirmed", "Tocris");
+                }
+                if no_deg {
+                    result.gap("report", "deg_missing", "DEG");
+                }
+                if no_pmid {
+                    result.gap("report", "pmid_missing", "PMID");
+                }
+                if no_figure {
+                    result.gap("report", "figure_missing", "figure");
+                }
+            }
+        }
         for source in &case.sources {
             if source.authors.is_empty() {
                 result.gap(&source.id, "authors_missing", "authors");
@@ -152,14 +180,6 @@ impl<'a> Assessment<'a> {
             if source.evidence.is_empty() {
                 result.gap(&source.id, "source_has_no_evidence", "evidence");
             }
-            if source.kind == SourceKind::Primary
-                && source
-                    .evidence
-                    .iter()
-                    .any(|e| e.verified && e.location.traceable())
-            {
-                primary = true;
-            }
             for exp in &source.experiments {
                 let scope = format!("{}/{}", source.id, exp.id);
                 let code = match fit(&case.current, exp) {
@@ -177,6 +197,35 @@ impl<'a> Assessment<'a> {
                 if !evidence.verified {
                     result.gap(&evidence.id, "evidence_unverified", "verified");
                 }
+                if let Some(exp) = experiment(source, evidence) {
+                    if exp.comparison != evidence.comparison {
+                        result.gap(&evidence.id, "comparison_mismatch", "comparison");
+                    }
+                    if exp.comparison.is_some()
+                        && present(&evidence.location.figure).is_some()
+                        && evidence.panel.is_none()
+                    {
+                        result.gap(&evidence.id, "panel_missing", "panel");
+                    }
+                }
+                if let Some(panel) = &evidence.panel {
+                    for (field, _, reading) in panel.fields() {
+                        match reading {
+                            Reading::NotChecked => {
+                                result.gap(&evidence.id, "panel_unchecked", field)
+                            }
+                            Reading::Unreported => {
+                                result.gap(&evidence.id, "panel_unreported", field)
+                            }
+                            Reading::NotApplicable
+                                if matches!(field, "legend" | "groups" | "observation") =>
+                            {
+                                result.gap(&evidence.id, "panel_required", field)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if source.kind == SourceKind::Primary {
                     if present(&evidence.location.methods).is_none() {
                         result.gap(&evidence.id, "methods_missing", "methods");
@@ -192,9 +241,6 @@ impl<'a> Assessment<'a> {
                 }
             }
         }
-        if !primary {
-            result.gap("report", "primary_evidence_missing", "sources");
-        }
 
         let mut chain_ready = product_fields.iter().all(|(_, value)| !value.is_empty())
             && verified_label
@@ -207,7 +253,15 @@ impl<'a> Assessment<'a> {
             primary_match |= checked.primary_match;
             result.links.insert(step, checked);
             if step == Step::Mrna {
-                result.mrna_ready = chain_ready && primary_match && case.report.mrna.is_some();
+                if let (Some(prediction), Some(primary)) =
+                    (&case.report.mrna, &result.selection.primary)
+                {
+                    if !primary.prediction_supported(prediction) {
+                        result.gap("report", "mrna_outcome_unconfirmed", "gene");
+                    } else {
+                        result.mrna_ready = chain_ready && primary_match;
+                    }
+                }
             }
         }
         result.phenotype_ready =
@@ -235,58 +289,56 @@ impl<'a> Assessment<'a> {
             link,
             trace_ready: false,
             primary_match: false,
-            show_reasoning: false,
         };
         let Some(link) = link else {
             self.gap("report", "link_missing", step.key());
             return checked;
         };
         let cited: Vec<_> = link.evidence.iter().map(|id| index[id.as_str()]).collect();
-        checked.show_reasoning = cited.iter().all(|(_, evidence)| evidence.verified);
         if link.strength == Strength::Unknown {
             self.gap("report", "link_unknown", step.key());
             return checked;
         }
-        if !checked.show_reasoning {
+        if cited.iter().any(|(_, e)| !e.verified) {
             self.gap("report", "link_has_unverified_evidence", step.key());
             return checked;
         }
-        let traceable = cited.iter().filter(|(source, evidence)| {
-            source.kind != SourceKind::Manufacturer && evidence.location.traceable()
-        });
-        let usable_fit = |source: &Source, evidence: &Evidence| {
-            experiment(source, evidence).map(|experiment| fit(&case.current, experiment))
+        let Some(primary) = &self.selection.primary else {
+            self.gap("report", "link_without_comparable_primary", step.key());
+            return checked;
         };
-        let usable_trace = |source: &Source, evidence: &Evidence| {
-            matches!(
-                usable_fit(source, evidence),
-                Some(Fit::Matched | Fit::Partial)
-            ) || (link.strength != Strength::Direct && experiment(source, evidence).is_none())
-        };
-        checked.primary_match = traceable.clone().any(|(source, evidence)| {
-            source.kind == SourceKind::Primary
-                && evidence.measure == step.measure()
-                && experiment(source, evidence).is_some_and(|exp| {
-                    case.current.drug.observed().is_some()
-                        && case.current.drug.observed() == exp.conditions.drug.observed()
-                })
-                && matches!(
-                    usable_fit(source, evidence),
-                    Some(Fit::Matched | Fit::Partial)
-                )
-        });
-        checked.trace_ready = traceable.clone().any(|(source, evidence)| {
-            usable_trace(source, evidence)
-                && (link.strength != Strength::Direct
-                    || (source.kind == SourceKind::Primary
-                        && evidence.strength == Strength::Direct
-                        && evidence.measure == step.measure()
-                        && usable_fit(source, evidence) == Some(Fit::Matched)))
-        });
+        if !cited.iter().all(|(source, e)| primary.contains(source, e)) {
+            self.gap("report", "link_outside_comparison", step.key());
+            return checked;
+        }
+        if matches!(step, Step::Transcription | Step::Mrna) {
+            if let Some(gene) = case.report.mrna.as_ref().and_then(|p| p.gene.as_ref()) {
+                // An indirect mention must not supply the gene for an
+                // unidentified direct measurement.
+                if cited.iter().any(|(_, e)| {
+                    if e.measure != step.measure() {
+                        return false;
+                    }
+                    match &e.gene {
+                        Some(measured) => measured != gene,
+                        None => !e
+                            .deg
+                            .observed()
+                            .is_some_and(|rows| rows.iter().any(|r| r.gene == *gene)),
+                    }
+                }) {
+                    self.gap("report", "mrna_outcome_unconfirmed", step.key());
+                    return checked;
+                }
+            }
+        }
+        checked.primary_match = cited
+            .iter()
+            .any(|(_, e)| e.measure == step.measure() && e.strength == Strength::Direct);
+        checked.trace_ready =
+            checked.primary_match && fit(&case.current, primary.exp) == Fit::Matched;
         if !checked.trace_ready {
             self.gap("report", "link_lacks_applicable_trace", step.key());
-        } else if !checked.primary_match {
-            self.gap("report", "link_without_comparable_primary", step.key());
         }
         checked
     }

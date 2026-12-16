@@ -6,6 +6,8 @@ use anyhow::{ensure, Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use super::panel::{Contrast, Deg, Panel, Tocris};
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Case {
@@ -27,6 +29,7 @@ pub(super) struct Case {
 #[serde(deny_unknown_fields)]
 pub(super) struct Product {
     pub label: String,
+    pub compound: Option<String>,
     pub manufacturer: String,
     pub target: String,
     #[serde(default)]
@@ -69,7 +72,7 @@ impl<T> Reading<T> {
         matches!(self, Self::Observed { .. } | Self::NotApplicable)
     }
 
-    fn show(&self, format: impl FnOnce(&T) -> String) -> String {
+    pub fn show(&self, format: impl FnOnce(&T) -> String) -> String {
         match self {
             Self::Observed { value } => format!("確認済み：{}", format(value)),
             Self::Unreported => "記載なし".into(),
@@ -119,6 +122,10 @@ macro_rules! conditions {
                     (self.addition_minute.observed(), self.removal_minute.observed())
                 {
                     ensure!(removal >= addition, "removal_minute precedes addition_minute");
+                    if let Some(duration) = self.duration_minutes.observed() {
+                        ensure!(i64::from(*removal) - i64::from(*addition) == i64::from(*duration),
+                            "duration_minutes contradicts addition and removal times");
+                    }
                 }
                 ensure!(!self.duration_minutes.observed().is_some_and(|value| *value < 0),
                     "duration_minutes must be nonnegative");
@@ -248,6 +255,7 @@ impl Rights {
 pub(super) struct Source {
     pub id: String,
     pub role: Role,
+    pub tocris: Option<Tocris>,
     pub kind: SourceKind,
     pub title: String,
     #[serde(default)]
@@ -291,6 +299,8 @@ pub(super) struct Experiment {
     pub id: String,
     pub title: String,
     pub fit: Fit,
+    pub comparison: Option<Contrast>,
+    pub use_evidence: Option<String>,
     pub fit_reason: Option<String>,
     #[serde(default)]
     pub conditions: Conditions,
@@ -400,6 +410,12 @@ pub(super) struct Evidence {
     pub id: String,
     pub experiment: Option<String>,
     pub location: Location,
+    pub comparison: Option<Contrast>,
+    pub panel: Option<Panel>,
+    pub gene: Option<String>,
+    #[serde(default)]
+    pub deg: Reading<Vec<Deg>>,
+    pub deg_search: Option<String>,
     pub measure: Measure,
     pub strength: Strength,
     pub verified: bool,
@@ -492,7 +508,7 @@ pub(super) struct Report {
     pub phenotype: Option<Prediction>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Direction {
     Increase,
@@ -516,6 +532,7 @@ impl Direction {
 #[serde(deny_unknown_fields)]
 pub(super) struct Prediction {
     pub outcome: String,
+    pub gene: Option<String>,
     pub direction: Direction,
     pub rationale: String,
 }
@@ -567,7 +584,7 @@ fn text(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn line(value: &str) -> Result<()> {
+pub(super) fn line(value: &str) -> Result<()> {
     text(value)?;
     ensure!(
         value.len() <= 4096 && value.trim() == value && !value.contains('\n'),
@@ -583,7 +600,7 @@ fn optional_lines<const N: usize>(fields: [&Option<String>; N]) -> Result<()> {
     Ok(())
 }
 
-fn url(value: &str) -> Result<()> {
+pub(super) fn url(value: &str) -> Result<()> {
     static URL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"(?i)^https?://([a-z0-9-]+(?:\.[a-z0-9-]+)*\.?)(?::([0-9]{1,5}))?(?:[/?#][^\s\\<>]*)?$"
@@ -625,6 +642,9 @@ impl Case {
             if !value.is_empty() {
                 line(value).context("product")?;
             }
+        }
+        if let Some(compound) = &self.product.compound {
+            line(compound)?;
         }
         self.current.validate().context("current conditions")?;
         ensure!(
@@ -698,6 +718,9 @@ impl Case {
             .flatten()
         {
             line(&prediction.outcome)?;
+            if let Some(gene) = &prediction.gene {
+                line(gene)?;
+            }
             text(&prediction.rationale)?;
         }
         let mut terms = BTreeSet::new();
@@ -719,6 +742,9 @@ impl Source {
     fn validate<'a>(&'a self, index: &mut EvidenceIndex<'a>) -> Result<()> {
         line(&self.title)?;
         line(&self.provenance)?;
+        if let Some(listing) = &self.tocris {
+            listing.validate()?;
+        }
         ensure!(
             (self.role == Role::Product) == (self.kind == SourceKind::Manufacturer),
             "product role and manufacturer kind must be used together"
@@ -769,6 +795,18 @@ impl Source {
                 optional_lines([&experiment.fit_reason])?;
             }
             experiment.conditions.validate()?;
+            if let Some(comparison) = &experiment.comparison {
+                comparison.validate()?;
+            }
+            if let Some(id) = &experiment.use_evidence {
+                identifier(id)?;
+                ensure!(
+                    self.evidence
+                        .iter()
+                        .any(|e| e.id == *id && e.experiment.as_ref() == Some(&experiment.id)),
+                    "use_evidence must refer to this experiment"
+                );
+            }
         }
         for evidence in &self.evidence {
             identifier(&evidence.id)?;
@@ -777,6 +815,7 @@ impl Source {
                 "duplicate evidence ID"
             );
             evidence.location.validate()?;
+            evidence.validate_details()?;
             if let Some(experiment) = &evidence.experiment {
                 ensure!(
                     experiments.contains(experiment.as_str()),
