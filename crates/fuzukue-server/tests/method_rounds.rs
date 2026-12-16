@@ -145,6 +145,75 @@ fn budget_and_assist_are_proposals_and_do_not_advance_the_queue() {
     invoke(root, &["--next", "--accept", "request.json"], false);
     assert!(!root.join("job/accepted").exists());
 }
+
+#[test]
+fn old_standard_meter_keeps_boundary_evidence_and_weekly_resets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    seed(&root);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let row = |age: u64, used: f64, reset: u64| {
+        json!({"at":now-age,"used":used,"reset":reset}).to_string()
+    };
+    let budget = |lines: Vec<String>| {
+        put(&root, "usage.jsonl", lines.join("\n"));
+        invoke(&root, &["--next"], true)["budget"].clone()
+    };
+    let reset = now + 50000;
+    // A point charged across the cutoff counts even though all readings
+    // strictly inside the window are flat.
+    let pace = budget(vec![
+        row(3800, 1., reset),
+        row(3200, 2., reset),
+        row(1700, 2., reset),
+        row(100, 2., reset),
+    ]);
+    let hour = &pace["windows"]["1h"];
+    assert_eq!(pace["profile"], "standard");
+    assert_eq!(pace["hold"], true);
+    assert_eq!(hour["coverage"], "complete");
+    assert_eq!(hour["baseline_at"].as_f64(), Some((now - 3800) as f64));
+    assert_eq!(hour["first_inside_at"].as_f64(), Some((now - 3200) as f64));
+    assert_eq!(hour["max_gap_seconds"], 1600.);
+    assert_eq!(hour["observed_points"], 0.);
+    assert_eq!(hour["possible_points"], 1.);
+    assert_eq!(
+        pace["reasons"],
+        json!(["1h_pace", "10h_partial_history", "method_hour_target"])
+    );
+
+    let near_tie = budget(vec![row(80, 0., reset), row(10, 0.9999999995, reset)]);
+    assert_eq!(near_tie["points"], 0.999999999);
+    assert_eq!(near_tie["hold"], false);
+    let mut samples = vec![
+        row(600, 97., now - 60),
+        row(600, 97., now - 30),
+        row(120, 99., now),
+    ];
+    let expired = budget(samples.clone());
+    assert_eq!(expired["windows"]["1h"]["sample_count"], 2);
+    assert_eq!(expired["latest"]["reset"].as_f64(), Some((now - 60) as f64));
+    assert_eq!(expired["reasons"][0], "awaiting_reset_reading");
+    samples.push(row(15, 1., reset));
+    let resumed = budget(samples);
+    assert_eq!(resumed["hold"], false);
+    assert_eq!(resumed["latest"]["reset_observed"], true);
+    assert_eq!(resumed["windows"]["1h"]["sample_count"], 1);
+    assert!(resumed["windows"]["1h"]["observed_points"].is_null());
+    assert_eq!(resumed["reasons"][0], "limited_start");
+
+    // A malformed pin must not silently select another valid shared meter.
+    put(&root, "local/review/book-pace.jsonl", row(5, 2., reset));
+    let mut source: Value =
+        serde_json::from_slice(&fs::read(root.join("job/source.json")).unwrap()).unwrap();
+    source["meter"] = Value::Null;
+    put(&root, "job/source.json", source.to_string());
+    invoke(&root, &["--next"], false);
+    assert_eq!(invoke(&root, &[], true)["stage"], "write");
+}
 fn request(root: &Path, worker: &str) -> Value {
     let task = invoke(root, &[], true);
     let name = format!("{}.txt", task["stage"].as_str().unwrap());
@@ -198,9 +267,16 @@ fn accepts_only_the_confirmed_version_preserves_history_and_checks_independence(
         ("role", "locate"),
         ("basis", "stale"),
         ("worker", " author "),
+        ("worker", "au\nthor"),
     ] {
         let mut wrong = request(root, "reviewer");
         wrong[key] = json!(value);
+        save(&wrong);
+        invoke(root, &pair, false);
+    }
+    for flag in ["assistance_only", "proposal_only"] {
+        let mut wrong = request(root, "reviewer");
+        wrong[flag] = json!(true);
         save(&wrong);
         invoke(root, &pair, false);
     }
@@ -253,6 +329,42 @@ fn aliases_links_and_unconfirmed_receipts_do_not_create_a_stage() {
         invoke(root, &["--accept", "request.json"], false);
     }
     assert!(!root.join("job/accepted").exists());
+}
+
+#[test]
+fn resuming_legacy_absolute_paths_rechecks_worker_and_file_independence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    seed(&root);
+    let mut source: Value =
+        serde_json::from_slice(&fs::read(root.join("job/source.json")).unwrap()).unwrap();
+    source["pdf"] = json!(root.join("source.pdf"));
+    source["meter"] = json!(root.join("usage.jsonl"));
+    put(&root, "job/source.json", source.to_string());
+    let mut write = request(&root, "author");
+    let text = root.join("chapter.md");
+    put(&root, "chapter.md", "review");
+    let digest = format!("{:x}", Sha256::digest(b"review"));
+    write["model"] = json!("gpt-6.2-sol");
+    write["files"] = json!({"write.txt":digest});
+    write["files"][text.to_str().unwrap()] = json!(digest);
+    put(&root, "job/accepted/intro/write.json", write.to_string());
+    let mut review = request(&root, " author ");
+    assert_eq!(review["stage"], "review");
+    review["files"] = json!({"review.txt":digest});
+    put(&root, "job/accepted/intro/review.json", review.to_string());
+    invoke(&root, &[], false);
+    review["worker"] = json!("reviewer");
+    put(&root, "job/accepted/intro/review.json", review.to_string());
+    assert_eq!(invoke(&root, &[], true)["stage"], "assemble");
+    // An equal digest alone does not establish two different files.
+    fs::rename(&text, root.join("original.md")).unwrap();
+    fs::hard_link(root.join("write.txt"), &text).unwrap();
+    invoke(&root, &["--next"], false);
+    assert_eq!(
+        fs::read_to_string(root.join("job/accepted/intro/write.json")).unwrap(),
+        write.to_string()
+    );
 }
 
 #[test]

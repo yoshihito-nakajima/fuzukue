@@ -2,6 +2,8 @@
 //! Incomplete, invalid or expired records cannot be treated as zero usage.
 use super::*;
 
+const RESERVE_RATE: f64 = 1.1;
+
 #[derive(Clone, Copy)]
 struct Sample {
     at: f64,
@@ -9,7 +11,16 @@ struct Sample {
 }
 
 fn points(a: Sample, b: Sample) -> f64 {
-    ((b.used - a.used) * 1e9).round_ties_even() / 1e9
+    // Round the actual difference to nine decimal places. Scaling by 1e9
+    // first can turn a near tie into a tie at a budget threshold.
+    let difference = b.used - a.used;
+    let scaled = difference * 1e9;
+    if scaled.fract() != 0.5 {
+        return scaled.round() / 1e9;
+    }
+    format!("{difference:.9}")
+        .parse()
+        .expect("finite decimal points")
 }
 
 fn assess(file: &Path, now: f64) -> std::result::Result<Json, &'static str> {
@@ -150,12 +161,19 @@ fn assess(file: &Path, now: f64) -> std::result::Result<Json, &'static str> {
             used = total;
             coverage = status;
         }
-        windows[label] = json!({"coverage":status,"sample_count":inside.len(),"observed_points":observed,"possible_points":possible,"pace_points":target,"ceiling_points":ceiling});
+        windows[label] = json!({
+            "cutoff": cut, "coverage": status, "sample_count": inside.len(),
+            "baseline_at": baseline.map(|b| b.at),
+            "first_inside_at": inside.first().map(|s| s.at),
+            "max_gap_seconds": (!inside.is_empty()).then_some(gap),
+            "observed_points": observed, "possible_points": possible,
+            "pace_points": target, "ceiling_points": ceiling
+        });
     }
     let resume = since(36000.)
         .iter()
         .filter(|s| now - s.at >= 3600. && points(**s, last) >= 3.)
-        .map(|s| s.at + (points(*s, last) - 1.) * 3600. / 1.1)
+        .map(|s| s.at + (points(*s, last) - 1.) * 3600. / RESERVE_RATE)
         .fold(0., f64::max);
     if resume > now {
         holds.push("10h_reserve".into())
@@ -169,20 +187,21 @@ fn assess(file: &Path, now: f64) -> std::result::Result<Json, &'static str> {
     if slow && windows["10h"]["observed_points"].as_f64().unwrap_or(0.) > 0. {
         pace.push("slow_observations".into())
     }
+    let hold = !holds.is_empty() || used >= 1.;
+    let paced = !pace.is_empty() && !(pace.len() == 1 && pace[0] == "10h_partial_history");
+    holds.extend(pace);
     if used >= 1. {
         holds.push("method_hour_target".into())
     }
-    let hold = !holds.is_empty();
-    let paced = !pace.is_empty() && !(pace.len() == 1 && pace[0] == "10h_partial_history");
-    holds.extend(pace);
-    Ok(
-        json!({"hold":hold,"paced":paced,"points":used,"coverage":coverage,"reasons":holds,"windows":windows,
+    Ok(json!({"profile":"standard","reserve_rate":RESERVE_RATE,
+        "hold":hold,"paced":paced,"points":used,"coverage":coverage,"reasons":holds,"windows":windows,
         "headroom_points":margin,"reserve_until":(resume>now).then_some(resume),
         "latest":{"at":last.at,"used":last.used,"reset":lo,"age_seconds":age,"reset_observed":reset_observed,
-          "resolution":if rows.iter().all(|x|x.used.fract()==0.){"whole_points_only"}else{"fractional_seen"}}}),
-    )
+          "resolution":if rows.iter().all(|x|x.used.fract()==0.){"whole_points_only"}else{"fractional_seen"}}}))
 }
 
 pub(super) fn read(file: &Path, now: f64) -> Json {
-    assess(file,now).unwrap_or_else(|reason|json!({"hold":true,"reasons":[reason],"coverage":"unknown","points":null,"latest":null}))
+    assess(file, now).unwrap_or_else(|reason| {
+        json!({"hold":true,"reasons":[reason],"coverage":"unknown","points":null,"latest":null,"windows":{}})
+    })
 }

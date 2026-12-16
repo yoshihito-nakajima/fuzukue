@@ -41,12 +41,11 @@ fn assignment(root: &Path, job: &Path, name: &str, assist: Option<&str>) -> Resu
         return Ok(task);
     }
     let (source, _) = record(&local(job, "source.json")?)?;
-    let meter = local(
-        root,
-        source["meter"]
-            .as_str()
-            .unwrap_or("local/review/book-pace.jsonl"),
-    )?;
+    let meter = match source.get("meter") {
+        Some(path) => path.as_str().context("invalid job meter path")?,
+        None => "local/review/book-pace.jsonl",
+    };
+    let meter = local(root, meter)?;
     let pace = meter::read(&meter, seconds()?);
     let role = assist.unwrap_or(&stage);
     // Families are routing hints. Never freeze a model version in a queue.
@@ -112,7 +111,36 @@ fn assignment(root: &Path, job: &Path, name: &str, assist: Option<&str>) -> Resu
     Ok(task)
 }
 
-// No symlinks or spelling aliases may turn one deliverable into two.
+// Recheck the same physical files when resuming a saved receipt, including
+// legacy jobs that stored absolute paths inside the workspace.
+#[derive(Default)]
+pub(super) struct Deliverables {
+    #[cfg(unix)]
+    seen: BTreeSet<(u64, u64)>,
+}
+impl Deliverables {
+    pub(super) fn check(&mut self, root: &Path, job: &Path, name: &str) -> Result<PathBuf> {
+        let file = local(root, name)?;
+        ensure!(
+            (relative(root, &file)? == name || file.to_str() == Some(name))
+                && !file.starts_with(job.join("accepted"))
+                && file != job.join("source.json")
+                && file != job.join("plan.json"),
+            "invalid or reserved receipt file"
+        );
+        #[cfg(unix)]
+        if file.try_exists()? {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata()?;
+            ensure!(
+                self.seen.insert((meta.dev(), meta.ino())),
+                "duplicate deliverable"
+            );
+        }
+        Ok(file)
+    }
+}
+
 fn receipt(root: &Path, job: &Path, task: &Json, mut data: Json) -> Result<(String, Json)> {
     let stage = task["stage"].as_str().context("missing stage")?;
     ensure!(
@@ -121,12 +149,7 @@ fn receipt(root: &Path, job: &Path, task: &Json, mut data: Json) -> Result<(Stri
     );
     let id = task["unit"]["id"].as_str().context("missing unit")?;
     ensure!(
-        data["basis"] == task["basis"]
-            && data["worker"]
-                .as_str()
-                .is_some_and(|name| name.trim() == name)
-            && data.get("at").is_none()
-            && data.get("assistance_only").is_none_or(|x| x == false),
+        data["basis"] == task["basis"] && data.get("at").is_none(),
         "receipt does not match assignment"
     );
     let names = data["files"]
@@ -134,27 +157,14 @@ fn receipt(root: &Path, job: &Path, task: &Json, mut data: Json) -> Result<(Stri
         .filter(|v| (1..=256).contains(&v.len()))
         .context("expected receipt file list")?;
     let mut files = BTreeMap::new();
-    #[cfg(unix)]
-    let mut seen = BTreeSet::new();
+    let mut outputs = Deliverables::default();
     for name in names {
         let name = name.as_str().context("invalid receipt file")?;
-        let file = local(root, name)?;
         ensure!(
-            relative(root, &file)? == name
-                && !file.starts_with(job.join("accepted"))
-                && file != job.join("source.json")
-                && file != job.join("plan.json"),
-            "invalid or reserved receipt file"
+            Path::new(name).is_relative(),
+            "expected a relative receipt file"
         );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let meta = file.metadata()?;
-            ensure!(
-                seen.insert((meta.dev(), meta.ino())),
-                "duplicate deliverable"
-            );
-        }
+        let file = outputs.check(root, job, name)?;
         ensure!(
             files.insert(name.to_owned(), digest(&file)?).is_none(),
             "duplicate file"
@@ -172,7 +182,6 @@ fn receipt(root: &Path, job: &Path, task: &Json, mut data: Json) -> Result<(Stri
         prior["worker"]
             .as_str()
             .context("missing previous worker")?
-            .trim()
             .to_owned()
     } else {
         String::new()

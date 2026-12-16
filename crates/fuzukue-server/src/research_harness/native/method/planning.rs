@@ -129,7 +129,10 @@ fn validate_receipt<'a>(rec: &'a Json, id: &str, stage: &str, author: &str) -> R
                 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b)))
             && rec.get("role").is_none_or(|r| r==stage)
             && rec.get("assistance_only").is_none_or(|v| v==false)
-            && !worker.trim().is_empty()
+            && rec.get("proposal_only").is_none_or(|v| v==false)
+            && !worker.is_empty()
+            && worker.trim() == worker
+            && !worker.chars().any(char::is_control)
             && worker != author,
         "invalid or non-independent receipt: {id}/{stage}"
     );
@@ -183,8 +186,9 @@ fn pending(workspace: &Path, name: &str) -> Result<Json> {
                 .as_object()
                 .filter(|f| !f.is_empty())
                 .context("missing receipt files")?;
+            let mut outputs = rounds::Deliverables::default();
             for (file, expected) in files {
-                let path = local(workspace, file)?;
+                let path = outputs.check(workspace, &job, file)?;
                 if !path.is_file() || path.metadata()?.len() == 0 || expected != &digest(&path)? {
                     return Ok(next());
                 }
