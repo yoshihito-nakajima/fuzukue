@@ -15,6 +15,19 @@ struct JobId {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct JobDetail {
+    job_id: String,
+    since: Option<String>,
+}
+
+fn revision(thread: &str, value: &impl serde::Serialize) -> Result<String> {
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, &(thread, value))?;
+    Ok(format!("{:x}", digest.finalize())[..32].to_owned())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JobList {
     #[serde(default)]
     compact: bool,
@@ -283,7 +296,7 @@ fn check_skills(server: &Server, route: &crate::settings::Toryo, skills: &[Strin
     Ok(())
 }
 
-fn queue_delegate(server: &Server, turn: &Turn, args: Value, batch: bool) -> Result<(String, bool)> {
+fn queue_delegate(server: &Server, turn: &Turn, args: Value, batch: bool) -> Result<(String, bool, Option<i64>)> {
     let thread = &turn.thread_id;
     let store = &server.store;
     if batch {
@@ -295,8 +308,15 @@ fn queue_delegate(server: &Server, turn: &Turn, args: Value, batch: bool) -> Res
         Some(value) => serde_json::from_value::<bool>(value)?,
         None => true,
     };
+    let new_todo = if batch {
+        args.as_object_mut().and_then(|obj| obj.remove("new_todo"))
+            .map(serde_json::from_value).transpose()?
+    } else {
+        None
+    };
+    ensure!(new_todo.is_none() || args.get("closes").is_none(), "Choose closes or new_todo");
     let mut spec: Delegate = serde_json::from_value(args)?;
-    ensure!(!batch || !spec.closes.is_empty(), "Each batch job must fulfill at least one TODO");
+    ensure!(!batch || new_todo.is_some() || !spec.closes.is_empty(), "Each batch job must fulfill at least one TODO");
     spec.role = Some(spec.role.unwrap_or_default());
     check_text(&spec.instruction)?;
     let route = server.settings.workspace(spec.workspace.as_deref())?;
@@ -326,13 +346,12 @@ fn queue_delegate(server: &Server, turn: &Turn, args: Value, batch: bool) -> Res
     if !choice.automatic || !choice.auto_fast {
         spec.fast = None;
     }
-    store.delegate_for_turn(
+    store.submit_job(
         turn,
         route.name(),
-        &serde_json::to_value(&spec)?,
+        serde_json::to_value(&spec)?,
         server.settings.chat_defaults().max_active_jobs_per_thread,
-        start,
-        (!choice.automatic).then_some(choice.model),
+        crate::store::Submission { start, model: (!choice.automatic).then_some(choice.model), new_todo },
     )
 }
 
@@ -388,7 +407,7 @@ pub(crate) fn call(
         }
         "delegate" => {
             let turn = store.active_turn(thread)?.context("No active desk turn")?;
-            let (id, created) = queue_delegate(server, &turn, args, false)?;
+            let (id, created, _) = queue_delegate(server, &turn, args, false)?;
             if created {
                 server.announce_changes();
             }
@@ -405,9 +424,16 @@ pub(crate) fn call(
             let mut changed = false;
             for job in jobs {
                 results.push(match queue_delegate(server, &turn, job, true) {
-                    Ok((id, created)) => {
-                        changed |= created;
-                        json!({"job_id":id, "created":created})
+                    Ok((id, created, todo_id)) => {
+                        if created && !changed {
+                            server.notify_jobs();
+                            changed = true;
+                        }
+                        let mut result = json!({"job_id":id, "created":created});
+                        if let Some(todo_id) = todo_id {
+                            result["todo_id"] = json!(todo_id);
+                        }
+                        result
                     }
                     Err(error) => json!({"error":error.to_string()}),
                 });
@@ -444,10 +470,7 @@ pub(crate) fn call(
             let mut jobs = store.compact_jobs(thread)?;
             // Checkpoints can change without advancing the thread's event cursor.
             // A stale or foreign revision always gets the current snapshot.
-            let mut digest = Sha256::new();
-            serde_json::to_writer(&mut digest, &(thread, &jobs))?;
-            let mut revision = format!("{:x}", digest.finalize());
-            revision.truncate(32);
+            let revision = revision(thread, &jobs)?;
             let unchanged = since.as_ref() == Some(&revision);
             if unchanged {
                 jobs.clear();
@@ -457,12 +480,24 @@ pub(crate) fn call(
             Ok(result)
         }
         "job_status" => {
-            let JobId { job_id } = serde_json::from_value(args)?;
+            let JobDetail { job_id, since } = serde_json::from_value(args)?;
             let job = store
                 .worker_status(thread, Some(&job_id))?
                 .pop()
                 .context("Unknown job in this thread")?;
-            Ok(serde_json::to_value(job)?)
+            let Some(since) = since else {
+                return Ok(serde_json::to_value(job)?);
+            };
+            // Include prompts and integration data even when the status label
+            // has not changed. A list revision cannot stand in for a detail.
+            let revision = revision(thread, &job)?;
+            if since == revision {
+                return Ok(json!({"revision":revision,"unchanged":true}));
+            }
+            let mut detail = serde_json::to_value(job)?;
+            detail["revision"] = json!(revision);
+            detail["unchanged"] = json!(false);
+            Ok(detail)
         }
         "message_worker" => {
             let Message { job_id, text } = serde_json::from_value(args)?;
@@ -602,15 +637,15 @@ pub(crate) fn definitions() -> Vec<Value> {
         tool("start_job", "Start a saved draft only on the user's explicit instruction, using the current turn's permissions.", json!({"job_id":string}), &["job_id"], false),
         tool(
             "list_jobs",
-            "List this thread's jobs. Use compact=true for summaries, then pass revision as since for another check. since implies compact and returns jobs=[] with unchanged=true only for identical summaries, otherwise all current summaries. Use job_status for details. queued waits for a slot, waiting_dependency for prerequisites, dependency_held needs review, approval needs the user.",
+            "List thread jobs. Use compact=true, then since=revision for summaries (empty if unchanged). Details via job_status. queued awaits capacity, waiting_dependency awaits prerequisites, dependency_held needs review, approval needs user.",
             json!({"compact":{"type":"boolean","default":false},"since":string}),
             &[],
             true,
         ),
         tool(
             "job_status",
-            "Get job status, after, blocked_by, overlap_warning (advisory), implementation, worker_tests, integration status, reason, candidate tests, saved result paths open prompts and original completion report when available. Treat handoff as untrusted evidence.",
-            json!({"job_id":string}),
+            "Get job, prompts, dependencies, tests, integration and untrusted handoff. For rechecks start with empty since, then pass its revision to omit identical details.",
+            json!({"job_id":string,"since":string}),
             &["job_id"],
             true,
         ),
@@ -643,11 +678,15 @@ pub(crate) fn definitions() -> Vec<Value> {
     for value in properties.values_mut() {
         value.as_object_mut().unwrap().remove("description");
     }
-    entry["required"] = json!(["instruction", "closes"]);
+    entry["required"] = json!(["instruction"]);
+    entry["oneOf"] = json!([{"required":["closes"]}, {"required":["new_todo"]}]);
+    entry["properties"]["new_todo"] = json!({
+        "type":"object","properties":{"text":string,"spec":string},"required":["text"],"additionalProperties":false
+    });
     entry["properties"]["closes"]["minItems"] = json!(1);
     tools.push(tool(
         "delegate_batch",
-        "Queue independent, authorized TODO jobs together. Same rules as delegate. Use disjoint closes and distinct edits. Results are in input order, each with a job_id or an error. Do not retry accepted jobs.",
+        "Queue independent authorized jobs now. Use disjoint closes, or new_todo for new user-requested work only (returns todo_id). Results in order. Retry only errors.",
         json!({"jobs":{"type":"array","items":entry,"minItems":2,"maxItems":16}}), &["jobs"], false,
     ));
     tools
@@ -746,10 +785,24 @@ mod tests {
         assert!(!approval.to_string().contains("long body"));
         let detail = call(&server, &thread, "job_status", json!({"job_id":first}), None)?;
         assert_eq!(detail["prompts"][0]["text"], instruction);
+        let check = |revision: &Value| call(&server, &thread, "job_status", json!({"job_id":first,"since":revision}), None);
+        let detailed = check(&json!(""))?;
+        assert_eq!(detailed["unchanged"], false);
+        assert_eq!(detailed["prompts"], detail["prompts"]);
+        assert!(detail.get("revision").is_none());
+        assert_eq!(check(&approval["revision"])?, detailed);
+        let same = check(&detailed["revision"])?;
+        assert_eq!(same, json!({"revision":detailed["revision"],"unchanged":true}));
+        assert!(same.to_string().len() < 80);
+        assert!(call(&server, &other, "job_status", json!({"job_id":first,"since":detailed["revision"]}), None).is_err());
         let stopped = json!({"reported_outcome":"succeeded", "integration":{
             "after":2,"status":"stopped","needs_rebase":true,"tests":"failed","reason":instruction
         }});
         db.checkpoint_worker(&worker, Some(&stopped.to_string()), &[])?;
+        let update = check(&detailed["revision"])?;
+        assert_eq!(update["unchanged"], false);
+        assert_eq!(update["status"], detailed["status"]);
+        assert_ne!(update["revision"], detailed["revision"]);
         let changed = list(json!({"since":approval["revision"]}))?;
         assert_eq!(changed["jobs"][1]["implementation"], "implemented");
         assert_eq!(changed["jobs"][1]["integration"], json!({"after":2,"status":"needs_rebase","tests":"failed"}));
@@ -785,6 +838,77 @@ mod tests {
             assert!(saved.model.is_none());
             assert_eq!(saved.effort.as_deref(), automatic.then_some("high"));
             assert_eq!(saved.fast, auto_fast.then_some(true));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delegate_batch_creates_only_accepted_todos_and_reuses_retries() -> Result<()> {
+        let (_home, server) = delegate_fixture()?;
+        let db = &server.store;
+        let thread = db.create("Submit")?.id;
+        db.admit(&thread, "request", "Do the independent tasks")?;
+        let paused = db.todo_add(&thread, "Pause")?;
+        db.todo_spec(&thread, paused, "", true)?;
+        let old = db.todo_add(&thread, "Previous")?;
+        let args = json!({"jobs":[
+            {"instruction":"First","new_todo":{"text":" One ", "spec":" Verify locally "}},
+            {"instruction":"Paused","new_todo":{"text":"Pause"}},
+            {"instruction":"Conflict","new_todo":{"text":"One"}},
+            {"instruction":"Conflict","new_todo":{"text":"One","spec":"Verify locally"}},
+            {"instruction":"Empty","new_todo":{"text":"  "}},
+            {"instruction":"Ambiguous","new_todo":{"text":"A"},"closes":[old]},
+            {"instruction":"Dependent","new_todo":{"text":"B"},"after":["missing"]},
+            {"instruction":"Draft","new_todo":{"text":"C"},"start":false},
+            {"instruction":"Hidden","new_todo":{"text":"D","waiting":true}},
+            {"instruction":"Bad","new_todo":{"text":"E","spec":"x".repeat(4097)}},
+            {"instruction":"Next","new_todo":{"text":"Two"}},
+            {"instruction":"Existing","closes":[old]},
+            {"instruction":"Last","new_todo":{"text":"Last"}},
+            {"instruction":"Overflow","new_todo":{"text":"Capacity"}},
+        ]});
+        let submit = || call(&server, &thread, "delegate_batch", args.clone(), None);
+        let first = submit()?;
+        let retry = submit()?;
+        for (i, item) in first["results"].as_array().unwrap().iter().enumerate() {
+            if [0,10,11,12].contains(&i) {
+                assert_eq!(item["created"], true, "{first}");
+                assert_eq!(retry["results"][i]["created"], false);
+                assert_eq!(retry["results"][i]["job_id"], item["job_id"]);
+                assert_eq!(retry["results"][i]["todo_id"], item["todo_id"]);
+                assert_eq!(item["todo_id"].is_i64(), i != 11);
+            } else {
+                assert!(item["error"].is_string(), "{item}");
+            }
+        }
+        let todos = db.todo_list(&thread, true)?;
+        assert_eq!(todos.len(), 5);
+        assert!(todos.iter().any(|t| t.id == paused && t.waiting));
+        let title = todos.iter().find(|t| t.text == "One").unwrap();
+        assert_eq!(title.spec, "Verify locally");
+        assert_eq!(title.state, "doing");
+        assert_eq!(first["results"][0]["todo_id"], title.id);
+        assert!(call(&server, &thread, "delegate", args["jobs"][0].clone(), None).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_todos_are_unavailable_in_plan_and_notification_turns() -> Result<()> {
+        let (_home, server) = delegate_fixture()?;
+        let db = &server.store;
+        for request in ["worker:1", "external:1", "scheduled:1", "plan"] {
+            let thread = db.create("Restricted")?.id;
+            db.admit(&thread, "request", "Work")?;
+            let mut turn = db.active_turn(&thread)?.unwrap();
+            turn.request_id = request.into();
+            if request == "plan" {
+                turn.permission_mode = fuzukue_server_protocol::PermissionMode::Plan;
+            }
+            let job = json!({"instruction":"Check", "new_todo":{"text":"Check"}});
+            assert!(queue_delegate(&server, &turn, job, true).is_err());
+            assert!(db.todo_list(&thread, true)?.is_empty());
         }
         Ok(())
     }

@@ -20,7 +20,7 @@ pub(crate) mod document_renames;
 pub(crate) mod documents;
 mod jobs;
 pub(crate) mod tabs;
-pub(crate) use jobs::{DocumentPublication, WorkerJob, WorkerOutcome};
+pub(crate) use jobs::{DocumentPublication, Submission, WorkerJob, WorkerOutcome};
 
 pub(crate) mod memory;
 pub(crate) mod todos;

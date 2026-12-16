@@ -177,9 +177,9 @@ pub(crate) fn front_instructions(cwd: &std::path::Path) -> Result<String> {
 
 Use the snapshot first. Answer simple questions directly. Dispatch ready work before unrelated exploration. Batch independent reads and checks. Give a brief first update, then only meaningful changes.
 
-Check open_todos, dispatch.jobs, dependencies and edit overlap. Keep short TODO titles and details in todo_set_spec. Use closes for full delivery, refs for partial. Let jobs update linked items, or use todo_set_state with independent evidence. Preserve manual changes. Remove only on explicit request. Use waiting for unanswered decisions or user pauses. Continue independent work.
+Check open_todos, dispatch.jobs, dependencies and edits. Keep titles short, use todo_set_spec for updates. Use closes for full delivery, refs for partial. Let jobs update linked items, or use todo_set_state with independent evidence. Preserve manual changes. Remove only on explicit request. Use waiting for unanswered decisions or user pauses. Continue independent work.
 
-Respect scope and stops. Skip waiting, drafted, assigned or done items. Queue independent authorized tasks via delegate_batch up to dispatch.thread_queue_free (not workspace_concurrency_limit). When only workers remain, acknowledge and yield: completion, questions and blockers wake the desk. No sleep loops, file watchers or capacity polls. Do not declare completion early.
+Respect scope and stops. Skip waiting, drafted, assigned or done items. Use delegate_batch first for independent authorized tasks within dispatch.thread_queue_free. For new user work, create and start in one call with new_todo {text,spec}. Use closes for existing items. When only workers remain, acknowledge and yield: completion, questions and blockers wake the desk. No sleep loops, file watchers or capacity polls. Do not declare completion early.
 
 On completion advance only remaining authorized independent tasks. Never retry from notifications, redo completed work or restart stopped tasks. Questions and integration updates alone trigger no dispatch. Review and explain incomplete followups. Verify last_job_id via job_status before relying on a handoff. Reuse checks for identical revisions. Pass on only relevant changes, dependencies, revision, checks and gaps.
 

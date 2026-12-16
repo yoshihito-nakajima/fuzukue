@@ -11,6 +11,43 @@ use toryo_core::AgentOutcome;
 mod compact;
 mod orchestration;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NewTodo {
+    text: String,
+    #[serde(default)]
+    spec: String,
+}
+
+pub(crate) struct Submission {
+    pub start: bool,
+    pub model: Option<String>,
+    pub new_todo: Option<NewTodo>,
+}
+
+impl NewTodo {
+    // Resolve retries against the original title and specification, but never
+    // attach new work to an existing (possibly paused or completed) item.
+    fn provision(&self, tx: &Transaction<'_>, thread: &str) -> Result<(i64, bool)> {
+        ensure!(!self.text.trim().is_empty() && self.text.len() <= 4096, "Supply 1 to 4096 bytes of text");
+        ensure!(self.spec.len() <= 4096, "Specification must be at most 4096 bytes");
+        let text = self.text.trim();
+        let spec = self.spec.trim();
+        if let Some((id, original)) = tx.query_row(
+            "SELECT id, spec FROM thread_todos WHERE thread_id=?1 AND text=?2 ORDER BY id LIMIT 1",
+            params![thread, text], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)),
+        ).optional()? {
+            ensure!(original == spec, "TODO {id} already exists with different requirements");
+            return Ok((id, false));
+        }
+        tx.execute(
+            "INSERT INTO thread_todos(thread_id,text,spec) VALUES (?1,?2,?3)",
+            params![thread, text, spec],
+        )?;
+        Ok((tx.last_insert_rowid(), true))
+    }
+}
+
 pub(super) const JOB_STATE: &str = "CASE
     WHEN job.outcome = 'failed' AND json_extract(job.remote, '$.reported_outcome') = 'succeeded'
          AND json_extract(job.remote, '$.integration.status') = 'integrated' THEN 'completed'
@@ -319,6 +356,7 @@ impl Store {
         self.delegate_for_turn(&turn, workspace, spec, limit, start, model)
     }
 
+    #[cfg(test)]
     pub(crate) fn delegate_for_turn(
         &self,
         turn: &Turn,
@@ -328,18 +366,47 @@ impl Store {
         start: bool,
         model: Option<String>,
     ) -> Result<(String, bool)> {
+        self.submit_job(turn, workspace, spec.clone(), limit, Submission { start, model, new_todo: None })
+            .map(|(job, created, _)| (job, created))
+    }
+
+    pub(crate) fn submit_job(
+        &self,
+        turn: &Turn,
+        workspace: &str,
+        mut spec: Value,
+        limit: u32,
+        Submission { start, model, new_todo }: Submission,
+    ) -> Result<(String, bool, Option<i64>)> {
         let thread = &turn.thread_id;
         self.write(|tx| {
             let origin = live_origin(tx, thread)?;
             ensure!(origin == turn.cursor, "The desk turn changed before the job could be queued");
+            // Keep title, specification, link and job in this one transaction.
+            // Queue limits or failed validation roll back only this entry.
+            let mut todo_id = None;
+            let mut existing = false;
+            if let Some(todo) = new_todo {
+                ensure!(turn.source() == "user" && turn.permission_mode != super::PermissionMode::Plan,
+                    "New TODOs require a direct user request outside plan mode");
+                ensure!(start && spec.get("closes").is_none() && spec.get("refs").is_none()
+                    && spec.get("after").is_none() && spec["allow_duplicate"] != true,
+                    "new_todo requires independent work without existing links");
+                let (id, inserted) = todo.provision(tx, thread)?;
+                todo_id = Some(id);
+                existing = !inserted;
+                spec["closes"] = json!([id]);
+            }
+            let spec = &spec;
             let encoded_spec = serde_json::to_string(spec)?;
             if let Some((id, is_draft)) = tx.query_row(
                 "SELECT id, EXISTS(SELECT 1 FROM worker_job_drafts d WHERE d.job_id = worker_jobs.id) FROM worker_jobs WHERE thread_id = ?1 AND origin = ?2 AND workspace = ?3 AND spec = ?4",
                 params![thread, origin, workspace, encoded_spec], |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)),
             ).optional()? {
                 ensure!(is_draft != start, "An identical job was already registered with a different start mode");
-                return Ok((id, false));
+                return Ok((id, false, todo_id));
             }
+            ensure!(!existing, "TODO already exists. Review its state before using closes");
             orchestration::validate(tx, thread, spec)?;
             let count: u32 = tx.query_row(
                 "SELECT count(*) FROM worker_jobs WHERE thread_id = ?1 AND outcome IS NULL
@@ -367,7 +434,7 @@ impl Store {
                 title: spec["instruction"].as_str().and_then(worker_title),
                 model,
             })?;
-            Ok((id, true))
+            Ok((id, true, todo_id))
         })
     }
 
