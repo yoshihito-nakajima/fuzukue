@@ -18,6 +18,9 @@ mod common;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "lifecycle/local_calls.rs"]
 mod local_calls;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[path = "lifecycle/workspace_slots.rs"]
+mod workspace_slots;
 use common::{assert_log_references, job_dir};
 
 const WAIT: Duration = Duration::from_secs(10);

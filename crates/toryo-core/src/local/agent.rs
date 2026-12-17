@@ -15,7 +15,8 @@ pub enum AgentCall {
         workspace: Option<crate::WorkspaceId>,
         #[serde(default)]
         include_directories: bool,
-        slots: std::num::NonZeroU32,
+        /// Zero allows one lease per eligible job without a fixed job-count limit.
+        slots: u32,
     },
     OpenDirectory {
         path: String,
@@ -241,7 +242,7 @@ pub(super) async fn serve(
             format!("{}:{host}:{distro}", std::env::consts::OS)
         }))),
         AgentCall::SetWorkspaceSlots { workspace, include_directories, slots } => session
-            .call(move |core, actor| core.resize_workspaces(actor, workspace.as_ref(), include_directories, slots))
+            .set_workspace_slots(workspace, include_directories, slots)
             .await.map(|()| Response::WorkspaceSlotsSet),
         AgentCall::OpenDirectory { path, allow_network, approval_workspace, mode, for_job } => session
             .call(move |core, actor| core.open_directory_for_mode(
