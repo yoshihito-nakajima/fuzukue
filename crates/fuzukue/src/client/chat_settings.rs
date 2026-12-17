@@ -1,56 +1,150 @@
-use crate::sizes::{CONTROL_HEIGHT, ICON_SIZE, TARGET_GAP, TOUCH_TARGET, touch_button};
+use crate::sizes::{touch_button, ROW_HEIGHT};
 
 use gpui_kit::component::scroll::ScrollableElement as _;
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 use fuzukue_i18n::{FluentArgs, Locale};
 use fuzukue_server_protocol::{
-    ACTIVE_JOB_LIMIT_RANGE, AutoFastReason, AutoModelDecision, AutoModelReason, CLAUDE_IMAGE_LIMIT, ChatDefaults,
+    negotiation, AutoFastReason, AutoModelDecision, AutoModelReason, ChatDefaults,
     ConversationBackend, ConversationModelOption, ConversationModelSelection, ModelRole,
-    PermissionMode, Request, Response, TORYO_SLOTS_PER_WORKSPACE_RANGE, negotiation,
+    PermissionMode, Request, Response, ACTIVE_JOB_LIMIT_RANGE, CLAUDE_IMAGE_LIMIT,
+    TORYO_SLOTS_PER_WORKSPACE_RANGE,
 };
 use gpui_kit::{
-    Anchor, AnyElement, Context, Entity, WeakEntity, Window,
     assets::IconName,
-    base::{Button as BaseButton, Disableable as _, NumberInput, StyledExt as _},
+    base::{Disableable as _, StyledExt as _},
     component::{
-        ActiveTheme as _, Icon, Sizable as _,
         button::Button,
         h_flex,
-        input::{Input, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
         tooltip::Tooltip,
-        v_flex,
+        v_flex, ActiveTheme as _, Sizable as _,
     },
-    div, px,
+    div,
     prelude::*,
+    px, Anchor, AnyElement, Context, Entity, WeakEntity, Window,
 };
 
-use super::{Client, permission_label, unexpected, wire::Connection};
+use super::{permission_label, unexpected, wire::Connection, Client};
+
+#[derive(Clone, Copy)]
+enum JobLimit {
+    PerChat,
+    PerWorkspace,
+}
+
+impl JobLimit {
+    fn field(self) -> &'static str {
+        match self {
+            Self::PerChat => "active-job-limit",
+            Self::PerWorkspace => "workspace-slots",
+        }
+    }
+
+    fn label(self, locale: Locale) -> &'static str {
+        match self {
+            Self::PerChat => locale.text("fuzukue-client-active-job-limit"),
+            Self::PerWorkspace => locale.text("fuzukue-client-workspace-slots"),
+        }
+    }
+
+    fn value_id(self, value: u32) -> String {
+        let id = self.field();
+        if value == 0 {
+            format!("{id}-unlimited")
+        } else {
+            format!("{id}-{value}")
+        }
+    }
+
+    fn choices(self, unlimited: bool) -> impl Iterator<Item = u32> {
+        let finite = match self {
+            Self::PerChat => ACTIVE_JOB_LIMIT_RANGE,
+            Self::PerWorkspace => TORYO_SLOTS_PER_WORKSPACE_RANGE,
+        };
+        unlimited.then_some(0).into_iter().chain(finite)
+    }
+
+    fn change(self, value: u32) -> Request {
+        Request::SetChatDefaults {
+            default_permission_mode: None,
+            max_active_jobs_per_thread: matches!(self, Self::PerChat).then_some(value),
+            toryo_slots_per_workspace: matches!(self, Self::PerWorkspace).then_some(value),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ChatDefaultsCapabilities {
+    workspace_slots: bool,
+    unlimited: bool,
+}
+
+fn job_limit_value(locale: Locale, value: u32, unlimited: bool) -> String {
+    match (value, unlimited) {
+        (0, true) => locale.text("fuzukue-client-job-limit-unlimited").into(),
+        (0, false) => locale.text("fuzukue-client-job-limit-unavailable").into(),
+        _ => value.to_string(),
+    }
+}
+
+async fn exchange_chat_defaults(
+    address: SocketAddr,
+    request: &Request,
+) -> Result<(ChatDefaultsCapabilities, Result<ChatDefaults>)> {
+    let mut connection = Connection::connect(address).await?;
+    if connection.supports(negotiation::CHAT_DEFAULTS) != Some(true) {
+        bail!("The server does not support chat defaults");
+    }
+    let capabilities = ChatDefaultsCapabilities {
+        workspace_slots: connection.supports(negotiation::TORYO_WORKSPACE_SLOTS) == Some(true),
+        unlimited: connection.supports(negotiation::UNLIMITED_JOB_CONCURRENCY) == Some(true),
+    };
+    let result = async {
+        if matches!(
+            request,
+            Request::SetChatDefaults {
+                toryo_slots_per_workspace: Some(_),
+                ..
+            }
+        ) && !capabilities.workspace_slots
+        {
+            bail!("The server does not support workspace slots");
+        }
+        match connection.exchange(request).await? {
+            Response::ChatDefaults { settings } => Ok(settings),
+            response => Err(unexpected(response)),
+        }
+    }
+    .await;
+    Ok((capabilities, result))
+}
 
 pub(super) struct ChatDefaultsPanel {
     locale: Locale,
     address: SocketAddr,
     settings: Option<ChatDefaults>,
-    workspace_slots_supported: bool,
-    limit_input: Option<Entity<InputState>>,
+    capabilities: ChatDefaultsCapabilities,
     pending: bool,
     error: Option<&'static str>,
 }
 
 impl ChatDefaultsPanel {
+    fn new(locale: Locale, address: SocketAddr) -> Self {
+        Self {
+            locale,
+            address,
+            settings: None,
+            capabilities: ChatDefaultsCapabilities::default(),
+            pending: false,
+            error: None,
+        }
+    }
+
     pub(super) fn open(client: &Client, cx: &mut Context<Client>) -> Entity<Self> {
         cx.new(|cx| {
-            let mut panel = Self {
-                locale: client.locale,
-                address: client.address,
-                settings: None,
-                workspace_slots_supported: false,
-                limit_input: None,
-                pending: false,
-                error: None,
-            };
+            let mut panel = Self::new(client.locale, client.address);
             panel.request(Request::GetChatDefaults, cx);
             panel
         })
@@ -64,28 +158,9 @@ impl ChatDefaultsPanel {
         self.error = None;
         let address = self.address;
         cx.spawn(async move |view, cx| {
-            let result = async {
-                let mut connection = Connection::connect(address).await?;
-                if connection.supports(negotiation::CHAT_DEFAULTS) != Some(true) {
-                    bail!("The server does not support chat defaults");
-                }
-                let workspace_slots_supported =
-                    connection.supports(negotiation::TORYO_WORKSPACE_SLOTS) == Some(true);
-                Ok::<_, anyhow::Error>((connection.exchange(&request).await?, workspace_slots_supported))
-            }
-            .await;
+            let result = exchange_chat_defaults(address, &request).await;
             let _ = view.update(cx, |panel, cx| {
-                panel.pending = false;
-                if let Ok((Response::ChatDefaults { settings }, workspace_slots_supported)) = result {
-                    panel.workspace_slots_supported = workspace_slots_supported;
-                    panel.settings = Some(settings);
-                } else {
-                    panel.error = Some(if panel.settings.is_some() {
-                        "fuzukue-client-chat-defaults-save-failed"
-                    } else {
-                        "fuzukue-client-chat-defaults-unavailable"
-                    });
-                }
+                panel.finish(result);
                 cx.notify();
             });
         })
@@ -93,39 +168,57 @@ impl ChatDefaultsPanel {
         cx.notify();
     }
 
-    fn workspace_slots_dropdown(&self, current: u32, cx: &Context<Self>) -> AnyElement {
-        let label = self.locale.text("fuzukue-client-workspace-slots");
+    fn finish(&mut self, result: Result<(ChatDefaultsCapabilities, Result<ChatDefaults>)>) {
+        self.pending = false;
+        let settings = result.and_then(|(capabilities, settings)| {
+            self.capabilities = capabilities;
+            settings
+        });
+        self.error = match settings {
+            Ok(settings) => {
+                self.settings = Some(settings);
+                None
+            }
+            Err(_) if self.settings.is_some() => Some("fuzukue-client-chat-defaults-save-failed"),
+            Err(_) => Some("fuzukue-client-chat-defaults-unavailable"),
+        };
+    }
+
+    fn job_limit_dropdown(&self, field: JobLimit, current: u32, cx: &Context<Self>) -> AnyElement {
+        let locale = self.locale;
+        let unlimited = self.capabilities.unlimited;
+        let id = field.field();
+        let label = job_limit_value(locale, current, unlimited);
         let view = cx.weak_entity();
-        touch_button("workspace-slots")
+        touch_button(id)
             .outline()
-            .label(current.to_string())
+            .child(
+                div()
+                    .id(format!("{}-current", field.value_id(current)))
+                    .child(label.clone()),
+            )
             .icon(IconName::ChevronDown)
-            .accessibility_label(label)
+            .accessibility_label(format!("{} · {label}", field.label(locale)))
             .disabled(self.pending)
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                for slots in TORYO_SLOTS_PER_WORKSPACE_RANGE {
+                menu = menu.scrollable(true);
+                for value in field.choices(unlimited) {
                     let view = view.clone();
+                    let label = job_limit_value(locale, value, unlimited);
+                    let option = field.value_id(value);
                     menu = menu.item(
                         PopupMenuItem::element(move |_, _| {
                             div()
-                                .id(format!("workspace-slots-{slots}"))
-                                .min_h(px(44.))
+                                .id(option.clone())
+                                .min_h(ROW_HEIGHT)
                                 .flex()
                                 .items_center()
-                                .child(slots.to_string())
+                                .child(label.clone())
                         })
-                        .checked(slots == current)
                         .on_click(move |_, _, cx| {
-                            if slots != current {
+                            if value != current {
                                 let _ = view.update(cx, |panel, cx| {
-                                    panel.request(
-                                        Request::SetChatDefaults {
-                                            default_permission_mode: None,
-                                            max_active_jobs_per_thread: None,
-                                            toryo_slots_per_workspace: Some(slots),
-                                        },
-                                        cx,
-                                    )
+                                    panel.request(field.change(value), cx);
                                 });
                             }
                         }),
@@ -152,7 +245,9 @@ impl ChatDefaultsPanel {
                         PopupMenuItem::element(move |_, _| {
                             div()
                                 .id(format!("default-permission-mode-{index}"))
-                                .min_h(crate::sizes::ROW_HEIGHT).flex().items_center()
+                                .min_h(crate::sizes::ROW_HEIGHT)
+                                .flex()
+                                .items_center()
                                 .child(permission_label(&locale, mode))
                         })
                         .checked(mode == current)
@@ -179,26 +274,11 @@ impl ChatDefaultsPanel {
 }
 
 impl Render for ChatDefaultsPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = self.locale;
-        let mut panel = v_flex().gap_2().text_sm();
+        let mut panel = v_flex().gap_2().text_sm().min_w_0();
         if let Some(settings) = self.settings {
-            let input = self
-                .limit_input
-                .get_or_insert_with(|| {
-                    cx.new(|cx| {
-                        InputState::new(window, cx)
-                            .default_value(settings.max_active_jobs_per_thread.to_string())
-                            .step(1.)
-                            .min(f64::from(*ACTIVE_JOB_LIMIT_RANGE.start()))
-                            .max(f64::from(*ACTIVE_JOB_LIMIT_RANGE.end()))
-                    })
-                })
-                .clone();
-            let label = locale.text("fuzukue-client-active-job-limit");
-            let decrease = locale.text("fuzukue-client-decrease-active-job-limit");
-            let increase = locale.text("fuzukue-client-increase-active-job-limit");
-            let hover = cx.theme().secondary_hover;
+            let help = |key| div().text_xs().whitespace_normal().child(locale.text(key));
             panel = panel
                 .child(
                     v_flex()
@@ -207,86 +287,39 @@ impl Render for ChatDefaultsPanel {
                         .child(self.permission_dropdown(settings.default_permission_mode, cx)),
                 )
                 .child(
-                    v_flex().gap_1().child(label).child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap(TARGET_GAP)
-                            .child(
-                                div().id("active-job-limit")
-                                    .w(TOUCH_TARGET * 3. + TARGET_GAP * 2.)
-                                    .child(
-                                        NumberInput::new(&input)
-                                            .h(CONTROL_HEIGHT)
-                                            .accessibility_label(label)
-                                            .disabled(self.pending)
-                                            .decrement_button(move |button| {
-                                                job_limit_stepper(button, IconName::Minus, decrease, hover)
-                                                    .mr(TARGET_GAP)
-                                            })
-                                            .increment_button(move |button| {
-                                                job_limit_stepper(button, IconName::Plus, increase, hover)
-                                                    .ml(TARGET_GAP)
-                                            })
-                                            .input(Input::new(&input).h_full().disabled(self.pending)),
-                                    ),
-                            )
-                            .child(
-                                touch_button("save-active-job-limit")
-                                    .outline()
-                                    .label(locale.text("fuzukue-client-connection-save"))
-                                    .disabled(self.pending)
-                                    .on_click(cx.listener(move |panel, _, _, cx| {
-                                        let value = input.read(cx).value();
-                                        match value.trim().parse::<u32>() {
-                                            Ok(limit)
-                                                if ACTIVE_JOB_LIMIT_RANGE.contains(&limit) =>
-                                            {
-                                                panel.request(
-                                                    Request::SetChatDefaults {
-                                                        default_permission_mode: None,
-                                                        max_active_jobs_per_thread: Some(limit),
-                                                        toryo_slots_per_workspace: None,
-                                                    },
-                                                    cx,
-                                                );
-                                            }
-                                            _ => {
-                                                panel.error =
-                                                    Some("fuzukue-client-active-job-limit-invalid");
-                                                cx.notify();
-                                            }
-                                        }
-                                    })),
-                            ),
-                    ),
-                )
-                .children(self.workspace_slots_supported.then(|| {
                     v_flex()
                         .gap_1()
-                        .child(locale.text("fuzukue-client-workspace-slots"))
-                        .child(self.workspace_slots_dropdown(settings.toryo_slots_per_workspace, cx))
-                        .child(div().text_xs().child(locale.text("fuzukue-client-workspace-slots-help")))
+                        .child(JobLimit::PerChat.label(locale))
+                        .child(self.job_limit_dropdown(
+                            JobLimit::PerChat,
+                            settings.max_active_jobs_per_thread,
+                            cx,
+                        )),
+                )
+                .children(self.capabilities.workspace_slots.then(|| {
+                    v_flex()
+                        .gap_1()
+                        .child(JobLimit::PerWorkspace.label(locale))
+                        .child(self.job_limit_dropdown(
+                            JobLimit::PerWorkspace,
+                            settings.toryo_slots_per_workspace,
+                            cx,
+                        ))
+                        .child(help("fuzukue-client-workspace-slots-help"))
+                }))
+                .child(help(if self.capabilities.unlimited {
+                    "fuzukue-client-job-limits-help"
+                } else {
+                    "fuzukue-client-job-limits-server-update"
                 }));
         }
-        panel.children(
-            self.error
-                .map(|key| div().text_color(cx.theme().danger).child(locale.text(key))),
-        )
+        panel.children(self.error.map(|key| {
+            div()
+                .id("chat-defaults-error")
+                .text_color(cx.theme().danger)
+                .child(locale.text(key))
+        }))
     }
-}
-
-fn job_limit_stepper(
-    button: BaseButton,
-    icon: IconName,
-    label: &'static str,
-    hover: gpui_kit::Hsla,
-) -> BaseButton {
-    button
-        .size(TOUCH_TARGET)
-        .rounded_md()
-        .hover(move |style| style.bg(hover))
-        .accessibility_label(label)
-        .child(Icon::new(icon).with_size(ICON_SIZE))
 }
 
 pub(super) struct RoleModels {
@@ -1118,6 +1151,201 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_limit_choices_keep_fixed_ranges_and_localize_unlimited() {
+        for (field, finite) in [(JobLimit::PerChat, 1..=16), (JobLimit::PerWorkspace, 1..=8)] {
+            assert!(field.choices(false).eq(finite.clone()));
+            assert!(field.choices(true).eq(std::iter::once(0).chain(finite)));
+        }
+        let en = Locale::supported("en").unwrap();
+        assert_eq!(job_limit_value(en, 0, true), "Unlimited");
+        assert_eq!(job_limit_value(Locale::JAPANESE, 0, true), "上限なし");
+        assert_eq!(job_limit_value(en, 0, false), "Unavailable");
+        assert_eq!(job_limit_value(en, 5, true), "5");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn job_limits_negotiate_save_independently_recover_and_reopen() {
+        use smol::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use std::{cell::RefCell, rc::Rc};
+
+        let address = "127.0.0.2:1".parse().unwrap();
+        let exchange = |request,
+                        unlimited: bool,
+                        expected: Option<(Option<u32>, Option<u32>)>,
+                        response| {
+            let server_task = Rc::new(RefCell::new(None));
+            let task = server_task.clone();
+            let result = crate::wire::socket_fixture::run(
+                address,
+                move |stream| {
+                    let response = serde_json::to_string(&response).unwrap();
+                    *task.borrow_mut() = Some(smol::spawn(async move {
+                        let mut peer = BufReader::new(stream);
+                        let mut line = String::new();
+                        peer.read_line(&mut line).await.unwrap();
+                        let Request::Hello { offer } = serde_json::from_str(&line).unwrap() else {
+                            panic!("Expected the client's capability offer");
+                        };
+                        assert!(offer
+                            .capabilities
+                            .iter()
+                            .any(|cap| cap == negotiation::UNLIMITED_JOB_CONCURRENCY));
+                        let mut capabilities = vec![
+                            negotiation::CHAT_DEFAULTS,
+                            negotiation::TORYO_WORKSPACE_SLOTS,
+                        ];
+                        capabilities
+                            .extend(unlimited.then_some(negotiation::UNLIMITED_JOB_CONCURRENCY));
+                        let ack = negotiation::Hello::local(&capabilities)
+                            .negotiate(&offer)
+                            .unwrap();
+                        let frame = serde_json::to_string(&Response::HelloAck { ack }).unwrap();
+                        peer.get_mut()
+                            .write_all(format!("{frame}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        line.clear();
+                        let bytes = peer.read_line(&mut line).await.unwrap();
+                        if !unlimited && expected == Some((None, None)) {
+                            assert_eq!(bytes, 0, "A zero limit reached an unsupported peer");
+                            return;
+                        }
+                        match (serde_json::from_str(&line).unwrap(), expected) {
+                            (Request::GetChatDefaults, None) => {}
+                            (
+                                Request::SetChatDefaults {
+                                    default_permission_mode,
+                                    max_active_jobs_per_thread,
+                                    toryo_slots_per_workspace,
+                                },
+                                Some(limits),
+                            ) => {
+                                assert_eq!(default_permission_mode, None);
+                                assert_eq!(
+                                    (max_active_jobs_per_thread, toryo_slots_per_workspace),
+                                    limits
+                                );
+                            }
+                            _ => panic!("Unexpected chat defaults request"),
+                        }
+                        peer.get_mut()
+                            .write_all(format!("{response}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }));
+                },
+                || smol::block_on(exchange_chat_defaults(address, &request)),
+            );
+            smol::block_on(server_task.borrow_mut().take().unwrap());
+            result
+        };
+
+        let mut panel = ChatDefaultsPanel::new(Locale::JAPANESE, address);
+        let fixed = ChatDefaults {
+            default_permission_mode: PermissionMode::Plan,
+            max_active_jobs_per_thread: 9,
+            toryo_slots_per_workspace: 5,
+        };
+        let loaded = |settings| Response::ChatDefaults { settings };
+        panel.finish(exchange(
+            Request::GetChatDefaults,
+            true,
+            None,
+            loaded(fixed),
+        ));
+        assert!(panel.capabilities.unlimited && panel.capabilities.workspace_slots);
+        assert_eq!(panel.settings, Some(fixed));
+
+        let chat_unlimited = ChatDefaults {
+            max_active_jobs_per_thread: 0,
+            ..fixed
+        };
+        panel.finish(exchange(
+            JobLimit::PerChat.change(0),
+            true,
+            Some((Some(0), None)),
+            loaded(chat_unlimited),
+        ));
+        assert_eq!(panel.settings, Some(chat_unlimited));
+
+        panel.pending = true;
+        panel.finish(exchange(
+            JobLimit::PerWorkspace.change(0),
+            true,
+            Some((None, Some(0))),
+            Response::Error {
+                code: "save_failed".into(),
+                message: "Fixture refused the save".into(),
+            },
+        ));
+        assert!(!panel.pending);
+        assert_eq!(panel.settings, Some(chat_unlimited));
+        assert_eq!(
+            panel.error,
+            Some("fuzukue-client-chat-defaults-save-failed")
+        );
+
+        let both_unlimited = ChatDefaults {
+            toryo_slots_per_workspace: 0,
+            ..chat_unlimited
+        };
+        panel.finish(exchange(
+            JobLimit::PerWorkspace.change(0),
+            true,
+            Some((None, Some(0))),
+            loaded(both_unlimited),
+        ));
+        assert_eq!(panel.error, None);
+        assert_eq!(panel.settings, Some(both_unlimited));
+
+        let mut reopened = ChatDefaultsPanel::new(Locale::JAPANESE, address);
+        reopened.finish(exchange(
+            Request::GetChatDefaults,
+            true,
+            None,
+            loaded(both_unlimited),
+        ));
+        assert_eq!(reopened.settings, Some(both_unlimited));
+
+        let workspace_unlimited = ChatDefaults {
+            toryo_slots_per_workspace: 0,
+            ..fixed
+        };
+        reopened.finish(exchange(
+            JobLimit::PerChat.change(9),
+            true,
+            Some((Some(9), None)),
+            loaded(workspace_unlimited),
+        ));
+        assert_eq!(reopened.settings, Some(workspace_unlimited));
+
+        // The server can change between opening the dialog and choosing a value.
+        for field in [JobLimit::PerChat, JobLimit::PerWorkspace] {
+            reopened.finish(exchange(
+                field.change(0),
+                false,
+                Some((None, None)),
+                loaded(workspace_unlimited),
+            ));
+            assert!(!reopened.capabilities.unlimited);
+            assert_eq!(reopened.settings, Some(workspace_unlimited));
+            assert_eq!(
+                reopened.error,
+                Some("fuzukue-client-chat-defaults-save-failed")
+            );
+        }
+        reopened.finish(exchange(
+            JobLimit::PerWorkspace.change(5),
+            false,
+            Some((None, Some(5))),
+            loaded(fixed),
+        ));
+        assert_eq!(reopened.settings, Some(fixed));
+        assert_eq!(reopened.error, None);
+    }
 
     fn saved_auto() -> ConversationModelSelection {
         ConversationModelSelection {
