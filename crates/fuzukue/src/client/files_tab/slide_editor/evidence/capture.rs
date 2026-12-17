@@ -10,6 +10,7 @@ pub(in super::super) fn capture(png: std::path::PathBuf, scene: String) -> Resul
     let narrow = std::env::var_os("FUZUKUE_SHOT_SLIDES_NARROW").is_some();
     let tab = match scene.as_str() {
         "read" | "edit" | "present" => None,
+        "lesson-edit" | "lesson-read" | "questions" | "question-end" => Some(Tab::Lesson),
         "figure" | "zoom" | "second" => Some(Tab::Figure),
         "original" => Some(Tab::Original),
         "translation" | "restricted" => Some(Tab::Translation),
@@ -17,12 +18,16 @@ pub(in super::super) fn capture(png: std::path::PathBuf, scene: String) -> Resul
         "glossary" => Some(Tab::Glossary),
         _ => anyhow::bail!("Unknown evidence scene"),
     };
-    let mode = if scene == "read" {
+    let mode = if matches!(scene.as_str(), "read" | "lesson-read") {
         Mode::Read
     } else {
         Mode::Edit
     };
-    let loaded = Loaded::from_bytes("blue-bay.slides.json", FIXTURE.into())?;
+    let loaded = if matches!(scene.as_str(), "questions" | "question-end") {
+        lesson_fixture()?
+    } else {
+        Loaded::from_bytes("blue-bay.slides.json", FIXTURE.into())?
+    };
     let mut phase = 0;
     capture_flow(
         png,
@@ -50,6 +55,9 @@ pub(in super::super) fn capture(png: std::path::PathBuf, scene: String) -> Resul
                         let item = usize::from(scene == "restricted");
                         editor.open_evidence(Some(item), window, cx);
                         editor.show_evidence(usize::from(scene == "second"), tab, window, cx);
+                        if matches!(scene.as_str(), "questions" | "question-end") {
+                            editor.toggle_questions(window, cx);
+                        }
                         let popup = editor.popup.as_mut().context("Missing fixture evidence")?;
                         if scene == "zoom" {
                             popup.zoom = 2;
@@ -73,6 +81,23 @@ pub(in super::super) fn capture(png: std::path::PathBuf, scene: String) -> Resul
                 window.dispatch_keystroke(gpui_kit::Keystroke::parse("escape").unwrap(), cx);
                 phase = 2;
                 return Ok(Frame::Wait);
+            }
+            if matches!(scene.as_str(), "questions" | "question-end") && phase == 1 {
+                window.dispatch_keystroke(gpui_kit::Keystroke::parse("end").unwrap(), cx);
+                if scene == "question-end" {
+                    window.dispatch_keystroke(gpui_kit::Keystroke::parse("enter").unwrap(), cx);
+                }
+                phase = 2;
+                return Ok(Frame::Wait);
+            }
+            if scene == "question-end" {
+                ensure!(
+                    editor
+                        .popup
+                        .as_ref()
+                        .is_some_and(|p| p.id() == "question-19"),
+                    "Expected last question"
+                );
             }
             if scene == "return" {
                 ensure!(

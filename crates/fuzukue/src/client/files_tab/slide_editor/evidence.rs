@@ -5,7 +5,10 @@ use fuzukue_reading::{
     study::Section,
 };
 use gpui_kit::{KeyDownEvent, RenderImage, ScrollHandle, SharedString, Task};
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 #[cfg(all(target_os = "macos", feature = "study-window-check"))]
 mod capture;
@@ -19,10 +22,37 @@ mod tests;
 pub(super) const FIXTURE: &[u8] =
     include_bytes!("../../../../../../tests/fixtures/study-reader/evidence.slides.json");
 
+#[cfg(any(test, all(target_os = "macos", feature = "study-window-check")))]
+fn lesson_fixture() -> Result<Loaded> {
+    let mut deck = fuzukue_reading::deck::parse(std::str::from_utf8(FIXTURE)?)?;
+    let sections = deck.extra.get_mut("evidence_study").unwrap()["sections"]
+        .as_array_mut()
+        .unwrap();
+    for n in 4..=19 {
+        sections.push(serde_json::json!({
+            "id": format!("question-{n}"),
+            "chapter": "実習問題 · Practice",
+            "title": format!("観測地点 {n} の水位は？ · What was the water level at station {n}?"),
+            "source": {
+                "title": "Blue Bay station log (synthetic)",
+                "location": format!("Station {n}, morning entry"),
+                "rights": "書誌のみ。本文・図版は収録不可。"
+            },
+            "lecture": "Use the WATER LEVEL at the recorded time. Compare values taken at the same hour."
+        }));
+    }
+    deck.slides[1].items[2].extra.insert(
+        "evidence_sections".into(),
+        serde_json::json!(["peak", "chart", "question-19"]),
+    );
+    Loaded::new(deck, None)
+}
+
 pub(super) struct Book {
     data: Evidence,
     // Indexed by slide, in stacking order. Rendering does not call for_item.
     links: Vec<Vec<Link>>,
+    answers: HashMap<String, Vec<(usize, usize)>>,
     figures: Pictures,
 }
 
@@ -51,6 +81,7 @@ impl Book {
         let mut book = Self {
             data,
             links: Vec::new(),
+            answers: HashMap::new(),
             figures,
         };
         book.bind(deck);
@@ -58,13 +89,25 @@ impl Book {
     }
 
     pub(super) fn bind(&mut self, deck: &Deck) {
+        self.answers.clear();
         self.links = deck
             .slides
             .iter()
-            .map(|slide| {
+            .enumerate()
+            .map(|(page, slide)| {
                 let mut links = Vec::new();
                 for (item, obj) in slide.items.iter().enumerate() {
                     let sections = self.data.for_item(slide, obj);
+                    // A slide-level fallback locates study material, but does
+                    // not designate a particular box as the authored answer.
+                    if obj.extra.contains_key("evidence_sections") && !obj.text.trim().is_empty() {
+                        for section in &sections {
+                            self.answers
+                                .entry(section.id.clone())
+                                .or_default()
+                                .push((page, item));
+                        }
+                    }
                     if let Some(first) = sections.first() {
                         let title = if obj.text.trim().is_empty() {
                             &first.title
@@ -91,6 +134,7 @@ impl Book {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
+    Lesson,
     Figure,
     Original,
     Translation,
@@ -99,7 +143,8 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
+        Self::Lesson,
         Self::Figure,
         Self::Original,
         Self::Translation,
@@ -109,6 +154,7 @@ impl Tab {
 
     fn key(self) -> &'static str {
         match self {
+            Self::Lesson => "slides-evidence-lesson",
             Self::Figure => "slides-evidence-figure",
             Self::Original => "slides-evidence-original",
             Self::Translation => "slides-evidence-translation",
@@ -116,6 +162,118 @@ impl Tab {
             Self::Glossary => "slides-evidence-glossary",
         }
     }
+
+    fn label(self, locale: Locale) -> &'static str {
+        if self == Self::Lesson {
+            lesson_label(locale, "lesson")
+        } else {
+            locale.text(self.key())
+        }
+    }
+
+    fn shows_figure(self) -> bool {
+        matches!(self, Self::Lesson | Self::Figure)
+    }
+}
+
+fn lesson_label(locale: Locale, key: &str) -> &'static str {
+    let (ja, en) = match key {
+        "lesson" => ("学習", "Lesson"),
+        "questions" => ("設問一覧", "Questions"),
+        "answer" => ("スライドの回答", "Slide answer"),
+        "terms" => ("関連用語", "Related terms"),
+        _ => unreachable!(),
+    };
+    if locale == Locale::JAPANESE {
+        ja
+    } else {
+        en
+    }
+}
+
+struct Lesson {
+    answers: Vec<SharedString>,
+    lecture: SharedString,
+    terms: Vec<(usize, SharedString)>,
+}
+
+impl Lesson {
+    fn new(
+        book: &Book,
+        deck: &Deck,
+        section: &Section,
+        origin: Option<(usize, usize)>,
+        locale: Locale,
+    ) -> Self {
+        let bindings = book.answers.get(&section.id).map_or(&[][..], Vec::as_slice);
+        let bindings = match origin {
+            Some((page, item))
+                if book
+                    .data
+                    .for_item(&deck.slides[page], &deck.slides[page].items[item])
+                    .iter()
+                    .any(|s| s.id == section.id) =>
+            {
+                bindings
+                    .iter()
+                    .find(|&&binding| binding == (page, item))
+                    .map_or(&[][..], std::slice::from_ref)
+            }
+            _ => bindings,
+        };
+        let mut seen = HashSet::new();
+        let answers: Vec<SharedString> = bindings
+            .iter()
+            .map(|&(page, item)| deck.slides[page].items[item].text.as_str())
+            .filter(|answer| seen.insert(*answer))
+            .map(|answer| answer.to_owned().into())
+            .collect();
+        // Match against visible authored content only. Excerpts, translation,
+        // notes and definitions cannot introduce a match into the lesson.
+        let text = [&section.title, &section.lecture, &section.figure]
+            .into_iter()
+            .map(String::as_str)
+            .chain(answers.iter().map(SharedString::as_ref))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase();
+        let terms = book
+            .data
+            .terms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, term)| {
+                std::iter::once(&term.term)
+                    .chain(&term.aliases)
+                    .find(|name| mentions(&text, &name.to_lowercase()))
+                    .map(|name| (i, name.clone().into()))
+            })
+            .collect();
+        Self {
+            answers,
+            lecture: if section.lecture.trim().is_empty() {
+                locale.text("slides-evidence-absent").into()
+            } else {
+                section.lecture.clone().into()
+            },
+            terms,
+        }
+    }
+}
+
+fn mentions(text: &str, name: &str) -> bool {
+    !name.is_empty()
+        && text.match_indices(name).any(|(i, _)| {
+            !name.is_ascii()
+                || (!text
+                    .as_bytes()
+                    .get(i.wrapping_sub(1))
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                    && !text
+                        .as_bytes()
+                        .get(i + name.len())
+                        .is_some_and(u8::is_ascii_alphanumeric))
+        })
 }
 
 // Materialize only the chosen section and tab. SharedString clones in GPUI
@@ -153,7 +311,7 @@ impl Article {
             article.blocks.push((locale.text(label).into(), value));
         };
         match tab {
-            Tab::Figure => {
+            Tab::Lesson | Tab::Figure => {
                 field("slides-evidence-caption", &s.figure, false);
                 if let Some(figure) = data.figure(&s.id) {
                     field("slides-evidence-image-rights", &figure.rights, false);
@@ -202,13 +360,17 @@ pub(super) struct Popup {
     pub(super) focus: FocusHandle,
     previous: Option<FocusHandle>,
     field_scroll: Option<Point<Pixels>>,
+    origin: Option<(usize, usize)>,
     // For an answer, follow author order. The directory follows study order.
     ids: Vec<String>,
     current: usize,
     position: SharedString,
     tab: Tab,
     article: Article,
+    lesson: Option<Lesson>,
     scroll: ScrollHandle,
+    directory: Option<usize>,
+    directory_scroll: ScrollHandle,
     zoom: usize,
     pdf: Option<PdfPreview>,
 }
@@ -227,6 +389,24 @@ impl Popup {
             cx.drop_image(image, window);
         }
         self.zoom = 0;
+    }
+
+    fn set_article(&mut self, book: &Book, deck: &Deck, tab: Tab, locale: Locale) {
+        let section = book
+            .data
+            .section(self.id())
+            .expect("validated evidence section");
+        self.tab = tab;
+        self.article = Article::new(&book.data, section, tab, locale);
+        self.lesson =
+            (tab == Tab::Lesson).then(|| Lesson::new(book, deck, section, self.origin, locale));
+    }
+
+    fn select(&mut self, source: usize, window: &mut Window, cx: &mut App) {
+        self.clear_pdf(Some(window), cx);
+        self.scroll.set_offset(Default::default());
+        self.current = source;
+        self.position = Self::source_position(source, self.ids.len());
     }
 }
 
@@ -262,6 +442,7 @@ impl Workspace {
             return;
         }
         let slide = self.model.slide();
+        let mut origin = item.map(|item| (self.model.page, item));
         let (ids, current) = if let Some(n) = item {
             let Some(obj) = slide.items.get(n) else {
                 return;
@@ -276,14 +457,22 @@ impl Workspace {
             )
         } else {
             let sections = book.data.sections();
-            let first = self.model.first().or_else(|| {
-                let link = book.links[self.model.page].first()?;
-                slide.items.get(link.item)
-            });
+            let first = self
+                .model
+                .selected
+                .first()
+                .copied()
+                .filter(|&item| {
+                    book.links[self.model.page]
+                        .iter()
+                        .any(|link| link.item == item)
+                })
+                .or_else(|| Some(book.links[self.model.page].first()?.item));
+            origin = first.map(|item| (self.model.page, item));
             let initial = first
-                .and_then(|obj| {
+                .and_then(|item| {
                     book.data
-                        .for_item(slide, obj)
+                        .for_item(slide, &slide.items[item])
                         .first()
                         .map(|s| s.id.as_str())
                 })
@@ -308,12 +497,22 @@ impl Workspace {
             focus,
             previous,
             field_scroll,
+            origin,
             position: Popup::source_position(current, ids.len()),
             ids,
             current,
-            tab: Tab::Figure,
-            article: Article::new(&book.data, section, Tab::Figure, self.locale),
+            tab: Tab::Lesson,
+            article: Article::new(&book.data, section, Tab::Lesson, self.locale),
+            lesson: Some(Lesson::new(
+                book,
+                self.model.deck(),
+                section,
+                origin,
+                self.locale,
+            )),
             scroll: ScrollHandle::new(),
+            directory: None,
+            directory_scroll: ScrollHandle::new(),
             zoom: 0,
             pdf: None,
         });
@@ -348,20 +547,64 @@ impl Workspace {
         let (Some(p), Some(book)) = (&mut self.popup, &self.model.book) else {
             return;
         };
-        let Some(section) = p.ids.get(source).and_then(|id| book.data.section(id)) else {
+        if source >= p.ids.len() || (p.current == source && p.tab == tab) {
+            return;
+        }
+        p.select(source, window, cx);
+        p.set_article(book, self.model.deck(), tab, self.locale);
+        cx.notify();
+    }
+
+    fn toggle_questions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(p), Some(book)) = (&mut self.popup, &self.model.book) else {
             return;
         };
-        if p.current == source && p.tab == tab {
+        p.directory = if p.directory.is_some() {
+            None
+        } else {
+            let index = book
+                .data
+                .sections()
+                .iter()
+                .position(|section| section.id == p.id())
+                .unwrap_or(0);
+            p.directory_scroll.scroll_to_item(index);
+            Some(index)
+        };
+        p.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn choose_question(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(p), Some(book)) = (&mut self.popup, &self.model.book) else {
             return;
-        }
-        p.clear_pdf(Some(window), cx);
-        p.scroll.set_offset(Default::default());
-        if p.current != source {
-            p.current = source;
-            p.position = Popup::source_position(source, p.ids.len());
-        }
-        p.tab = tab;
-        p.article = Article::new(&book.data, section, tab, self.locale);
+        };
+        let sections = book.data.sections();
+        let Some(section) = sections.get(index) else {
+            return;
+        };
+        p.directory = None;
+        p.focus.focus(window, cx);
+        let source = p
+            .ids
+            .iter()
+            .position(|id| id == &section.id)
+            .unwrap_or_else(|| {
+                p.ids = sections.iter().map(|s| s.id.clone()).collect();
+                index
+            });
+        p.select(source, window, cx);
+        p.set_article(book, self.model.deck(), Tab::Lesson, self.locale);
+        cx.notify();
+    }
+
+    fn show_term(&mut self, term: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.popup else { return };
+        self.show_evidence(p.current, Tab::Glossary, window, cx);
+        let p = self.popup.as_ref().unwrap();
+        p.focus.focus(window, cx);
+        // The title and source locator precede the glossary entries.
+        p.scroll.scroll_to_top_of_item(term + 2);
         cx.notify();
     }
 
@@ -438,6 +681,26 @@ impl Workspace {
             if !p.focus.contains_focused(window, cx) {
                 p.focus.focus(window, cx);
             }
+            return;
+        }
+        if let Some(index) = p.directory {
+            let last = self.model.book.as_ref().unwrap().data.sections().len() - 1;
+            let target = match key.key.as_str() {
+                "up" => index.saturating_sub(1),
+                "down" => (index + 1).min(last),
+                "home" => 0,
+                "end" => last,
+                "enter" if p.focus.is_focused(window) => {
+                    self.choose_question(index, window, cx);
+                    return;
+                }
+                _ => return,
+            };
+            let p = self.popup.as_mut().unwrap();
+            p.directory = Some(target);
+            p.focus.focus(window, cx);
+            p.directory_scroll.scroll_to_item(target);
+            cx.notify();
             return;
         }
         let mut offset = p.scroll.offset();

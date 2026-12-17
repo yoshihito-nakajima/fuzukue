@@ -211,7 +211,7 @@ for lang in ja en; do
 done
 ```
 
-`chat-link-evidence` は項目 1 の図、`-missing` は同じ回答の次の出典で未収録の対訳、`-restricted` は項目 2 の原文の収録制限です。`-read` は資料モードの解説と注記、`-narrow` は狭幅での用語集です。隔離したブラウザーのログに教材のリンクが増えないことも検査します。
+`chat-link-evidence` は編集から開いた学習、`-questions` は設問一覧です。一覧から同じ回答の 2 件目の出典を直接選び、対訳の未収録（`-missing`）と、別の項目の原文の収録制限（`-restricted`）を確認します。`chat-link-lesson-read` と `chat-link-lesson-narrow` は資料モードと狭幅ペインの学習です。従来の `chat-link-evidence-read` は解説と注記、`chat-link-evidence-narrow` は狭幅での用語集です。隔離したブラウザーのログに教材のリンクが増えないことも検査します。
 
 macOS の GUI セッションでは通常のクライアント設定やサーバーを使わず、同じ資料を直接開けます。以下は 1 回のオフラインビルドを使い回す例です。各画像には新しい出力名を指定します。
 
@@ -221,11 +221,11 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/crates/fuzukue/target}"
 cargo build --manifest-path crates/fuzukue/Cargo.toml --locked --offline \
   --features study-window-check --bin fuzukue-client
 for lang in ja en; do
-  for scene in edit read figure zoom original translation explanation glossary second restricted present return; do
+  for scene in lesson-edit lesson-read questions question-end edit read figure zoom original translation explanation glossary second restricted present return; do
     FUZUKUE_SHOT_SLIDES=1 FUZUKUE_HARNESS_LANG="$lang" FUZUKUE_SHOT_SLIDES_EVIDENCE="$scene" \
       "$CARGO_TARGET_DIR/debug/fuzukue-client" --study-window-check "$output/$lang-$scene.png"
   done
-  for scene in edit read figure explanation glossary; do
+  for scene in lesson-edit lesson-read questions question-end edit read figure explanation glossary; do
     FUZUKUE_SHOT_SLIDES=1 FUZUKUE_HARNESS_LANG="$lang" FUZUKUE_SHOT_SLIDES_NARROW=1 \
       FUZUKUE_SHOT_SLIDES_EVIDENCE="$scene" "$CARGO_TARGET_DIR/debug/fuzukue-client" \
       --study-window-check "$output/$lang-$scene-narrow.png"
@@ -235,7 +235,8 @@ done
 
 Mac と Windows 実機で [根拠を読む操作](slide-editor.md#回答の根拠を読む) を日本語と英語、通常幅と幅 420 px で確認します。Windows は 100%、150%、200% でマウス、ペン、タッチ、Mac はトラックパッドとキーボードも試します。
 
-- 項目本体の選択とドラッグ、青い番号での別々の出典の表示、上部の Tab と Enter、折り返したタブ、拡大と縦横スクロール、出典の切り替え、用語の別名と定義を確認します。
+- 項目本体の選択とドラッグ、青い番号から学習を開いたときの図・出典・図の説明と回答・講義の並び、幅 420 px での縦スクロールを確認します。`questions` は 19 件の合成教材で End を押した設問一覧、`question-end` は Enter で最後の設問を開いた学習です。2 枚目に紐付いた回答と図版未添付の参照箇所が表示され、背景のスライドは 1 枚目のままです。
+- 上部の Tab と Enter、折り返したタブ、拡大と縦横スクロール、出典の切り替え、関連用語の別名から定義への移動と用語集全体の表示を確認します。
 - 日本語 IME の変換中は候補と入力を保ち、確定後に開きます。ポップアップ内の矢印・削除・取り消し・保存で原稿が変化しないこと、閉じるボタンと Esc で元の選択、入力位置、スクロール、履歴に戻ることを確認します。別名保存後も 2 枚で、再度同じ出典を開けることを確認します。
 - PDF 未指定時と、合成 PDF を「PDF」で明示的に選んだ後を比較します。2 件目の出典から 2 ページ目をプレビューし、元の PDF の位置が動かないことを確認します。発表中に番号・原文・注記・発表者ノートが出ないこと、Esc 後の復帰を確認します。
 

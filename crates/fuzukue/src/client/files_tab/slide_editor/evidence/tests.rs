@@ -78,7 +78,7 @@ fn slide_editor_evidence_rights_and_bilingual_missing_fields() -> Result<()> {
         assert_ne!(restricted, absent);
         assert_ne!(absent, "�");
         for tab in Tab::ALL {
-            assert_ne!(locale.text(tab.key()), "�");
+            assert_ne!(tab.label(locale), "�");
             let chapter = article("chart", tab);
             let note = &data.section("chart").unwrap().notes;
             assert_eq!(
@@ -287,9 +287,11 @@ mod native {
             let popup = w.popup.as_ref().unwrap();
             assert_eq!(popup.ids, ["chart", "method"]);
             assert_eq!(popup.id(), "chart");
+            assert_eq!(popup.tab, Tab::Lesson);
             assert_eq!(w.model.selected, [1]);
             assert!(w.drag.is_none());
         });
+        click(&mut visual, "slides-evidence-figure");
         let chart = visual.debug_bounds("slides-evidence-image").unwrap();
         let link = visual.debug_bounds("slides-evidence-url").unwrap();
         assert!(
@@ -403,6 +405,99 @@ mod native {
     }
 
     #[test]
+    fn slide_editor_evidence_lesson_jumps_by_title_and_brings_aliases_into_reach() -> Result<()> {
+        let app = TestAppContext::single();
+        let loaded = lesson_fixture()?;
+        let original = loaded.0.deck().clone();
+        let (handle, workspace) = app.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                cx.new(|cx| Workspace::new(loaded, Locale::supported("en").unwrap(), cx))
+            })
+        })?;
+        app.simulate_window_resize(handle, size(px(1100.), px(810.)));
+        let mut visual = VisualTestContext::from_window(handle, &app);
+        layout(&mut visual);
+        click(&mut visual, "slides-evidence-badge-0");
+        let caption = visual
+            .debug_bounds("slides-evidence-lesson-caption")
+            .unwrap();
+        let answer = visual.debug_bounds("slides-evidence-answer").unwrap();
+        let figure = visual.debug_bounds("slides-evidence-image").unwrap();
+        assert!(caption.bottom() <= figure.top() && answer.left() >= figure.right());
+        assert_eq!(
+            app.read(|cx| workspace
+                .read(cx)
+                .popup
+                .as_ref()
+                .unwrap()
+                .lesson
+                .as_ref()
+                .unwrap()
+                .answers
+                .clone()),
+            [SharedString::from(original.slides[0].items[0].text.clone())]
+        );
+        click(&mut visual, "slides-evidence-questions");
+        click(&mut visual, "slides-evidence-question-1");
+        app.read(|cx| {
+            let p = workspace.read(cx).popup.as_ref().unwrap();
+            assert_eq!(p.id(), "method");
+            assert_eq!(p.ids, ["chart", "method"]);
+            assert!(p.article.locator.contains("p. 2"));
+        });
+        click(&mut visual, "slides-evidence-questions");
+        visual.simulate_keystrokes("end");
+        layout(&mut visual);
+        let list = visual.debug_bounds("slides-evidence-directory").unwrap();
+        let last = visual.debug_bounds("slides-evidence-question-18").unwrap();
+        assert!(last.top() >= list.top() && last.bottom() <= list.bottom());
+        visual.simulate_keystrokes("enter");
+        layout(&mut visual);
+        app.read(|cx| {
+            let w = workspace.read(cx);
+            let p = w.popup.as_ref().unwrap();
+            assert_eq!(p.id(), "question-19");
+            assert!(p.article.title.contains("station 19"));
+            assert!(p.article.locator.contains("Station 19, morning entry"));
+            let lesson = p.lesson.as_ref().unwrap();
+            assert_eq!(lesson.answers[0].as_ref(), original.slides[1].items[2].text);
+            assert_eq!(lesson.terms, [(0, "水位".into()), (2, "満潮".into())]);
+            assert_eq!(w.model.page, 0);
+            assert_eq!(w.model.deck(), &original);
+        });
+        assert!(visual.debug_bounds("slides-evidence-no-image").is_some());
+        click(&mut visual, "slides-evidence-term-0");
+        app.read(|cx| {
+            let p = workspace.read(cx).popup.as_ref().unwrap();
+            assert_eq!(p.tab, Tab::Glossary);
+            assert!(p.article.blocks[0].0.contains("water level"));
+            assert!(p.article.blocks[1].0.contains("datum"));
+        });
+        visual.simulate_keystrokes("escape");
+        click(&mut visual, "slides-mode-read");
+        visual.simulate_resize(size(px(420.), px(680.)));
+        layout(&mut visual);
+        click(&mut visual, "slides-evidence-badge-0");
+        let figure = visual.debug_bounds("slides-evidence-image").unwrap();
+        let answer = visual.debug_bounds("slides-evidence-answer").unwrap();
+        assert!(figure.right() <= px(420.) && answer.top() >= figure.bottom());
+        visual.simulate_keystrokes("end");
+        layout(&mut visual);
+        assert!(
+            app.read(|cx| workspace.read(cx).popup.as_ref().unwrap().scroll.offset().y < px(0.))
+        );
+        visual.simulate_keystrokes("escape");
+        app.read(|cx| {
+            let w = workspace.read(cx);
+            assert_eq!(w.mode(), Mode::Read);
+            assert!(w.popup.is_none());
+            assert_eq!(w.model.deck(), &original);
+        });
+        Ok(())
+    }
+
+    #[test]
     fn slide_editor_evidence_preserves_ime_draft_focus_drag_undo_and_save() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("edited.slides.json");
@@ -451,6 +546,11 @@ mod native {
             });
         });
         click(&mut visual, "slides-evidence-item-0");
+        app.read(|cx| {
+            let v = w.read(cx);
+            let lesson = v.popup.as_ref().unwrap().lesson.as_ref().unwrap();
+            assert_eq!(lesson.answers[0].as_ref(), deck.slides[0].items[0].text);
+        });
         click(&mut visual, "slides-evidence-explanation");
         visual.simulate_keystrokes("end cmd-z cmd-s delete tab");
         visual.update(|window, cx| {
@@ -484,6 +584,24 @@ mod native {
         assert_eq!(model.slide().items[0].text, "東桟橋の朝");
         assert_eq!(model.deck().extra, deck.extra);
         assert_eq!(model.book.as_ref().unwrap().links[0].len(), 2);
+        let book = model.book.as_ref().unwrap();
+        let lesson = Lesson::new(
+            book,
+            model.deck(),
+            book.data.section("chart").unwrap(),
+            Some((0, 0)),
+            Locale::JAPANESE,
+        );
+        assert_eq!(lesson.answers[0].as_ref(), "東桟橋の朝");
+        let legacy = Lesson::new(
+            book,
+            model.deck(),
+            book.data.section("method").unwrap(),
+            Some((1, 0)),
+            Locale::JAPANESE,
+        );
+        assert!(legacy.answers.is_empty());
+        assert!(!legacy.lecture.is_empty());
         Ok(())
     }
 
