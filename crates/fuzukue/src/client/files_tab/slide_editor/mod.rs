@@ -36,6 +36,24 @@ fn blank(locale: Locale) -> Deck {
 
 pub(crate) struct Loaded(Model, Pictures, Option<Saved>);
 
+pub(super) enum SlideOpen {
+    Files {
+        mode: Mode,
+        window: Option<AnyWindowHandle>,
+    },
+    Chat {
+        opening: Option<crate::EditorTab>,
+    },
+}
+
+// Keep the source separate from Saved. A host import has an identity for
+// reopening, but only the local picker can establish a writable destination.
+pub(super) struct SlideTask {
+    _task: gpui_kit::Task<()>,
+    origin: SlideOpen,
+    source: Option<DocumentFile>,
+}
+
 // A PDF explicitly selected for conversion can also be shown natively. Keep
 // its bytes only for this pane; never try to reopen a path found in a deck.
 struct Opened {
@@ -198,8 +216,11 @@ impl FilesTab {
                                     pdf: None,
                                 }))
                             },
-                            Mode::Edit,
                             None,
+                            SlideOpen::Files {
+                                mode: Mode::Edit,
+                                window: None,
+                            },
                             cx,
                         );
                     })),
@@ -218,8 +239,11 @@ impl FilesTab {
                                 };
                                 smol::unblock(move || Opened::local(path).map(Some)).await
                             },
-                            Mode::Edit,
                             None,
+                            SlideOpen::Files {
+                                mode: Mode::Edit,
+                                window: None,
+                            },
                             cx,
                         );
                     })),
@@ -254,30 +278,46 @@ impl FilesTab {
             return;
         };
         let Some(row) = rows.get(index) else { return };
-        let file = row.key.document_id.clone().map(|id| DocumentFile {
+        let Some(id) = row.key.document_id.clone() else {
+            self.slide_error = Some(format!(
+                "{} {}",
+                self.locale.text("slides-error"),
+                self.locale.text("slides-host")
+            ));
+            cx.notify();
+            return;
+        };
+        let file = DocumentFile {
             id,
             locator: super::DocumentLocator {
                 toryo_id: folder.root.toryo_id.clone(),
                 root_id: folder.root.root_id.clone(),
                 relative_path: row.key.path.clone(),
             },
-        });
-        if file.as_ref().is_some_and(|file| {
-            self.client
-                .upgrade()
-                .is_some_and(|client| client.read(cx).document_has_local_changes(&file.id, cx))
+        };
+        if self.client.upgrade().is_some_and(|client| {
+            client.read(cx).document_has_local_changes(&file.id, cx)
         }) {
             self.slide_error = Some(self.locale.text("slides-unsaved-source").into());
             cx.notify();
             return;
         }
-        let (name, size) = (row.name.clone(), row.size);
+        self.open_slide_file(file, row.size, SlideOpen::Files { mode, window }, cx);
+    }
+
+    pub(super) fn open_slide_file(
+        &mut self,
+        file: DocumentFile,
+        size: Option<u64>,
+        origin: SlideOpen,
+        cx: &mut Context<Self>,
+    ) {
+        let source = file.clone();
         let (address, locale, renderer) = (self.address, self.locale, cx.svg_renderer());
         self.load_slides(
             async move {
                 let hint = locale.text("slides-host");
-                let file = file.context(hint)?;
-                let bytes = if name.to_ascii_lowercase().ends_with(".pdf") {
+                let bytes = if matches!(file.media(), super::Media::Pdf) {
                     ensure!(
                         size.is_none_or(|s| s <= 32 * 1024 * 1024),
                         "PDF exceeds 32 MiB"
@@ -298,29 +338,80 @@ impl FilesTab {
                         .text
                         .into_bytes()
                 };
-                smol::unblock(move || Opened::import(&name, bytes).map(Some)).await
+                smol::unblock(move || {
+                    Opened::import(&file.locator.relative_path, bytes).map(Some)
+                })
+                .await
             },
-            mode,
-            window,
+            Some(source),
+            origin,
             cx,
         );
+    }
+
+    pub(super) fn loading_deck(&self, file: &DocumentFile) -> bool {
+        self.slide_task.as_ref().and_then(|task| task.source.as_ref()) == Some(file)
+    }
+
+    pub(super) fn cancel_chat_slides(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.slide_task.as_ref().map(|task| &task.origin),
+            Some(SlideOpen::Chat { .. })
+        ) {
+            self.slide_task = None;
+            cx.notify();
+        }
     }
 
     fn load_slides(
         &mut self,
         future: impl std::future::Future<Output = Result<Option<Opened>>> + 'static,
-        mode: Mode,
-        window: Option<AnyWindowHandle>,
+        source: Option<DocumentFile>,
+        origin: SlideOpen,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_chat_slides(cx);
         if self.slides.is_some() || self.slide_task.is_some() {
             return;
         }
         self.slide_error = None;
-        self.slide_task = Some(cx.spawn(async move |view, cx| {
+        let task = cx.spawn(async move |view, cx| {
             let result = future.await;
             let _ = view.update(cx, |this, cx| {
-                this.slide_task = None;
+                let Some(SlideTask { source, origin, .. }) = this.slide_task.take() else {
+                    return;
+                };
+                cx.notify();
+                if this.slides.is_some() {
+                    return;
+                }
+                let (mode, window) = match origin {
+                    SlideOpen::Files { mode, window } => (mode, window),
+                    SlideOpen::Chat { opening } => {
+                        let Some(client) = this.client.upgrade() else {
+                            return;
+                        };
+                        let client = client.read(cx);
+                        if client.address != this.address
+                            || client.close_request.is_some()
+                            || client.selected_opening != opening
+                            || client.right_area != Some(crate::RightArea::Files)
+                            || client.files_panes.right() != Some(&cx.entity())
+                            || this.reference_only
+                        {
+                            return;
+                        }
+                        (Mode::Edit, None)
+                    }
+                };
+                if source.as_ref().is_some_and(|file| {
+                    this.client.upgrade().is_some_and(|client| {
+                        client.read(cx).document_has_local_changes(&file.id, cx)
+                    })
+                }) {
+                    this.slide_error = Some(this.locale.text("slides-unsaved-source").into());
+                    return;
+                }
                 match result {
                     Err(e) => {
                         this.slide_error =
@@ -340,9 +431,13 @@ impl FilesTab {
                                 cx,
                             )
                         }));
-                        cx.subscribe(&workspace, |this, _, _: &Exit, cx| {
+                        cx.subscribe(&workspace, |this, workspace, _: &Exit, cx| {
+                            if this.slides.as_ref() != Some(&workspace) {
+                                return;
+                            }
                             this.slides = None;
                             this.slide_view = None;
+                            this.slide_source = None;
                             this.load_listing(cx);
                         })
                         .detach();
@@ -354,11 +449,16 @@ impl FilesTab {
                             });
                         }
                         this.slides = Some(workspace);
+                        this.slide_source = source;
                     }
                 }
-                cx.notify();
             });
-        }));
+        });
+        self.slide_task = Some(SlideTask {
+            _task: task,
+            source,
+            origin,
+        });
         cx.notify();
     }
 

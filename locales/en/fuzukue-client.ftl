@@ -200,6 +200,7 @@ fuzukue-client-chat-browser-error = Could not open the link. Check your default 
 fuzukue-client-chat-file-host = Which environment contains this file?
 fuzukue-client-chat-file-relative = The base folder is unclear. Use an absolute file path on the connected server.
 fuzukue-client-chat-file-unavailable = Could not open the file. Check the connection, path and read access in Files.
+fuzukue-client-chat-slides-open = Another deck is open or loading. Close it in Files before opening this link again.
 fuzukue-client-environment-name = Name
 fuzukue-client-global-settings = Global settings
 fuzukue-client-resident = Keep running in background

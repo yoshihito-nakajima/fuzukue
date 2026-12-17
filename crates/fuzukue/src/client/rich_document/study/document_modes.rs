@@ -295,6 +295,11 @@ impl Viewer {
         }
     }
 
+    /// Reopening a Files deck must switch the host surface as well as the editor mode.
+    pub(crate) fn edit_open_slides(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_surface(Surface::Edit, window, cx);
+    }
+
     fn choose_surface(&mut self, target: Surface, window: &mut Window, cx: &mut Context<Self>) {
         if self.modes.task.is_some() || self.deck_busy(cx) {
             return;

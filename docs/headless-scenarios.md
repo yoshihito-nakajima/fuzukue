@@ -20,7 +20,7 @@
 | [chat-scroll-growth](../tests/shots/chat-scroll-growth.json) | history | 5,000 行の会話で末尾追従と履歴閲覧中の位置を検査 |
 | [chat](../tests/shots/chat.json) | chat | 下書きを残したまま承認を拒否。明暗両方の表示を確認 |
 | [chatlinks-missing](../tests/shots/chatlinks-missing.json) | links | リンク先がない場合と未対応のリンクの通知 |
-| [chatlinks](../tests/shots/chatlinks.json) | links | 返信のリンクからファイルと画像をプレビュー |
+| [chatlinks](../tests/shots/chatlinks.json) | links | 返信のリンクから文書と画像をプレビューし、スライド編集と教材を開く |
 | [clipboard-attachment](../tests/shots/clipboard-attachment.json) | attachments | クリップボードの画像を送信し再接続して確認 |
 | [codex-partner](../tests/shots/codex-partner.json) | attachments | 会話のモデルを変更して次のターンの実行結果を確認 |
 | [composer-context](../tests/shots/composer-context.json) | context | 使用率と手動圧縮メニュー、狭い画面での進捗 |

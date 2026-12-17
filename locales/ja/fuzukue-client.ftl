@@ -200,6 +200,7 @@ fuzukue-client-chat-browser-error = リンクを開けませんでした。既�
 fuzukue-client-chat-file-host = このファイルがある環境を選んでください。
 fuzukue-client-chat-file-relative = 基準にするフォルダーが特定できません。接続先のファイルを絶対パスで指定してください。
 fuzukue-client-chat-file-unavailable = ファイルを開けませんでした。接続を確認し、「ファイル」でパスと読み取り権限を確認してください。
+fuzukue-client-chat-slides-open = 別のスライドを開いているか、読み込み中です。「ファイル」で閉じてからもう一度リンクを開いてください。
 fuzukue-client-environment-name = 名前
 fuzukue-client-global-settings = 全体設定
 fuzukue-client-resident = 常駐する
