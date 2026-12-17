@@ -227,6 +227,9 @@ impl Viewer {
                 if let Some(old) = self.modes.pdf.replace(pdf) {
                     old.update(cx, |pdf, cx| pdf.release(window, cx));
                 }
+                if let (Some(deck), Some(pdf)) = (&self.modes.deck, &self.modes.pdf) {
+                    deck.update(cx, |w, _| w.pair_pdf(pdf));
+                }
                 self.modes.mapped_page = None;
                 self.follow_deck(cx);
             }

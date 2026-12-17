@@ -1,0 +1,459 @@
+//! Private, read-only study data. The stage window never renders this layer.
+use super::*;
+use fuzukue_reading::{
+    deck::{read_evidence, Evidence},
+    study::Section,
+};
+use gpui_kit::{KeyDownEvent, RenderImage, ScrollHandle, SharedString, Task};
+use std::sync::Arc;
+
+#[cfg(all(target_os = "macos", feature = "study-window-check"))]
+mod capture;
+mod view;
+#[cfg(all(target_os = "macos", feature = "study-window-check"))]
+pub(super) use capture::capture;
+#[cfg(test)]
+mod tests;
+
+#[cfg(any(test, all(target_os = "macos", feature = "study-window-check")))]
+pub(super) const FIXTURE: &[u8] =
+    include_bytes!("../../../../../../tests/fixtures/study-reader/evidence.slides.json");
+
+pub(super) struct Book {
+    data: Evidence,
+    // Indexed by slide, in stacking order. Rendering does not call for_item.
+    links: Vec<Vec<Link>>,
+    figures: Pictures,
+}
+
+struct Link {
+    item: usize,
+    chip_id: SharedString,
+    badge_id: SharedString,
+    number: SharedString,
+    title: SharedString,
+    description: SharedString,
+}
+
+impl Book {
+    pub(super) fn load(deck: &Deck) -> Result<Option<Self>> {
+        let Some(data) = read_evidence(deck)? else {
+            return Ok(None);
+        };
+        // Same bounded loader as the slide previews, on the import worker.
+        // The reader also bounds the sum of original figure pixels to 24 MP.
+        let mut figures = Pictures::new();
+        for s in data.sections() {
+            if let Some(figure) = data.figure(&s.id) {
+                figures.insert(s.id.clone(), storage::preview(&figure.src, 2560)?);
+            }
+        }
+        let mut book = Self {
+            data,
+            links: Vec::new(),
+            figures,
+        };
+        book.bind(deck);
+        Ok(Some(book))
+    }
+
+    pub(super) fn bind(&mut self, deck: &Deck) {
+        self.links = deck
+            .slides
+            .iter()
+            .map(|slide| {
+                let mut links = Vec::new();
+                for (item, obj) in slide.items.iter().enumerate() {
+                    let sections = self.data.for_item(slide, obj);
+                    if let Some(first) = sections.first() {
+                        let title = if obj.text.trim().is_empty() {
+                            &first.title
+                        } else {
+                            &obj.text
+                        };
+                        let title = title.trim().chars().take(48).collect::<String>();
+                        let number = (links.len() + 1).to_string();
+                        links.push(Link {
+                            item,
+                            chip_id: format!("slides-evidence-item-{item}").into(),
+                            badge_id: format!("slides-evidence-badge-{item}").into(),
+                            description: format!("{number}  {title}").into(),
+                            number: number.into(),
+                            title: title.into(),
+                        });
+                    }
+                }
+                links
+            })
+            .collect();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tab {
+    Figure,
+    Original,
+    Translation,
+    Explanation,
+    Glossary,
+}
+
+impl Tab {
+    const ALL: [Self; 5] = [
+        Self::Figure,
+        Self::Original,
+        Self::Translation,
+        Self::Explanation,
+        Self::Glossary,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Figure => "slides-evidence-figure",
+            Self::Original => "slides-evidence-original",
+            Self::Translation => "slides-evidence-translation",
+            Self::Explanation => "slides-evidence-explanation",
+            Self::Glossary => "slides-evidence-glossary",
+        }
+    }
+}
+
+// Materialize only the chosen section and tab. SharedString clones in GPUI
+// are cheap even for a many-page transcript. Never infer one field from another.
+struct Article {
+    title: SharedString,
+    locator: SharedString,
+    url: SharedString,
+    blocks: Vec<(SharedString, SharedString)>,
+}
+
+impl Article {
+    fn new(data: &Evidence, s: &Section, tab: Tab, locale: Locale) -> Self {
+        let src = &s.source;
+        let missing = locale.text("slides-evidence-absent");
+        let restricted = locale.text("slides-evidence-restricted");
+        let page = src.page.map_or_else(
+            || locale.text("slides-evidence-no-page").to_owned(),
+            |page| format!("p. {page}"),
+        );
+        let mut article = Self {
+            title: format!("{}  ·  {}", s.chapter, s.title).into(),
+            locator: format!("{page}  ·  {}\n{}", src.title, src.location).into(),
+            url: src.url.clone().into(),
+            blocks: Vec::new(),
+        };
+        let mut field = |label: &'static str, text: &str, excerpt: bool| {
+            let value = if excerpt && !s.permits_excerpts() {
+                restricted.into()
+            } else if text.trim().is_empty() {
+                missing.into()
+            } else {
+                SharedString::from(text.to_owned())
+            };
+            article.blocks.push((locale.text(label).into(), value));
+        };
+        match tab {
+            Tab::Figure => {
+                field("slides-evidence-caption", &s.figure, false);
+                if let Some(figure) = data.figure(&s.id) {
+                    field("slides-evidence-image-rights", &figure.rights, false);
+                }
+            }
+            Tab::Original => {
+                field("slides-evidence-original", &src.original, true);
+                field("slides-evidence-quote", &src.quote, true);
+            }
+            Tab::Translation => field("slides-evidence-faithful", &s.translation, true),
+            Tab::Explanation => {
+                field("slides-evidence-explanation", &s.lecture, false);
+                field("slides-evidence-notes", &s.notes, true);
+            }
+            Tab::Glossary => {
+                if data.terms.is_empty() {
+                    field("slides-evidence-glossary", "", false);
+                }
+                for t in &data.terms {
+                    let name = if t.aliases.is_empty() {
+                        t.term.clone()
+                    } else {
+                        format!("{}  ·  {}", t.term, t.aliases.join(" / "))
+                    };
+                    article
+                        .blocks
+                        .push((name.into(), t.definition.clone().into()));
+                }
+            }
+        }
+        article.blocks.push((
+            locale.text("slides-evidence-rights").into(),
+            src.rights.clone().into(),
+        ));
+        article
+    }
+}
+
+enum PdfPreview {
+    Loading { _task: Task<()> },
+    Ready(Arc<gpui_pdf::Document>, Arc<RenderImage>),
+    Unavailable,
+}
+
+pub(super) struct Popup {
+    pub(super) focus: FocusHandle,
+    previous: Option<FocusHandle>,
+    field_scroll: Option<Point<Pixels>>,
+    // For an answer, follow author order. The directory follows study order.
+    ids: Vec<String>,
+    current: usize,
+    position: SharedString,
+    tab: Tab,
+    article: Article,
+    scroll: ScrollHandle,
+    zoom: usize,
+    pdf: Option<PdfPreview>,
+}
+
+impl Popup {
+    fn source_position(current: usize, total: usize) -> SharedString {
+        format!("{} / {total}", current + 1).into()
+    }
+
+    fn id(&self) -> &str {
+        &self.ids[self.current]
+    }
+
+    fn clear_pdf(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        if let Some(PdfPreview::Ready(_, image)) = self.pdf.take() {
+            cx.drop_image(image, window);
+        }
+        self.zoom = 0;
+    }
+}
+
+impl Workspace {
+    pub(crate) fn pair_pdf(&mut self, pdf: &Entity<gpui_pdf::PdfView>) {
+        self.paired_pdf = Some(pdf.downgrade());
+    }
+
+    pub(super) fn release_evidence(&mut self, cx: &mut App) {
+        if let Some(book) = &mut self.model.book {
+            for (_, frame) in book.figures.drain() {
+                cx.drop_image(frame, None);
+            }
+        }
+        if let Some(popup) = &mut self.popup {
+            popup.clear_pdf(None, cx);
+        }
+    }
+
+    fn open_evidence(&mut self, item: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || self.drag.is_some() || self.mode() == Mode::Present {
+            return;
+        }
+        let Some(book) = &self.model.book else { return };
+        if window.has_marked_text(cx)
+            || self
+                .field
+                .as_ref()
+                .is_some_and(|(_, input)| crate::composing(input, window, cx))
+        {
+            self.notice = Some(self.label("ime").into());
+            cx.notify();
+            return;
+        }
+        let slide = self.model.slide();
+        let (ids, current) = if let Some(n) = item {
+            let Some(obj) = slide.items.get(n) else {
+                return;
+            };
+            let sections = book.data.for_item(slide, obj);
+            (
+                sections
+                    .into_iter()
+                    .map(|s| s.id.clone())
+                    .collect::<Vec<_>>(),
+                0,
+            )
+        } else {
+            let sections = book.data.sections();
+            let first = self.model.first().or_else(|| {
+                let link = book.links[self.model.page].first()?;
+                slide.items.get(link.item)
+            });
+            let initial = first
+                .and_then(|obj| {
+                    book.data
+                        .for_item(slide, obj)
+                        .first()
+                        .map(|s| s.id.as_str())
+                })
+                .or_else(|| self.current_section());
+            let current = sections
+                .iter()
+                .position(|s| Some(s.id.as_str()) == initial)
+                .unwrap_or(0);
+            (sections.iter().map(|s| s.id.clone()).collect(), current)
+        };
+        let Some(section) = ids.get(current).and_then(|id| book.data.section(id)) else {
+            return;
+        };
+        let focus = cx.focus_handle();
+        let previous = window.focused(cx);
+        let field_scroll = self
+            .field
+            .as_ref()
+            .map(|(_, input)| input.read(cx).scroll_offset());
+        focus.focus(window, cx);
+        self.popup = Some(Popup {
+            focus,
+            previous,
+            field_scroll,
+            position: Popup::source_position(current, ids.len()),
+            ids,
+            current,
+            tab: Tab::Figure,
+            article: Article::new(&book.data, section, Tab::Figure, self.locale),
+            scroll: ScrollHandle::new(),
+            zoom: 0,
+            pdf: None,
+        });
+        if self.notice.as_deref() == Some(self.label("ime")) {
+            self.notice = None;
+        }
+        cx.notify();
+    }
+
+    fn close_evidence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut popup) = self.popup.take() {
+            popup.clear_pdf(Some(window), cx);
+            if let Some(previous) = popup.previous {
+                previous.focus(window, cx);
+            } else {
+                self.restore_focus(window, cx);
+            }
+            if let (Some((_, input)), Some(offset)) = (&self.field, popup.field_scroll) {
+                input.update(cx, |i, cx| i.set_scroll_offset(offset, cx));
+            }
+            cx.notify();
+        }
+    }
+
+    fn show_evidence(
+        &mut self,
+        source: usize,
+        tab: Tab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(p), Some(book)) = (&mut self.popup, &self.model.book) else {
+            return;
+        };
+        let Some(section) = p.ids.get(source).and_then(|id| book.data.section(id)) else {
+            return;
+        };
+        if p.current == source && p.tab == tab {
+            return;
+        }
+        p.clear_pdf(Some(window), cx);
+        p.scroll.set_offset(Default::default());
+        if p.current != source {
+            p.current = source;
+            p.position = Popup::source_position(source, p.ids.len());
+        }
+        p.tab = tab;
+        p.article = Article::new(&book.data, section, tab, self.locale);
+        cx.notify();
+    }
+
+    // Only use the parsed, unlocked document already held by the normal PDF
+    // pairing. A preview neither navigates that viewer nor resolves a path.
+    fn paired_page(&self, cx: &App) -> Option<(Arc<gpui_pdf::Document>, usize)> {
+        let p = self.popup.as_ref()?;
+        let section = self.model.book.as_ref()?.data.section(p.id())?;
+        let page = section.source.page?.checked_sub(1)? as usize;
+        let pdf = self.paired_pdf.as_ref()?.upgrade()?;
+        let pdf = pdf.read(cx);
+        if pdf.is_locked() || pdf.load_error().is_some() || page >= pdf.page_count() {
+            return None;
+        }
+        Some((pdf.loaded_document()?, page))
+    }
+
+    fn toggle_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = self.paired_page(cx);
+        let Some(p) = &mut self.popup else { return };
+        p.scroll.set_offset(Default::default());
+        p.zoom = 0;
+        if p.pdf.is_some() {
+            p.clear_pdf(Some(window), cx);
+        } else if let Some((doc, page)) = page {
+            p.pdf = Some(PdfPreview::Loading {
+                _task: cx.spawn(async move |workspace, cx| {
+                    let preview = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let frame =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    gpui_pdf::render_page(&doc, page, 2.).ok()
+                                }))
+                                .ok()
+                                .flatten();
+                            frame.map(|image| PdfPreview::Ready(doc, image))
+                        })
+                        .await;
+                    let _ = workspace.update(cx, |this, cx| {
+                        if let Some(p) = &mut this.popup {
+                            p.pdf = Some(preview.unwrap_or(PdfPreview::Unavailable));
+                            cx.notify();
+                        }
+                    });
+                }),
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn evidence_key(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = &self.popup else { return };
+        cx.stop_propagation();
+        let key = &e.keystroke;
+        if key.key == "escape" {
+            self.close_evidence(window, cx);
+            return;
+        }
+        if key.modifiers.platform || key.modifiers.control || key.modifiers.alt {
+            return;
+        }
+        if key.key == "tab" {
+            if key.modifiers.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            if !p.focus.contains_focused(window, cx) {
+                p.focus.focus(window, cx);
+            }
+            return;
+        }
+        let mut offset = p.scroll.offset();
+        let step = p.scroll.bounds().size.height * 0.85;
+        match key.key.as_str() {
+            "up" => offset.y += px(40.),
+            "down" => offset.y -= px(40.),
+            "left" => offset.x += px(48.),
+            "right" => offset.x -= px(48.),
+            "pageup" => offset.y += step,
+            "pagedown" => offset.y -= step,
+            "home" => offset.y = px(0.),
+            "end" => offset.y = -p.scroll.max_offset().y,
+            _ => return,
+        }
+        p.scroll.set_offset(offset);
+        cx.notify();
+    }
+}

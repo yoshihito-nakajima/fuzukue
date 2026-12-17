@@ -130,6 +130,9 @@ impl Viewer {
 
     fn attach_deck(&mut self, deck: Entity<Workspace>, cx: &mut Context<Self>) {
         debug_assert!(self.modes.deck.is_none());
+        if let Some(pdf) = self.primary_pdf() {
+            deck.update(cx, |w, _| w.pair_pdf(pdf));
+        }
         cx.observe(&deck, |this, deck, cx| {
             if this.modes.deck.as_ref() != Some(&deck) {
                 return;
@@ -169,6 +172,9 @@ impl Viewer {
 
     fn follow_deck(&mut self, cx: &mut Context<Self>) {
         let Some(deck) = &self.modes.deck else { return };
+        if deck.read(cx).busy() {
+            return;
+        }
         let section = deck.read(cx).current_section().map(str::to_owned);
         let page = deck.read(cx).pdf_page();
         if let Some(id) = section.filter(|id| self.study_section_id() != Some(id)) {

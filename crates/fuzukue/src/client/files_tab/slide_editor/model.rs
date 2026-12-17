@@ -1,4 +1,4 @@
-use super::new_id;
+use super::{evidence::Book, new_id};
 use anyhow::{ensure, Result};
 use fuzukue_reading::deck::{Alignment, Deck, Editor, Item, Slide, HEIGHT, WIDTH};
 use std::collections::HashMap;
@@ -54,6 +54,7 @@ pub(super) enum Action {
 
 pub(super) struct Model {
     pub editor: Editor,
+    pub book: Option<Book>,
     pub page: usize,
     pub selected: Vec<usize>,
     pub dirty: bool,
@@ -137,6 +138,7 @@ impl Model {
     pub fn new(deck: Deck, dirty: bool) -> Result<Self> {
         ensure!(!deck.slides.is_empty(), "No slides");
         Ok(Self {
+            book: Book::load(&deck)?,
             editor: Editor::new(deck)?,
             page: 0,
             selected: vec![],
@@ -146,6 +148,14 @@ impl Model {
     }
     pub fn deck(&self) -> &Deck {
         self.editor.deck()
+    }
+    // The editor validates bindings on every transaction. Desktop commands
+    // never replace the embedded study or figures, only the items referencing
+    // them. Reindex after structural changes, outside render and text input.
+    pub fn rebind(&mut self) {
+        if let Some(book) = &mut self.book {
+            book.bind(self.editor.deck());
+        }
     }
     pub fn slide(&self) -> &Slide {
         &self.deck().slides[self.page]
@@ -233,12 +243,16 @@ impl Model {
             }
             Ok(())
         })?;
+        if field == Field::Text {
+            self.rebind();
+        }
         self.dirty = true;
         Ok(())
     }
     pub fn insert(&mut self, item: Item) -> Result<()> {
         let id = self.slide().id.clone();
         self.editor.add_item(&id, item)?;
+        self.rebind();
         self.selected = vec![self.slide().items.len() - 1];
         self.dirty = true;
         Ok(())
@@ -269,6 +283,7 @@ impl Model {
             check(deck)
         })?;
         self.selected = (start..end).collect();
+        self.rebind();
         self.dirty = true;
         Ok(())
     }
@@ -473,6 +488,12 @@ impl Model {
                 });
                 self.editor.crop(&id, &item.id.clone(), crop)?;
             }
+        }
+        if matches!(
+            action,
+            Add | Duplicate | Remove | Shift(_) | Undo | Redo | Delete | Front
+        ) {
+            self.rebind();
         }
         self.dirty = true;
         Ok(())

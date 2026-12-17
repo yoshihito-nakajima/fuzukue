@@ -52,14 +52,14 @@ pub(crate) fn capture<V: gpui_kit::Render + 'static>(
     })
 }
 
-pub(super) enum Frame {
+pub(crate) enum Frame {
     Wait,
     Here,
     #[cfg(feature = "study-window-check")]
     Stage(gpui_kit::AnyWindowHandle),
 }
 
-pub(super) fn capture_flow<V: gpui_kit::Render + 'static>(
+pub(crate) fn capture_flow<V: gpui_kit::Render + 'static>(
     png: PathBuf,
     build: impl FnOnce(&mut gpui_kit::Context<V>) -> V + 'static,
     mut step: impl FnMut(&gpui_kit::Entity<V>, &mut gpui_kit::Window, &mut gpui_kit::App) -> Result<Frame>

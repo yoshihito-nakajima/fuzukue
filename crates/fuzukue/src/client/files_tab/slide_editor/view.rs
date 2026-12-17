@@ -47,7 +47,7 @@ impl Workspace {
     fn tool_enabled(&self, tool: Tool) -> bool {
         use Action::*;
         let selecting = self.field.is_none() && self.drag.is_none();
-        !self.busy
+        !self.busy()
             && self.mode() == Mode::Edit
             && match tool {
                 Tool::PasteObjects => selecting && self.model.can_paste(),
@@ -257,10 +257,10 @@ impl Workspace {
                 label,
                 label,
                 Some(showing_slides && self.mode() == mode),
-                !self.busy,
+                !self.busy(),
                 cx,
             )
-            .when(!self.busy, |button| {
+            .when(!self.busy(), |button| {
                 button.on_click(move |event, window, cx| {
                     if event.standard_click() {
                         choose(mode, window, cx);
@@ -278,7 +278,7 @@ impl Workspace {
             self.label("back"),
             self.label("back"),
             None,
-            !self.busy,
+            !self.busy(),
             cx,
         )
         .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
@@ -371,6 +371,7 @@ impl Workspace {
                     ),
             )
             .children(self.status(cx))
+            .children(self.evidence_bar(cx))
             .child(self.stage(false, cx))
             .into_any_element()
     }
@@ -804,7 +805,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.mode() != Mode::Edit {
+        if self.mode() != Mode::Edit || self.busy() {
             return;
         }
         cx.stop_propagation();
@@ -1047,6 +1048,9 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, w, cx| {
+                    if this.popup.is_some() {
+                        return;
+                    }
                     if !editing || this.mode() != Mode::Edit {
                         this.focus.focus(w, cx);
                         return;
@@ -1061,11 +1065,15 @@ impl Workspace {
                     cx.notify();
                 }),
             )
-            .child(slide)
+            .child(self.evidence_badges(slide, f, cx))
             .into_any_element()
     }
 
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.popup.is_some() {
+            self.evidence_key(e, w, cx);
+            return;
+        }
         use Action::*;
         let k = &e.keystroke;
         let mods = k.modifiers;
@@ -1141,7 +1149,7 @@ impl gpui_kit::Render for Workspace {
             .child(self.measure(false, cx))
             .when(!self.embedded, |view| view.child(self.mode_strip(cx)));
         if self.mode() == Mode::Read {
-            return root.child(self.reader(cx));
+            return root.child(self.reader(cx)).children(self.evidence_popup(cx));
         }
         let compact = self.width < 640.;
         let show = self.width >= 900. || self.panel;
@@ -1195,6 +1203,7 @@ impl gpui_kit::Render for Workspace {
         .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
         .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
         .child(self.ribbon(cx))
+        .children(self.evidence_bar(cx))
         .when(compact, |v| v.child(self.rail(true, cx)))
         .child(
             h_flex()
@@ -1216,5 +1225,6 @@ impl gpui_kit::Render for Workspace {
                 .when(locked, |d| d.child(div().child(self.label("warning"))))
                 .child(self.label("private")),
         )
+        .children(self.evidence_popup(cx))
     }
 }

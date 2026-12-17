@@ -1,4 +1,5 @@
 //! Native private slides within each Files pane.
+mod evidence;
 mod model;
 mod modes;
 mod storage;
@@ -495,6 +496,8 @@ pub(crate) struct Workspace {
     launch_pending: bool,
     embedded: bool,
     focus_on_open: bool,
+    popup: Option<evidence::Popup>,
+    paired_pdf: Option<gpui_kit::WeakEntity<gpui_pdf::PdfView>>,
     drag: Option<Drag>,
     area: [f32; 2],
     width: f32,
@@ -513,6 +516,7 @@ impl Workspace {
     fn new(Loaded(model, pictures, saved): Loaded, locale: Locale, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| {
             this.replace_pictures(Pictures::new(), None, cx);
+            this.release_evidence(cx);
         })
         .detach();
         Self {
@@ -528,6 +532,8 @@ impl Workspace {
             launch_pending: false,
             embedded: false,
             focus_on_open: true,
+            popup: None,
+            paired_pdf: None,
             drag: None,
             area: [480., 270.],
             width: 0.,
@@ -607,7 +613,7 @@ impl Workspace {
     }
 
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        ensure!(!self.busy, "{}", self.label("loading"));
+        ensure!(!self.busy(), "{}", self.label("loading"));
         if let Some(paused) = self.paused.as_mut().filter(|edit| edit.field.is_some()) {
             let (field, input) = paused.field.as_ref().unwrap();
             ensure!(
@@ -740,6 +746,7 @@ impl Workspace {
                             *current = deck;
                             Ok(())
                         })?;
+                        this.model.rebind();
                         this.model.dirty = true;
                         this.model.selected.clear();
                         this.model
@@ -813,7 +820,7 @@ impl Workspace {
     }
 
     pub(crate) fn exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy() {
             return;
         }
         if self.mode() == Mode::Present {
@@ -851,6 +858,10 @@ impl Workspace {
 
 #[cfg(all(target_os = "macos", any(test, feature = "study-window-check")))]
 pub(crate) fn capture(png: std::path::PathBuf) -> Result<()> {
+    #[cfg(feature = "study-window-check")]
+    if let Ok(scene) = std::env::var("FUZUKUE_SHOT_SLIDES_EVIDENCE") {
+        return evidence::capture(png, scene);
+    }
     let mut loaded = Loaded::new(
         storage::import(
             "tide.slides.json",

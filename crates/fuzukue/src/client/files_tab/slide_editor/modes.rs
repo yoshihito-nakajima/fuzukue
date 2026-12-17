@@ -78,7 +78,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.busy {
+        if self.busy() {
             return false;
         }
         if self.mode() == mode {
@@ -147,6 +147,9 @@ impl Workspace {
 
     pub(crate) fn tab_focus(&self, cx: &App) -> FocusHandle {
         use gpui_kit::Focusable as _;
+        if let Some(popup) = &self.popup {
+            return popup.focus.clone();
+        }
         if self.mode() == Mode::Edit {
             if let Some((_, input)) = &self.field {
                 return input.read(cx).focus_handle(cx);
@@ -156,6 +159,10 @@ impl Workspace {
     }
 
     pub(super) fn restore_focus(&self, window: &mut Window, cx: &mut App) {
+        if let Some(popup) = &self.popup {
+            popup.focus.focus(window, cx);
+            return;
+        }
         if self.mode == Mode::Edit {
             if let Some((_, input)) = &self.field {
                 input.update(cx, |input, cx| input.focus(window, cx));
@@ -175,7 +182,7 @@ impl Workspace {
     }
 
     pub(crate) fn busy(&self) -> bool {
-        self.busy
+        self.busy || self.popup.is_some()
     }
 
     fn source_page(slide: &Slide) -> Option<usize> {
@@ -259,7 +266,7 @@ impl Workspace {
     }
 
     pub(super) fn visit(&mut self, page: usize, cx: &mut Context<Self>) -> bool {
-        if self.busy || page >= self.model.deck().slides.len() {
+        if self.busy() || page >= self.model.deck().slides.len() {
             return false;
         }
         if page == self.model.page {

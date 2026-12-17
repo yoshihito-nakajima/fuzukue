@@ -12,7 +12,7 @@ fn sample() -> Result<Model> {
 }
 
 #[cfg(target_os = "macos")]
-fn chat_deck() -> DocumentFile {
+pub(super) fn chat_deck() -> DocumentFile {
     DocumentFile {
         id: "host-deck".into(),
         locator: fuzukue_server_protocol::DocumentLocator {
@@ -24,7 +24,7 @@ fn chat_deck() -> DocumentFile {
 }
 
 #[cfg(target_os = "macos")]
-fn isolated_files_tab(window: &mut Window, cx: &mut App) -> Entity<FilesTab> {
+pub(super) fn isolated_files_tab(window: &mut Window, cx: &mut App) -> Entity<FilesTab> {
     cx.new(|cx| {
         FilesTab::new(
             gpui_kit::WeakEntity::new_invalid(),

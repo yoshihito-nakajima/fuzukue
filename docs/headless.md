@@ -109,7 +109,7 @@ Windows 実機では、隔離した接続先で Tab、Enter、矢印キー、Esc
 
 `bash scripts/shot.sh tests/shots/chatlinks.json` では、架空の「庭 1.slides.json」を一覧で選ばずに開き、編集、別の資料と欠落時の保護、「資料」から同じリンクで「編集」に戻って取り消し、狭幅表示を検査します。「庭 1.study.md」は教材の操作列が出ることを確認します。
 
-Mac と Windows 実機では、隔離した接続先に [庭のスライド](../tests/fixtures/study-reader/pages.slides.json) と [教材](../tests/fixtures/study-reader/garden.study.md) を上記の名前で置き、通常幅と幅 420 px 程度のペインで同じ操作を確認します。Mac はクリックと ⌘Z、Windows はタッチと Ctrl+Z、150% 表示も試します。日本語の入力途中での再表示、読み込み中のリンク切り替え、権限のないリンクで編集中の内容が残ること、保存先の選択をキャンセルしてから別名保存しても原本が変わらないことを確認します。
+Mac と Windows 実機では、隔離した接続先に [根拠付きのスライド](../tests/fixtures/study-reader/evidence.slides.json) と [教材](../tests/fixtures/study-reader/garden.study.md) を上記の名前で置き、通常幅と幅 420 px 程度のペインで同じ操作を確認します。Mac はクリックと ⌘Z、Windows はタッチと Ctrl+Z、150% 表示も試します。日本語の入力途中での再表示、読み込み中のリンク切り替え、権限のないリンクで編集中の内容が残ること、保存先の選択をキャンセルしてから別名保存しても原本が変わらないことを確認します。
 
 HTTP と HTTPS は隔離した PATH の `xdg-open` に渡った引数を検査します。実際のブラウザーは起動しません。右クリックとドラッグ選択で開かないことを検査し、選択中の画面を `chat-link-selection.png` に撮影します。未対応のリンクとブラウザー起動失敗の案内は `chat-link-unsupported.png` と `chat-link-browser-error.png` で確認できます。Windows 実機では既定ブラウザーの起動、タッチの長押し、複数環境の選択、別端末からの認証接続で同じホストのファイルが表示されることを確認します。
 
@@ -198,6 +198,46 @@ Windows 実機では [スライド編集](slide-editor.md) のサンプルで次
 - 日本語 IME の変換候補の位置、変換中の Ctrl+S 抑止、確定、ノート、ペンとタッチの操作。
 - 元原稿のソース編集と自分用コピーの分離、PDF 背景、自分の端末で選んだ大きな PNG、日本語名での保存、競合、再オープン、未保存時の終了確認。
 - ホストのパスを端末で解決しないこと、リンクを押す前に外部に移動しないこと、既存の書き出し先が変化しないこと。PDF と PowerPoint で文字、図、ノートの有無とリンクを確認し、Beamer の画像と復元用コメントを確認します。
+
+### スライドの根拠
+
+[青波湾の架空の実習](../tests/fixtures/study-reader/evidence.slides.json) は 2 枚です。図はリポジトリ内の合成図 `tide-bars.png` を収録しています。Linux のチャットリンク検証は、この資料を「庭 1.slides.json」としてコピーし、通常の返信リンクから右ペインの編集を開きます。
+
+```sh
+bash scripts/shot.sh --check-deps
+for lang in ja en; do
+  FUZUKUE_HARNESS_LANG="$lang" CARGO_NET_OFFLINE=true \
+    bash scripts/shot.sh tests/shots/chatlinks.json "/tmp/chat-evidence-$lang"
+done
+```
+
+`chat-link-evidence` は項目 1 の図、`-missing` は同じ回答の次の出典で未収録の対訳、`-restricted` は項目 2 の原文の収録制限です。`-read` は資料モードの解説と注記、`-narrow` は狭幅での用語集です。隔離したブラウザーのログに教材のリンクが増えないことも検査します。
+
+macOS の GUI セッションでは通常のクライアント設定やサーバーを使わず、同じ資料を直接開けます。以下は 1 回のオフラインビルドを使い回す例です。各画像には新しい出力名を指定します。
+
+```sh
+output=$(mktemp -d)
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/crates/fuzukue/target}"
+cargo build --manifest-path crates/fuzukue/Cargo.toml --locked --offline \
+  --features study-window-check --bin fuzukue-client
+for lang in ja en; do
+  for scene in edit read figure zoom original translation explanation glossary second restricted present return; do
+    FUZUKUE_SHOT_SLIDES=1 FUZUKUE_HARNESS_LANG="$lang" FUZUKUE_SHOT_SLIDES_EVIDENCE="$scene" \
+      "$CARGO_TARGET_DIR/debug/fuzukue-client" --study-window-check "$output/$lang-$scene.png"
+  done
+  for scene in edit read figure explanation glossary; do
+    FUZUKUE_SHOT_SLIDES=1 FUZUKUE_HARNESS_LANG="$lang" FUZUKUE_SHOT_SLIDES_NARROW=1 \
+      FUZUKUE_SHOT_SLIDES_EVIDENCE="$scene" "$CARGO_TARGET_DIR/debug/fuzukue-client" \
+      --study-window-check "$output/$lang-$scene-narrow.png"
+  done
+done
+```
+
+Mac と Windows 実機で [根拠を読む操作](slide-editor.md#回答の根拠を読む) を日本語と英語、通常幅と幅 420 px で確認します。Windows は 100%、150%、200% でマウス、ペン、タッチ、Mac はトラックパッドとキーボードも試します。
+
+- 項目本体の選択とドラッグ、青い番号での別々の出典の表示、上部の Tab と Enter、折り返したタブ、拡大と縦横スクロール、出典の切り替え、用語の別名と定義を確認します。
+- 日本語 IME の変換中は候補と入力を保ち、確定後に開きます。ポップアップ内の矢印・削除・取り消し・保存で原稿が変化しないこと、閉じるボタンと Esc で元の選択、入力位置、スクロール、履歴に戻ることを確認します。別名保存後も 2 枚で、再度同じ出典を開けることを確認します。
+- PDF 未指定時と、合成 PDF を「PDF」で明示的に選んだ後を比較します。2 件目の出典から 2 ページ目をプレビューし、元の PDF の位置が動かないことを確認します。発表中に番号・原文・注記・発表者ノートが出ないこと、Esc 後の復帰を確認します。
 
 ## Linux の準備
 

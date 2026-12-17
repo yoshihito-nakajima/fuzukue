@@ -1,0 +1,210 @@
+{
+  "version": 1,
+  "title": "青波湾の朝  ·  Morning tide",
+  "slides": [
+    {
+      "id": "observations",
+      "title": "01  東西の桟橋",
+      "notes": "PRIVATE STAGE SENTINEL",
+      "background": "#F8FAFC",
+      "items": [
+        {
+          "id": "difference",
+          "kind": "text",
+          "x": 68,
+          "y": 175,
+          "w": 758,
+          "h": 88,
+          "font_size": 35,
+          "color": "#115E85",
+          "text": "東は西より 24 cm 高かった。",
+          "evidence_sections": [
+            "chart",
+            "method"
+          ]
+        },
+        {
+          "id": "limits",
+          "kind": "text",
+          "x": 68,
+          "y": 302,
+          "w": 758,
+          "h": 88,
+          "font_size": 34,
+          "color": "#0F766E",
+          "text": "一度の観測で満潮の時刻は決まらない。",
+          "evidence_sections": [
+            "peak"
+          ]
+        },
+        {
+          "id": "question",
+          "kind": "text",
+          "x": 68,
+          "y": 65,
+          "w": 758,
+          "h": 88,
+          "font_size": 41,
+          "color": "#142C46",
+          "text": "同時刻の水位から何がわかる？",
+          "bold": true
+        },
+        {
+          "id": "legend",
+          "kind": "text",
+          "x": 68,
+          "y": 443,
+          "w": 758,
+          "h": 88,
+          "font_size": 19,
+          "color": "#475569",
+          "text": "01    青波湾   •   09:00    /    Fictional field class",
+          "bold": true
+        }
+      ]
+    },
+    {
+      "id": "method",
+      "title": "02  比較条件",
+      "background": "#F8FAFC",
+      "study": {
+        "section": "method",
+        "page": 2
+      },
+      "items": [
+        {
+          "id": "repeat",
+          "kind": "text",
+          "x": 68,
+          "y": 194,
+          "w": 758,
+          "h": 88,
+          "font_size": 35,
+          "color": "#0F766E",
+          "text": "同じ基準面を使い、時刻をそろえる。",
+          "bold": true
+        },
+        {
+          "id": "question",
+          "kind": "text",
+          "x": 68,
+          "y": 62,
+          "w": 758,
+          "h": 88,
+          "font_size": 41,
+          "color": "#142C46",
+          "text": "次の観測を計画する",
+          "bold": true
+        },
+        {
+          "id": "check",
+          "kind": "text",
+          "x": 68,
+          "y": 318,
+          "w": 758,
+          "h": 88,
+          "font_size": 33,
+          "color": "#115E85",
+          "text": "満潮を挟むまで両地点で記録を続ける。",
+          "evidence_sections": [
+            "peak",
+            "chart"
+          ]
+        },
+        {
+          "id": "legend",
+          "kind": "text",
+          "x": 68,
+          "y": 443,
+          "w": 758,
+          "h": 88,
+          "font_size": 19,
+          "color": "#475569",
+          "text": "02    青波湾   •   Field methods",
+          "bold": true
+        }
+      ]
+    }
+  ],
+  "evidence_study": {
+    "version": 1,
+    "id": "blue-bay",
+    "title": "青波湾の観測実習",
+    "terms": [
+      {
+        "term": "潮位",
+        "aliases": [
+          "水位",
+          "water level"
+        ],
+        "definition": "基準面から海面までの高さ。ここでは cm で表す。"
+      },
+      {
+        "term": "基準面",
+        "aliases": [
+          "datum"
+        ],
+        "definition": "高さのゼロとして扱う面。観測点をまたいで水位を比べるときにそろえる。"
+      },
+      {
+        "term": "満潮",
+        "aliases": [
+          "high tide"
+        ],
+        "definition": "潮の満ち引きで海面が最も高くなる時。"
+      }
+    ],
+    "sections": [
+      {
+        "id": "chart",
+        "chapter": "01  観測",
+        "title": "東西の水位差",
+        "source": {
+          "title": "Blue Bay Field Notes (synthetic)",
+          "location": "Figure 1  ·  Morning readings",
+          "page": 1,
+          "url": "https://example.invalid/blue-bay/chart",
+          "rights": "原文・訳文の収録可（架空の観測教材）",
+          "original": "At 09:00 the water level was 76 cm at the east pier and 52 cm at the west pier. Both readings used the same datum.",
+          "quote": "Both readings used the same datum."
+        },
+        "figure": "図1　9 時の潮位。左の青は東桟橋 76 cm、右の緑は西桟橋 52 cm。棒は共通のゼロからの高さを示す。",
+        "translation": "9 時の水位は東桟橋で 76 cm、西桟橋で 52 cm だった。両方の測定に同じ基準面を用いた。",
+        "lecture": "図を読むときは、まず左右の棒が表す場所と単位を確かめよう。横に並んだ棒は別の観測点で、時刻の変化を示してはいない。\n\n東から西を引くと 76 − 52 = 24 cm。差が正なので、この時刻には東のほうが高い。引く順番を逆にすると符号も逆になる。高さを比べるときは基準面を、変化を調べるときは観測時刻をそろえよう。",
+        "notes": "観測班の注記　この図は練習用。実際の潮汐予報には使わない。"
+      },
+      {
+        "id": "method",
+        "chapter": "02  方法",
+        "title": "基準面と観測時刻",
+        "source": {
+          "title": "Blue Bay Field Manual (synthetic)",
+          "location": "Protocol 2, step 3",
+          "page": 2,
+          "url": "https://example.invalid/blue-bay/method",
+          "rights": "原文・訳文の収録可（架空の観測教材）",
+          "original": "Read both gauges on the hour. Use the common zero mark and record the unit next to each reading."
+        },
+        "lecture": "二つの物差しのゼロが違うと、そのずれまで水位差に含まれる。物差しを読み始める前に同じ基準面からの高さであることを確かめよう。"
+      },
+      {
+        "id": "peak",
+        "chapter": "03  推論",
+        "title": "時刻を推定するには",
+        "source": {
+          "title": "青波湾の実習日誌（架空）",
+          "location": "観測計画の欄",
+          "rights": "書誌のみ。本文・図版は収録不可。"
+        },
+        "lecture": "満潮の時刻は未確認。9 時の二つの測定値だけから、前後の海面の高さはわからない。\n\n次回は同じ地点で時間を変えて記録し、増加から減少に転じた範囲を探そう。"
+      }
+    ]
+  },
+  "evidence_figures": {
+    "chart": {
+      "src": "data:image/png;base64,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",
+      "rights": "合成図  ·  tide-bars.png（架空の授業用）",
+      "permitted": true
+    }
+  }
+}

@@ -228,7 +228,7 @@ pub(super) fn pictures(deck: &Deck, mut previous: Pictures) -> Result<Pictures> 
         }
         let frame = match previous.remove(&i.src) {
             Some(frame) => frame,
-            None => preview(&i.src)?,
+            None => preview(&i.src, 1280)?,
         };
         let size = frame.size(0);
         pixels += u64::from(u32::from(size.width)) * u64::from(u32::from(size.height));
@@ -238,11 +238,11 @@ pub(super) fn pictures(deck: &Deck, mut previous: Pictures) -> Result<Pictures> 
     Ok(cache)
 }
 
-fn preview(src: &str) -> Result<Arc<RenderImage>> {
+pub(super) fn preview(src: &str, bound: u32) -> Result<Arc<RenderImage>> {
     let bytes = STANDARD.decode(src.split_once(',').context("Missing image")?.1)?;
     let image = image::load_from_memory(&bytes)?;
-    let mut frame = if image.width().max(image.height()) > 1280 {
-        image.thumbnail(1280, 1280).to_rgba8()
+    let mut frame = if image.width().max(image.height()) > bound {
+        image.thumbnail(bound, bound).to_rgba8()
     } else {
         image.into_rgba8()
     };
