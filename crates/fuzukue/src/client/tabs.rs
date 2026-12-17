@@ -47,6 +47,11 @@ pub(super) struct Tab {
 }
 
 impl Tab {
+    pub(super) fn dockable(&self) -> bool {
+        self.viewer.is_some() && self.document.as_ref()
+            .is_some_and(|doc| DocumentFile::from(doc).opens_in_reader())
+    }
+
     pub(super) fn has_unsaved_changes(&self, cx: &Context<Client>) -> bool {
         self.memo.as_ref().is_some_and(|memo| memo.dirty(cx))
             || self.viewer.as_ref().is_some_and(|viewer| viewer.read(cx).has_unsaved_changes(cx) || viewer.read(cx).deck_protected(cx))
@@ -664,6 +669,13 @@ impl Client {
             }
         }
         self.active_tab = index;
+        // A document can now outlive its companion conversation. Never transfer
+        // the live draft or subscription to a different opening on refresh.
+        if self.selected_opening.as_ref().is_some_and(|opening| {
+            !self.tabs.iter().any(|tab| &tab.opening == opening)
+        }) {
+            self.clear_conversation();
+        }
         if let Some(index) = focused {
             self.focus_tab_with_page(index, first_page, window, cx);
         } else if let Some(index) = index.filter(|_| !self.files_panes.main_active) {
@@ -675,7 +687,7 @@ impl Client {
                     self.select(thread_id.clone(), opening.clone(), None, window, cx);
                 }
             }
-        } else {
+        } else if !self.files_panes.main_active {
             self.clear_conversation();
         }
     }
@@ -726,13 +738,23 @@ impl Client {
         }
         self.active_tab = Some(index);
         let opening = self.tabs[index].opening.clone();
+        self.dock.prefer_right = false;
         match &opening.target {
             EditorTabTarget::Conversation { thread_id } => {
+                if self.dock.document_only() && self.right_area == Some(RightArea::Files)
+                    && self.files_panes.displayed_slides(super::files_tab::Pane::Right, cx).is_some()
+                {
+                    self.select_right_area(None, cx);
+                }
                 self.select(thread_id.clone(), opening.clone(), page, window, cx);
                 self.drafts[thread_id].input.read(cx).focus_handle(cx).focus(window, cx);
             }
             EditorTabTarget::Document { .. } => {
-                self.clear_conversation();
+                if !self.tabs[index].dockable() {
+                    self.clear_conversation();
+                } else {
+                    self.chat_link_task = None;
+                }
                 let tab = &self.tabs[index];
                 let focus = self.active_method(cx).map(|view| view.read(cx).focus())
                     .or_else(|| tab.literature.as_ref().map(|view| view.read(cx).focus(cx)))
@@ -782,11 +804,13 @@ impl Client {
         if let Some(viewer) = self.tabs.remove(index).viewer {
             viewer.update(cx, |viewer, cx| viewer.release_tab(window, cx));
         }
+        if self.selected_opening.as_ref() == Some(opening) {
+            self.clear_conversation();
+        }
         cx.notify();
         let active = self.active_tab?;
         if active == index {
             self.active_tab = None;
-            self.clear_conversation();
             return Some(index);
         }
         if active > index {

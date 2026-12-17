@@ -168,10 +168,51 @@ impl Runner {
         self.capture(cx, "chat-link-evidence-narrow.png")?;
         self.key(cx, "escape")?;
         self.resize_scenario(cx, 1280., 900.).await?;
+        // Leave an unsaved edit in Files while the study and PDF take the top pane.
+        self.click(cx, "slides-object-0")?;
+        self.key(cx, "ctrl-d")?;
+        self.wait_visible(cx, "slides-grip-4").await?;
         self.link_gesture(cx, 3, Gesture::Mouse(MouseButton::Left))?;
         self.wait_visible(cx, "study-modes").await?;
         self.assert_visible(cx, "slides-strip", true)?;
         self.capture(cx, "chat-link-study.png")?;
+        let (thread, input) = self.update(cx, |view, window, cx| {
+            let thread = view.selected.clone().context("Study lost the chat")?;
+            let input = view.drafts[&thread].input.clone();
+            input.update(cx, |draft, cx| draft.set_value("Garden notes", window, cx));
+            Ok::<_, anyhow::Error>((thread, input))
+        })??;
+        self.click(cx, "document-dock-below")?;
+        self.wait_visible(cx, "document-dock-chat").await?;
+        self.assert_visible(cx, "slides-strip", false)?;
+        self.link_rows(cx, &["[Garden PDF](./garden.pdf)".into()])?;
+        self.capture(cx, "document-dock-study.png")?;
+        self.link_gesture(cx, 0, Gesture::Mouse(MouseButton::Left))?;
+        self.wait_visible(cx, "pdf-page-image-0").await?;
+        self.capture(cx, "document-dock-pdf.png")?;
+        self.link_rows(cx, &["[Garden slides](./%E5%BA%AD%201.slides.json)".into()])?;
+        self.link_gesture(cx, 0, Gesture::Mouse(MouseButton::Left))?;
+        self.wait_visible(cx, "slides-grip-4").await?;
+        self.update(cx, |view, window, cx| {
+            let work = window.shot_element_bounds("document-dock-work").context("Missing top pane")?;
+            let chat = window.shot_element_bounds("document-dock-chat").context("Missing chat")?;
+            ensure!(work.size.width > px(620.) && work.size.width == chat.size.width && work.bottom() < chat.top());
+            ensure!(view.selected.as_ref() == Some(&thread) && view.drafts[&thread].input == input);
+            ensure!(input.read(cx).value().as_ref() == "Garden notes");
+            Ok::<_, anyhow::Error>(())
+        })??;
+        self.capture(cx, "document-dock-slides.png")?;
+        self.click(cx, "document-dock-history")?;
+        self.assert_visible(cx, "history", false)?;
+        self.assert_visible(cx, "chat-composer", true)?;
+        self.resize_scenario(cx, 420., 780.).await?;
+        self.capture(cx, "document-dock-input.png")?;
+        self.click(cx, "document-dock-only")?;
+        self.assert_visible(cx, "chat-composer", false)?;
+        self.capture(cx, "document-dock-only.png")?;
+        self.click(cx, "document-dock-restore")?;
+        self.click(cx, "document-dock-history")?;
+        self.wait_visible(cx, "history").await?;
         ensure!(
             fs::read_to_string(log)?
                 == format!("{HTTP}\n{HTTPS}\nhttps://example.invalid/failure\n"),

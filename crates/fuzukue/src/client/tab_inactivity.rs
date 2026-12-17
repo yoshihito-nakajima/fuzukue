@@ -88,8 +88,20 @@ impl Client {
     }
 
     pub(super) fn record_active_tab_use(&mut self, cx: &mut Context<Self>) {
+        if self.inactivity.window.is_none() { return; }
+        if self.dock.chat_visible {
+            if let Some(index) = self.selected_opening.as_ref()
+                .and_then(|opening| self.tabs.iter().position(|tab| &tab.opening == opening))
+            {
+                self.record_tab_use(index, cx);
+            }
+        }
         if self.files_panes.main_active { return; }
         let Some(index) = self.active_tab else { return };
+        self.record_tab_use(index, cx);
+    }
+
+    fn record_tab_use(&mut self, index: usize, cx: &mut Context<Self>) {
         let tab = &mut self.tabs[index];
         if tab
             .last_activity
@@ -124,7 +136,9 @@ impl Client {
         // must record use on the server before it can become active.
         tabs.into_iter()
             .filter(|opening| {
-                if active == Some(&opening.target) {
+                if active == Some(&opening.target)
+                    || (self.dock.chat_visible && self.selected_opening.as_ref() == Some(opening))
+                {
                     return false;
                 }
                 !self

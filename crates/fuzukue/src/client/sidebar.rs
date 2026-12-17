@@ -66,8 +66,13 @@ struct ResizeDrag {
 }
 
 impl Sidebar {
+    #[cfg(all(target_os = "linux", feature = "headless-shot"))]
     pub(super) fn load() -> Self {
-        let mut preferences: Preferences = std::fs::read(Self::path()).ok()
+        Self::load_from(&super::client_state_dir())
+    }
+
+    pub(super) fn load_from(profile: &std::path::Path) -> Self {
+        let mut preferences: Preferences = std::fs::read(profile.join("sidebar.json")).ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         preferences.width = preferences.width.clamp(MIN_WIDTH, MAX_WIDTH);

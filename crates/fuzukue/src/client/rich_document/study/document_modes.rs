@@ -54,6 +54,41 @@ pub(in crate::rich_document) struct Connection {
 }
 
 impl Viewer {
+    pub(crate) fn set_chat_below(&mut self, below: bool, cx: &mut Context<Self>) {
+        self.chat_below = below;
+        if let Some(deck) = &self.modes.deck {
+            deck.update(cx, |w, cx| {
+                w.chat_below = below;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    #[cfg(all(target_os = "macos", any(test, feature = "study-window-check")))]
+    pub(crate) fn dock_fixture(
+        file: DocumentFile, locale: Locale, window: &mut Window, cx: &mut Context<Self>,
+    ) -> Self {
+        if file.locator.relative_path.ends_with(".study.md") {
+            let source = include_str!("../../../../../../tests/fixtures/study-reader/garden-pdf.study.md");
+            return Self::from_source(file.locator.relative_path.into(), px(0.), source.into());
+        }
+        let pages = include_str!("../../../../../../tests/fixtures/study-reader/pages.slides.json");
+        let mut viewer = Self::remote("127.0.0.1:1".parse().unwrap(), file, locale, px(0.));
+        viewer.apply_pair(Pair::Pdf(fuzukue_reading::deck_export::pdf(pages).unwrap()), window, cx).unwrap();
+        viewer.remote.as_mut().unwrap().pdf = viewer.modes.pdf.take();
+        viewer
+    }
+
+    #[cfg(all(target_os = "macos", feature = "study-window-check"))]
+    pub(crate) fn dock_ready(&self, window: &Window, cx: &App) -> bool {
+        if let Some(deck) = &self.modes.deck {
+            return deck.read(cx).layout_ready();
+        }
+        self.remote_pdf().is_some_and(|pdf| pdf.read(cx).page_ready(0))
+            || self.study.as_ref().is_some_and(|s| s.panes_ready(self.reader_wide(window)))
+    }
+
     pub(crate) fn for_slides(
         deck: Entity<Workspace>,
         locale: Locale,
@@ -130,6 +165,9 @@ impl Viewer {
 
     fn attach_deck(&mut self, deck: Entity<Workspace>, cx: &mut Context<Self>) {
         debug_assert!(self.modes.deck.is_none());
+        if self.chat_below {
+            deck.update(cx, |w, _| w.chat_below = true);
+        }
         if let Some(pdf) = self.primary_pdf() {
             deck.update(cx, |w, _| w.pair_pdf(pdf));
         }
