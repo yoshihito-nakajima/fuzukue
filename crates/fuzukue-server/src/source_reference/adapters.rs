@@ -76,6 +76,18 @@ fn card(
     locator: &SourceLocator,
     excerpt: bool,
 ) -> Lookup<Selection> {
+    let card = parse_card(kind, path, text)?;
+    card_section(kind, &card, locator, excerpt)
+}
+
+pub(super) struct Card {
+    pub id: String,
+    aliases: Vec<String>,
+    pub body: String,
+    question: bool,
+}
+
+pub(super) fn parse_card(kind: SourceKind, path: &Path, text: &str) -> Lookup<Card> {
     // Method and Writing normalize line endings in their file readers.
     let normalized;
     let text = if matches!(kind, SourceKind::Method | SourceKind::Writing) && text.contains('\r') {
@@ -103,45 +115,49 @@ fn card(
         }
         _ => return Err(Restricted),
     };
-    card_section(kind, id, &aliases, body, question, locator, excerpt)
+    Ok(Card {
+        id,
+        aliases,
+        body: body.into(),
+        question,
+    })
 }
 
-fn card_section(
+pub(super) fn card_section(
     kind: SourceKind,
-    canonical: String,
-    aliases: &[String],
-    body: &str,
-    question: bool,
+    card: &Card,
     locator: &SourceLocator,
     excerpt: bool,
 ) -> Lookup<Selection> {
     let (id, heading) = match locator {
         SourceLocator::Card { id, section } => (id, section.as_deref()),
-        SourceLocator::Question { id } if question => (id, Some("問い")),
+        SourceLocator::Question { id } if card.question => (id, Some("問い")),
         _ => return Err(Missing),
     };
-    if id != &canonical {
-        unique(aliases.iter().filter(|alias| *alias == id))?;
+    if id != &card.id {
+        unique(card.aliases.iter().filter(|alias| *alias == id))?;
     }
     let Some(heading) = heading else {
         return Ok((
             SourceLocator::Card {
-                id: canonical,
+                id: card.id.clone(),
                 section: None,
             },
             None,
         ));
     };
-    let (actual, content) = unique(card_sections(body).filter(|(name, _)| {
+    let (actual, content) = unique(card_sections(&card.body).filter(|(name, _)| {
         *name == heading
             || (kind == SourceKind::Book
                 && heading == "Body"
                 && matches!(*name, "本文" | "Body (imported text)"))
     }))?;
     let locator = match locator {
-        SourceLocator::Question { .. } => SourceLocator::Question { id: canonical },
+        SourceLocator::Question { .. } => SourceLocator::Question {
+            id: card.id.clone(),
+        },
         _ => SourceLocator::Card {
-            id: canonical,
+            id: card.id.clone(),
             section: Some(actual.into()),
         },
     };
@@ -149,6 +165,15 @@ fn card_section(
 }
 
 fn literature_record(text: &str, locator: &SourceLocator, excerpt: bool) -> Lookup<Selection> {
+    let records = literature::source_records(text).map_err(|_| Restricted)?;
+    record_selection(&records, locator, excerpt)
+}
+
+pub(super) fn record_selection(
+    records: &[(String, serde_yaml::Mapping)],
+    locator: &SourceLocator,
+    excerpt: bool,
+) -> Lookup<Selection> {
     let SourceLocator::Evidence { id, field, .. } = locator else {
         return Err(Restricted);
     };
@@ -158,7 +183,6 @@ fn literature_record(text: &str, locator: &SourceLocator, excerpt: bool) -> Look
         None if !excerpt => None,
         _ => return Err(Restricted),
     };
-    let records = literature::source_records(text).map_err(|_| Restricted)?;
     let (_, record) = unique(records.iter().filter(|(record_id, _)| record_id == id))?;
     let content = match key {
         Some(key) => record
@@ -173,6 +197,20 @@ fn literature_record(text: &str, locator: &SourceLocator, excerpt: bool) -> Look
 
 fn slides(text: &str, locator: &SourceLocator, excerpt: bool) -> Lookup<Selection> {
     let deck = deck::parse(text).map_err(|_| Restricted)?;
+    let evidence = if matches!(locator, SourceLocator::Evidence { .. }) {
+        deck::read_evidence(&deck).map_err(|_| Restricted)?
+    } else {
+        None
+    };
+    slide_selection(&deck, evidence.as_ref(), locator, excerpt)
+}
+
+pub(super) fn slide_selection(
+    deck: &deck::Deck,
+    evidence: Option<&deck::Evidence>,
+    locator: &SourceLocator,
+    excerpt: bool,
+) -> Lookup<Selection> {
     match locator {
         SourceLocator::Slide { id, item } => {
             let slide = deck
@@ -194,9 +232,7 @@ fn slides(text: &str, locator: &SourceLocator, excerpt: bool) -> Lookup<Selectio
             slide_item(slide, "question", locator, excerpt)
         }
         SourceLocator::Evidence { id, field, on } => {
-            let evidence = deck::read_evidence(&deck)
-                .map_err(|_| Restricted)?
-                .ok_or(Missing)?;
+            let evidence = evidence.ok_or(Missing)?;
             let section = evidence.section(id).ok_or(Missing)?;
             if let Some(on) = on {
                 let slide = deck
@@ -242,6 +278,14 @@ fn slide_item(
 
 fn study(text: &str, locator: &SourceLocator, excerpt: bool) -> Lookup<Selection> {
     let sections = study::source_sections(text).map_err(|_| Restricted)?;
+    study_selection(&sections, locator, excerpt)
+}
+
+pub(super) fn study_selection(
+    sections: &[study::Section],
+    locator: &SourceLocator,
+    excerpt: bool,
+) -> Lookup<Selection> {
     match locator {
         SourceLocator::Section { id } => {
             let section = sections

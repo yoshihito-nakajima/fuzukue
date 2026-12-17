@@ -88,6 +88,8 @@ Pass the returned `reference` object alone on stdin with `--recheck` and the sam
 
 Use `rh guide FAMILY references/source-reference.md` for packaged family-specific help. For a launcher exported with `--launcher`, invoke the launcher directly in place of `fuzukue-server research-harness`.
 
+Use `rh guide slide references/source-impact.md` for forward and reverse traversal, observation capture and scoped recheck. The impact command uses the same exact file grants and v1 references. Its results describe the bindings and links available for a single operation.
+
 ## Read boundary
 
 The lookup opens one explicitly bound regular file under a directory descriptor. It rejects absolute file paths, empty or hidden components, dot segments, sensitive names, symlinks, hard links and mount crossings. Parsers use bounded in-memory input. Maximum file sizes are 1 MiB for Markdown cards and Study, 4 MiB for Literature ledgers and UTF-8 documents, 32 MiB for native decks and 50 MiB for PDFs. Text bindings accept `.txt`, `.md`, `.tex`, `.rs` and `.lean`, with Study routed through its typed adapter. Card front matter is parsed using the respective harness rules.

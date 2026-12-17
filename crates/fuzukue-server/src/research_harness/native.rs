@@ -20,6 +20,7 @@ pub(super) const USAGE: &str = "Usage: fuzukue-server research-harness <command>
     \x20 studio <writing --root DIR [ID...] | slide --root WORKSPACE TALK/slide-harness.toml> [--port N]\n\
     \x20 read-batch FAMILY --root DIR READ [ARGS] [:: FAMILY --root DIR READ [ARGS] ...]\n\
     \x20 source-reference [--root DIR] KIND FILE [--scope ID] [--id ID] [--excerpt] [--recheck]\n\
+    \x20 source-impact [--root DIR] <forward|reverse|recheck|record> [--bind ID=KIND:FILE]...\n\
     \x20 audit-skills [--assets DIR] [--workers DIR [--launcher ABSOLUTE_PATH]]\n\
     \x20 export-worker-skills <new-dir> [--launcher ABSOLUTE_PATH]\n\
     \x20 guide <family> [references/NAME.md]\n\
@@ -76,6 +77,7 @@ fn run(args: &[OsString]) -> Result<i32> {
         println!("Usage: fuzukue-server research-harness {}", line.trim_start());
         match group {
             "source-reference" => println!("{}", crate::source_reference::HELP),
+            "source-impact" => println!("{}", crate::source_reference::impact::HELP),
             "book" | "slide" => {
                 let help = if group == "book" { fuzukue_cards::book_harness::USAGE } else { fuzukue_cards::slide_harness::USAGE };
                 println!("{}", help.replace(&format!("fuzukue-cards [--root WORKSPACE] {group} "),
@@ -92,6 +94,13 @@ fn run(args: &[OsString]) -> Result<i32> {
             _ => {}
         }
         return Ok(if args.is_empty() { 2 } else { 0 });
+    }
+
+    if group == "source-impact" {
+        crate::source_reference::impact::cli(
+            root.unwrap_or_else(|| Path::new(".")), args, io::stdin().lock(), io::stdout().lock(),
+        )?;
+        return Ok(0);
     }
 
     if group == "source-reference" {
