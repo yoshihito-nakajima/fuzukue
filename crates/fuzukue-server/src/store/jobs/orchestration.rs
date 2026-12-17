@@ -214,8 +214,12 @@ impl Store {
     // Several dependents can become ready in the same transaction. Reattach
     // existing work first. A cancellation never needs an execution slot.
     pub(crate) fn dispatchable_workers(&self, claimed: &HashSet<String>, limit: u32) -> Result<Vec<WorkerJob>> {
-        let ready = self.active_workers()?;
-        let mut used = HashMap::<String, u32>::new();
+        let mut ready = self.active_workers()?;
+        let Some(limit) = NonZeroU32::new(limit) else {
+            ready.retain(|job| !claimed.contains(&job.id));
+            return Ok(ready);
+        };
+        let mut used = HashMap::<String, usize>::new();
         for job in &ready {
             if claimed.contains(&job.id) {
                 *used.entry(job.thread_id.clone()).or_default() += 1;
@@ -227,7 +231,7 @@ impl Store {
                 continue;
             }
             let count = used.entry(job.thread_id.clone()).or_default();
-            if job.remote.is_some() || *count < limit {
+            if job.remote.is_some() || *count < limit.get() as usize {
                 *count += 1;
             } else if !self.worker_cancelled(&job.id)? {
                 continue;
