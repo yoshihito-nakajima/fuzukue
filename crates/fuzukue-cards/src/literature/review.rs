@@ -7,7 +7,9 @@ use std::{fs, io::Write as _};
 
 mod selection;
 mod grounding;
+mod discovery;
 mod inhibitor_find;
+mod profile;
 
 pub(super) const COMMANDS: &[&str] = &[
     "check",
@@ -20,6 +22,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "closure",
     "search",
     "inhibitor-find",
+    "discover",
     "diagram",
     "paper",
     "sketch",
@@ -36,6 +39,11 @@ pub(super) fn run(root: &Path, explicit: bool, command: &str, args: &[String]) -
     if command == "inhibitor-find" {
         ensure!(explicit, "literature inhibitor-find requires an explicit --root");
         println!("{}", inhibitor_find::run(root, args)?);
+        return Ok(true);
+    }
+    if command == "discover" {
+        ensure!(explicit, "literature discover requires an explicit --root");
+        println!("{}", profile::run(root, args)?);
         return Ok(true);
     }
     let writing = matches!(command, "review-input" | "record-review")
