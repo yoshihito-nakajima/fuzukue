@@ -1,21 +1,71 @@
 //! Use the reader's validator and the same excerpt policy as private printing.
-use super::{parse, print::permits_excerpts};
+mod evidence;
+pub use evidence::from_study_evidence;
+
+use super::{parse, permits_excerpts, Section};
 use crate::deck::{Deck, Item, Slide, MAX_SLIDES};
 use anyhow::{ensure, Result};
 use serde_json::json;
 
+fn private_deck(id: &str, title: String) -> Deck {
+    let mut deck = Deck::new(title);
+    deck.extra.insert("private".into(), json!(true));
+    deck.extra.insert("study_id".into(), json!(id));
+    deck
+}
+
+fn locator(section: &Section) -> String {
+    let mut location = section.source.location.clone();
+    if let Some(page) = section.source.page {
+        location.push_str(&format!(" · p. {page}"));
+    }
+    location
+}
+
+fn study_slide(section: &Section, index: usize) -> Slide {
+    let src = &section.source;
+    let permitted = permits_excerpts(&src.rights);
+    let mut slide = Slide::new(format!("{}:{}", section.id, index + 1), &section.title);
+    slide.extra.insert(
+        "study".into(),
+        json!({
+            "section":section.id,"chapter":section.chapter,"page":src.page,
+            "pdf":src.pdf,"rights":src.rights,"location":src.location,
+            "title":src.title,"url":src.url,"figure":section.figure
+        }),
+    );
+    if index == 0 && permitted {
+        slide.notes = section.notes.clone();
+        slide.extra.insert(
+            "excerpts".into(),
+            json!({
+                "original":src.original,"quote":src.quote,"translation":section.translation
+            }),
+        );
+    } else if !permitted
+        && [
+            &section.notes,
+            &src.original,
+            &src.quote,
+            &section.translation,
+        ]
+        .iter()
+        .any(|s| !s.is_empty())
+    {
+        slide.extra.insert(
+            "warning".into(),
+            json!("原文・引用・対訳・注記は収録許可の明示がないため除外"),
+        );
+    }
+    slide
+}
+
 pub(crate) fn convert(input: &str) -> Result<Deck> {
     let study = parse(input)?;
-    let mut deck = Deck::new(study.title);
-    deck.extra.insert("private".into(), json!(true));
-    deck.extra.insert("study_id".into(), json!(study.id));
+    let mut deck = private_deck(&study.id, study.title);
     for section in study.sections {
         let src = &section.source;
-        let permitted = permits_excerpts(&src.rights);
-        let mut locator = src.location.clone();
-        if let Some(page) = src.page {
-            locator.push_str(&format!(" · p. {page}"));
-        }
+        let locator = locator(&section);
         let credit = format!("{} · {}", src.title, locator);
         let purpose = format!("{}　{}", section.chapter, section.title);
         ensure!(
@@ -37,39 +87,7 @@ pub(crate) fn convert(input: &str) -> Result<Deck> {
                 deck.slides.len() < MAX_SLIDES,
                 "study exceeds {MAX_SLIDES} slides"
             );
-            let mut slide = Slide::new(format!("{}:{}", section.id, index + 1), &section.title);
-            slide.extra.insert(
-                "study".into(),
-                json!({
-                    "section":section.id,"chapter":section.chapter,"page":src.page,
-                    "pdf":src.pdf,"rights":src.rights,"location":src.location,
-                    "title":src.title,"url":src.url,"figure":section.figure
-                }),
-            );
-            if index == 0 && permitted {
-                slide.notes = section.notes.clone();
-                slide.extra.insert(
-                    "excerpts".into(),
-                    json!({
-                        "original":src.original,"quote":src.quote,"translation":section.translation
-                    }),
-                );
-            } else if !permitted
-                && [
-                    &section.notes,
-                    &src.original,
-                    &src.quote,
-                    &section.translation,
-                ]
-                .iter()
-                .any(|s| !s.is_empty())
-            {
-                slide.extra.insert(
-                    "warning".into(),
-                    json!("原文・引用・対訳・注記は収録許可の明示がないため除外"),
-                );
-            }
-
+            let mut slide = study_slide(&section, index);
             let mut add = |id: &str, kind: &str, rect: [f64; 4], text: &str, size: f64| {
                 let mut item = Item::new(id, kind, rect);
                 item.text = text.into();
@@ -120,16 +138,7 @@ pub(crate) fn convert(input: &str) -> Result<Deck> {
                 13.,
             );
             for item in &mut slide.items {
-                // Heading lengths vary considerably between manuscripts.
-                // Leave space for line leading and font substitution.
-                while item.font_size > 10. && !fits(item) {
-                    item.font_size -= 1.;
-                }
-                ensure!(
-                    fits(item),
-                    "study {} is too long for its slide box; shorten the field",
-                    item.id
-                );
+                item.font_size = size_to_fit(item, &item.text)?;
             }
             deck.slides.push(slide);
         }
@@ -138,14 +147,25 @@ pub(crate) fn convert(input: &str) -> Result<Deck> {
     Ok(deck)
 }
 
-fn fits(item: &Item) -> bool {
-    let columns = (item.w / item.font_size * 0.93) as usize;
-    let rows: usize = item
-        .text
-        .split('\n')
-        .map(|line| line.chars().count().max(1).div_ceil(columns))
-        .sum();
-    rows as f64 * item.font_size * 1.35 <= item.h
+fn size_to_fit(item: &Item, text: &str) -> Result<f64> {
+    // Leave space for line leading and font substitution.
+    let mut size = item.font_size;
+    loop {
+        let columns = (item.w / size * 0.93) as usize;
+        let rows: usize = text
+            .split('\n')
+            .map(|line| line.chars().count().max(1).div_ceil(columns))
+            .sum();
+        if rows as f64 * size * 1.35 <= item.h {
+            return Ok(size);
+        }
+        ensure!(
+            size > 10.,
+            "study {} is too long for its slide box; shorten the field",
+            item.id
+        );
+        size -= 1.;
+    }
 }
 
 // Keep every character, even when splitting a long comparison without spaces.

@@ -14,6 +14,7 @@ mod edit;
 mod tests;
 mod write;
 
+pub use crate::study::slides::from_study_evidence;
 pub use beamer::{from_beamer, from_beamer_with_resolver};
 pub use edit::{Alignment, Editor};
 pub use write::{to_beamer, to_beamer_with_assets, BeamerBundle};
@@ -24,6 +25,7 @@ pub const MAX_JSON: usize = 32 * 1024 * 1024;
 pub const MAX_SLIDES: usize = 512;
 pub const MAX_ITEMS: usize = 10_000;
 pub const MAX_IMAGE: usize = 8 * 1024 * 1024;
+pub const MAX_EVIDENCE_SPEC: usize = 64 * 1024;
 pub const MAX_TEXT: usize = 256 * 1024;
 pub type Extra = BTreeMap<String, Value>;
 
@@ -354,4 +356,22 @@ pub fn to_json(deck: &Deck) -> Result<String> {
 pub fn from_study(input: &str) -> Result<Deck> {
     ensure!(input.len() <= 1024 * 1024, "study exceeds 1 MiB");
     crate::study::slides::convert(input)
+}
+
+// Only pass the same relative names accepted by Beamer to the caller's resolver.
+pub(crate) fn local_figure(
+    name: &str,
+    resolve: impl FnOnce(&str) -> Result<Vec<u8>>,
+) -> Result<(String, u32, u32)> {
+    ensure!(
+        assets::relative(name),
+        "expected a relative PNG or JPEG name"
+    );
+    let (info, src) = assets::embed(&resolve(name)?)?;
+    let ext = name.rsplit_once('.').unwrap().1.to_ascii_lowercase();
+    ensure!(
+        ext == info.ext || (ext == "jpeg" && info.ext == "jpg"),
+        "figure extension does not match image"
+    );
+    Ok((src, info.width, info.height))
 }

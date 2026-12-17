@@ -11,6 +11,21 @@ pub(super) struct ImageInfo {
     pub height: u32,
 }
 
+pub(super) fn relative(path: &str) -> bool {
+    path.len() <= 512
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.ends_with(['.', ' '])
+                && part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || " -_.".contains(c))
+        })
+        && path.rsplit_once('.').is_some_and(|(_, ext)| {
+            matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpeg" | "jpg")
+        })
+}
+
 pub(super) fn decode(src: &str) -> Result<(ImageInfo, Vec<u8>)> {
     let (header, data) = src
         .split_once(',')

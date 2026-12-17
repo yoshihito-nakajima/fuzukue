@@ -167,3 +167,24 @@ fn study_print_cli_preserves_existing_paths() {
         input
     );
 }
+
+#[test]
+fn study_print_only_interprets_comparisons_with_legacy_context() {
+    let mut data = fixture();
+    let rows = "色：今回 青 ／ 文献 緑 ［差あり］\n形：今回 丸 ／ 文献 丸 ［共通］";
+    data["sections"][0]["id"] = json!("stage-05");
+    data["sections"][0]["lecture"] = json!(format!("パネル：展示室\n補足：色見本\n\n{rows}"));
+    let plain = render_print(&fenced(&data)).unwrap();
+    assert!(plain.contains(rows));
+    assert!(!plain.contains("<table") && !plain.contains("<strong>パネル"));
+    assert!(!plain.contains("<strong>補足"));
+
+    data["sections"][0]["source"]["location"] = json!("05_実験条件の比較/README.md");
+    data["sections"][0]["lecture"] = json!(format!("{rows}\n\n{rows}\n自由文"));
+    let legacy = render_print(&fenced(&data)).unwrap();
+    assert_eq!(legacy.matches("<table").count(), 1);
+    assert!(legacy.contains("<th scope=\"row\">色</th>"));
+    assert!(legacy.contains(&format!("{rows}\n自由文")));
+    data["sections"][0]["id"] = json!("gallery");
+    assert!(!render_print(&fenced(&data)).unwrap().contains("<table"));
+}

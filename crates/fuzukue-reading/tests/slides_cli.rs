@@ -576,3 +576,6 @@ fn symlinks_cannot_redirect_figure_reads_or_outputs() {
     case.absent("outside/missing.png");
     assert!(dir.join(name).is_symlink());
 }
+
+#[path = "slides_cli/evidence.rs"]
+mod evidence;

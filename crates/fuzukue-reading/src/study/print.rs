@@ -1,4 +1,6 @@
-use super::{parse, Section};
+mod legacy;
+
+use super::{parse, permits_excerpts, Section};
 use crate::html::escape;
 use anyhow::Result;
 use std::fmt::Write as _;
@@ -63,9 +65,10 @@ fn render_section(html: &mut String, section: &Section) {
     field(html, "URL", &source.url);
     field(html, "利用条件", &source.rights);
     html.push_str("</dl>\n<div class=\"lecture\">\n");
+    let format = legacy::Format::for_section(section);
     for paragraph in paragraphs(&section.lecture) {
-        if section.id != "stage-05" || !comparison(html, paragraph) {
-            lecture_paragraph(html, paragraph);
+        if !format.comparison(html, paragraph) {
+            lecture_paragraph(html, paragraph, format);
         }
     }
     html.push_str("</div>\n");
@@ -89,19 +92,6 @@ fn field(html: &mut String, label: &str, text: &str) {
     if !text.is_empty() {
         writeln!(html, "<div><dt>{label}</dt><dd>{}</dd></div>", escape(text)).unwrap();
     }
-}
-
-pub(super) fn permits_excerpts(rights: &str) -> bool {
-    const PERMITTED: &str = "原文・訳文の収録可";
-    let rights = rights.trim();
-    // Inhibitor v1 appends its rights basis in full-width parentheses.
-    rights == PERMITTED
-        || rights == "架空の教材。転載・改変可。"
-        || rights
-            .strip_prefix(PERMITTED)
-            .and_then(|note| note.strip_prefix('（'))
-            .and_then(|note| note.strip_suffix('）'))
-            .is_some_and(|note| !note.trim().is_empty())
 }
 
 fn excerpts(html: &mut String, section: &Section) {
@@ -159,25 +149,16 @@ fn paragraphs(text: &str) -> Vec<&str> {
     paragraphs
 }
 
-fn lecture_paragraph(html: &mut String, text: &str) {
+fn lecture_paragraph(html: &mut String, text: &str, format: legacy::Format) {
     html.push_str("<p>");
     for (index, line) in text.lines().enumerate() {
         if index > 0 {
             html.push('\n');
         }
-        if let Some((label, value)) = line.split_once('：').filter(|(label, _)| {
-            matches!(
-                *label,
-                "目的"
-                    | "実験目的"
-                    | "研究目的"
-                    | "評価対象"
-                    | "実験"
-                    | "資料 ID"
-                    | "補足"
-                    | "パネル"
-            )
-        }) {
+        if let Some((label, value)) = line
+            .split_once('：')
+            .filter(|(label, _)| *label == "目的" || format.emphasize(label))
+        {
             write!(
                 html,
                 "<strong>{}：</strong>{}",
@@ -190,56 +171,4 @@ fn lecture_paragraph(html: &mut String, text: &str) {
         }
     }
     html.push_str("</p>\n");
-}
-
-// Inhibitor v1 writes one experiment per paragraph. Only use the table for
-// its recognized row syntax, retaining unrecognized paragraphs as text.
-fn comparison(html: &mut String, text: &str) -> bool {
-    let lines: Vec<_> = text.lines().collect();
-    let Some(first) = lines.iter().position(|line| comparison_row(line).is_some()) else {
-        return false;
-    };
-    let Some(rows) = lines[first..]
-        .iter()
-        .map(|line| comparison_row(line))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    if first > 0 {
-        writeln!(html, "<h3 class=\"experiment\">{}</h3>", escape(lines[0])).unwrap();
-        if first > 1 {
-            lecture_paragraph(html, &lines[1..first].join("\n"));
-        }
-    }
-    html.push_str(
-        "<table class=\"comparison\"><thead><tr><th scope=\"col\">項目</th><th scope=\"col\">今回</th><th scope=\"col\">文献</th><th scope=\"col\">比較</th></tr></thead><tbody>\n",
-    );
-    for [label, current, reference, relation] in rows {
-        writeln!(
-            html,
-            "<tr><th scope=\"row\">{}</th><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escape(label),
-            escape(current),
-            escape(reference),
-            escape(relation)
-        )
-        .unwrap();
-    }
-    html.push_str("</tbody></table>\n");
-    true
-}
-
-fn comparison_row(line: &str) -> Option<[&str; 4]> {
-    let (label, values) = line.split_once("：今回 ")?;
-    let (current, reference) = values.split_once(" ／ 文献 ")?;
-    if reference.contains(" ／ 文献 ") {
-        return None;
-    }
-    if label == "刺激との前後関係" {
-        return Some([label, current, reference, ""]);
-    }
-    let (reference, relation) = reference.strip_suffix('］')?.rsplit_once(" ［")?;
-    matches!(relation, "共通" | "差あり" | "比較保留")
-        .then_some([label, current, reference, relation])
 }
