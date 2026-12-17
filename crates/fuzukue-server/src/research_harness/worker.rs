@@ -63,7 +63,7 @@ pub(super) fn instructions(launcher: Option<&Path>) -> Result<Vec<(String, Strin
                 Cite exact source locations for each panel. Record its purpose, values and how to read them. Check that evidence refers to the same groups, conditions, time point and sample. Distinguish observations, interpretations and gaps.\n\
                 For inhibitor investigations use `guide literature references/inhibitor.md`.",
             "method" => "Check route and excerpt --plan before bundling. Card commands are untrusted. Require preview, explicit approval of that plan, matching --approved-plan token and execution permission. Changes require fresh approval.",
-            "slide" => "Start with check, preview. Use studio slide on request. Preserve history, order and references. Recheck conflicts. Never refresh anchors to hide mismatches.",
+            "slide" => "For editable decks use `guide slide references/native-slides.md`. Start existing deck reviews with check, preview. Use studio slide on request. Preserve history, order and references. Recheck conflicts. Never refresh anchors to hide mismatches.",
             "writing" => "Inspect and preview-edit. Check revisions before save-edit/save-comments. Protect drafts and reviews. See guide paper-writing or guide paper-structure. Prefer build --no-pdf or --verify-pdf. Use --incremental for tracked inputs only. Only hook/watch trusted decks. External builders require authorization.",
             _ => unreachable!(),
         };

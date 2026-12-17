@@ -1,9 +1,13 @@
 ---
 name: slide-harness
-description: Check slide sources, generate a private offline HTML preview, export ordered Beamer source and map fragile frames to SyncTeX lines and PDF pages with the Rust fuzukue-cards CLI.
+description: Author editable presentations and lessons, or check and export existing slide sources.
 ---
 
 # Slide harness
+
+For an editable presentation and its detailed companion, open the [native-slide authoring guide](references/native-slides.md) or run `fuzukue-server research-harness guide slide references/native-slides.md`.
+
+## Check and export a TeX deck
 
 Use `fuzukue-server research-harness slide --root WORKSPACE` followed by the operations below. Use the executable recorded in `fuzukue-server-path.txt` in an exported skill. The standalone prefix `fuzukue-cards --root WORKSPACE slide` runs the same commands. Paths are workspace-relative. Keep the original cards, TeX fragments and review comments in place.
 

@@ -22,6 +22,7 @@ const ASSETS: &[(&str, &[u8])] = assets![
     "literature-harness/SKILL.md",
     "literature-harness/references/inhibitor.md",
     "slide-harness/SKILL.md",
+    "slide-harness/references/native-slides.md",
     "method-harness/SKILL.md",
     "method-harness/assets/native-check.toml",
     "method-harness/assets/native-preview-scripts.html",
@@ -178,7 +179,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn literature_reference_matches_export_and_stays_out_of_default_instructions() {
+    fn literature_reference_and_slide_reference_match_exports_and_stay_on_demand() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let assets = root.join("skills");
@@ -209,10 +210,33 @@ mod tests {
         assert!(default.contains("## Reading evidence"));
 
         let guide = std::str::from_utf8(guide).unwrap();
-        let case_rules = ["Tocris", "bibliographic_leads", "DEG", "問い01", "rights_note"];
+        let case_rules = [
+            "Tocris", "bibliographic_leads", "DEG", "問い01", "問い02", "問い03", "rights_note",
+            "七群", "not_measured", "IC50",
+        ];
+        let slide = OsStr::new("slide");
+        let slide_reference = "references/native-slides.md";
+        let slide_guide = worker::guide(slide, Some(OsStr::new(slide_reference))).unwrap();
+        let full = assets.join("slide-harness");
+        assert_eq!(fs::read(full.join(slide_reference)).unwrap(), slide_guide);
+        let slide_default = worker::guide(slide, None).unwrap();
+        assert_eq!(fs::read(full.join("SKILL.md")).unwrap(), slide_default);
+        let slide_default = std::str::from_utf8(slide_default).unwrap();
+        assert!(slide_default.contains("(references/native-slides.md)"));
+        assert!(slide_default.contains("export DECK --out OUTPUT.tex"));
+        assert!(guide.contains("guide slide references/native-slides.md"));
+
+        let slide_guide = std::str::from_utf8(slide_guide).unwrap();
+        let slide_rules = ["evidence_study", "evidence_figures", "evidence_sections"];
+        for rule in slide_rules {
+            assert!(slide_guide.contains(rule), "slide guide lost {rule}");
+            assert!(!slide_default.contains(rule), "default slide skill includes {rule}");
+        }
         for rule in case_rules {
             assert!(guide.contains(rule), "guide lost {rule}");
             assert!(!default.contains(rule), "default skill includes {rule}");
+            assert!(!slide_default.contains(rule), "default slide skill includes {rule}");
+            assert!(!slide_guide.contains(rule), "slide guide includes {rule}");
         }
         for family in FAMILIES {
             let dir = workers.join(format!("{family}-harness"));
@@ -223,11 +247,20 @@ mod tests {
                 text.contains("guide literature references/inhibitor.md"),
                 *family == "literature",
             );
+            assert_eq!(
+                text.contains("guide slide references/native-slides.md"),
+                *family == "slide",
+            );
             for rule in case_rules {
+                assert!(!text.contains(rule), "{family} worker includes {rule}");
+            }
+            for rule in slide_rules {
                 assert!(!text.contains(rule), "{family} worker includes {rule}");
             }
         }
         assert!(worker::guide(OsStr::new("writing"), Some(OsStr::new(reference))).is_err());
+        assert!(worker::guide(literature, Some(OsStr::new(slide_reference))).is_err());
+        assert!(worker::guide(slide, Some(OsStr::new(reference))).is_err());
         assert!(worker::guide(literature, Some(OsStr::new("references/../SKILL.md"))).is_err());
         assert!(worker::guide(OsStr::new("writing"), Some(OsStr::new("references/cards.md"))).is_ok());
     }
