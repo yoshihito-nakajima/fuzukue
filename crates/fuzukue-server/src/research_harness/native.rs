@@ -83,9 +83,7 @@ fn run(args: &[OsString]) -> Result<i32> {
                 workflow plan NAME [--query TEXT] [--also alias=Sibling] [--since SHA256] [--stats]\n\
                 workflow decide NAME STEP --basis SHA256 (--keep KEY,... | --none) [--query TEXT] [--also alias=Sibling]\n\
                 workflow save NAME --confirm SHA256 [--query TEXT] [--also alias=Sibling] [--since SHA256] [--stats] (save the reviewed plan as local Markdown)\n\
-                inhibitor-find --drug TEXT [--alias TEXT]... --target TEXT [--gene TEXT]... [--background ID]... [--citation ID]... [--limit N] (explicit --root DIR, local candidate JSON)\n\
-                Supply this Tocris product's Background References or Citations as PMID:123 or DOI:10.0000/example. Exact matches outside the four routes appear in bibliographic_leads. No online lookup.\n\
-                inhibitor init NAME | inhibitor plan NAME | inhibitor save NAME --confirm SHA256 (explicit --root DIR, input inhibitors/NAME.json)\n\
+                For inhibitor-find and inhibitor, run fuzukue-server research-harness guide literature references/inhibitor.md\n\
                 grounding CLAIM...\nsearch QUERY [--limit N]\nimport SEARCH FILE [--openalex FILE | --crossref FILE | --pubmed FILE | --pmc FILE]\nscreen SEARCH --batch FILE\ndiagram CLAIM... | diagram --map ID [--audit|--svg|--html|--search TEXT|--suggest]\npaper CLAIM...\nsketch --check | sketch TERM [--html]\nclassification [--summary | [--map ID] [--html]]\nwording [--corpus DIR]\nexport [--method NS=PATH] [--writing NS=PATH] [--native-fingerprints [--method-input NS=DIR] | --fingerprints NS=PATH] [--watch]", bibliography::HELP),
             _ => {}
         }
@@ -362,4 +360,82 @@ fn files(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         .collect::<Vec<_>>();
     paths.sort();
     Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn literature(root: &Path, args: &[&str]) -> Result<i32> {
+        let mut command = vec!["literature".into(), "--root".into(), root.as_os_str().into()];
+        command.extend(args.iter().copied().map(OsString::from));
+        run(&command)
+    }
+
+    #[test]
+    fn inhibitor_commands_keep_their_explicit_root_and_confirmation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("harness.toml"), "").unwrap();
+        let find = [
+            "inhibitor-find",
+            "--drug",
+            "Example Compound",
+            "--target",
+            "Example Target",
+            "--background",
+            "PMID:123",
+            "--citation",
+            "DOI:10.0000/example",
+        ];
+        let unrooted = std::iter::once("literature")
+            .chain(find)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        assert!(run(&unrooted)
+            .unwrap_err()
+            .to_string()
+            .contains("explicit --root"));
+        assert_eq!(literature(&root, &find).unwrap(), 0);
+        assert_eq!(
+            literature(&root, &["inhibitor", "init", "example"]).unwrap(),
+            0
+        );
+        assert!(root.join("inhibitors/example.json").is_file());
+        assert_eq!(
+            literature(&root, &["inhibitor", "plan", "example"]).unwrap(),
+            0
+        );
+        let error = literature(
+            &root,
+            &["inhibitor", "save", "example", "--confirm", &"0".repeat(64)],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("stale confirmation"));
+        assert!(!root.join("collections").exists());
+    }
+
+    #[test]
+    fn ordinary_literature_workflow_plans_from_a_local_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("literature");
+        fs::create_dir_all(root.join("pool/claims")).unwrap();
+        fs::write(root.join("harness.toml"), "").unwrap();
+        fs::write(
+            root.join("pool/claims/arc.md"),
+            "---\nid: arc\ntitle: Arc length\n---\n",
+        )
+        .unwrap();
+        assert_eq!(literature(&root, &["export"]).unwrap(), 0);
+        assert_eq!(
+            literature(&root, &["workflow", "init", "weekly"]).unwrap(),
+            0
+        );
+        assert_eq!(
+            literature(&root, &["workflow", "plan", "weekly"]).unwrap(),
+            0
+        );
+        assert!(!root.join("collections").exists());
+        assert!(!root.join("inhibitors").exists());
+    }
 }
