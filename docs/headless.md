@@ -43,6 +43,50 @@ scripts/shot.sh --all /tmp/lab-shots
 
 `bash scripts/shot.sh --fuzukue-client <出力先>` は、取り込みが止まったジョブカードと再試行ボタンを `fuzukue-client-integration-stopped.png` に撮影します。利用枠については、Claude が警告色になるタイトルバーを `fuzukue-client-rate-limits.png` に、タップして開く詳細を `fuzukue-client-rate-limit-details.png` に保存します。
 
+### 同時実行ジョブ数の設定
+
+```sh
+CARGO_NET_OFFLINE=true FUZUKUE_SHOT_JOB_LIMITS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client /tmp/job-limits-ja
+CARGO_NET_OFFLINE=true FUZUKUE_SHOT_JOB_LIMITS=1 FUZUKUE_HARNESS_LANG=en bash scripts/shot.sh --fuzukue-client /tmp/job-limits-en
+```
+
+全体設定で初期値と権限モードを表示し、矢印キーと Enter で両方の上限を個別に外します。ウィンドウ幅を 420 にして設定を開き直し、チャットの上限だけを 9 に戻します。毎回フィクスチャの値を照合します。画像は `job-limits-fixed.png`、`job-limits-unlimited-menu.png`、`job-limits-reopened-narrow.png`、`job-limits-fixed-narrow.png` です。
+
+Mac ではリポジトリのルートから以下を実行すると、同じ設定画面を隔離したクライアントとループバックのフィクスチャで確認できます。使用するツールチェーンと依存関係は事前にローカルに用意します。
+
+```sh
+job_limits_run=$(mktemp -d "$PWD/job-limits-check.XXXXXX")
+job_limits_target="$PWD/target/job-limits-check"
+CARGO_TARGET_DIR="$job_limits_target" cargo build --locked --offline -p fuzukue-server
+CARGO_TARGET_DIR="$job_limits_target" cargo build --locked --offline \
+  --manifest-path crates/fuzukue/Cargo.toml --features headless-shot --bin fuzukue-client
+(
+  set -e
+  FUZUKUE_SERVER_FIXTURE_ADDRESS=127.0.0.1:0 \
+    "$job_limits_target/debug/fuzukue-server" "$job_limits_run/server.json" \
+    >"$job_limits_run/server.log" 2>&1 &
+  job_limits_pid=$!
+  trap 'kill "$job_limits_pid" 2>/dev/null || true' EXIT
+  job_limits_addr=
+  for job_limits_attempt in $(seq 1 50); do
+    job_limits_addr=$(sed -nE 's/.*listening on (127\.0\.0\.1:[0-9]+).*/\1/p' "$job_limits_run/server.log")
+    [ -z "$job_limits_addr" ] || break
+    kill -0 "$job_limits_pid"
+    sleep 0.1
+  done
+  test -n "$job_limits_addr"
+  env -u FUZUKUE_REMOTE_ENROLLED -u FUZUKUE_UPDATE_INSTALL -u FUZUKUE_DEV_CONTROL \
+    FUZUKUE_CLIENT_STATE_DIR="$job_limits_run/client" \
+    FUZUKUE_V2_PROFILE="$job_limits_run/distribution" \
+    XDG_STATE_HOME="$job_limits_run/state" FUZUKUE_HARNESS_LANG=ja \
+    "$job_limits_target/debug/fuzukue-client" "$job_limits_addr"
+)
+```
+
+接続後にタイトルバーの全体設定を開き、チャットとワークスペースでそれぞれ「上限なし」を選択します。設定を閉じてウィンドウを狭くし、開き直して両方の表示を確認してから、チャットを 9、ワークスペースを 5 に戻します。別のターミナルで `screencapture -i -w <確認用ディレクトリ>/job-limits-mac.png` を実行し、対象ウィンドウを選べます。英語は新しい確認用ディレクトリと `FUZUKUE_HARNESS_LANG=en` で実行します。
+
+Windows 実機では、隔離した接続先で Tab、Enter、矢印キー、Esc とタッチによる選択、狭いウィンドウや拡大表示でのスクロールと文言の折り返しを確認します。設定の再表示、固定値への復帰、権限モードともう一方の上限の保持も確認します。未対応の接続先では、利用可能な固定値だけを選択できます。
+
 `FUZUKUE_SHOT_CONNECTION_PICKER=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、「接続先を選ぶ」を開いた画面と「戻る」で同じ会話に戻った画面を `fuzukue-client-connection-picker.png` と `fuzukue-client-connection-back.png` に保存します。初回起動では「戻る」が表示されないこと、Esc や接続確認中の「戻る」で現在の接続と下書きが保たれること、別の接続先に切り替わることをローカルのフィクスチャで検証します。
 
 `FUZUKUE_SHOT_DIRECTORY_REVIEW=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、Mac の作業先の承認カードを `mac-directory-review.png` に保存します。架空のパスと作業先 ID を使い、承認・却下の両方が表示されるまで待ちます。実際の実行許可は変更しません。

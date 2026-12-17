@@ -88,6 +88,7 @@ impl Connection {
             negotiation::ROLE_MODEL_SETTINGS,
             negotiation::ROLE_MODEL_STREAM,
             negotiation::CHAT_DEFAULTS, negotiation::TORYO_WORKSPACE_SLOTS,
+            negotiation::UNLIMITED_JOB_CONCURRENCY,
             negotiation::REGENERATE_REPLY,
             negotiation::CONVERSATION_ALERTS,
             negotiation::CHAT_TITLE_UPDATES,
@@ -174,6 +175,14 @@ impl Connection {
             && self.supports(negotiation::CREATE_FILE_PROTOCOL) != Some(true)
         {
             anyhow::bail!("Server update required to create files");
+        }
+        if matches!(
+            request,
+            Request::SetChatDefaults { max_active_jobs_per_thread: Some(0), .. }
+                | Request::SetChatDefaults { toryo_slots_per_workspace: Some(0), .. }
+        ) && self.supports(negotiation::UNLIMITED_JOB_CONCURRENCY) != Some(true)
+        {
+            bail!("Server update required for unlimited job concurrency");
         }
         let started = Instant::now();
         if let Some(capability) = request.writing_capability() {

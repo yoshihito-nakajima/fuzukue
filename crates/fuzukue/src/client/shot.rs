@@ -96,6 +96,8 @@ pub(super) fn run(
                     runner.verify_research(cx).await
                 } else if let Ok(suite) = std::env::var("FUZUKUE_SHOT_SCENARIO") {
                     runner.verify_scenario(&suite, address, cx).await
+                } else if std::env::var_os("FUZUKUE_SHOT_JOB_LIMITS").is_some() {
+                    runner.verify_job_limits(address, cx).await
                 } else if std::env::var_os("FUZUKUE_SHOT_TAB_PROFILE").is_some() {
                     runner.profile_tab_switches(cx).await
                 } else if std::env::var_os("FUZUKUE_SHOT_HISTORY_PROFILE").is_some() {
@@ -169,6 +171,102 @@ struct Runner {
 }
 
 impl Runner {
+    async fn verify_job_limits(&self, address: SocketAddr, cx: &mut AsyncApp) -> Result<()> {
+        use fuzukue_server_protocol::ChatDefaults;
+
+        let defaults = || async {
+            match wire::command(address, &Request::GetChatDefaults).await? {
+                Response::ChatDefaults { settings } => Ok(settings),
+                response => Err(unexpected(response)),
+            }
+        };
+        let original = defaults().await?;
+        self.wait(cx, "initial tabs", |view| !view.tab_busy && !view.fetching)
+            .await?;
+        self.click(cx, "title-settings")?;
+        self.wait_visible(cx, "active-job-limit").await?;
+        self.scroll_settings_to(
+            cx,
+            &[
+                "default-permission-mode",
+                "active-job-limit",
+                "workspace-slots",
+            ],
+        )?;
+        self.capture(cx, "job-limits-fixed.png")?;
+
+        let changes = [
+            (
+                "active-job-limit",
+                "unlimited",
+                ChatDefaults {
+                    max_active_jobs_per_thread: 0,
+                    ..original
+                },
+            ),
+            (
+                "workspace-slots",
+                "unlimited",
+                ChatDefaults {
+                    max_active_jobs_per_thread: 0,
+                    toryo_slots_per_workspace: 0,
+                    ..original
+                },
+            ),
+            (
+                "active-job-limit",
+                "9",
+                ChatDefaults {
+                    max_active_jobs_per_thread: 9,
+                    toryo_slots_per_workspace: 0,
+                    ..original
+                },
+            ),
+        ];
+        for (field, choice, expected) in changes {
+            if choice == "9" {
+                self.key(cx, "escape")?;
+                self.update(cx, |_, window, _| {
+                    window.resize(gpui_kit::size(px(420.), px(690.)))
+                })?;
+                self.click(cx, "title-settings")?;
+                self.wait_visible(cx, field).await?;
+                self.scroll_settings_to(cx, &["active-job-limit", "workspace-slots"])?;
+                self.assert_visible(cx, "active-job-limit-unlimited-current", true)?;
+                self.assert_visible(cx, "workspace-slots-unlimited-current", true)?;
+                self.capture(cx, "job-limits-reopened-narrow.png")?;
+            }
+            self.scroll_settings_to(cx, &[field])?;
+            self.click(cx, field)?;
+            self.wait_visible(cx, &format!("{field}-unlimited")).await?;
+            if choice == "unlimited" {
+                if field == "active-job-limit" {
+                    self.capture(cx, "job-limits-unlimited-menu.png")?;
+                }
+                self.key(cx, "down")?;
+                self.key(cx, "enter")?;
+            } else {
+                // Unlimited is the first entry, followed by each fixed count.
+                for _ in 0..10 {
+                    self.key(cx, "down")?;
+                }
+                self.key(cx, "enter")?;
+            }
+            self.wait_visible(cx, &format!("{field}-{choice}-current"))
+                .await?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while defaults().await? != expected {
+                ensure!(
+                    Instant::now() < deadline,
+                    "Did not save {field} as {choice}"
+                );
+                smol::Timer::after(Duration::from_millis(30)).await;
+            }
+        }
+        self.capture(cx, "job-limits-fixed-narrow.png")?;
+        Ok(())
+    }
+
     async fn verify_reconnect(&self, cx: &mut AsyncApp) -> Result<()> {
         use fuzukue_server_protocol::{ConversationBackend, Event, WorkerReport};
         self.wait(cx, "initial chats", |view| !view.fetching).await?;
