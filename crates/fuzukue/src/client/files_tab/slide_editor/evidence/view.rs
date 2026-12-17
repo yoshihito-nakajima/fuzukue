@@ -164,6 +164,7 @@ impl Workspace {
         let p = self.popup.as_ref()?;
         let name = self.locale.text("slides-evidence");
         let close = self.locale.text("slides-evidence-close");
+        let questions = lesson_label(self.locale, "questions");
         let (current, tab) = (p.current, p.tab);
         let source = |id, glyph, index: usize| {
             Self::strip_button(id, self.locale.text(id), glyph, None, true, cx).on_click(
@@ -188,7 +189,7 @@ impl Workspace {
                     .font_weight(FontWeight::BOLD)
                     .child(name),
             )
-            .when(n > 1, |h| {
+            .when(n > 1 && p.directory.is_none(), |h| {
                 h.child(source(
                     "slides-evidence-previous",
                     "←",
@@ -204,6 +205,21 @@ impl Workspace {
                 .child(source("slides-evidence-next", "→", (current + 1) % n))
             })
             .child(
+                Self::strip_button(
+                    "slides-evidence-questions",
+                    questions,
+                    questions,
+                    Some(p.directory.is_some()),
+                    true,
+                    cx,
+                )
+                .on_click(cx.listener(|this, event: &ClickEvent, w, cx| {
+                    if event.standard_click() {
+                        this.toggle_questions(w, cx);
+                    }
+                })),
+            )
+            .child(
                 Self::strip_button("slides-evidence-close", close, close, None, true, cx)
                     .bg(cx.theme().muted)
                     .on_click(cx.listener(|this, event: &ClickEvent, w, cx| {
@@ -218,7 +234,7 @@ impl Workspace {
             .flex_wrap()
             .gap_1()
             .children(Tab::ALL.map(|next| {
-                let text = self.locale.text(next.key());
+                let text = next.label(self.locale);
                 Self::strip_button(next.key(), text, text, Some(tab == next), true, cx).on_click(
                     cx.listener(move |this, event: &ClickEvent, w, cx| {
                         if event.standard_click() {
@@ -230,67 +246,83 @@ impl Workspace {
         let article = &p.article;
         // A portrait chart and its caption fit side by side on a desktop.
         // Keep full width for narrow panes, magnification and PDF pages.
-        let wide_figure = tab == Tab::Figure
+        let wide_figure = tab.shows_figure()
             && p.pdf.is_none()
             && self.width >= 800.
-            && self.model.book.as_ref()?.figures.contains_key(p.id());
+            && (tab == Tab::Lesson || self.model.book.as_ref()?.figures.contains_key(p.id()));
         let alongside = wide_figure && p.zoom == 0;
         let fit = if wide_figure {
             FIGURE_COLUMN
         } else {
             (self.width.min(880.) - 46.).max(1.)
         };
-        let body = v_flex()
-            .id("slides-evidence-body")
-            .debug_selector(|| "slides-evidence-body".into())
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .min_w_0()
-            .gap_3()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .py_3()
-            .overflow_scroll()
-            .track_scroll(&p.scroll)
-            .child(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .font_weight(FontWeight::BOLD)
-                    .child(article.title.clone()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(article.locator.clone()),
-            )
-            .when(alongside, |body| {
-                body.child(
+        let body =
+            v_flex()
+                .id("slides-evidence-body")
+                .debug_selector(|| "slides-evidence-body".into())
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .min_w_0()
+                .gap_3()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .py_3()
+                .overflow_scroll()
+                .track_scroll(&p.scroll)
+                .child(
                     div()
-                        .flex()
-                        .w_full()
                         .flex_none()
-                        .gap_4()
-                        .child(div().flex_none().w(px(fit)).child(self.figure(p, fit, cx)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.article_text(article, cx)),
-                        ),
+                        .w_full()
+                        .font_weight(FontWeight::BOLD)
+                        .child(article.title.clone()),
                 )
-            })
-            .when(!alongside, |body| {
-                body.when(tab == Tab::Figure, |body| {
+                .when(tab != Tab::Lesson, |body| {
+                    body.child(self.locator(article, cx))
+                })
+                .when(tab == Tab::Lesson && p.zoom > 0, |body| {
                     body.child(self.figure(p, fit, cx))
                 })
-                .child(self.article_text(article, cx))
-            })
-            .scrollbar(&p.scroll, ScrollbarAxis::Both);
+                .when_some(p.lesson.as_ref(), |body, lesson| {
+                    body.child(self.lesson(p, lesson, fit, alongside, cx))
+                })
+                .when(tab == Tab::Figure && alongside, |body| {
+                    body.child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .flex_none()
+                            .gap_4()
+                            .child(div().flex_none().w(px(fit)).child(self.figure(p, fit, cx)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.article_text(article, cx)),
+                            ),
+                    )
+                })
+                .when(
+                    !alongside && tab != Tab::Lesson && tab != Tab::Glossary,
+                    |body| {
+                        body.when(tab == Tab::Figure, |body| {
+                            body.child(self.figure(p, fit, cx))
+                        })
+                        .child(self.article_text(article, cx))
+                    },
+                )
+                .when(tab == Tab::Glossary, |body| {
+                    body.children(article.blocks.iter().enumerate().map(
+                        |(index, (label, text))| {
+                            let id = format!("slides-evidence-definition-{index}");
+                            Self::article_block(label.clone(), text.clone())
+                                .id(id.clone())
+                                .debug_selector(move || id.clone())
+                        },
+                    ))
+                    .child(self.source_link(article, cx))
+                })
+                .scrollbar(&p.scroll, ScrollbarAxis::Both);
         Some(
             div()
                 .id("slides-evidence-dialog")
@@ -320,12 +352,213 @@ impl Workspace {
                         .border_1()
                         .border_color(cx.theme().border)
                         .child(header)
-                        .child(tabs)
-                        .child(body),
+                        .when(p.directory.is_none(), |frame| frame.child(tabs).child(body))
+                        .when_some(p.directory, |frame, cursor| {
+                            frame.child(self.questions(p, cursor, cx))
+                        }),
                 )
                 .focus_trap("slides-evidence-trap", &p.focus)
                 .into_any_element(),
         )
+    }
+
+    fn questions(&self, p: &Popup, cursor: usize, cx: &Context<Self>) -> impl IntoElement {
+        let accent = cx.theme().accent;
+        v_flex()
+            .id("slides-evidence-directory")
+            .debug_selector(|| "slides-evidence-directory".into())
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .gap_1()
+            .overflow_y_scroll()
+            .track_scroll(&p.directory_scroll)
+            .children(
+                self.model
+                    .book
+                    .as_ref()
+                    .unwrap()
+                    .data
+                    .sections()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, section)| {
+                        let id = format!("slides-evidence-question-{index}");
+                        let title = format!("{}  ·  {}", section.chapter, section.title);
+                        div()
+                            .id(id.clone())
+                            .debug_selector(move || id.clone())
+                            .role(Role::Button)
+                            .aria_label(title.clone())
+                            .aria_toggled(if index == cursor {
+                                gpui_kit::Toggled::True
+                            } else {
+                                gpui_kit::Toggled::False
+                            })
+                            .tab_index(0)
+                            .flex_none()
+                            .w_full()
+                            .px_2()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(gpui_kit::transparent_black())
+                            .when(index == cursor, |row| row.bg(accent))
+                            .hover(|row| row.bg(accent))
+                            .focus_visible(|row| row.border_color(rgb(BLUE)))
+                            .cursor_pointer()
+                            .child(title)
+                            .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+                                if event.standard_click() {
+                                    this.choose_question(index, w, cx);
+                                }
+                            }))
+                    }),
+            )
+            .scrollbar(&p.directory_scroll, ScrollbarAxis::Vertical)
+    }
+
+    fn locator(&self, article: &Article, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .id("slides-evidence-locator")
+            .debug_selector(|| "slides-evidence-locator".into())
+            .flex_none()
+            .w_full()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(article.locator.clone())
+    }
+
+    fn lesson(
+        &self,
+        p: &Popup,
+        lesson: &Lesson,
+        fit: f32,
+        alongside: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let label = |key| SharedString::from(lesson_label(self.locale, key));
+        let (caption_label, caption) = &p.article.blocks[0];
+        let source = v_flex()
+            .flex_none()
+            .when(alongside, |panel| panel.w(px(fit)))
+            .when(!alongside, |panel| panel.w_full())
+            .gap_2()
+            .child(self.locator(&p.article, cx))
+            .child(
+                Self::article_block(caption_label.clone(), caption.clone())
+                    .id("slides-evidence-lesson-caption")
+                    .debug_selector(|| "slides-evidence-lesson-caption".into()),
+            )
+            .when(p.zoom == 0, |panel| panel.child(self.figure(p, fit, cx)))
+            .children(
+                p.article
+                    .blocks
+                    .iter()
+                    .skip(1)
+                    .map(|(label, text)| Self::article_block(label.clone(), text.clone())),
+            )
+            .child(self.source_link(&p.article, cx));
+        let discussion = v_flex()
+            .id("slides-evidence-lesson-text")
+            .debug_selector(|| "slides-evidence-lesson-text".into())
+            .min_w_0()
+            .gap_3()
+            .when(alongside, |panel| panel.flex_1())
+            .when(!alongside, |panel| panel.w_full().flex_none())
+            .child(
+                v_flex()
+                    .id("slides-evidence-answer")
+                    .debug_selector(|| "slides-evidence-answer".into())
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .child(label("answer")),
+                    )
+                    .when(lesson.answers.is_empty(), |panel| {
+                        panel.child(self.locale.text("slides-evidence-absent"))
+                    })
+                    .children(
+                        lesson
+                            .answers
+                            .iter()
+                            .cloned()
+                            .map(|answer| div().child(answer)),
+                    ),
+            )
+            .when(!lesson.terms.is_empty(), |panel| {
+                panel.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .child(label("terms")),
+                        )
+                        .child(h_flex().w_full().flex_wrap().gap_1().children(
+                            lesson.terms.iter().map(|(term, name)| {
+                                let term = *term;
+                                let id = format!("slides-evidence-term-{term}");
+                                let accent = cx.theme().accent;
+                                div()
+                                    .id(id.clone())
+                                    .debug_selector(move || id.clone())
+                                    .role(Role::Button)
+                                    .aria_label(name.clone())
+                                    .tab_index(0)
+                                    .min_h(px(30.))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .text_sm()
+                                    .hover(|style| style.bg(accent))
+                                    .focus_visible(|style| style.border_color(rgb(BLUE)))
+                                    .cursor_pointer()
+                                    .child(name.clone())
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, w, cx| {
+                                            if event.standard_click() {
+                                                this.show_term(term, w, cx);
+                                            }
+                                        },
+                                    ))
+                            }),
+                        )),
+                )
+            })
+            .child(Self::article_block(
+                Tab::Explanation.label(self.locale).into(),
+                lesson.lecture.clone(),
+            ));
+        div()
+            .flex()
+            .when(!alongside, |row| row.flex_col())
+            .w_full()
+            .flex_none()
+            .gap_4()
+            .child(source)
+            .child(discussion)
+    }
+
+    fn article_block(label: SharedString, text: SharedString) -> Div {
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .gap_1()
+            .child(
+                div()
+                    .w_full()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .child(label),
+            )
+            .child(div().w_full().text_base().line_height(px(25.)).child(text))
     }
 
     fn article_text(&self, article: &Article, cx: &Context<Self>) -> impl IntoElement {
@@ -333,27 +566,12 @@ impl Workspace {
             .w_full()
             .flex_none()
             .gap_3()
-            .children(article.blocks.iter().map(|(label, text)| {
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .flex_none()
-                    .gap_1()
-                    .child(
-                        div()
-                            .w_full()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .child(label.clone()),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_base()
-                            .line_height(px(25.))
-                            .child(text.clone()),
-                    )
-            }))
+            .children(
+                article
+                    .blocks
+                    .iter()
+                    .map(|(label, text)| Self::article_block(label.clone(), text.clone())),
+            )
             .child(self.source_link(article, cx))
     }
 

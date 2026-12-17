@@ -7,9 +7,12 @@
     {"action": "screenshot", "suite": "links", "name": "chat-link-edit"},
     {"action": "screenshot", "suite": "links", "name": "chat-link-edit-narrow"},
     {"action": "screenshot", "suite": "links", "name": "chat-link-evidence"},
+    {"action": "screenshot", "suite": "links", "name": "chat-link-evidence-questions"},
     {"action": "screenshot", "suite": "links", "name": "chat-link-evidence-missing"},
     {"action": "screenshot", "suite": "links", "name": "chat-link-evidence-restricted"},
     {"action": "screenshot", "suite": "links", "name": "chat-link-evidence-read"},
+    {"action": "screenshot", "suite": "links", "name": "chat-link-lesson-read"},
+    {"action": "screenshot", "suite": "links", "name": "chat-link-lesson-narrow"},
     {"action": "screenshot", "suite": "links", "name": "chat-link-evidence-narrow"},
     {"action": "screenshot", "suite": "links", "name": "chat-link-study"}
   ]

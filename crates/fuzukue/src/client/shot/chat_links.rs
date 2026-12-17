@@ -113,8 +113,12 @@ impl Runner {
         self.wait_visible(cx, "slides-evidence-badge-0").await?;
         self.click(cx, "slides-evidence-badge-0")?;
         self.wait_visible(cx, "slides-evidence-image").await?;
+        self.assert_visible(cx, "slides-evidence-answer", true)?;
         self.capture(cx, "chat-link-evidence.png")?;
-        self.click(cx, "slides-evidence-next")?;
+        self.click(cx, "slides-evidence-questions")?;
+        self.wait_visible(cx, "slides-evidence-directory").await?;
+        self.capture(cx, "chat-link-evidence-questions.png")?;
+        self.click(cx, "slides-evidence-question-1")?;
         self.wait_visible(cx, "slides-evidence-no-image").await?;
         self.click(cx, "slides-evidence-translation")?;
         self.capture(cx, "chat-link-evidence-missing.png")?;
@@ -139,6 +143,8 @@ impl Runner {
         self.wait_visible(cx, "slides-read-navigation").await?;
         self.click(cx, "slides-evidence-item-0")?;
         self.wait_visible(cx, "slides-evidence-image").await?;
+        self.wait_visible(cx, "slides-evidence-lesson-text").await?;
+        self.capture(cx, "chat-link-lesson-read.png")?;
         self.click(cx, "slides-evidence-explanation")?;
         self.capture(cx, "chat-link-evidence-read.png")?;
         self.key(cx, "escape")?;
@@ -156,6 +162,8 @@ impl Runner {
         self.capture(cx, "chat-link-edit-narrow.png")?;
         self.click(cx, "slides-evidence")?;
         self.wait_visible(cx, "slides-evidence-dialog").await?;
+        self.wait_visible(cx, "slides-evidence-lesson-text").await?;
+        self.capture(cx, "chat-link-lesson-narrow.png")?;
         self.click(cx, "slides-evidence-glossary")?;
         self.capture(cx, "chat-link-evidence-narrow.png")?;
         self.key(cx, "escape")?;
