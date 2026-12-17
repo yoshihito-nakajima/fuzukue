@@ -188,6 +188,10 @@ impl<'s> Numbers<'s> {
         let text = node.span.slice(source)?;
         let key = argument(source, node.children.last()?)?;
         if text.starts_with("\\cite") || text.starts_with("\\bibitem") {
+            // Only a single postnote can be folded into a numeric citation.
+            if node.children.len() > 2 {
+                return None;
+            }
             let mut numbers = key
                 .split(',')
                 .map(|key| self.bibliography.get(key.trim())?.as_deref())

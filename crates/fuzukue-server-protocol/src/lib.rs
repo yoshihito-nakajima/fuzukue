@@ -10,6 +10,7 @@ pub mod resident;
 pub mod rate_limits;
 pub mod turn_tasks;
 mod document_edit;
+pub mod document_text;
 mod document_creation;
 pub use document_creation::{DocumentCreation, DocumentGeneration, PublishedDocuments};
 mod document_merge;
@@ -462,6 +463,9 @@ pub enum Request {
     AddLiteratureReviewTodos { thread_id: String, items: Vec<LiteratureReviewTodo> },
     /// The durable open tab set, in display order.
     ListEditorTabs,
+    /// Documents opened in this server profile, including closed tabs. Newest first.
+    ListRecentDocuments,
+    RecordDocumentPreview { document_id: DocumentId },
     /// Dedicated connection for one draft-capable editor window.
     WatchEditorTabDrafts {
         #[serde(default)]
@@ -597,6 +601,17 @@ pub enum Request {
         /// clients still receive busy and never discard a pending draft.
         #[serde(default)]
         queue_if_busy: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachment_ids: Vec<String>,
+    },
+    /// A dedicated connection. Only a newly admitted post can receive a
+    /// single live PaperRequested frame after Accepted, never a replay.
+    PostFromEditorTab {
+        source: EditorTab,
+        #[serde(default)]
+        queue_if_busy: bool,
+        client_request_id: String,
+        text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachment_ids: Vec<String>,
     },
@@ -739,6 +754,7 @@ pub enum Request {
         document_id: DocumentId,
         operation_id: String,
         expected_revision: String,
+        #[serde(with = "document_text")]
         text: String,
     },
     /// Save only while both the registered location and content revision match.
@@ -747,6 +763,7 @@ pub enum Request {
         locator: DocumentLocator,
         operation_id: String,
         expected_revision: String,
+        #[serde(with = "document_text")]
         text: String,
     },
     ReconnectDocument {
@@ -1252,6 +1269,8 @@ pub enum Response {
         pinned: Vec<EditorTab>,
     },
     EditorTabDraftSession,
+    DocumentPreviewRecorded,
+    PaperRequested { client_request_id: String, document_id: DocumentId },
     EditorTabDraftSessionClosed,
     EditorTabDraftsSynced { reopened: bool },
     CheckEditorTabDrafts { tabs: Vec<EditorTab> },

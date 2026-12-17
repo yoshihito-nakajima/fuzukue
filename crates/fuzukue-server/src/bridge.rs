@@ -15,7 +15,7 @@ use tokio::{
     time::timeout,
 };
 
-const MAX_REQUEST: u64 = 1024 * 1024;
+const MAX_REQUEST: u64 = fuzukue_server_protocol::DOCUMENT_FRAME_BYTES as u64;
 // Native event frames can be 4 MiB before the envelope and JSON escaping.
 // Match Toryo's status reader. A smaller bound would replay the same cursor
 // forever when a command with 1 MiB of output precedes a cancellation.
@@ -100,7 +100,7 @@ impl Session {
         required_capability: Option<&'static str>,
     ) -> Result<Self> {
         let mut output = BufReader::new(Box::new(reader) as Box<dyn AsyncRead + Unpin + Send>);
-        let greeting = read(&mut output).await?;
+        let greeting = read(&mut output, MAX_REQUEST).await?;
         ensure!(
             greeting.kind == "authenticated",
             "Expected Toryo authentication greeting"
@@ -119,7 +119,7 @@ impl Session {
             hello.push(b'\n');
             writer.write_all(&hello).await?;
             writer.flush().await?;
-            let response = read(&mut output).await?;
+            let response = read(&mut output, MAX_REQUEST).await?;
             ensure!(
                 response.kind != INCOMPATIBLE_VERSION,
                 "{INCOMPATIBLE_VERSION}: {UPDATE_REQUIRED}"
@@ -147,7 +147,7 @@ impl Session {
     }
 
     pub async fn next(&mut self) -> Result<Reply> {
-        read(&mut self.output).await
+        read(&mut self.output, MAX_REPLY).await
     }
 
     pub(super) async fn next_file_chunk(&mut self) -> Result<fuzukue_server_protocol::FileChunk> {
@@ -209,11 +209,11 @@ impl Session {
     }
 }
 
-async fn read(output: &mut BufReader<impl AsyncRead + Unpin>) -> Result<Reply> {
+async fn read(output: &mut BufReader<impl AsyncRead + Unpin>, limit: u64) -> Result<Reply> {
     let mut frame = Vec::new();
-    output.take(MAX_REPLY).read_until(b'\n', &mut frame).await?;
-    ensure!(frame.len() < MAX_REPLY as usize || frame.ends_with(b"\n"),
-        "Toryo response exceeds the 8 MiB frame limit");
+    output.take(limit).read_until(b'\n', &mut frame).await?;
+    ensure!(frame.len() < limit as usize || frame.ends_with(b"\n"),
+        "Toryo response exceeds the {} MiB frame limit", limit / (1024 * 1024));
     if !frame.ends_with(b"\n") {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -276,7 +276,13 @@ impl Toryo {
             DEADLINE
         };
         let connected = start.elapsed();
-        let response = timeout(deadline, session.next())
+        // Only event/status traffic needs the larger native-event envelope.
+        let limit = if matches!(reply, "document_snapshot" | "document_write" | "document_range") {
+            MAX_REQUEST
+        } else {
+            MAX_REPLY
+        };
+        let response = timeout(deadline, read(&mut session.output, limit))
             .await
             .context("Timed out waiting for Toryo")?;
         if fuzukue_server_protocol::trace_ms() {
@@ -328,6 +334,8 @@ impl Toryo {
         ensure!(!key.is_empty(), "The Toryo owner key file is empty");
         let required_capability = match call["op"].as_str() {
             Some("open_directory") if call.get("for_job").is_some() => Some(DIRECTORY_JOB),
+            Some("write_document") if call["text"].is_object() =>
+                Some(fuzukue_server_protocol::negotiation::LARGE_DOCUMENTS),
             Some("open_directory") if call.get("mode").is_some() => Some(DIRECTORY_MODE),
             Some("observe_directory_job" | "submit_directory_job" | "start_directory_job") => Some(DIRECTORY_JOB),
             Some("ordered_integration" | "observe_promotion") => Some(JOB_ORCHESTRATION),

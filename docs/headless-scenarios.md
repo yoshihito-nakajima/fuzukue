@@ -20,7 +20,7 @@
 | [chat-scroll-growth](../tests/shots/chat-scroll-growth.json) | history | 5,000 行の会話で末尾追従と履歴閲覧中の位置を検査 |
 | [chat](../tests/shots/chat.json) | chat | 下書きを残したまま承認を拒否。明暗両方の表示を確認 |
 | [chatlinks-missing](../tests/shots/chatlinks-missing.json) | links | リンク先がない場合と未対応のリンクの通知 |
-| [chatlinks](../tests/shots/chatlinks.json) | links | 返信から文書・画像をプレビューし、教材・PDF・スライド編集の下で同じ会話の入力、履歴と復帰を確認 |
+| [chatlinks](../tests/shots/chatlinks.json) | links | 送信と返信のリンク、折り返し、履歴から開いた文書と画像を検査。教材・PDF・スライド編集の下で同じ会話の入力、履歴と復帰を確認 |
 | [clipboard-attachment](../tests/shots/clipboard-attachment.json) | attachments | クリップボードの画像を送信し再接続して確認 |
 | [codex-partner](../tests/shots/codex-partner.json) | attachments | 会話のモデルを変更して次のターンの実行結果を確認 |
 | [composer-context](../tests/shots/composer-context.json) | context | 使用率と手動圧縮メニュー、狭い画面での進捗 |
@@ -36,6 +36,7 @@
 | [issue-intake](../tests/shots/issue-intake.json) | client | Issue の受信設定、受信箱、転送前の確認 |
 | [issue-threads](../tests/shots/issue-threads.json) | client | 会話に紐づいた Issue の詳細と返信欄 |
 | [manuscript-math-selection](../tests/shots/manuscript-math-selection.json) | editor | TeX 原稿で数式のドラッグ選択、コピーと編集を検査 |
+| [manuscript-comments](../tests/shots/manuscript-comments.json) | manuscript-comments | 選択した TeX の引用、下書きの再表示、位置の付け直し、会話への一括送信 |
 | [materials-folder-tree](../tests/shots/materials-folder-tree.json) | tree、editor | フォルダー内を移動して資料の PDF と文書を開く |
 | [math-select](../tests/shots/math-select.json) | editor | 数式の範囲選択と TeX のコピー |
 | [memos](../tests/shots/memos.json) | client、tabs | メモの自動保存と切断後の復元 |

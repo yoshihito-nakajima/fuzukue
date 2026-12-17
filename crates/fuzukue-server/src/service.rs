@@ -40,6 +40,7 @@ mod document_edits;
 #[cfg(unix)]
 mod selection_context;
 mod operator;
+pub(crate) mod paper;
 #[cfg(windows)]
 mod native;
 mod tab_inactivity;
@@ -62,7 +63,7 @@ mod desk_tool_tests;
 #[cfg(all(test, unix))]
 mod worker_tests;
 
-const MAX_REQUEST: u64 = 1024 * 1024;
+const MAX_REQUEST: u64 = fuzukue_server_protocol::DOCUMENT_FRAME_BYTES as u64;
 
 enum Access<'a> {
     Local,
@@ -775,6 +776,7 @@ impl Server {
         let mut selection_context = false;
         let mut create_file = false;
         let mut tab_work_events = false;
+        let mut desk_papers = false;
         let mut role_model_stream = false;
         let mut chat_title_updates = false;
         let mut desk_reply_preview = false;
@@ -818,6 +820,11 @@ impl Server {
                 permit.take();
             }
             match request {
+                Ok(ref request) if !writing.large_documents
+                    && request.writing_capability() == Some(negotiation::LARGE_DOCUMENTS) =>
+                {
+                    send(&mut output, error("unsupported_capability", "Negotiate large document editing first")).await?;
+                }
                 Ok(Request::RunningWorkChallenge) if local => {
                     let nonce = rand::random();
                     status_nonce = Some(nonce);
@@ -856,7 +863,7 @@ impl Server {
                         negotiation::THREAD_HISTORY_PAGES,
                         negotiation::FILE_STREAM,
                         negotiation::CREATE_FILE_PROTOCOL,
-                        negotiation::TAB_WORK_EVENTS,
+                        negotiation::TAB_WORK_EVENTS, negotiation::DESK_PAPERS,
                         negotiation::DESK_REPLY_PREVIEW,
                         negotiation::BATCH_WORK_ACTIONS,
                         negotiation::CHAT_FOLLOWUPS,
@@ -886,6 +893,7 @@ impl Server {
                     { selection_context = ack.supports(negotiation::SELECTION_CONTEXT); }
                     file_stream = ack.supports(negotiation::FILE_STREAM);
                     create_file = ack.supports(negotiation::CREATE_FILE_PROTOCOL);
+                    desk_papers = ack.supports(negotiation::DESK_PAPERS);
                     tab_work_events = ack.supports(negotiation::TAB_WORK_EVENTS);
                     role_model_stream = ack.supports(negotiation::ROLE_MODEL_STREAM);
                     desk_reply_preview = ack.supports(negotiation::DESK_REPLY_PREVIEW);
@@ -898,6 +906,40 @@ impl Server {
                 }
                 Ok(Request::Hello { .. }) => {
                     return send(&mut output, error("invalid_request", "Hello must be the first request")).await;
+                }
+                Ok(Request::PostFromEditorTab { source, client_request_id, text, attachment_ids, queue_if_busy }) => {
+                    if !desk_papers {
+                        return send(&mut output, error("unsupported_capability", "Negotiate desk_papers first")).await;
+                    }
+                    let fuzukue_server_protocol::EditorTabTarget::Conversation { thread_id } = &source.target else {
+                        return send(&mut output, error("invalid_request", "Expected a conversation tab")).await;
+                    };
+                    if !self.store.editor_tab_has_thread(&source, thread_id)? {
+                        return send(&mut output, error("tab_closed", "The conversation tab has closed")).await;
+                    }
+                    let (response, new) = post_message(
+                        &self.store, thread_id.clone(), client_request_id.clone(), &text, &attachment_ids, queue_if_busy,
+                    )?;
+                    let pending = match &response {
+                        Response::Accepted { cursor, .. } if new => {
+                            Some(self.desk.papers.listen(thread_id, *cursor, source.generation))
+                        }
+                        _ => None,
+                    };
+                    if new || matches!(response, Response::MessageQueued { .. }) {
+                        self.announce_changes();
+                    }
+                    permit.take();
+                    send(&mut output, response).await?;
+                    if let Some(pending) = pending {
+                        if let Some(document_id) = pending.wait(self, &mut input).await? {
+                            access.check()?;
+                            if self.store.editor_tab_has_thread(&source, thread_id)? {
+                                send(&mut output, Response::PaperRequested { client_request_id, document_id }).await?;
+                            }
+                        }
+                    }
+                    return Ok(());
                 }
                 Ok(Request::WatchClientUpdates { client }) if client_push => {
                     return self.client_updates.subscribe(client, &mut input, &mut output).await;
@@ -1166,6 +1208,10 @@ impl Server {
                 Ok(request @ (Request::ListDocumentRoots | Request::ListEnvironments | Request::ListEnvironmentFiles { .. } | Request::ResolveEnvironmentPath { .. } | Request::ListFiles { .. } | Request::MigrateDocument { .. } | Request::ReadFileChunk { .. } | Request::ReadDocument { .. } | Request::ReadDocumentRange { .. } | Request::PreviewDocumentEdit { .. }
                     | Request::WriteDocument { .. } | Request::WriteDocumentAtLocation { .. } | Request::RenameDocument { .. })) => {
                     let response = match self.document_request(request).await {
+                        Response::DocumentRead { ref snapshot, .. } if snapshot.text.len() > writing.document_limit() =>
+                            document_edits::file_too_large(),
+                        Response::DocumentEditPreview { ref preview, .. } if preview.text.len() > writing.document_limit() =>
+                            document_edits::file_too_large(),
                         Response::DocumentWrite { document_id, operation_id, outcome } =>
                             Response::DocumentWrite { document_id, operation_id, outcome: outcome.for_peer(writing) },
                         response => response,
@@ -1222,6 +1268,9 @@ impl Server {
                         request => self.dispatch(request),
                     };
                     let response = match result {
+                        Ok(Response::DocumentEditProposal { ref edit, ref proposal, .. })
+                            if edit.base.text.len().max(proposal.text.len()) > writing.document_limit() =>
+                            document_edits::file_too_large(),
                         Ok(Response::Thread { mut thread }) => {
                             for event in &mut thread.events {
                                 compatible_event(event, true, desk_reply_preview);
@@ -1565,7 +1614,8 @@ impl Server {
                 text,
                 queue_if_busy,
                 attachment_ids,
-            } => post_message(&self.store, thread_id, client_request_id, &text, &attachment_ids, queue_if_busy)?,
+            } => post_message(&self.store, thread_id, client_request_id, &text, &attachment_ids, queue_if_busy)?.0,
+            Request::PostFromEditorTab { .. } => unreachable!("dedicated post connection"),
             Request::PostDocumentInstruction { document_id, client_request_id, route, text } => {
                 self.post_document_instruction(&document_id, &client_request_id, &route, &text, None)?
             }
@@ -1670,9 +1720,9 @@ impl Server {
                 let action = self.store.approve(&thread_id, &prompt_id, approved)?;
                 action_response(thread_id, action)
             }
-            Request::ListEditorTabs | Request::OpenEditorTab { .. } | Request::CloseEditorTab { .. }
+            Request::ListEditorTabs | Request::ListRecentDocuments | Request::OpenEditorTab { .. } | Request::CloseEditorTab { .. }
             | Request::RestoreEditorTab { .. } | Request::OpenCreatedDocument { .. }
-            | Request::RecordEditorTabUse { .. } | Request::SetEditorTabPinned { .. }
+            | Request::RecordDocumentPreview { .. } | Request::RecordEditorTabUse { .. } | Request::SetEditorTabPinned { .. }
             | Request::SyncEditorTabDrafts { .. }
             | Request::RegisterDocument { .. } | Request::GetDocument { .. }
             | Request::ListDocuments
@@ -1958,12 +2008,28 @@ impl Server {
 async fn send(output: &mut (impl AsyncWrite + Unpin), response: Response) -> Result<()> {
     let mut frame = serde_json::to_vec(&response)?;
     frame.push(b'\n');
+    if frame.len() > fuzukue_server_protocol::DOCUMENT_FRAME_BYTES
+        && matches!(response, Response::DocumentRead { .. } | Response::DocumentRangeRead { .. }
+            | Response::DocumentEditProposal { .. } | Response::DocumentEditPreview { .. }
+            | Response::DocumentWrite { .. })
+    {
+        frame = serde_json::to_vec(&error("document_frame_too_large", "Document reply exceeds 1 MiB"))?;
+        frame.push(b'\n');
+    }
     output.write_all(&frame).await?;
     Ok(())
 }
 
 fn editor_request(store: &Store, request: &Request) -> Result<Option<Response>> {
     let response = match request {
+        Request::RecordDocumentPreview { document_id } => {
+            if store.record_document_preview(document_id)? {
+                Response::DocumentPreviewRecorded
+            } else {
+                missing_document()
+            }
+        }
+        Request::ListRecentDocuments => Response::Documents { documents: store.recent_documents()? },
         Request::ListEditorTabs => {
             let (tabs, pinned) = store.editor_tab_snapshot()?;
             Response::EditorTabs { tabs, pinned }
@@ -2131,7 +2197,7 @@ impl FixtureEditorTabs {
     ) -> Result<(Response, Option<fuzukue_server_protocol::Thread>)> {
         let (id, response) = match request {
             Request::PostMessage { thread_id, client_request_id, text, attachment_ids, queue_if_busy } => {
-                let response = post_message(
+                let (response, _) = post_message(
                     &self.store, thread_id.clone(), client_request_id, &text, &attachment_ids, queue_if_busy,
                 )?;
                 if matches!(response, Response::Accepted { cursor: 1, .. })
@@ -2423,17 +2489,18 @@ impl FixtureEditorTabs {
 fn post_message(
     store: &Store, thread_id: String, client_request_id: String, text: &str,
     attachment_ids: &[String], queue_if_busy: bool,
-) -> Result<Response> {
+) -> Result<(Response, bool)> {
     if !valid_request_id(&client_request_id) {
-        return Ok(error("invalid_request", "A client-generated request ID is required"));
+        return Ok((error("invalid_request", "A client-generated request ID is required"), false));
     }
     if attachment_ids.len() > fuzukue_server_protocol::MAX_MESSAGE_ATTACHMENTS
         || attachment_ids.iter().collect::<HashSet<_>>().len() != attachment_ids.len()
     {
-        return Ok(error("invalid_request", "Specify at most eight distinct attachments"));
+        return Ok((error("invalid_request", "Specify at most eight distinct attachments"), false));
     }
     let admission = store.admit_message(&thread_id, &client_request_id, text, attachment_ids, queue_if_busy)?;
-    Ok(admission_response(thread_id, client_request_id, admission))
+    let new = matches!(admission, Admission::New(_));
+    Ok((admission_response(thread_id, client_request_id, admission), new))
 }
 
 fn admission_response(thread_id: String, client_request_id: String, admission: Admission) -> Response {

@@ -404,6 +404,72 @@ mod interaction {
     }
 
     #[test]
+    fn selection_context_and_unsaved_slides_survive_switching_folder_tabs() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (app, view, mut ui) = open("main", dir.path())?;
+        click(&mut ui, "document-dock-below");
+        click(&mut ui, "slides-object-0");
+        click(&mut ui, "selection-add");
+        ui.simulate_keystrokes("cmd-d");
+        settle(&mut ui);
+        assert!(ui.debug_bounds("slides-grip-4").is_some());
+        let locale = Locale::supported("en").unwrap();
+        let (first, second, pinned) = ui.update(|window, cx| {
+            view.update(cx, |client, cx| {
+                let first = client.files_panes.active.unwrap();
+                let pinned = client.drafts[THREAD].selection.clone().unwrap();
+                let other = DocumentFile {
+                    id: "second".into(),
+                    locator: DocumentLocator {
+                        toryo_id: "desk".into(),
+                        root_id: "project".into(),
+                        relative_path: "other.slides.json".into(),
+                    },
+                };
+                client.files_panes.install_dock_fixture(Pane::Main, other.clone(), locale, window, cx);
+                client.preview_chat_file(other, window, cx).unwrap();
+                let second = client.files_panes.active.unwrap();
+                assert_ne!(first, second);
+                assert!(client.files_panes.slide_draft(cx));
+                (first, second, pinned)
+            })
+        });
+        settle(&mut ui);
+        assert!(ui.debug_bounds("slides-grip-4").is_none());
+        ui.update(|window, cx| {
+            view.update(cx, |client, cx| client.close_files(first, window, cx));
+        });
+        settle(&mut ui);
+        assert!(app.has_pending_prompt());
+        app.simulate_prompt_answer(locale.text("slides-stay"));
+        settle(&mut ui);
+        ui.update(|window, cx| {
+            view.update(cx, |client, cx| {
+                assert_eq!(client.files_panes.active, Some(first));
+                assert_eq!(client.files_panes.tabs.len(), 2);
+                // Both imported decks are unsaved personal copies.
+                client.close_files(second, window, cx);
+                assert_eq!(client.files_panes.active, Some(second));
+            });
+        });
+        settle(&mut ui);
+        assert!(app.has_pending_prompt());
+        app.simulate_prompt_answer(locale.text("slides-stay"));
+        settle(&mut ui);
+        ui.update(|window, cx| {
+            view.update(cx, |client, cx| {
+                client.activate_files(first, window, cx);
+                assert_eq!(client.files_panes.tabs.len(), 2);
+                assert_eq!(client.selected.as_deref(), Some(THREAD));
+                assert!(client.drafts[THREAD].selection.as_ref() == Some(&pinned));
+            });
+        });
+        settle(&mut ui);
+        assert!(ui.debug_bounds("slides-grip-4").is_some());
+        Ok(())
+    }
+
+    #[test]
     fn narrow_editor_keeps_canvas_and_history_position() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let (app, view, mut ui) = open("main", dir.path())?;

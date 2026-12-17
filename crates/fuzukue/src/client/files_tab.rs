@@ -12,12 +12,12 @@ use fuzukue_server_protocol::{
 };
 use gpui_kit::{
     component::input::{InputEvent, InputState},
-    AppContext as _, Context, Entity, FocusHandle, RenderImage, ScrollHandle, ScrollStrategy, Task,
-    UniformListScrollHandle, WeakEntity, Window,
+    AppContext as _, Context, Entity, EntityId, FocusHandle, RenderImage, ScrollHandle,
+    ScrollStrategy, Task, UniformListScrollHandle, WeakEntity, Window,
 };
 use serde::{Deserialize, Serialize};
 
-use self::location::{Folder, Row};
+use self::location::{Folder, History, Row};
 use super::{
     document_browser::document_roots_with_legacy,
     document_content::{Content, DocumentFile, Media, ReadResponseError},
@@ -85,9 +85,12 @@ impl ViewPreferences {
 
 #[derive(Default)]
 pub(super) struct FilesPanes {
-    main: Option<Entity<FilesTab>>,
+    pub(super) tabs: Vec<Entity<FilesTab>>,
     right: Option<Entity<FilesTab>>,
-    pub main_active: bool,
+    pub(super) active: Option<EntityId>,
+    // A server tab request can finish after another folder was selected, even
+    // after switching back to the original folder.
+    pub(super) selection_version: u64,
 }
 
 enum ChatFile {
@@ -127,7 +130,7 @@ impl FilesPanes {
         let client = cx.weak_entity();
         let tab = cx.new(|cx| {
             let address = "127.0.0.1:1".parse().unwrap();
-            let mut tab = FilesTab::new(client, pane, address, locale, window, cx);
+            let mut tab = FilesTab::new(client, pane, address, locale, None, window, cx);
             let deck = Workspace::embed_loaded(loaded, locale, Mode::Read, None, cx);
             tab.slide_view = Some(cx.new(|cx| crate::rich_document::Viewer::for_slides(
                 deck.clone(), locale, address, None, cx,
@@ -137,7 +140,7 @@ impl FilesPanes {
             tab
         });
         match pane {
-            Pane::Main => self.main = Some(tab),
+            Pane::Main => self.tabs.push(tab),
             Pane::Right => self.right = Some(tab),
         }
     }
@@ -157,37 +160,43 @@ impl FilesPanes {
         }
     }
 
+    fn all(&self) -> impl Iterator<Item = &Entity<FilesTab>> {
+        self.right.iter().chain(&self.tabs)
+    }
+
     fn open_deck(
         &self,
         file: &DocumentFile,
         cx: &gpui_kit::App,
-    ) -> Option<(Pane, Entity<super::rich_document::Viewer>)> {
-        [self.right(), self.main()]
-            .into_iter()
-            .flatten()
-            .map(|tab| tab.read(cx))
-            .find(|tab| tab.slide_source.as_ref() == Some(file))
-            .and_then(|tab| tab.slide_view.clone().map(|view| (tab.pane, view)))
+    ) -> Option<(EntityId, Entity<super::rich_document::Viewer>)> {
+        self.all().find_map(|entity| {
+            let tab = entity.read(cx);
+            if tab.slide_source.as_ref() != Some(file) {
+                return None;
+            }
+            Some((entity.entity_id(), tab.slide_view.clone()?))
+        })
     }
 
     pub(super) fn slide_draft(&self, cx: &gpui_kit::App) -> bool {
-        [self.main(), self.right()].into_iter().flatten().any(|tab| tab.read(cx).protect_slides(cx))
+        self.all().any(|tab| tab.read(cx).protect_slides(cx))
     }
 
     pub(super) fn slide_busy(&self, cx: &gpui_kit::App) -> bool {
-        [self.main(), self.right()].into_iter().flatten().any(|tab| {
+        self.all().any(|tab| {
             tab.read(cx).slide_view.as_ref().is_some_and(|s| s.read(cx).deck_busy(cx))
         })
     }
 
     pub(super) fn slide_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
-        [self.main(), self.right()].into_iter().flatten().any(|tab| {
+        self.all().any(|tab| {
             tab.read(cx).slides.as_ref().is_some_and(|s| s.read(cx).focus.contains_focused(window, cx))
         })
     }
 
     pub(super) fn main(&self) -> Option<&Entity<FilesTab>> {
-        self.main.as_ref()
+        let id = self.active?;
+        self.tabs.iter().find(|tab| tab.entity_id() == id)
     }
 
     pub(super) fn right(&self) -> Option<&Entity<FilesTab>> {
@@ -232,16 +241,13 @@ impl Client {
         match ChatFile::from(file) {
             ChatFile::Document(id) => self.open_document_id(id, window, cx),
             ChatFile::Slides(file) => {
-                if let Some((pane, view)) = self.files_panes.open_deck(&file, cx) {
-                    self.open_files(pane, window, cx);
+                if let Some((id, view)) = self.files_panes.open_deck(&file, cx) {
+                    self.focus_files_editor(id, window, cx);
                     view.update(cx, |view, cx| view.edit_open_slides(window, cx));
                     return Ok(());
                 }
                 // Do not start a second workspace while an explicit Files open is pending.
-                if [self.files_panes.main(), self.files_panes.right()]
-                    .into_iter()
-                    .flatten()
-                    .any(|tab| tab.read(cx).loading_deck(&file))
+                if self.files_panes.all().any(|tab| tab.read(cx).loading_deck(&file))
                 {
                     return Err("slides-loading");
                 }
@@ -281,106 +287,164 @@ impl Client {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_files(Pane::Main, window, cx);
-        if let Some(tab) = self.files_panes.main() {
-            tab.update(cx, |tab, cx| {
-                tab.navigate(Some(Folder { root, path }), window, cx)
-            });
-        }
+        self.show_files(Pane::Main, Some(Folder { root, path }), window, cx);
     }
 
     pub(super) fn refresh_file_listings(&self, cx: &mut Context<Self>) {
-        for tab in [self.files_panes.main(), self.files_panes.right()]
-            .into_iter()
-            .flatten()
-        {
+        for tab in self.files_panes.tabs.iter().chain(self.files_panes.right()) {
             tab.update(cx, |tab, cx| tab.load_listing(cx));
         }
     }
 
     pub(super) fn open_files(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_files(pane, None, window, cx);
+    }
+
+    fn show_files(
+        &mut self,
+        pane: Pane,
+        folder: Option<Folder>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<FilesTab>> {
+        if self.close_request.is_some() {
+            return None;
+        }
+        let client = cx.weak_entity();
+        let (address, locale) = (self.address, self.locale);
+        let new_tab = |cx: &mut Context<Self>, window: &mut Window| {
+            let files = cx.new(|cx| {
+                let mut tab = FilesTab::new(client, pane, address, locale, folder, window, cx);
+                tab.view = preferences::load(&pane.preferences_path(&super::client_state_dir()))
+                    .unwrap_or_default();
+                tab.load_listing(cx);
+                tab
+            });
+            // Deck loads, exits and preview overlays can change dock placement.
+            cx.observe(&files, |_, _, cx| cx.notify()).detach();
+            files
+        };
+        let tab = match pane {
+            Pane::Main => {
+                let tab = new_tab(cx, window);
+                self.files_panes.tabs.push(tab.clone());
+                self.activate_files(tab.entity_id(), window, cx);
+                tab
+            }
+            Pane::Right => {
+                let tab = self
+                    .files_panes
+                    .right
+                    .get_or_insert_with(|| new_tab(cx, window))
+                    .clone();
+                self.dock.prefer_right = true;
+                self.select_right_area(Some(RightArea::Files), cx);
+                tab.update(cx, |tab, cx| tab.focus_contents(window, cx));
+                cx.notify();
+                tab
+            }
+        };
+        Some(tab)
+    }
+
+    pub(super) fn activate_files(
+        &mut self,
+        id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.close_request.is_some() {
             return;
         }
-        let entity = match pane {
-            Pane::Main => &mut self.files_panes.main,
-            Pane::Right => &mut self.files_panes.right,
+        let Some(tab) = self
+            .files_panes
+            .tabs
+            .iter()
+            .find(|tab| tab.entity_id() == id)
+        else {
+            return;
         };
-        let tab = entity
-            .get_or_insert_with(|| {
-                let client = cx.weak_entity();
-                let files = cx.new(|cx| {
-                    let mut tab = FilesTab::new(client, pane, self.address, self.locale, window, cx);
-                    tab.view = preferences::load(&pane.preferences_path(&super::client_state_dir()))
-                        .unwrap_or_default();
-                    tab.load_listing(cx);
-                    tab
-                });
-                // A deck can finish loading, exit or be covered by a preview without
-                // changing the active tab. Re-evaluate placement on those transitions.
-                cx.observe(&files, |_, _, cx| cx.notify()).detach();
-                files
-            })
-            .clone();
-        match pane {
-            Pane::Main => {
-                self.clear_literature_passage(cx);
-                self.activating = None;
-                self.files_panes.main_active = true;
-                self.sidebar_search.visible = false;
-                self.dock.prefer_right = false;
-                self.chat_link_task = None;
-                if self.right_area == Some(RightArea::History) {
-                    self.select_right_area(None, cx);
-                }
-            }
-            Pane::Right => {
-                self.dock.prefer_right = true;
-                self.select_right_area(Some(RightArea::Files), cx);
-            }
+        let tab = tab.clone();
+        self.clear_literature_passage(cx);
+        self.reading_active = false;
+        self.activating = None;
+        self.files_panes.active = Some(id);
+        self.files_panes.selection_version += 1;
+        self.sidebar_search.visible = false;
+        // The dock keeps the same live chat, draft and pinned selection.
+        self.dock.prefer_right = false;
+        self.chat_link_task = None;
+        if self.right_area == Some(RightArea::History) {
+            self.select_right_area(None, cx);
         }
-        tab.update(cx, |tab, cx| {
-            if tab.reference_only {
-                tab.reference_only = false;
-                tab.preview_task = None;
-                tab.preview = None;
-                cx.notify();
-            }
-            let focus = tab.slide_view.as_ref().and_then(|v| v.read(cx).tab_focus(cx))
-                .unwrap_or_else(|| tab.focus.clone());
-            focus.focus(window, cx);
-        });
+        tab.update(cx, |tab, cx| tab.focus_contents(window, cx));
         cx.notify();
     }
 
-    pub(super) fn close_files(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = match pane {
-            Pane::Main => self.files_panes.main(),
-            Pane::Right => self.files_panes.right(),
-        };
-        if let Some(workspace) = tab.and_then(|tab| tab.read(cx).slides.clone()) {
+    fn focus_files_editor(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.files_panes.right().is_some_and(|tab| tab.entity_id() == id) {
+            self.open_files(Pane::Right, window, cx);
+        } else {
+            self.activate_files(id, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_files(
+        &mut self,
+        id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.close_request.is_some() {
+            return;
+        }
+        let workspace = self.files_panes.all().find(|tab| tab.entity_id() == id)
+            .and_then(|tab| tab.read(cx).slides.clone());
+        if let Some(workspace) = workspace {
             if workspace.read(cx).protected() || workspace.read(cx).mode() == slide_editor::Mode::Present {
+                // A sidebar close may target a background editor. Reveal its
+                // workspace before asking whether to discard the changes.
+                self.focus_files_editor(id, window, cx);
                 workspace.update(cx, |editor, cx| editor.exit(window, cx));
                 return;
             }
         }
-        match pane {
-            Pane::Main => {
-                self.files_panes.main = None;
-                if std::mem::take(&mut self.files_panes.main_active) {
-                    if let Some(index) = self.active_tab {
-                        self.focus_tab(index, window, cx);
-                    } else {
-                        self.tab_focus.focus(window, cx);
-                    }
+        if self
+            .files_panes
+            .right()
+            .is_some_and(|tab| tab.entity_id() == id)
+        {
+            self.chat_link_task = None;
+            self.dock.prefer_right = false;
+            self.files_panes.right = None;
+            self.select_right_area(None, cx);
+            let focus = self
+                .files_panes
+                .main()
+                .map(|tab| tab.read(cx).focus.clone())
+                .unwrap_or_else(|| self.tab_focus.clone());
+            focus.focus(window, cx);
+        } else if let Some(index) = self
+            .files_panes
+            .tabs
+            .iter()
+            .position(|tab| tab.entity_id() == id)
+        {
+            self.files_panes.tabs.remove(index);
+            if self.files_panes.active == Some(id) {
+                self.files_panes.active = None;
+                let tabs = &self.files_panes.tabs;
+                if let Some(next) = tabs.get(index).or_else(|| tabs.last()) {
+                    self.activate_files(next.entity_id(), window, cx);
+                } else if let Some(index) = self
+                    .active_tab
+                    .or_else(|| (!self.tabs.is_empty()).then_some(0))
+                {
+                    self.focus_tab(index, window, cx);
+                } else {
+                    self.tab_focus.focus(window, cx);
                 }
-            }
-            Pane::Right => {
-                self.chat_link_task = None;
-                self.dock.prefer_right = false;
-                self.files_panes.right = None;
-                self.select_right_area(None, cx);
-                self.tab_focus.focus(window, cx);
             }
         }
         cx.notify();
@@ -424,7 +488,7 @@ pub(super) struct FilesTab {
     pane: Pane,
     address: SocketAddr,
     locale: Locale,
-    folder: Option<Folder>,
+    history: History,
     listing: Listing,
     selected: Option<String>,
     preview: Option<(PreviewFile, Preview)>,
@@ -437,6 +501,8 @@ pub(super) struct FilesTab {
     focus: FocusHandle,
     path_input: Entity<InputState>,
     invalid_path: bool,
+    root_scroll: ScrollHandle,
+    crumb_scroll: ScrollHandle,
     row_scroll: UniformListScrollHandle,
     preview_scroll: ScrollHandle,
     slides: Option<Entity<slide_editor::Workspace>>,
@@ -446,12 +512,72 @@ pub(super) struct FilesTab {
     slide_error: Option<String>,
 }
 
+pub(super) struct TabLabel {
+    pub title: String,
+    pub detail: String,
+    pub tooltip: String,
+}
+
+impl FilesPanes {
+    pub(super) fn labels(&self, cx: &Context<Client>) -> Vec<TabLabel> {
+        let tabs: Vec<_> = self.tabs.iter().map(|tab| tab.read(cx)).collect();
+        let folders: Vec<_> = tabs
+            .iter()
+            .map(|tab| tab.history.current.as_ref())
+            .collect();
+        let hints = location::folder_hints(&folders);
+        tabs.into_iter()
+            .zip(hints)
+            .map(|(tab, hint)| {
+                let title = tab.sidebar_title();
+                let mut tooltip = tab
+                    .history
+                    .current
+                    .as_ref()
+                    .map_or_else(|| title.clone(), Folder::display_path);
+                let preview = tab.preview.as_ref().map(|(file, _)| file.name.clone());
+                if let Some(name) = &preview {
+                    tooltip.push_str(&format!(" · {name}"));
+                }
+                if let Some(number) = hint.as_ref().filter(|hint| hint.starts_with('#')) {
+                    tooltip.push_str(&format!(" · {number}"));
+                }
+                TabLabel {
+                    title,
+                    detail: hint.or(preview).unwrap_or_default(),
+                    tooltip,
+                }
+            })
+            .collect()
+    }
+}
+
 impl FilesTab {
+    fn focus_contents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reference_only {
+            self.reference_only = false;
+            self.preview_task = None;
+            self.preview = None;
+            cx.notify();
+        }
+        let focus = self.slide_view.as_ref().and_then(|v| v.read(cx).tab_focus(cx))
+            .unwrap_or_else(|| self.focus.clone());
+        focus.focus(window, cx);
+    }
+
+    pub(super) fn sidebar_title(&self) -> String {
+        self.history.current.as_ref().map_or_else(
+            || self.locale.text("fuzukue-client-files").to_owned(),
+            Folder::name,
+        )
+    }
+
     fn new(
         client: WeakEntity<Client>,
         pane: Pane,
         address: SocketAddr,
         locale: Locale,
+        folder: Option<Folder>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -466,6 +592,9 @@ impl FilesTab {
             }
         })
         .detach();
+        if let Some(folder) = &folder {
+            path_input.update(cx, |input, cx| input.set_value(&folder.path, window, cx));
+        }
         Self {
             client,
             reference_only: false,
@@ -473,7 +602,7 @@ impl FilesTab {
             address,
             locale,
             path_input,
-            folder: None,
+            history: History::new(folder),
             listing: Listing::Loading,
             selected: None,
             preview: None,
@@ -484,6 +613,8 @@ impl FilesTab {
             width: 0.,
             focus: cx.focus_handle(),
             invalid_path: false,
+            root_scroll: ScrollHandle::new(),
+            crumb_scroll: ScrollHandle::new(),
             row_scroll: UniformListScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
             slides: None,
@@ -492,6 +623,15 @@ impl FilesTab {
             slide_task: None,
             slide_error: None,
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "headless-shot"))]
+    pub(super) fn shot_state(&self) -> (SortState, Option<String>, gpui_kit::Pixels) {
+        (
+            self.sort,
+            self.selected.clone(),
+            self.row_scroll.0.borrow().base_handle.offset().y,
+        )
     }
 
     pub(super) fn font(&self) -> &FontChoice {
@@ -524,22 +664,39 @@ impl FilesTab {
     }
 
     fn navigate(&mut self, folder: Option<Folder>, window: &mut Window, cx: &mut Context<Self>) {
+        self.history.visit(folder);
+        self.location_changed(window, cx);
+    }
+
+    fn travel(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history.travel(forward) {
+            self.location_changed(window, cx);
+        }
+    }
+
+    fn location_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_chat_open(cx);
-        let path = folder.as_ref().map_or("", |folder| folder.path.as_str());
+        let path = self
+            .history
+            .current
+            .as_ref()
+            .map_or("", |folder| folder.path.as_str());
         self.path_input
             .update(cx, |input, cx| input.set_value(path, window, cx));
-        self.folder = folder;
         self.selected = None;
         self.preview = None;
         self.preview_task = None;
         self.invalid_path = false;
+        self.crumb_scroll = ScrollHandle::new();
         self.row_scroll = UniformListScrollHandle::new();
         self.focus.focus(window, cx);
         self.load_listing(cx);
     }
 
     fn open_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(folder) = &self.folder else { return };
+        let Some(folder) = &self.history.current else {
+            return;
+        };
         let path = self.path_input.read(cx).value().to_string();
         if path.is_empty() || is_environment_path(&path) {
             self.navigate(Some(folder.at(path)), window, cx);
@@ -551,7 +708,7 @@ impl FilesTab {
 
     fn load_listing(&mut self, cx: &mut Context<Self>) {
         self.listing = Listing::Loading;
-        let folder = self.folder.clone();
+        let folder = self.history.current.clone();
         let address = self.address;
         self.listing_task = Some(cx.spawn(async move |view, cx| {
             let result = if let Some(folder) = folder {
@@ -615,7 +772,7 @@ impl FilesTab {
         let Listing::Rows(rows) = &self.listing else {
             return;
         };
-        let (Some(row), Some(folder)) = (rows.get(index), &self.folder) else {
+        let (Some(row), Some(folder)) = (rows.get(index), &self.history.current) else {
             return;
         };
         if row.kind == EntryKind::Folder {
@@ -647,6 +804,10 @@ impl FilesTab {
             let _ = self.client.update(cx, |client, cx| client.open_document_id(id, window, cx));
             return;
         }
+        // Opening the preview reduces the height of the list. Reveal the
+        // selected row in the next layout, including keyboard activation.
+        self.row_scroll
+            .scroll_to_item(index, ScrollStrategy::Nearest);
         self.open_preview(
             PreviewFile {
                 name: row.name.clone(),
@@ -660,6 +821,16 @@ impl FilesTab {
     }
 
     fn open_preview(&mut self, preview: PreviewFile, window: &Window, cx: &mut Context<Self>) {
+        self.load_preview(preview, true, window, cx);
+    }
+
+    fn load_preview(
+        &mut self,
+        preview: PreviewFile,
+        remember: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_chat_slides(cx);
         self.preview_task = None;
         self.preview_scroll = ScrollHandle::new();
@@ -667,10 +838,24 @@ impl FilesTab {
         let address = self.address;
         let locale = self.locale;
         let renderer = cx.svg_renderer();
+        let recent = preview
+            .file
+            .as_ref()
+            .filter(|_| remember)
+            .map(|file| file.id.clone());
         self.preview_task = Some(cx.spawn_in(window, async move |view, cx| {
             let state = preview.read(address, locale, renderer).await;
             let _ = view.update_in(cx, |this, window, cx| {
                 if let Some((_, preview)) = &mut this.preview {
+                    if let Some(document_id) = recent.filter(|_| state.is_ok()) {
+                        cx.spawn(async move |_, _| {
+                            let request = fuzukue_server_protocol::Request::RecordDocumentPreview {
+                                document_id,
+                            };
+                            let _ = crate::wire::command(address, &request).await;
+                        })
+                        .detach();
+                    }
                     *preview = match state {
                         Ok(Loaded::Reading(input)) => Preview::Reader(
                             cx.new(|cx| reader::Reader::new(input, locale, window, cx)),
@@ -690,7 +875,7 @@ impl FilesTab {
         self.load_listing(cx);
         if let Some((file, _)) = &self.preview {
             let file = file.clone();
-            self.open_preview(file, window, cx);
+            self.load_preview(file, false, window, cx);
         }
     }
 
@@ -701,21 +886,17 @@ impl FilesTab {
     }
 
     fn request_close(&self, window: &Window, cx: &mut Context<Self>) {
-        // Client::close_files needs to read this tab to protect slide drafts.
-        // Let the click's FilesTab update finish before doing that read.
+        // Finish updating this entity before checking its slide draft.
         let client = self.client.clone();
-        let pane = self.pane;
         let id = cx.entity_id();
         window.defer(cx, move |window, cx| {
-            let _ = client.update(cx, |client, cx| {
-                let tab = match pane {
-                    Pane::Main => client.files_panes.main(),
-                    Pane::Right => client.files_panes.right(),
-                };
-                if tab.is_some_and(|tab| tab.entity_id() == id) {
-                    client.close_files(pane, window, cx);
-                }
-            });
+            let _ = client.update(cx, |client, cx| client.close_files(id, window, cx));
+        });
+    }
+
+    fn open_folder_tab(&self, folder: Folder, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.client.update(cx, |client, cx| {
+            client.open_folder_overview(folder.root, folder.path, window, cx);
         });
     }
 
@@ -725,13 +906,16 @@ impl FilesTab {
         };
         let other = self.pane.other();
         let _ = self.client.update(cx, |client, cx| {
-            client.open_files(other, window, cx);
-            let tab = match other {
-                Pane::Main => client.files_panes.main(),
-                Pane::Right => client.files_panes.right(),
+            let folder = if other == Pane::Main {
+                self.history.current.clone()
+            } else {
+                None
             };
-            if let Some(tab) = tab {
-                tab.update(cx, |tab, cx| tab.open_preview(file.clone(), window, cx));
+            if let Some(tab) = client.show_files(other, folder, window, cx) {
+                tab.update(cx, |tab, cx| {
+                    tab.reference_only = tab.slides.is_some();
+                    tab.open_preview(file.clone(), window, cx);
+                });
             }
         });
     }
@@ -798,19 +982,21 @@ impl PreviewFile {
             })?;
         let (revision, original) = match content {
             Content::Image { data, .. } => return Ok(Loaded::Standard(Preview::Image(data))),
-            Content::Text(snapshot)
+            Content::Text(snapshot, _)
                 if self.study.is_none() && !crate::reading::slides::is_beamer(&snapshot.text) =>
             {
                 return Ok(Loaded::Standard(Preview::Text(snapshot.text.into())))
             }
-            Content::Text(snapshot) => (snapshot.revision, reader::Original::Text(snapshot.text)),
+            Content::Text(snapshot, _) => {
+                (snapshot.revision, reader::Original::Text(snapshot.text))
+            }
             Content::Pdf {
                 revision, bytes, ..
             } => (revision, reader::Original::Pdf(bytes)),
         };
         let study = if let Some(study) = self.study {
             Some(match study.read(address, locale, renderer).await {
-                Ok(Content::Text(snapshot)) => {
+                Ok(Content::Text(snapshot, _)) => {
                     let revision = revision.clone();
                     smol::unblock(move || Study::parse(&snapshot.text, &revision)).await
                 }

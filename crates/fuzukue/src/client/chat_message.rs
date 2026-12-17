@@ -14,11 +14,17 @@ pub(super) fn source(
     cursor: u64,
     text: String,
     locale: Locale,
+    client: gpui_kit::WeakEntity<crate::Client>,
+    cx: &gpui_kit::App,
 ) -> impl IntoElement {
     // Row indices are recycled when paging or switching tabs. Keep the
     // selection tied to the actual event and outside the file controls.
-    let run = SelectableText::verbatim(format!("source-{thread}-{cursor}"), text.clone())
-        .document_order(cursor);
+    let id = format!("source-{thread}-{cursor}");
+    let run = if text.contains("://") || text.contains('[') {
+        super::chat_reply::user(id, text.clone(), client, cx).into_any_element()
+    } else {
+        SelectableText::verbatim(id, text.clone()).document_order(cursor).into_any_element()
+    };
     div()
         .id(format!("conversation-user-{index}"))
         .min_w_0()
@@ -195,13 +201,15 @@ mod tests {
     struct SourceView;
 
     impl Render for SourceView {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div().id("history").focusable().w(px(440.)).child(source(
                 0,
                 "notes",
                 7,
                 MARKDOWN.into(),
                 Locale::JAPANESE,
+                gpui_kit::WeakEntity::new_invalid(),
+                cx,
             ))
         }
     }

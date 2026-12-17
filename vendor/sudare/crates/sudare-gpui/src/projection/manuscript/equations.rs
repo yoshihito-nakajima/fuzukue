@@ -27,6 +27,7 @@ impl Builder {
         let mut rows = Vec::new();
         let mut start = body.start;
         let mut labels = Vec::new();
+        let mut tag = None;
         let mut suppress = false;
         let mut content = false;
         let mut skip = start;
@@ -40,13 +41,14 @@ impl Builder {
                 continue;
             }
             match text {
-                r"\\" if outer && align => {
+                r"\\" if outer && (align || name.starts_with("gather")) => {
                     let mut args = Args::after(doc, t.span.start);
                     args.take(TokenKind::Star);
                     args.optional();
                     rows.push((
                         SourceRange::new(start, t.span.start),
                         suppress,
+                        tag.take(),
                         std::mem::take(&mut labels),
                     ));
                     start = args.end();
@@ -61,23 +63,28 @@ impl Builder {
                     }
                 }
                 r"\notag" | r"\nonumber" if outer => suppress = true,
+                r"\tag" if outer => {
+                    tag = Args::after(doc, t.span.start).required();
+                }
                 _ => content = true,
             }
             skip = skip.max(start);
         }
         if content || rows.is_empty() {
-            rows.push((SourceRange::new(start, body.end), suppress, labels));
+            rows.push((SourceRange::new(start, body.end), suppress, tag, labels));
         }
         // Partition the entire source, including delimiters and row separators.
         // Selecting across all rows therefore copies the original environment.
-        for (i, (body, suppress, labels)) in rows.iter().enumerate() {
+        for (i, (body, suppress, tag, labels)) in rows.iter().enumerate() {
             let start = if i == 0 { whole.start } else { body.start };
             let end = rows.get(i + 1).map_or(whole.end, |next| next.0.start);
             let spans = MathSpans {
                 body: *body,
                 whole: SourceRange::new(start, end),
             };
-            let number = if !name.ends_with('*') && !suppress {
+            let number = if let Some(tag) = tag {
+                Some((*tag).to_owned())
+            } else if !name.ends_with('*') && !suppress {
                 self.counters.step("equation")
             } else {
                 None
@@ -94,7 +101,7 @@ impl Builder {
                 }
             }
             if self.math_preview {
-                self.math(doc.source(), spans, true, number, align);
+                self.math(doc.source(), spans, Block::Both, number, align);
             } else {
                 push_text(
                     &mut self.parts,
@@ -114,7 +121,9 @@ pub(super) fn formula_body(
     span: SourceRange,
     labels: &HashMap<String, Target>,
     aligned: bool,
-) -> (String, Option<usize>) {
+    number: Option<&str>,
+    macros: &mut sudare_core::MathExpander<'_>,
+) -> Option<(String, Option<usize>)> {
     let mut result = String::new();
     let mut skip = span.start;
     let mut align = None;
@@ -122,8 +131,11 @@ pub(super) fn formula_body(
         if t.span.start < skip {
             continue;
         }
+        if result.len() > sudare_core::MAX_FORMULA_BYTES {
+            return None;
+        }
         match text {
-            r"\label" | r"\ref" | r"\eqref" | r"\autoref" => {
+                r"\label" | r"\ref" | r"\eqref" | r"\autoref" | r"\cref" => {
                 let mut args = Args::after(doc, t.span.start);
                 if let Some(key) = args.required() {
                     skip = args.end();
@@ -143,7 +155,25 @@ pub(super) fn formula_body(
                 result.push(' ');
                 continue;
             }
+            r"\tag" if outer && number.is_some() => {
+                let mut args = Args::after(doc, t.span.start);
+                if args.required() == number {
+                    skip = args.end();
+                    result.push(' ');
+                    continue;
+                }
+            }
             _ if t.kind == TokenKind::Comment => continue,
+            _ if t.kind == TokenKind::ControlWord => {
+                if let Some((call, replacement)) = macros.expand_at(t.span, span.end).ok()? {
+                    // Keep adjacent control words separate. Alignment offsets
+                    // below must refer to the expanded renderer input.
+                    result.push(' ');
+                    result.push_str(&replacement);
+                    skip = call.end;
+                    continue;
+                }
+            }
             _ if aligned && outer && t.kind == TokenKind::Text && text.contains('&') => {
                 if let Some(i) = text.find('&') {
                     align.get_or_insert(result.len() + i);
@@ -157,5 +187,5 @@ pub(super) fn formula_body(
         }
         result.push_str(text);
     }
-    (result, align)
+    (result.len() <= sudare_core::MAX_FORMULA_BYTES).then_some((result, align))
 }

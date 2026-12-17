@@ -280,7 +280,7 @@ mod native {
         })?;
         app.simulate_window_resize(handle, size(px(1180.), px(820.)));
         let panes = FilesPanes {
-            main: Some(tab.clone()),
+            tabs: vec![tab.clone()],
             ..Default::default()
         };
         let file = chat_deck();

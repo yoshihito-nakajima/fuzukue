@@ -11,7 +11,7 @@ use gpui_kit::{component::input::{Editor, EditorState}, img, ObjectFit, RenderIm
 use super::*;
 mod conflict;
 use conflict::Conflict;
-use crate::document_content::{recovery_notice, write_document, Content, DocumentFile, Media};
+use crate::document_content::{recovery_notice, write_document, Content, DocumentFile, Media, TextAccess};
 
 pub(super) struct Remote {
     pub(super) address: SocketAddr,
@@ -26,7 +26,7 @@ pub(super) struct Remote {
     read_notice: Option<String>,
     save_notice: Option<SaveNotice>,
     pub(in crate::rich_document) view_text: Option<Entity<EditorState>>,
-    latest: Option<DocumentSnapshot>,
+    latest: Option<(DocumentSnapshot, TextAccess)>,
     pub(super) pdf: Option<Entity<gpui_pdf::PdfView>>,
     pub(super) study_selection: Option<(usize, String)>,
     pub(super) annotations: Option<pdf_annotation::Annotations>,
@@ -37,6 +37,7 @@ pub(super) struct Remote {
 }
 
 enum SaveNotice {
+    Saved(&'static str),
     Conflict(Box<Conflict>),
     Status(String),
 }
@@ -44,6 +45,7 @@ enum SaveNotice {
 impl SaveNotice {
     fn text(&self) -> &str {
         match self {
+            Self::Saved(message) => message,
             Self::Conflict(conflict) => &conflict.message,
             Self::Status(message) => message,
         }
@@ -291,7 +293,10 @@ impl Viewer {
                 remote.pdf_revision.clone_from(pdf_revision);
             }
         }
-        if remote.revision.as_deref() == Some(content.revision()) {
+        if remote.revision.as_deref() == Some(content.revision())
+            && !matches!(&content, Content::Text(_, access)
+                if (*access == TextAccess::View) != remote.view_text.is_some())
+        {
             remote.latest = None;
             if matches!(&remote.save_notice, Some(SaveNotice::Conflict(conflict)) if conflict.file.id == remote.file.id) {
                 remote.save_notice = None;
@@ -299,17 +304,25 @@ impl Viewer {
             if let Some(edit) = &mut self.edit {
                 edit.conflict = None;
             }
-        } else if let Content::Text(snapshot) = content {
+        } else if let Content::Text(snapshot, access) = content {
             if dirty {
                 if let Some(SaveNotice::Conflict(conflict)) = &mut remote.save_notice {
                     if conflict.file.id == remote.file.id {
-                        conflict.refresh(&snapshot);
+                        if access == TextAccess::Edit {
+                            conflict.refresh(&snapshot);
+                        } else {
+                            // A read-only replacement cannot be reloaded as an editable base.
+                            conflict.invalidate();
+                        }
                     }
                 }
-                remote.latest = Some(snapshot);
+                remote.latest = Some((snapshot, access));
                 self.update_block_conflict();
             } else {
                 remote.latest = None;
+                if matches!(remote.save_notice, Some(SaveNotice::Saved(_))) {
+                    remote.save_notice = None;
+                }
                 remote.revision = Some(snapshot.revision);
                 // Reader anchors are consumed by the jump. Line references keep selecting
                 // the same excerpt when the original is rendered or refreshed.
@@ -318,7 +331,7 @@ impl Viewer {
                     fuzukue_view::parse_file_ref(&format!("{path}#{fragment}")).1.is_none()
                 });
                 // Keep long sources out of the rich parser, editable TeX inputs and drafts.
-                if snapshot.text.len() > fuzukue_server_protocol::MAX_DOCUMENT_BYTES {
+                if access == TextAccess::View {
                     remote.view_text = Some(cx.new(|cx| {
                         EditorState::new(window, cx).soft_wrap(true).default_value(snapshot.text)
                     }));
@@ -414,8 +427,8 @@ impl Viewer {
             remote.save_notice = None;
             cx.notify();
         }
-        if let Some(snapshot) = remote.latest.take() {
-            self.receive_content(Ok(Content::Text(snapshot)), window, cx);
+        if let Some((snapshot, access)) = remote.latest.take() {
+            self.receive_content(Ok(Content::Text(snapshot, access)), window, cx);
         }
     }
 
@@ -446,13 +459,13 @@ impl Viewer {
     pub(crate) fn shot_notice_mentions(&self, text: &str) -> bool {
         [self.workspace_notice(), self.notice.as_deref()]
             .into_iter()
-            .chain(self.remote_notices())
+            .chain(self.remote_notices(true))
             .flatten()
             .any(|notice| notice.contains(text))
     }
 
     fn update_block_conflict(&mut self) {
-        if let Some((edit, latest)) = self
+        if let Some((edit, (latest, TextAccess::Edit))) = self
             .edit
             .as_mut()
             .zip(self.remote.as_ref().and_then(|r| r.latest.as_ref()))
@@ -545,7 +558,11 @@ impl Viewer {
         None
     }
 
-    pub(super) fn remote_notices(&self) -> [Option<&str>; 3] {
+    pub(super) fn saved(&self) -> bool {
+        matches!(self.remote.as_ref().and_then(|r| r.save_notice.as_ref()), Some(SaveNotice::Saved(_)))
+    }
+
+    pub(super) fn remote_notices(&self, include_saved: bool) -> [Option<&str>; 3] {
         self.remote.as_ref().map_or([None; 3], |remote| {
             [
                 remote.read_notice.as_deref().or_else(|| remote.view_text.as_ref()
@@ -553,6 +570,9 @@ impl Viewer {
                 remote
                     .save_notice
                     .as_ref()
+                    // The toolbar replaces only a plain receipt. Keep every
+                    // conflict, recovery instruction and warning visible.
+                    .filter(|notice| include_saved || !matches!(notice, SaveNotice::Saved(_)))
                     .map(|notice| notice.text()),
                 remote
                     .latest
@@ -656,7 +676,7 @@ impl Viewer {
                 remote.save_notice = Some(if let Some(changed) = conflict {
                     SaveNotice::Conflict(changed)
                 } else if messages.is_empty() {
-                    SaveNotice::Status(locale.text("fuzukue-client-document-saved").into())
+                    SaveNotice::Saved(locale.text("fuzukue-client-document-saved"))
                 } else {
                     SaveNotice::Status(messages.join("\n"))
                 });
@@ -751,13 +771,13 @@ impl Viewer {
                         .map(|_| text.clone());
                     self.update_document(text);
                 }
-                SaveNotice::Status(warning.unwrap_or_else(|| {
-                    locale.text(if matches!(save, Save::Position) {
-                        "fuzukue-client-document-position-saved"
-                    } else {
-                        "fuzukue-client-document-saved"
-                    }).to_owned()
-                }))
+                match warning {
+                    Some(warning) => SaveNotice::Status(warning),
+                    None if matches!(save, Save::Position) => SaveNotice::Status(
+                        locale.text("fuzukue-client-document-position-saved").into(),
+                    ),
+                    None => SaveNotice::Saved(locale.text("fuzukue-client-document-saved")),
+                }
             }
             Err(notice) => notice,
         };

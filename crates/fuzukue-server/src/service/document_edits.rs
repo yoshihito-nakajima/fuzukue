@@ -165,7 +165,9 @@ impl Server {
                         (document_id, Some(locator), operation_id, expected_revision, text),
                     _ => unreachable!(),
                 };
-                if !valid_request_id(&operation_id) || !valid_document_text(&text) {
+                if !valid_request_id(&operation_id) || operation_id.len() > 4096
+                    || !valid_document_text(&text)
+                {
                     return error("invalid_document_edit", "Invalid document save ID or text");
                 }
                 match self
@@ -455,12 +457,11 @@ impl Server {
         }
         let outcome = route
             .command(
-                json!({
-                    "op": "write_document",
-                    "workspace": locator.root_id,
-                    "relative_path": locator.relative_path,
-                    "expected_revision": expected_revision,
-                    "text": text,
+                json!(toryo_core::local::Request::WriteDocument {
+                    workspace: WorkspaceId(locator.root_id),
+                    relative_path: locator.relative_path,
+                    expected_revision,
+                    text,
                 }),
                 "document_write",
             )
@@ -473,6 +474,9 @@ impl Server {
                     Some("Forbidden" | "OutsideWorkspace") => {
                         error("forbidden", "Toryo denied access to the document")
                     }
+                    _ if cause.is::<crate::bridge::MissingCapability>() => error(
+                        "unsupported_capability", "Update Toryo before saving large documents",
+                    ),
                     Some("DocumentWriteUnavailable" | "InvalidInput") => error(
                         "document_write_unavailable",
                         "Toryo does not support recoverable saves for this document",
@@ -562,19 +566,8 @@ pub(super) fn registered_entries(
     relative_path: String,
     mut entries: Vec<FileEntry>,
 ) -> Response {
-    for entry in &mut entries {
-        if !entry.is_directory {
-            let locator = DocumentLocator {
-                toryo_id: toryo_id.clone(),
-                root_id: root_id.into(),
-                relative_path: entry.relative_path.clone(),
-            };
-            match store.register_document(&locator, &entry.name, None) {
-                Ok(DocumentOutcome::Accepted(document)) => entry.document_id = Some(document.id),
-                Ok(DocumentOutcome::RenamePending) => entry.document_id = None,
-                _ => return error("storage", "Could not register a document"),
-            }
-        }
+    if store.register_listing(&toryo_id, root_id, &mut entries).is_err() {
+        return error("storage", "Could not register a document");
     }
     Response::FileEntries { toryo_id, relative_path, entries }
 }

@@ -31,6 +31,7 @@ pub(super) fn isolated_files_tab(window: &mut Window, cx: &mut App) -> Entity<Fi
             crate::files_tab::Pane::Main,
             "127.0.0.1:1".parse().unwrap(),
             Locale::JAPANESE,
+            None,
             window,
             cx,
         )
@@ -40,7 +41,7 @@ pub(super) fn isolated_files_tab(window: &mut Window, cx: &mut App) -> Entity<Fi
 #[cfg(target_os = "macos")]
 #[test]
 fn slide_editor_chat_file_reuses_the_files_workspace_and_undo_history() -> Result<()> {
-    use crate::files_tab::{ChatFile, FilesPanes, Pane};
+    use crate::files_tab::{ChatFile, FilesPanes};
     use gpui_kit::AppContext as _;
 
     let source = chat_deck();
@@ -50,7 +51,7 @@ fn slide_editor_chat_file_reuses_the_files_workspace_and_undo_history() -> Resul
         gpui_kit::open_window(Default::default(), cx, |window, cx| isolated_files_tab(window, cx))
     })?;
     let panes = FilesPanes {
-        main: Some(tab.clone()),
+        tabs: vec![tab.clone()],
         ..Default::default()
     };
     let ChatFile::Slides(file) = ChatFile::from(source.clone()) else {
@@ -78,7 +79,7 @@ fn slide_editor_chat_file_reuses_the_files_workspace_and_undo_history() -> Resul
         other.locator.toryo_id = "other".into();
         assert!(panes.open_deck(&other, cx).is_none());
         let (pane, viewer) = panes.open_deck(&file, cx).unwrap();
-        assert!(pane == Pane::Main);
+        assert_eq!(pane, tab.entity_id());
         viewer.update(cx, |viewer, cx| viewer.edit_open_slides(window, cx));
         assert_eq!(workspace.read(cx).mode(), Mode::Edit);
         let before = workspace.read(cx).model.deck().clone();
@@ -108,7 +109,7 @@ fn slide_editor_files_row_still_requests_read_and_enforces_the_host_limit() -> R
     app.update(|cx| {
         tab.update(cx, |tab, cx| {
             let file = chat_deck();
-            tab.folder = Some(Folder {
+            tab.history.current = Some(Folder {
                 root: DocumentRoot {
                     name: "fixture".into(),
                     toryo_id: file.locator.toryo_id.clone(),

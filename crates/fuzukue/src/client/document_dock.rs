@@ -180,12 +180,12 @@ impl Client {
     pub(super) fn displayed_document(&self, cx: &App) -> Option<Surface> {
         if self.sidebar_search.visible
             || self.right_area == Some(RightArea::History)
-            || (self.reading_active && !self.files_panes.main_active)
+            || (self.reading_active && self.files_panes.active.is_none())
         {
             return None;
         }
         let tab = self.active_tab.and_then(|index| self.tabs.get(index));
-        let chat = !self.files_panes.main_active
+        let chat = self.files_panes.active.is_none()
             && tab.is_some_and(|t| Some(&t.opening) == self.selected_opening.as_ref());
         let right = self.right_area == Some(RightArea::Files);
         // A promoted deck stays mounted when a different side panel takes the slot.
@@ -194,7 +194,7 @@ impl Client {
                 return Some(Surface { viewer, pane: Some(Pane::Right) });
             }
         }
-        if self.files_panes.main_active {
+        if self.files_panes.active.is_some() {
             let viewer = self.files_panes.displayed_slides(Pane::Main, cx)?;
             return Some(Surface { viewer, pane: Some(Pane::Main) });
         }
@@ -212,7 +212,7 @@ impl Client {
             .and_then(|id| self.drafts.get(id))
             .map(|draft| draft.input.read(cx).focus_handle(cx));
         let hides = layout == Layout::Only
-            || (layout == Layout::Original && (self.files_panes.main_active || self.active_document().is_some()));
+            || (layout == Layout::Original && (self.files_panes.active.is_some() || self.active_document().is_some()));
         if hides
             && (window.has_marked_text(cx)
                 || self.selected.as_ref().is_some_and(|id| crate::composing(&self.drafts[id].input, window, cx)))
@@ -463,9 +463,11 @@ impl Client {
             self.dock.prefer_right = true;
         }
         let right = if promoted { None } else { self.right_area_content(sidebar, window, cx) };
-        let available = window.viewport_size().width - sidebar;
-        let panel = if right.is_some() { self.right_pane.dimensions(available).0 } else { px(0.) };
-        let width = available - panel;
+        let frame = gpui_kit::component::window_paddings(window);
+        let panel = right.as_ref().map_or(px(0.), |(width, _)| *width);
+        let right = right.map(|(_, panel)| panel);
+        let inset = sidebar + frame.left + frame.right + panel;
+        let width = window.viewport_size().width - inset;
         let layout = if opted_in { self.dock.prefs.effective(width, right.is_some()) } else { Layout::Original };
         self.dock.chat_visible = matches!(layout, Layout::Side | Layout::Below);
         self.dock.full_width = layout == Layout::Below;
@@ -499,14 +501,14 @@ impl Client {
             self.dock.finish();
         }
         let Some(surface) = surface else {
-            let (content, protect) = self.main_content(sidebar + panel, window, cx);
+            let (content, protect) = self.main_content(inset, window, cx);
             return (content, protect, right);
         };
         let controls = self.dock_controls(layout, width, cx);
         let root = v_flex().size_full().min_w_0().min_h_0().child(controls);
         let body = div().relative().flex_1().w_full().min_h_0().overflow_hidden();
         if layout == Layout::Original {
-            let (content, protect) = self.main_content(sidebar + panel, window, cx);
+            let (content, protect) = self.main_content(inset, window, cx);
             return (root.child(body.child(content)).into_any_element(), protect, right);
         }
         let (side, max_side) = self.right_pane.dimensions(width);
@@ -521,7 +523,10 @@ impl Client {
         let work = match surface.pane {
             Some(Pane::Right) => self.files_panes.right().unwrap().clone().into_any_element(),
             Some(Pane::Main) => self.files_panes.main().unwrap().clone().into_any_element(),
-            None => surface.viewer.into_any_element(),
+            None => v_flex().size_full().min_h_0()
+                .child(div().flex_1().min_h_0().w_full().child(surface.viewer.clone()))
+                .children(self.document_command(&surface.viewer, cx))
+                .into_any_element(),
         };
         let document = div()
             .id("document-dock-work")

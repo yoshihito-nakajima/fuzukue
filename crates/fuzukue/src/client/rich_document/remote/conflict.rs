@@ -25,6 +25,11 @@ impl Conflict {
         }
     }
 
+    pub(super) fn invalidate(&mut self) {
+        self.latest = None;
+        self.diff = None;
+    }
+
     pub(super) fn refresh(&mut self, snapshot: &DocumentSnapshot) {
         if self.latest.as_ref() != Some(snapshot) {
             self.latest = Some(snapshot.clone());
@@ -67,15 +72,12 @@ impl Viewer {
             if let Some(current) = current {
                 conflict.refresh(current);
             } else {
-                conflict.latest = None;
-                conflict.diff = None;
+                conflict.invalidate();
             }
         } else {
             let mut changed = Conflict::new(file, current.cloned(), remote.locale);
             if let Some(SaveNotice::Status(message)) = &remote.save_notice {
-                if message != remote.locale.text("fuzukue-client-document-saved") {
-                    changed.message = format!("{message}\n{}", changed.message);
-                }
+                changed.message = format!("{message}\n{}", changed.message);
             }
             remote.save_notice = Some(SaveNotice::Conflict(Box::new(changed)));
         }

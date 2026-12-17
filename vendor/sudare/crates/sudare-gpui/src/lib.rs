@@ -1,12 +1,17 @@
 //! An embeddable, source-backed LaTeX editor for GPUI.
 
-use std::{cell::OnceCell, rc::Rc};
+use std::{
+    cell::{OnceCell, RefCell},
+    rc::Rc,
+};
 
 mod slides;
 pub use slides::Beamer;
 mod input;
 mod layout;
 mod math;
+#[cfg(any(test, feature = "math-audit"))]
+pub mod profile;
 mod selectable_math;
 pub use selectable_math::{MathBackend, SelectableMath};
 pub use sudare_math;
@@ -70,6 +75,11 @@ struct Press {
     candidate: Option<(SourcePoint, SourceRange)>,
 }
 
+/// Position of a completed manuscript selection, relative to the viewport.
+/// Emitted only when the position changes or the selection goes away.
+#[derive(Clone, Copy, PartialEq)]
+pub struct SelectionBounds(pub Option<gpui_kit::Bounds<Pixels>>);
+
 /// A GPUI view that owns its source and reports each effective replacement as a [SourceEdit].
 pub struct SudaRe {
     chapters: bool,
@@ -87,8 +97,12 @@ pub struct SudaRe {
     selection: Selection,
     composition: Option<Composition>,
     focus: FocusHandle,
+    scroll: gpui_kit::ScrollHandle,
+    reveal_caret: bool,
+    selection_bounds: SelectionBounds,
     blur: Option<Subscription>,
     geometry: Option<Geometry>,
+    layouts: RefCell<layout::LayoutCache>,
     visible_range: Option<SourceRange>,
     read_only: bool,
     accept_edit: Option<AcceptEdit>,
@@ -121,8 +135,12 @@ impl SudaRe {
             selection: collapsed(SourcePoint::new(0, Affinity::Before)),
             composition: None,
             focus: cx.focus_handle(),
+            scroll: gpui_kit::ScrollHandle::new(),
+            reveal_caret: false,
+            selection_bounds: SelectionBounds(None),
             blur: None,
             geometry: None,
+            layouts: RefCell::default(),
             visible_range: None,
             read_only: false,
             accept_edit: None,
@@ -198,9 +216,33 @@ impl SudaRe {
         })
     }
 
+    /// Headless inspection of a closed, editable manuscript after layout.
+    /// A projected math candidate can still have fallen back during rendering.
+    #[cfg(feature = "math-audit")]
+    pub fn audit_manuscript(&self) -> Option<impl Iterator<Item = (SourceRange, &'static str, &str)>> {
+        let layout = self.painted_layout()?;
+        self.accept_edit.as_ref()?;
+        if self.mode != ViewMode::Mixed || self.is_composing() || self.active_formula().is_some() {
+            return None;
+        }
+        Some(self.manuscript_parts().iter().map(|part| {
+            let (kind, text) = match &part.kind {
+                projection::PartKind::Math { body, .. } => {
+                    let kind = if layout.has_formula(part.span) { "math" } else { "failed" };
+                    (kind, body.as_str())
+                }
+                projection::PartKind::Text(_) => ("text", ""),
+                projection::PartKind::Generated(_) => ("generated", part.text.as_str()),
+                projection::PartKind::Replacement { value, .. } => ("generated", value.as_str()),
+            };
+            (part.span, kind, text)
+        }))
+    }
+
     /// Use book/report counters when the host has masked the document class.
     pub fn with_chapter_numbering(mut self, enabled: bool) -> Self {
         self.chapters = enabled;
+        self.invalidate_layout();
         self.manuscript_parts.take();
         self
     }
@@ -230,16 +272,34 @@ impl SudaRe {
         if part.span.start > at || self.open_span == Some(part.span) {
             return None;
         }
-        match part.kind {
+        match &part.kind {
             projection::PartKind::Generated(_) | projection::PartKind::Replacement { .. } => Some(part.span),
-            projection::PartKind::Math { .. }
-                if self.painted_layout().is_none_or(|l| l.has_formula(part.span)) => Some(part.span),
+            // A candidate rejected by RaTeX remains editable source. Between
+            // an edit and the next paint, keep its caret inside the formula.
+            projection::PartKind::Math { body, .. } => self
+                .painted_layout()
+                .map_or_else(
+                    || ratex_parser::parse(body).is_ok(),
+                    |layout| layout.has_formula(part.span),
+                )
+                .then_some(part.span),
             _ => None,
         }
     }
 
     pub fn is_composing(&self) -> bool {
         self.composition.is_some()
+    }
+
+    // Only slides use the whole parser node. Manuscripts can split one
+    // environment into several independently editable rows in atomic_span.
+    fn closed_slide_formula(&self, at: usize) -> Option<SourceRange> {
+        self.beamer.as_ref()?;
+        let node = self.projection_snapshot().math_at(at)?;
+        (Some(node.span) != self.open_span
+            && node.math_has_supported_syntax()
+            && self.painted_layout().is_none_or(|layout| layout.has_formula(node.span)))
+            .then_some(node.span)
     }
 
     fn projection_snapshot(&self) -> &sudare_core::Snapshot {
@@ -282,10 +342,61 @@ impl SudaRe {
         self.selection
     }
 
+    /// Select an existing passage and bring its beginning into view without
+    /// editing the buffer or opening a typeset formula.
+    pub fn reveal_selection(&mut self, range: SourceRange, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let visible = self.visible();
+        if self.is_composing() || self.press.is_some() || self.beamer.is_some()
+            || range.start < visible.start || range.end > visible.end
+            || range.start >= range.end || range.slice(self.source()).is_none()
+        {
+            return false;
+        }
+        self.close_formula(cx);
+        self.set_selection(Selection {
+            anchor: SourcePoint::new(range.end, Affinity::Before),
+            head: SourcePoint::new(range.start, Affinity::After),
+        }, cx);
+        self.reveal_caret = true;
+        window.focus(&self.focus, cx);
+        window.notify_text_selection_changed(&self.focus);
+        true
+    }
+
+    /// The same viewport used by wheel input and manuscript navigation.
+    pub fn scroll_handle(&self) -> &gpui_kit::ScrollHandle {
+        &self.scroll
+    }
+
+    /// Restore a manuscript position after the host rebuilt the projection.
+    /// Reuse only a selection in an unchanged prefix or suffix, without
+    /// carrying over composition, pending gestures or edits from the old map.
+    pub fn resume_from(&mut self, previous: &gpui_kit::Entity<Self>, cx: &mut Context<Self>) {
+        let previous = previous.read(cx);
+        if self.beamer.is_some() || previous.beamer.is_some() {
+            return;
+        }
+        let mut selection = previous.selection;
+        let range = selection.range();
+        let old = previous.source();
+        let new = self.source();
+        if !new.starts_with(&old[..range.end]) {
+            if !new.ends_with(&old[range.start..]) {
+                return;
+            }
+            for point in [&mut selection.head, &mut selection.anchor] {
+                point.byte = new.len() - (old.len() - point.byte);
+            }
+        }
+        self.scroll.set_offset(previous.scroll.offset());
+        self.set_selection(selection, cx);
+    }
+
     /// Changes the presentation while retaining the current source selection.
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         if self.mode != mode {
             self.mode = mode;
+            self.invalidate_layout();
             self.geometry = None;
             self.desired_x = None;
             cx.notify();
@@ -310,6 +421,7 @@ impl SudaRe {
     pub fn replace_document(&mut self, source: String, cx: &mut Context<Self>) {
         self.composition = None;
         self.buffer.replace_document(source);
+        *self.layouts.get_mut() = layout::LayoutCache::default();
         self.manuscript_parts.take();
         self.selection = collapsed(SourcePoint::new(0, Affinity::Before));
         self.geometry = None;
@@ -357,9 +469,10 @@ impl SudaRe {
             (span.start < end).then_some(SourceRange::new(span.start, end))
         });
         self.press = None;
-        self.invalidate_layout();
+        self.reflow_layout();
         let end = event.range.start + event.replacement.len();
         self.set_head(SourcePoint::new(end, Affinity::After), false, cx);
+        self.reveal_caret = self.accept_edit.is_some() && self.beamer.is_none();
         cx.emit(event);
     }
 
@@ -399,7 +512,7 @@ impl SudaRe {
             if self.selection.anchor.byte == at && span.start < at && at < span.end {
                 self.selection = collapsed(SourcePoint::new(span.end, Affinity::After));
             }
-            self.invalidate_layout();
+            self.reflow_layout();
             cx.notify();
         }
     }
@@ -448,17 +561,10 @@ impl SudaRe {
             // An undo or a platform selection can leave the caret in the
             // interior of a closed formula. Never type into invisible TeX.
             let at = selection.head.byte;
-            if let Some(span) = self.atomic_span(at) && span.start < at {
-                selection = collapsed(clamp(SourcePoint::new(span.end, Affinity::After)));
-            } else if let Some(node) = self.projection_snapshot().math_at(at)
-                && node.span.start < at
-                && Some(node.span) != self.open_span
-                && node.math_has_supported_syntax()
-                && self
-                    .painted_layout()
-                    .is_none_or(|layout| layout.has_formula(node.span))
+            if let Some(span) = self.atomic_span(at).or_else(|| self.closed_slide_formula(at))
+                && span.start < at
             {
-                selection = collapsed(clamp(SourcePoint::new(node.span.end, Affinity::After)));
+                selection = collapsed(clamp(SourcePoint::new(span.end, Affinity::After)));
             } else if let Some(span) = self.painted_layout().and_then(|layout| layout.replacement_at(at))
                 && span.start < at && Some(span) != self.open_span
             {
@@ -476,7 +582,6 @@ impl SudaRe {
         let previous = self.selection;
         if self.visible_range.is_none()
             && self.mode == ViewMode::Mixed
-            && self.painted_layout().is_some()
             && previous != selection
         {
             let nodes = self.projection_snapshot().nodes();
@@ -564,18 +669,13 @@ impl SudaRe {
                     SourcePoint::new(span.start, Affinity::Before)
                 };
             }
-            if let Some(node) = self.projection_snapshot().math_at(byte).filter(|node| {
-                (if forward { node.span.start } else { node.span.end }) == from.byte
-                    && node.math_has_supported_syntax()
-                    && Some(node.span) != self.open_span
-                    && self
-                        .painted_layout()
-                        .is_none_or(|layout| layout.has_formula(node.span))
-            }) {
+            if let Some(span) = self.closed_slide_formula(byte)
+                && (if forward { span.start } else { span.end }) == from.byte
+            {
                 return if forward {
-                    SourcePoint::new(node.span.end, Affinity::After)
+                    SourcePoint::new(span.end, Affinity::After)
                 } else {
-                    SourcePoint::new(node.span.start, Affinity::Before)
+                    SourcePoint::new(span.start, Affinity::Before)
                 };
             }
         }
@@ -664,6 +764,7 @@ impl SudaRe {
             }
             return;
         }
+        let manuscript = self.accept_edit.is_some() && self.beamer.is_none();
         if (modifiers.control || modifiers.platform) && !modifiers.alt {
             match key {
                 "a" => {
@@ -703,6 +804,14 @@ impl SudaRe {
                 "right" => self.move_horizontally(true, extend, window, cx),
                 "up" => self.move_vertically(false, extend, window, cx),
                 "down" => self.move_vertically(true, extend, window, cx),
+                "pageup" | "pagedown" if manuscript && !extend => {
+                    let mut offset = self.scroll.offset();
+                    let page = self.scroll.bounds().size.height * 0.9;
+                    offset.y += if key == "pagedown" { -page } else { page };
+                    offset.y = offset.y.clamp(-self.scroll.max_offset().y, px(0.));
+                    self.scroll.set_offset(offset);
+                    cx.notify();
+                }
                 "home" | "end" => {
                     if let Some(layout) = self.layout_for_navigation(window) {
                         let point = layout.line_edge(self.selection.head, key == "end");
@@ -720,6 +829,9 @@ impl SudaRe {
             }
         } else {
             return;
+        }
+        if manuscript && matches!(key, "left" | "right" | "up" | "down" | "home" | "end") {
+            self.reveal_caret = true;
         }
         window.notify_text_input_changed(&self.focus);
         cx.stop_propagation();
@@ -797,6 +909,9 @@ impl SudaRe {
             return;
         }
         let Some(press) = self.press.take() else { return };
+        if self.selection.head.byte != self.selection.anchor.byte {
+            cx.notify();
+        }
         let delta = event.position - press.position;
         if delta.x.abs() > px(3.) || delta.y.abs() > px(3.) {
             self.extend_to(event.position, window, cx);
@@ -814,7 +929,7 @@ impl SudaRe {
                     .is_some_and(|hit| hit == (inside, span)))
         {
             self.open_span = Some(span);
-            self.invalidate_layout();
+            self.reflow_layout();
             self.set_head(inside, false, cx);
             window.notify_text_input_changed(&self.focus);
         }
@@ -887,6 +1002,7 @@ impl Focusable for SudaRe {
 }
 
 impl EventEmitter<SourceEdit> for SudaRe {}
+impl EventEmitter<SelectionBounds> for SudaRe {}
 
 impl SudaRe {
     fn painted_layout(&self) -> Option<&DocumentLayout> {
@@ -895,31 +1011,19 @@ impl SudaRe {
 
     fn layout_for_navigation(&self, window: &Window) -> Option<Rc<DocumentLayout>> {
         let geometry = self.geometry.as_ref()?;
-        Some(
-            geometry
-                .layout
-                .clone()
-                .unwrap_or_else(|| Rc::new(self.measure(geometry.bounds.size.width, window))),
-        )
+        Some(self.measure(geometry.bounds.size.width, window))
     }
 
     fn invalidate_layout(&mut self) {
+        self.layouts.get_mut().invalidate();
+        self.reflow_layout();
+    }
+
+    fn reflow_layout(&mut self) {
+        self.layouts.get_mut().edit();
         if let Some(geometry) = &mut self.geometry {
             geometry.layout = None;
         }
-    }
-
-    fn measure(&self, width: Pixels, window: &Window) -> DocumentLayout {
-        if let Some((parts, slides)) = self.slide_parts() {
-            return DocumentLayout::build(&parts, width, true, self.theme, window, Some(&slides));
-        }
-        DocumentLayout::new(
-            &self.display_parts(),
-            width,
-            self.options.wrap,
-            self.theme,
-            window,
-        )
     }
 
     fn locate(
@@ -930,12 +1034,8 @@ impl SudaRe {
         window: &Window,
     ) -> SourcePoint {
         let position = position - geometry.bounds.origin;
-        if let Some(layout) = &geometry.layout {
-            layout.point_at(position, extend)
-        } else {
-            self.measure(geometry.bounds.size.width, window)
-                .point_at(position, extend)
-        }
+        self.measure(geometry.bounds.size.width, window)
+            .point_at(position, extend)
     }
 
     fn cursor_color(&self) -> Rgba {
@@ -1017,11 +1117,8 @@ impl Render for SudaRe {
             } else {
                 None
             };
-        let (parts, slides) = match self.slide_parts() {
-            Some((p, s)) => (p, Some(s)),
-            None => (self.display_parts(), None),
-        };
-        let toolbar = slides.as_ref().filter(|_| !self.read_only).map(|(_, cfg)| {
+        let controls = self.beamer.as_ref().filter(|_| self.deck.is_some() && !self.read_only);
+        let toolbar = controls.map(|cfg| {
             let enabled = self
                 .selected_unit
                 .is_some_and(|i| self.deck.as_ref().is_some_and(|deck| deck.0[i].can_float()))
@@ -1059,13 +1156,11 @@ impl Render for SudaRe {
                 )
                 .child(cfg.hint.clone())
         });
-        let document = div()
+        let page = div()
             .id("sudare")
-            .flex_1()
-            .min_h_0()
-            .w_full()
+            .size_full()
             .overflow_scroll()
-            .p_6()
+            .track_scroll(&self.scroll)
             .bg(self.theme.background)
             .cursor(CursorStyle::IBeam)
             .track_focus(&self.focus)
@@ -1079,14 +1174,12 @@ impl Render for SudaRe {
                     view.drag = None;
                     cx.notify()
                 }),
-            )
-            .child(DocumentElement {
-                view: cx.entity(),
-                parts: parts.into(),
-                slides,
-                wrap: self.options.wrap,
-                theme: self.theme,
-            });
+            );
+        let document = DocumentElement {
+            view: cx.entity(),
+            page: Some(page),
+            manuscript: self.visible_range.is_some() && self.beamer.is_none(),
+        };
         div()
             .flex()
             .flex_col()

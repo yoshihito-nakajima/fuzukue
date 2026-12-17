@@ -2,12 +2,14 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use fuzukue_cards::latex_book::scan;
 use fuzukue_server_protocol::{DocumentLocator, DocumentSnapshot};
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use sudare_gpui::{Affinity, EditAction, SourceEdit, SourceRange, SudaRe, SudaReOptions, Theme};
 
 use super::*;
 use crate::document_content::DocumentFile;
+use crate::manuscript_comments::{Anchor, Position, Span, StartComment};
 
-const MANUSCRIPT_WIDTH: Pixels = px(740.);
+const MANUSCRIPT_WIDTH: Pixels = px(840.);
 const MAX_INCLUDE_DEPTH: usize = 64;
 const MAX_INCLUDE_VISITS: usize = 512;
 const MAX_EXPANDED_BYTES: usize = 2 * 1024 * 1024;
@@ -135,35 +137,63 @@ impl Manuscript {
         (SourceRange::new(start, finish), chapters)
     }
 
-    // Expand a literal \maketitle at the start or after a leading abstract.
-    // Hits go to the preamble arguments, never to synthetic TeX.
-    fn with_title(&self, visible: Range<usize>) -> Option<Self> {
-        let body = &self.text[visible.clone()];
-        let mut tokens = scan::tokens(body);
-        let mut command = tokens.next()?;
-        if command.start == 0
-            && &body[command.clone()] == r"\begin"
-            && scan::argument(body, command.end, '{', '}')?.0 == "abstract"
-        {
-            let close = tokens.find(|t| {
-                &body[t.clone()] == r"\end"
-                    && matches!(scan::argument(body, t.end, '{', '}'), Some(("abstract", _)))
-            })?;
-            let next = scan::whitespace(body, scan::argument(body, close.end, '{', '}')?.1);
-            command = tokens.find(|token| token.start >= next)?;
-            if command.start != next {
+    // Only consume literal front matter. In particular a commented, grouped
+    // or nested \maketitle is not a request to expand the title.
+    fn opening_title(body: &str) -> Option<(Range<usize>, usize)> {
+        let mut at = 0;
+        let mut abstract_range = None;
+        let mut depth = 0usize;
+        for token in scan::tokens(body) {
+            if token.start < at {
+                continue;
+            }
+            let command = &body[token.clone()];
+            if depth > 0 {
+                match command {
+                    "{" | r"\begin" => depth += 1,
+                    "}" | r"\end" => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    let (name, end) = scan::argument(body, token.end, '{', '}')?;
+                    if command != r"\end" || name != "abstract" {
+                        return None;
+                    }
+                    abstract_range = Some(at..end);
+                    at = scan::whitespace(body, end);
+                }
+                continue;
+            }
+            if token.start != at {
                 return None;
             }
-        } else if command.start != 0 {
-            return None;
+            match command {
+                r"\title" | r"\author" | r"\date" if abstract_range.is_none() => {
+                    let (_, end) = scan::argument(body, scan::optional(body, token.end), '{', '}')?;
+                    at = scan::whitespace(body, end);
+                }
+                r"\begin" if abstract_range.is_none() => {
+                    let ("abstract", _) = scan::argument(body, token.end, '{', '}')? else {
+                        return None;
+                    };
+                    depth = 1;
+                }
+                r"\maketitle" => return Some((abstract_range.unwrap_or(at..at), token.end)),
+                _ => return None,
+            }
         }
-        if &body[command.clone()] != r"\maketitle" {
-            return None;
-        }
+        None
+    }
+
+    // Put the title above the abstract in either source order. Only the
+    // literal arguments and original body own editable byte ranges.
+    fn with_title(&self, visible: Range<usize>) -> Option<Self> {
+        let body = &self.text[visible.clone()];
+        let (front, after_title) = Self::opening_title(body)?;
         let mut title = None;
         let mut author = None;
         let mut depth = 0usize;
-        let preamble = &self.text[..visible.start];
+        let preamble = &self.text[..visible.start + front.start];
         for token in scan::tokens(preamble) {
             let field = match &preamble[token.clone()] {
                 "{" => {
@@ -178,14 +208,13 @@ impl Manuscript {
                 r"\author" if depth == 0 => &mut author,
                 _ => continue,
             };
-            let start = scan::optional(preamble, token.end);
-            if let Some((text, end)) = scan::argument(preamble, start, '{', '}') {
+            let at = scan::optional(preamble, token.end);
+            if let Some((text, end)) = scan::argument(preamble, at, '{', '}') {
                 *field = Some(end - 1 - text.len()..end - 1);
             }
         }
         let mut display = Self::default();
-        display.text.push_str(preamble);
-        display.append_mapped(self, visible.start..visible.start + command.start);
+        display.text.push_str(&self.text[..visible.start]);
         display.text.push_str(r"\section*{");
         display.append_mapped(self, title?);
         display.text.push('}');
@@ -193,7 +222,11 @@ impl Manuscript {
             display.text.push('\n');
             display.append_mapped(self, author);
         }
-        display.append_mapped(self, visible.start + command.end..visible.end);
+        if !front.is_empty() {
+            display.text.push('\n');
+            display.append_mapped(self, visible.start + front.start..visible.start + front.end);
+        }
+        display.append_mapped(self, visible.start + after_title..visible.end);
         Some(display)
     }
 
@@ -227,6 +260,36 @@ impl Manuscript {
     }
 }
 
+// SyncTeX has already resolved the inputs. Reuse the same front matter
+// projection and validate the visible bytes against the live editor. The
+// masked preamble may still contain an older copy of an edited title.
+pub(super) fn preview_offset(source: &str, display: &str, byte: usize) -> Option<usize> {
+    let mut manuscript = Manuscript::default();
+    manuscript.append(source, 0..source.len(), None);
+    let (visible, _) = manuscript.prepare_preview();
+    // The projected buffer ends at the last visible byte when a title is
+    // expanded. Align from that end if an edit changed the preamble length.
+    let byte = if visible.end == manuscript.text.len() && visible.start != 0 {
+        let prefix = display.strip_suffix(visible.slice(&manuscript.text)?)?;
+        visible.start + byte.checked_sub(prefix.len())?
+    } else {
+        if display.len() != manuscript.text.len()
+            || visible.slice(display)? != visible.slice(&manuscript.text)?
+        {
+            return None;
+        }
+        byte
+    };
+    if !(visible.start..=visible.end).contains(&byte) {
+        return None;
+    }
+    let segment = manuscript
+        .segments
+        .iter()
+        .find(|s| s.expanded.start <= byte && byte <= s.expanded.end)?;
+    Some(segment.source_start + (byte - segment.expanded.start))
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Input {
     pub(super) file: DocumentFile,
@@ -248,6 +311,9 @@ struct Assembly {
     visits: usize,
     unresolved: bool,
     bytes_left: usize,
+    // The lookup cache also holds the base of each draft and inputs which
+    // could not be expanded. Bound it independently of projected bytes.
+    cache_left: usize,
     manuscript: Manuscript,
 }
 
@@ -261,6 +327,7 @@ impl Assembly {
             visits: 0,
             unresolved: false,
             bytes_left: MAX_EXPANDED_BYTES,
+            cache_left: MAX_EXPANDED_BYTES,
             manuscript: Manuscript::default(),
         }
     }
@@ -277,14 +344,18 @@ impl Assembly {
         for (range, name) in scan::literal_inputs(source) {
             self.manuscript.append(source, cursor..range.start, origin);
             cursor = range.end;
-            if stack.len() >= MAX_INCLUDE_DEPTH || self.visits >= MAX_INCLUDE_VISITS {
+            if stack.len() >= MAX_INCLUDE_DEPTH || self.visits >= MAX_INCLUDE_VISITS
+                || self.bytes_left < 4
+            {
                 self.manuscript.text.push_str(&source[range]);
                 continue;
             }
             self.visits += 1;
             let Some(input) = self.input(&file.locator, name).await else {
                 self.manuscript.text.push_str(&source[range]);
-                self.unresolved = true;
+                // Exhausting the cache is permanent for this assembly. Retrying
+                // every five seconds would re-fetch the same large inputs.
+                self.unresolved |= self.cache_left != 0;
                 continue;
             };
             let input = self.drafts.get(&input.file.id).cloned().unwrap_or(input);
@@ -327,6 +398,9 @@ impl Assembly {
                 }
                 continue;
             }
+            if self.cache_left == 0 {
+                return None;
+            }
             let locator = DocumentLocator {
                 relative_path: path.clone(),
                 ..self.root.clone()
@@ -341,6 +415,14 @@ impl Assembly {
                 }))
             }
             .await;
+            if let Some(input) = &input {
+                // Never try a different sibling for a resolved oversized input.
+                if input.text.len() > self.cache_left {
+                    self.cache_left = 0;
+                    return None;
+                }
+                self.cache_left -= input.text.len();
+            }
             self.lookups.insert(path, input.clone());
             if input.is_some() {
                 return input;
@@ -445,6 +527,8 @@ impl SourceMap {
 pub(super) struct Preview {
     view: Entity<SudaRe>,
     map: SourceMap,
+    action: Option<Bounds<Pixels>>,
+    edits: usize,
     loading: bool,
 }
 
@@ -515,6 +599,9 @@ impl Viewer {
                 }
             })
             .is_some();
+        if accepted {
+            preview.edits += 1;
+        }
         self.notice = (!accepted).then(|| self.locale().text("fuzukue-client-document-tex-unmapped").into());
         cx.notify();
         accepted
@@ -578,6 +665,16 @@ impl Viewer {
             .with_beamer(beamer)
         });
         if editable {
+            // Only the complete projection has stable offsets for included files.
+            if let Some(previous) = self.workspace.as_mut().and_then(|w| w.previous_manuscript.take()) {
+                view.update(cx, |view, cx| view.resume_from(&previous, cx));
+            }
+            cx.subscribe(&view, |this, view, bounds: &sudare_gpui::SelectionBounds, cx| {
+                if let Some(preview) = this.tex_preview.as_mut().filter(|p| p.view == view) {
+                    preview.action = bounds.0;
+                    cx.notify();
+                }
+            }).detach();
             cx.subscribe_in(&view, window, |this, view, _: &SourceEdit, window, cx| {
                 if !this.tex_preview.as_ref().is_some_and(|p| &p.view == view) {
                     return;
@@ -600,6 +697,8 @@ impl Viewer {
         }
         self.tex_preview = Some(Preview {
             view,
+            action: None,
+            edits: 0,
             map: SourceMap {
                 segments,
                 ..Default::default()
@@ -730,10 +829,39 @@ impl Viewer {
         if *view.read(cx).theme() != theme {
             view.update(cx, |view, cx| view.set_theme(theme, cx));
         }
+        let slides = view.read(cx).beamer().is_some();
+        let scroll = view.read(cx).scroll_handle().clone();
+        let action = self.tex_preview.as_ref().and_then(|p| p.action)
+            .filter(|_| self.comment_manuscript(cx).is_some() && !view.read(cx).is_composing())
+            .map(|head| {
+                let viewport = scroll.bounds().size;
+                let left = head.left().clamp(px(0.), (viewport.width - px(110.)).max(px(0.)));
+                let top = if head.bottom() + px(52.) <= viewport.height {
+                    head.bottom() + px(4.)
+                } else {
+                    (head.top() - px(50.)).max(px(0.))
+                };
+                div().absolute().left(left).top(top).occlude()
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        touch_button("manuscript-comment")
+                            .primary()
+                            .label(self.locale().text("editor-comment-add"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(anchor) = this.comment_selection(cx) {
+                                    cx.emit(StartComment(anchor));
+                                }
+                            })),
+                    )
+            });
         div().flex_1().min_h_0().min_w_0().child(
             div()
                 .id("document-tex-preview")
                 .size_full()
+                .relative()
                 .flex()
                 .justify_center()
                 .child(
@@ -741,10 +869,29 @@ impl Viewer {
                         .id("document-tex-manuscript")
                         .w_full()
                         .h_full()
-                        .max_w(MANUSCRIPT_WIDTH)
+                        .map(|page| if slides {
+                            page.max_w(px(740.))
+                        } else {
+                            page.max_w(MANUSCRIPT_WIDTH + Scrollbar::width()).pr(Scrollbar::width())
+                        })
                         .min_h(crate::sizes::TOUCH_TARGET)
-                        .child(view),
-                ),
+                        .relative()
+                        .child(view)
+                        .children(action),
+                )
+                .when(!slides, |pane| {
+                    pane.child(
+                        Scrollbar::vertical(&scroll)
+                            .id("document-tex-scrollbar")
+                            .mode(ScrollbarMode::Always)
+                            .styles(|s| {
+                                s.thumb(|t| t.bg(theme.text.opacity(0.55)))
+                                    .thumb_hover(|t| t.bg(theme.text.opacity(0.75)))
+                                    .thumb_active(|t| t.bg(theme.heading))
+                            })
+                            .viewport_from_layout(),
+                    )
+                }),
         )
     }
 
@@ -761,6 +908,18 @@ impl Viewer {
     #[cfg(all(target_os = "linux", feature = "headless-shot"))]
     pub(crate) fn shot_manuscript(&self) -> Option<Entity<SudaRe>> {
         Some(self.tex_preview.as_ref()?.view.clone())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "headless-shot"))]
+    pub(crate) fn shot_tex_segments(&self) -> Option<Vec<(usize, usize, usize, Option<&str>)>> {
+        let preview = self.tex_preview.as_ref().filter(|p| !p.loading)?;
+        preview.map.segments.iter().map(|s| {
+            let path = match &s.origin {
+                Some(id) => Some(self.tex_files.get(id)?.file.locator.relative_path.as_str()),
+                None => None,
+            };
+            Some((s.expanded.start, s.expanded.end, s.source_start, path))
+        }).collect()
     }
 
     #[cfg(all(target_os = "linux", feature = "headless-shot"))]
@@ -869,6 +1028,106 @@ mod tests {
     const TYPE: EditAction = EditAction::Replace(Affinity::After);
 
     #[test]
+    fn front_matter_edits_map_in_both_orders_and_survive_reassembly() {
+        let summary = "\\begin{abstract}\r\n概要 $n$ and \\input{part}\r\n\\end{abstract}";
+        for front in [
+            format!("{summary}\r\n% front matter\r\n\\maketitle"),
+            format!("\\maketitle\r\n{summary}"),
+        ] {
+            let mut root = format!(
+                "\\documentclass{{article}}\r\n\\author{{Mori}}\\title[Short]{{題名}}\r\n\
+                     \\begin{{document}}\r\n{front}\r\n\\section{{Introduction}}\r\n\\end{{document}}\r\n"
+            );
+            let original = root.clone();
+            let mut child = "paths".to_string();
+            let (mut display, mut map) = assemble(&root, &[("part", &child)]);
+            let visible = &display[display.find(r"\section*").unwrap()..];
+            assert!(visible.starts_with("\\section*{題名}\nMori"));
+            assert!(!visible.contains(r"\maketitle"));
+            for needle in ["題名", "Mori", "概要", "paths", "Introduction"] {
+                assert_eq!(visible.matches(needle).count(), 1);
+            }
+            for (needle, value, origin) in [
+                ("題名", "Long title", None),
+                ("Mori", "森", None),
+                ("概要", "要約文", None),
+                ("paths", "trajectories", Some("part")),
+                ("Introduction", "序論", None),
+            ] {
+                let edit = replacement(&display, needle, value);
+                let index = map.owner(edit.range, TYPE).unwrap();
+                assert_eq!(map.segments[index].origin.as_deref(), origin);
+                let source = if origin.is_some() { &mut child } else { &mut root };
+                map.replace(&display, &edit, TYPE, index, source).unwrap();
+                edit.apply_to(&mut display).unwrap();
+            }
+            assert_eq!(
+                root,
+                original
+                    .replace("題名", "Long title")
+                    .replace("Mori", "森")
+                    .replace("概要", "要約文")
+                    .replace("Introduction", "序論")
+            );
+            assert_eq!(child, "trajectories");
+            let (reloaded, _) = assemble(&root, &[("part", &child)]);
+            assert_eq!(
+                &display[display.find(r"\section*").unwrap()..],
+                &reloaded[reloaded.find(r"\section*").unwrap()..]
+            );
+        }
+    }
+
+    #[test]
+    fn title_break_and_included_math_round_trip_to_their_own_files() {
+        let original = r"\documentclass{article}
+\newcommand{\measurex}{d_{\mathrm{x}}}
+\title[Short]{First\\
+Second}
+\begin{document}
+\maketitle
+\input{part}
+\end{document}";
+        let mut root = original.to_owned();
+        let mut child = String::from(r"\begin{proof}$\measurex\preceq\mathcal B_j$\end{proof}");
+        let (mut display, mut map) = assemble(&root, &[("part", &child)]);
+        assert!(display.contains(r"\newcommand{\measurex}{d_{\mathrm{x}}}"));
+        let visible = |s: &str| s.find(r"\section*").unwrap();
+        assert!(display[visible(&display)..].starts_with("\\section*{First\\\\\nSecond}"));
+        for (needle, value, owner) in [("Second", "次", None), ("B_j", "Y_{12}", Some("part"))] {
+            let edit = replacement(&display, needle, value);
+            let index = map.owner(edit.range, TYPE).unwrap();
+            assert_eq!(map.segments[index].origin.as_deref(), owner);
+            let file = if owner.is_some() { &mut child } else { &mut root };
+            map.replace(&display, &edit, TYPE, index, file).unwrap();
+            edit.apply_to(&mut display).unwrap();
+        }
+        assert_eq!(root, original.replace("Second", "次"));
+        assert_eq!(child, r"\begin{proof}$\measurex\preceq\mathcal Y_{12}$\end{proof}");
+        let (reloaded, _) = assemble(&root, &[("part", &child)]);
+        assert_eq!(&display[visible(&display)..], &reloaded[visible(&reloaded)..]);
+    }
+
+    #[test]
+    fn only_expand_literal_opening_title_commands() {
+        for body in [
+            r"% \maketitle",
+            r"\verb|\maketitle|",
+            r"{\maketitle}",
+            r"\begin{abstract}unfinished\maketitle",
+            r"\begin{abstract}nested \maketitle\end{abstract}",
+            r"\begin{abstract}summary\end{abstract}\maketitleextra",
+        ] {
+            assert!(Manuscript::opening_title(body).is_none(), "{body}");
+        }
+        let (display, _) = assemble(
+            r"\begin{document}\title{Title}\author{Writer}\begin{abstract}Text\end{abstract}\maketitle\end{document}",
+            &[],
+        );
+        assert!(display.ends_with("\\section*{Title}\nWriter\n\\begin{abstract}Text\\end{abstract}"));
+    }
+
+    #[test]
     fn mixed_edits_keep_original_offsets_and_wrappers() {
         let mut root = String::from(concat!(
             "\\documentclass{article}\r\n\\author{A}\\title{題}\r\n",
@@ -916,7 +1175,7 @@ mod tests {
         let mut leaf = String::from(r"\begin{proof}\begin{equation}a=b\end{equation}\end{proof}");
         let (mut display, mut map) =
             assemble(&root, &[("first", r"\include{second}"), ("second", &leaf)]);
-        assert!(display.contains("\\end{abstract}\n\\section*{Full title}"));
+        assert!(display.contains("\\section*{Full title}\n\\begin{abstract}Before\\end{abstract}"));
         for (needle, value, id) in
             [("Before", "概要", None), ("Full title", "題", None), ("a=b", "a=c", Some("second"))]
         {
@@ -928,8 +1187,7 @@ mod tests {
             edit.apply_to(&mut display).unwrap();
         }
         assert!(root.contains(r"\title[Short]{題}"));
-        assert!(root.contains(r"\begin{abstract}概要\end{abstract}"));
-        assert!(root.contains(r"\maketitle"));
+        assert!(root.contains("\\begin{abstract}概要\\end{abstract}\n\\maketitle"));
         assert!(leaf.contains(r"\begin{equation}a=c\end{equation}"));
     }
 
@@ -967,5 +1225,78 @@ mod tests {
             .unwrap();
         assert_eq!(source, "子");
         assert_eq!(map.owner(delete.range, EditAction::Redo), Some(i));
+    }
+}
+
+impl gpui_kit::EventEmitter<StartComment> for Viewer {}
+
+impl Viewer {
+    pub(crate) fn comment_manuscript<'a>(&self, cx: &'a App) -> Option<&'a SudaRe> {
+        if !self.is_tex() || !self.is_editable_text() || self.origin.is_some()
+            || self.workspace.as_ref()?.source_input().is_some()
+        {
+            return None;
+        }
+        let editor = self.manuscript_input()?.read(cx);
+        editor.beamer().is_none().then_some(editor)
+    }
+
+    // Project the selection back to the live root and included drafts. Only
+    // mapped bytes belong to the author (e.g. not the synthetic title heading).
+    fn comment_spans(&self, range: Range<usize>) -> Vec<Span> {
+        let Some(preview) = &self.tex_preview else { return Vec::new() };
+        preview.map.segments.iter().filter_map(|segment| {
+            let start = segment.expanded.start.max(range.start);
+            let end = segment.expanded.end.min(range.end);
+            if start >= end { return None; }
+            Some(Span {
+                path: match &segment.origin {
+                    None => None,
+                    Some(id) => Some(self.tex_files.get(id)?.file.locator.relative_path.clone()),
+                },
+                start: segment.source_start + (start - segment.expanded.start),
+                bytes: start - range.start..end - range.start,
+            })
+        }).collect()
+    }
+
+    pub(crate) fn comment_selection(&self, cx: &App) -> Option<Anchor> {
+        let view = self.comment_manuscript(cx)?;
+        if view.is_composing() { return None; }
+        let range = view.selection().range();
+        let text = range.slice(view.source())?;
+        if text.trim().is_empty() { return None; }
+        let range = range.start..range.end;
+        let anchor = Anchor {
+            spans: self.comment_spans(range.clone()),
+            source: fuzukue_proto::CommentSource {
+                context: fuzukue_view::comment_anchor::selection_context(view.source(), &range),
+                range, text: text.to_owned(),
+            },
+        };
+        (!anchor.quote().trim().is_empty()).then_some(anchor)
+    }
+
+    pub(crate) fn comment_revision(&self) -> Option<(gpui_kit::EntityId, usize)> {
+        let preview = self.tex_preview.as_ref()?;
+        Some((preview.view.entity_id(), preview.edits))
+    }
+
+    pub(crate) fn comment_position(&self, anchor: &Anchor, cx: &App) -> Position {
+        let Some(view) = self.comment_manuscript(cx) else { return Position::Missing };
+        anchor.locate(view.source(), || self.comment_spans(anchor.source.range.clone()))
+    }
+
+    pub(crate) fn jump_to_comment(&self, anchor: &Anchor, window: &mut Window, cx: &mut App) {
+        let range = match self.comment_position(anchor, cx) {
+            Position::Current => anchor.source.range.clone(),
+            Position::Changed(Some(range)) => range,
+            _ => return,
+        };
+        if let Some(view) = self.manuscript_input() {
+            view.update(cx, |view, cx| {
+                view.reveal_selection(SourceRange::new(range.start, range.end), window, cx);
+            });
+        }
     }
 }

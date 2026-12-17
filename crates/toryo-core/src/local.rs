@@ -32,7 +32,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 #[cfg(unix)]
 use tokio::net::UnixListener;
 
-const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
+const MAX_REQUEST_BYTES: u64 = fuzukue_server_protocol::DOCUMENT_FRAME_BYTES as u64;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(windows)]
 pub(crate) const WINDOWS_ENDPOINT_FILE: &str = "endpoint";
@@ -118,6 +118,7 @@ pub enum Request {
         workspace: WorkspaceId,
         relative_path: String,
         expected_revision: String,
+        #[serde(with = "fuzukue_server_protocol::document_text")]
         text: String,
     },
     RenameDocument {
@@ -608,6 +609,9 @@ async fn serve_request(
             .call(move |core, actor| core.create_file(actor, &workspace, reference.as_deref(), &dir, &name))
             .await.map(Response::FileCreated),
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        Request::WriteDocument { ref text, .. } if text.len() > writing.document_limit() =>
+            Err(Error::DocumentTooLarge),
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Request::WriteDocument { workspace, relative_path, expected_revision, text } => session
             .call(move |core, actor| {
                 core.write_document(actor, &workspace, &relative_path, &expected_revision, text)
@@ -660,4 +664,52 @@ async fn send(writer: &mut (impl AsyncWrite + Unpin), response: impl Serialize) 
     let mut frame = serde_json::to_vec(&response)?;
     frame.push(b'\n');
     writer.write_all(&frame).await
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn native_document_owner_honors_negotiated_limits() -> anyhow::Result<()> {
+    use fuzukue_server_protocol::{
+        DocumentSnapshot, DocumentWriteOutcome, ENVIRONMENT_DOCUMENT_ROOT, MAX_DOCUMENT_BYTES,
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let file = root.join("原稿.tex");
+    let base = DocumentSnapshot::new("before".into());
+    std::fs::write(&file, &base.text)?;
+    let session = CommandSession::new(crate::ToryoCore::open(root.join("state"))?, "fixture".into());
+    let owner = agent::OwnerKey::generate()?;
+    let workspace = WorkspaceId(ENVIRONMENT_DOCUMENT_ROOT.into());
+    let path = file.to_str().unwrap().to_string();
+    let large = DocumentSnapshot::new("\x01".repeat(MAX_DOCUMENT_BYTES - 3) + "終");
+    let save = Request::OwnerCommand {
+        owner_key: owner.expose().into(),
+        command: Box::new(Request::WriteDocument {
+            workspace: workspace.clone(), relative_path: path.clone(),
+            expected_revision: base.revision, text: large.text.clone(),
+        }),
+    };
+    let read = Request::Agent {
+        owner_key: owner.expose().into(),
+        call: AgentCall::ReadDocument { workspace, relative_path: path },
+    };
+    let exchange = async |request: Request, modern: bool| -> anyhow::Result<Response> {
+        let peer = Hello::local(&[]).with_writing();
+        let offer = if modern { peer.clone() } else { Hello::local(&[]) };
+        let writing = peer.negotiate(&offer).unwrap().writing();
+        let mut bytes = serde_json::to_vec(&request)?;
+        bytes.push(b'\n');
+        let request = read_request(&mut BufReader::new(&bytes[..])).await?.unwrap()?;
+        let mut reply = Vec::new();
+        serve_request(&mut reply, &session, request, Some(&owner), false, writing, false).await?;
+        assert!(reply.ends_with(b"\n") && reply.len() <= MAX_REQUEST_BYTES as usize);
+        Ok(serde_json::from_slice(&reply)?)
+    };
+    assert!(matches!(exchange(save.clone(), false).await?, Response::Error(Error::DocumentTooLarge)));
+    assert_eq!(std::fs::read(&file)?, base.text.as_bytes());
+    assert!(matches!(exchange(save, true).await?, Response::DocumentWrite(
+        DocumentWriteOutcome::Saved { revision, .. }) if revision == large.revision));
+    assert!(matches!(exchange(read.clone(), false).await?, Response::Error(Error::DocumentTooLarge)));
+    assert!(exchange(read, true).await? == Response::DocumentSnapshot(large));
+    Ok(())
 }

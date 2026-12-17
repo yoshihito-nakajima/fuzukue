@@ -33,7 +33,7 @@ impl Composition {
 impl SudaRe {
     pub(crate) fn cancel_composition(&mut self, cx: &mut Context<Self>) -> bool {
         if self.composition.take().is_some() {
-            self.invalidate_layout();
+            self.reflow_layout();
             self.desired_x = None;
             cx.notify();
             true
@@ -81,7 +81,7 @@ impl SudaRe {
 
     fn commit_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mark) = self.composition.take() {
-            self.invalidate_layout();
+            self.reflow_layout();
             if self.replace_range(mark.source_range, mark.replacement().to_owned(), cx)
                 .expect("composition range matches the committed source")
             {
@@ -201,7 +201,7 @@ impl EntityInputHandler for SudaRe {
         self.composition = Some(Composition {
             source_range, visible_range, marked, selection, text: input,
         });
-        self.invalidate_layout();
+        self.reflow_layout();
         self.desired_x = None;
         cx.notify();
         window.notify_text_input_changed(&self.focus);
@@ -259,11 +259,10 @@ impl EntityInputHandler for SudaRe {
         } else {
             (SourcePoint::new(range.start, Affinity::After), range.end)
         };
-        let mut bounds = match self.painted_layout() {
-            Some(layout) => layout.bounds(at, end),
-            // Some backends query immediately after updating preedit, before the next paint.
-            None => self.measure(element.size.width, window).bounds(at, end),
-        };
+        // Callers asking for local coordinates may supply empty bounds.
+        // Use the painted wrap width even when preedit invalidated the rows.
+        let width = self.geometry.as_ref().map_or(element.size.width, |g| g.bounds.size.width);
+        let mut bounds = self.measure(width, window).bounds(at, end);
         bounds.origin += element.origin;
         Some(bounds)
     }
@@ -600,7 +599,7 @@ mod tests {
                 let element = Bounds::new(point(px(40.), px(30.)), size(px(480.), px(280.)));
                 view.geometry = Some(crate::layout::Geometry {
                     bounds: element,
-                    layout: Some(Rc::new(view.measure(element.size.width, window))),
+                    layout: Some(view.measure(element.size.width, window)),
                 });
                 view.move_horizontally(true, false, window, cx);
                 assert_eq!(view.selection().head.byte, at);
@@ -621,7 +620,7 @@ mod tests {
             let element = Bounds::new(point(px(0.), px(0.)), size(px(480.), px(280.)));
             view.geometry = Some(crate::layout::Geometry {
                 bounds: element,
-                layout: Some(Rc::new(view.measure(element.size.width, window))),
+                layout: Some(view.measure(element.size.width, window)),
             });
             for at in [2, 3, 4, 5, 7] {
                 view.move_horizontally(true, false, window, cx);
@@ -677,7 +676,6 @@ mod manuscript_tests {
         LongPressEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext,
         TouchPhase, WindowHandle, point, px, size,
     };
-    use std::rc::Rc;
 
     const SOURCE: &str = "hidden A $x+1$ B $y$";
     const MATH: SourceRange = SourceRange::new(9, 14);
@@ -699,7 +697,7 @@ mod manuscript_tests {
     fn measure(view: &mut SudaRe, window: &Window) -> (Point<Pixels>, Point<Pixels>) {
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(480.), px(280.)));
         view.geometry =
-            Some(Geometry { bounds, layout: Some(Rc::new(view.measure(bounds.size.width, window))) });
+            Some(Geometry { bounds, layout: Some(view.measure(bounds.size.width, window)) });
         let math = view.source_bounds(MATH).unwrap();
         let quarter = math.size.width / 4.;
         (point(math.left() + quarter, math.center().y), point(math.right() - quarter, math.center().y))
@@ -740,7 +738,7 @@ mod manuscript_tests {
         .update(cx, |view, window, cx| {
             for span in [equation, reference] {
                 let bounds = Bounds::new(point(px(0.), px(0.)), size(px(480.), px(280.)));
-                let layout = Rc::new(view.measure(bounds.size.width, window));
+                let layout = view.measure(bounds.size.width, window);
                 view.geometry = Some(Geometry { bounds, layout: Some(layout.clone()) });
                 let rect = view.source_bounds(span).unwrap();
                 let position = point(rect.left() + rect.size.width / 4., rect.center().y);
@@ -855,6 +853,255 @@ mod manuscript_tests {
     }
 
     #[gpui::test]
+    fn closed_manuscript_math_uses_the_renderer_and_reveals_only_the_clicked_source(
+        cx: &mut TestAppContext,
+    ) {
+        let source = r"\newcommand{\distx}{d_{\mathrm{x}}}
+\newcommand{\powerof}[1]{\mathsf T^{\otimes #1}}
+\DeclareMathOperator{\spread}{spread}
+\DeclareMathOperator{\broken}{\notARealCommand}
+\section*{First\\
+Second $\mathrm{R}$}
+Here $\mathcal A_j$, $\spread(\powerof{n+1})$, $\broken$ and $\notARealCommand{q}$.
+\[
+ x\longmapsto\sqrt n,\quad
+ \mathcal B_k\preceq\operatorname{rank}(T)
+\]
+\begin{proof}$\Box,\distx$\end{proof}
+\begin{align}\distx&=a\\b&=\mathbb R\end{align}";
+        let span = |s: &str| {
+            let start = source.find(s).unwrap();
+            SourceRange::new(start, start + s.len())
+        };
+        let visible = SourceRange::new(span(r"\section").start, source.len());
+        let inline = span(r"$\spread(\powerof{n+1})$");
+        let display = SourceRange::new(span(r"\[").start, span(r"\]").end);
+        cx.open_window(size(px(640.), px(480.)), |_, cx| {
+            SudaRe::manuscript(
+                source.into(),
+                visible,
+                SudaReOptions::default(),
+                |_, _, _, _| true,
+                cx,
+            )
+        })
+        .update(cx, |view, window, cx| {
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(640.), px(480.)));
+            let layout = view.measure(bounds.size.width, window);
+            view.geometry = Some(Geometry {
+                bounds,
+                layout: Some(layout.clone()),
+            });
+            assert!(view.active_formula().is_none());
+            for formula in [
+                span(r"$\mathrm{R}$"),
+                span(r"$\mathcal A_j$"),
+                inline,
+                display,
+                span(r"$\Box,\distx$"),
+                span(r"\begin{align}\distx&=a\\"),
+                span(r"b&=\mathbb R\end{align}"),
+            ] {
+                assert!(layout.has_formula(formula), "{:?}", formula.slice(source));
+                let center = view.source_bounds(formula).unwrap().center();
+                assert_eq!(view.source_at(center).unwrap().1, formula);
+            }
+            let broken = span(r"$\broken$");
+            assert!(!layout.has_formula(broken));
+            assert!(view.atomic_span(broken.start).is_none());
+            let unknown = span(r"$\notARealCommand{q}$");
+            assert!(!layout.has_formula(unknown));
+            assert!(view.atomic_span(unknown.start).is_none());
+            let first = view.source_bounds(span("First")).unwrap();
+            let second = view.source_bounds(span("Second")).unwrap();
+            assert_eq!(first.bottom(), second.top());
+            assert_eq!(view.atomic_span(span(r"\\").start), Some(span(r"\\")));
+
+            let position = view.source_bounds(inline).unwrap().center();
+            view.mouse_down(
+                &MouseDownEvent {
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            assert!(view.active_formula().is_none());
+            view.mouse_up(
+                &MouseUpEvent {
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            assert_eq!(view.active_formula(), Some(inline));
+            let opened = view.measure(bounds.size.width, window);
+            assert!(!opened.has_formula(inline));
+            assert!(opened.has_formula(display));
+            view.replace_range(span("n+1"), "m".into(), cx).unwrap();
+            assert_eq!(view.source(), source.replace("n+1", "m"));
+            view.history(false, cx);
+            view.set_head(
+                SourcePoint::new(span("Here").start, Affinity::After),
+                false,
+                cx,
+            );
+            assert_eq!(view.source(), source);
+            assert!(view.measure(bounds.size.width, window).has_formula(inline));
+            let arg = span("{q}").start + 1;
+            view.replace_range(SourceRange::new(arg, arg + 1), "ab".into(), cx)
+                .unwrap();
+            assert_eq!(view.selection().head.byte, arg + 2);
+            assert!(view.active_formula().is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn nested_inline_hits_select_only_printed_math_in_source_order(cx: &mut TestAppContext) {
+        let source = r"\section{節 \texorpdfstring{$h$}{bookmark $h$}}
+\emph{one $e$} \cite[p.~$p$]{a,b}参照．値， \emph{$\notARealCommand{q}$}
+\begin{figure}\begin{tikzpicture}
+\draw (0,0) node[left] {$a$} -- (1,0) node[right] {$a$};
+\end{tikzpicture}\end{figure}
+\begin{thebibliography}{9}\bibitem{a} Text $b$.\end{thebibliography}";
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(340.), px(800.)));
+        cx.open_window(bounds.size, |_, cx| {
+            SudaRe::manuscript(
+                source.into(),
+                SourceRange::new(0, source.len()),
+                SudaReOptions::default(),
+                |_, _, _, _| true,
+                cx,
+            )
+        })
+        .update(cx, |view, window, cx| {
+            let layout = view.measure(bounds.size.width, window);
+            view.geometry = Some(Geometry { bounds, layout: Some(layout.clone()) });
+            for literal in ["$h$", "$e$", "$p$", "$a$", "$b$"] {
+                for (at, _) in source.match_indices(literal) {
+                    let span = SourceRange::new(at, at + literal.len());
+                    if source[..at].ends_with("bookmark ") {
+                        assert!(!layout.has_formula(span));
+                        continue;
+                    }
+                    assert!(layout.has_formula(span));
+                    let center = view.source_bounds(span).unwrap().center();
+                    assert_eq!(view.source_at(center).unwrap().1, span);
+                    view.set_head(SourcePoint::new(at, Affinity::After), false, cx);
+                    view.move_horizontally(true, true, window, cx);
+                    assert_eq!(view.selection().range(), span);
+                    assert_eq!(view.active_formula(), None);
+                }
+            }
+            let bad = r"$\notARealCommand{q}$";
+            let start = source.find(bad).unwrap();
+            assert!(!layout.has_formula(SourceRange::new(start, start + bad.len())));
+            assert!(view.atomic_span(start).is_none());
+            // Reflow around a shortened citation note must not strand the
+            // full-width sentence punctuation on a line by itself.
+            for pair in ["照．", "値，"] {
+                let at = source.find(pair).unwrap();
+                let span = SourceRange::new(at, at + pair.len());
+                let center = view.source_bounds(span).unwrap().center();
+                assert_eq!(view.source_at(center).unwrap().1, span);
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn wrapped_cells_and_nested_items_keep_their_hits_and_edit_history(cx: &mut TestAppContext) {
+        let source = r"Intro
+\begin{enumerate}
+\item $u$ followed by a sentence that wraps in a narrow window.
+  \begin{itemize}\item $v$\end{itemize}
+\item $w$
+\end{enumerate}
+\begin{tabular}{p{.4\linewidth}cr}
+One long label that wraps $a$ & $x$ & $b^2$ \\
+Two & $x+1$ & $c$
+\end{tabular}
+End";
+        let span = |s: &str| {
+            let at = source.find(s).unwrap();
+            SourceRange::new(at, at + s.len())
+        };
+        cx.open_window(size(px(360.), px(800.)), |_, cx| {
+            SudaRe::manuscript(
+                source.into(),
+                SourceRange::new(0, source.len()),
+                SudaReOptions::default(),
+                |_, _, _, _| true,
+                cx,
+            )
+        })
+        .update(cx, |view, window, cx| {
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(360.), px(800.)));
+            let layout = view.measure(bounds.size.width, window);
+            view.geometry = Some(Geometry {
+                bounds,
+                layout: Some(layout.clone()),
+            });
+            let rect = |s| view.source_bounds(span(s)).unwrap();
+            assert_eq!(rect("$u$").left(), rect("$w$").left());
+            assert!(rect("$v$").left() > rect("$u$").left());
+            assert_eq!(rect("End").left(), rect("Intro").left());
+            assert!(rect("$a$").top() > rect("$x$").top());
+            assert!(rect("$a$").bottom() <= rect("$x+1$").top());
+            assert_eq!(rect("$x$").center().x, rect("$x+1$").center().x);
+            assert_eq!(rect("$b^2$").right(), rect("$c$").right());
+            for literal in ["$u$", "$v$", "$w$", "$a$", "$x$", "$b^2$", "$x+1$", "$c$"] {
+                assert!(layout.has_formula(span(literal)));
+                assert_eq!(view.source_at(rect(literal).center()).unwrap().1, span(literal));
+            }
+            let cell = span("$b^2$");
+            let position = rect("$b^2$").center();
+            view.set_head(SourcePoint::new(cell.start, Affinity::After), false, cx);
+            view.move_horizontally(true, true, window, cx);
+            assert_eq!(view.selection().range(), cell);
+            assert_eq!(view.active_formula(), None);
+            view.mouse_down(
+                &MouseDownEvent {
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            assert_eq!(view.active_formula(), None);
+            view.mouse_up(
+                &MouseUpEvent {
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            assert_eq!(view.active_formula(), Some(cell));
+            let opened = view.measure(bounds.size.width, window);
+            assert!(!opened.has_formula(cell));
+            assert!(opened.has_formula(span("$x$")));
+            view.replace_range(span("b^2"), "b^{12}".into(), cx).unwrap();
+            assert_eq!(view.source(), source.replace("b^2", "b^{12}"));
+            assert_eq!(
+                view.active_formula().unwrap().slice(view.source()),
+                Some("$b^{12}$")
+            );
+            view.history(false, cx);
+            view.set_head(SourcePoint::new(0, Affinity::After), false, cx);
+            assert_eq!(view.source(), source);
+            assert!(view.measure(bounds.size.width, window).has_formula(cell));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn projected_references_and_align_rows_retain_their_source(cx: &mut TestAppContext) {
         let source = concat!(
             "\\section{節}\nSee \\eqref{long:名前}.\n",
@@ -879,7 +1126,7 @@ mod manuscript_tests {
         }).update(cx, |view, window, cx| {
             let bounds = Bounds::new(point(px(0.), px(0.)), size(px(480.), px(280.)));
             view.geometry = Some(Geometry {
-                bounds, layout: Some(Rc::new(view.measure(bounds.size.width, window))),
+                bounds, layout: Some(view.measure(bounds.size.width, window)),
             });
             for span in [span_of(reference), span_of(row), span_of("節")] {
                 let center = view.source_bounds(span).unwrap().center();

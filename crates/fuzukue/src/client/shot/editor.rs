@@ -15,6 +15,11 @@ use crate::rich_document::Viewer;
 
 use super::Runner;
 
+mod comments;
+mod math_audit;
+mod tex_profile;
+mod wrapped;
+
 const SLIDES: &str = include_str!("../../../../../tests/shots/fixtures/beamer-editor.tex");
 const PAPER: &str = include_str!("../../../../../tests/shots/fixtures/paper-editor.tex");
 const PAPER_SECTION: &str = include_str!("../../../../../tests/shots/fixtures/paper-editor-section.tex");
@@ -26,6 +31,21 @@ const INTRODUCTION: &str = "# 序論\n\nこの研究では、資料を読みな�
 
 pub(super) fn prepare_fixture(dir: &Path) -> Result<PathBuf> {
     let introduction = dir.join("introduction.md");
+    if std::env::var_os("FUZUKUE_SHOT_MATH_AUDIT").is_some() {
+        fs::write(&introduction, INTRODUCTION)?;
+        return Ok(introduction);
+    }
+    if std::env::var_os("FUZUKUE_SHOT_EDITOR_WRAP").is_some() {
+        fs::write(&introduction, format!("# 観測記録\n\n{}\n", wrapped::PARAGRAPH))?;
+        fs::write(
+            dir.join("notes.tex"),
+            format!(
+                "\\documentclass{{article}}\n\\begin{{document}}\n{}\n\n\\(A\\) は湖畔、\\(B\\) は橋の上の記録を使う。\n\\end{{document}}\n",
+                wrapped::PARAGRAPH
+            ),
+        )?;
+        return Ok(introduction);
+    }
     fs::write(&introduction, INTRODUCTION)?;
     fs::write(
         dir.join("methods.md"),
@@ -66,6 +86,59 @@ pub(super) fn prepare_fixture(dir: &Path) -> Result<PathBuf> {
 }
 
 impl Runner {
+    fn check_editor_toolbar(&self, cx: &mut AsyncApp) -> Result<Bounds<Pixels>> {
+        let bar = self
+            .editor_bounds(cx, "document-toolbar")?
+            .context("Missing toolbar")?;
+        let mut targets = Vec::new();
+        for id in [
+            "toggle-document-source",
+            "current-document-mode",
+            "toggle-document-reference",
+            "more-document-tools",
+            "insert-citation",
+            "show-in-pdf",
+            "show-citing-locations",
+            "save-document-source",
+        ] {
+            let Some(button) = self.editor_bounds(cx, id)? else {
+                continue;
+            };
+            ensure!(
+                button.left() >= bar.left()
+                    && button.right() <= bar.right()
+                    && button.top() >= bar.top()
+                    && button.bottom() <= bar.bottom(),
+                "{id} clipped at {button:?} in {bar:?}"
+            );
+            targets.push(button);
+        }
+        targets.sort_by_key(|b| b.left());
+        ensure!(
+            targets.windows(2).all(|pair| pair[0].right() <= pair[1].left()),
+            "Overlapping tools"
+        );
+        ensure!(bar.size.height <= gpui_kit::px(46.), "Toolbar wrapped");
+        self.editor_bounds(cx, "save-document-source")?
+            .context("Missing save status")
+    }
+
+    async fn capture_narrow_editor(&self, cx: &mut AsyncApp, file: &str) -> Result<()> {
+        let previous = self.update(cx, |_, window, _| window.viewport_size())?;
+        self.resize_scenario(cx, 420., 820.).await?;
+        self.check_editor_toolbar(cx)?;
+        if let Some(pane) = self.editor_bounds(cx, "document-reference-pane")? {
+            let bar = self.editor_bounds(cx, "document-toolbar")?.unwrap();
+            ensure!(
+                pane.top() >= bar.bottom() && pane.size.width == bar.size.width,
+                "Narrow reference should sit below the editor"
+            );
+        }
+        self.capture(cx, file)?;
+        self.resize_scenario(cx, previous.width.into(), previous.height.into())
+            .await
+    }
+
     pub(super) async fn verify_editor_workspace(&self, introduction: &Path, cx: &mut AsyncApp) -> Result<()> {
         let dir = introduction
             .parent()
@@ -85,6 +158,18 @@ impl Runner {
             viewer.shot_content_ready()
         })
         .await?;
+        if std::env::var_os("FUZUKUE_SHOT_MATH_AUDIT").is_some() {
+            if std::env::var_os("FUZUKUE_SHOT_TEX_PROFILE").is_some() {
+                return self.profile_tex(&dir, cx).await;
+            }
+            return self.audit_math(&dir, cx).await;
+        }
+        if std::env::var_os("FUZUKUE_SHOT_MANUSCRIPT_COMMENTS").is_some() {
+            return self.verify_manuscript_comments(&dir, cx).await;
+        }
+        if std::env::var_os("FUZUKUE_SHOT_EDITOR_WRAP").is_some() {
+            return self.verify_wrapped_editors(&dir, cx).await;
+        }
         ensure!(
             self.editor_element(cx, "document-toolbar")?
                 && self.editor_element(cx, "toggle-document-source")?,
@@ -95,6 +180,47 @@ impl Runner {
             "Unexpected reference pane"
         );
 
+        self.capture(cx, "markdown-review.png")?;
+        self.focus_editor_window(cx).await?;
+        self.click(cx, "toggle-document-source")?;
+        self.capture(cx, "markdown-source.png")?;
+        self.capture_narrow_editor(cx, "markdown-source-narrow.png")
+            .await?;
+        let clean = self.check_editor_toolbar(cx)?;
+        self.key(cx, "ctrl-end")?;
+        self.paste_editor(cx, &"日本語の段落を推敲する。\n".repeat(48))?;
+        self.key(cx, "left")?;
+        self.key(cx, "shift-left")?;
+        self.key(cx, "shift-left")?;
+        ensure!(
+            self.check_editor_toolbar(cx)? == clean,
+            "Save moved on first edit"
+        );
+        let position = self
+            .update(cx, |_, window, cx| {
+                intro_viewer.read(cx).shot_source_position(window, cx)
+            })?
+            .context("Markdown source lost focus")?;
+        ensure!(
+            position.1 && position.2.y < gpui_kit::px(0.),
+            "Expected a reversed selection in scrolled text"
+        );
+        self.click(cx, "toggle-document-source")?;
+        self.click(cx, "toggle-document-source")?;
+        self.capture(cx, "markdown-resumed.png")?;
+        ensure!(
+            self.update(cx, |_, window, cx| intro_viewer
+                .read(cx)
+                .shot_source_position(window, cx))?
+                == Some(position),
+            "Preview reset source selection, focus or scroll"
+        );
+        self.key(cx, "ctrl-z")?;
+        ensure!(
+            self.update(cx, |_, _, cx| intro_viewer.read(cx).shot_working_source(cx))? == INTRODUCTION,
+            "Undo after preview lost the original text"
+        );
+        self.click(cx, "toggle-document-source")?;
         self.click(cx, "toggle-document-reference")?;
         let pdf = dir.join("reference.pdf");
         self.click(cx, "pick-document-reference")?;
@@ -118,6 +244,9 @@ impl Runner {
         self.key(cx, "down")?;
         self.key(cx, "end")?;
         self.paste_editor(cx, "（下書き）")?;
+        self.wait_document_button(cx, "save-rich-block").await?;
+        smol::Timer::after(Duration::from_millis(100)).await;
+        self.capture(cx, "markdown-block.png")?;
         self.click(cx, "toggle-document-source")?;
         ensure!(
             self.editor_element(cx, "document-source-editor")?,
@@ -131,6 +260,7 @@ impl Runner {
             "Switching to source lost the rich block draft"
         );
         self.capture(cx, "stage2-source-with-pdf.png")?;
+        self.capture_narrow_editor(cx, "markdown-reference-narrow.png").await?;
 
         self.key(cx, "ctrl-end")?;
         self.paste_editor(cx, "\n追加の段落。\n")?;
@@ -170,6 +300,13 @@ impl Runner {
             !viewer.has_unsaved_changes(cx) && viewer.shot_working_source(cx) == saved
         })
         .await?;
+        self.key(cx, "ctrl-end")?;
+        self.paste_editor(cx, "編集中の段落")?;
+        self.key(cx, "shift-left")?;
+        self.key(cx, "shift-left")?;
+        self.check_editor_toolbar(cx)?;
+        let tab_position = self.update(cx, |_, window, cx| intro_viewer.read(cx).shot_source_position(window, cx))?
+            .context("Expected focused draft before switching tabs")?;
 
         self.open_editor_file(cx, "methods.md").await?;
         self.wait(cx, "second document", |view| view.active_tab == Some(1))
@@ -235,6 +372,25 @@ impl Runner {
         );
         self.wait_for_pdf(cx).await?;
         self.capture(cx, "stage2-switched-back.png")?;
+        ensure!(
+            self.update(cx, |_, window, cx| intro_viewer
+                .read(cx)
+                .shot_source_position(window, cx))?
+                == Some(tab_position),
+            "Tab switch reset a Markdown draft"
+        );
+        self.paste_editor(cx, "原稿")?;
+        ensure!(
+            self.update(cx, |_, _, cx| intro_viewer.read(cx).shot_working_source(cx))?
+                == format!("{saved}編集中の原稿"),
+            "Returning to the tab edited the wrong range"
+        );
+        self.key(cx, "ctrl-z")?;
+        self.key(cx, "ctrl-z")?;
+        self.wait_editor(cx, "undo edits across tabs", |viewer, cx| {
+            !viewer.has_unsaved_changes(cx) && viewer.shot_working_source(cx) == saved
+        })
+        .await?;
         self.close_sidebar_tab(cx, 0).await?;
         self.wait(cx, "first document closed", |view| {
             !view.tab_busy && view.tabs.len() == 1
@@ -334,7 +490,7 @@ impl Runner {
         fs::write(&outcome_file, serde_json::to_vec(&outcome)?)?;
         self.key(cx, "ctrl-end")?;
         self.paste_editor(cx, "\nRecovery draft.")?;
-        self.click(cx, "save-document-source")?;
+        self.key(cx, "ctrl-s")?;
         self.wait_editor(cx, "save recovery notice", |viewer, cx| {
             viewer.has_unsaved_changes(cx) && viewer.shot_notice_mentions(recovery_path)
         })
@@ -389,7 +545,9 @@ impl Runner {
         self.verify_slides(&dir, cx).await?;
 
         // Exercise real multi-frame UTF-8 reads and the transition back to editable size.
-        let long = "# 調査記録\n\n".to_owned() + &"資料を読み、草稿と照らし合わせる。\n".repeat(4000);
+        let paragraph = "資料を読み、草稿と照らし合わせる。\n";
+        let long = "# 調査記録\n\n".to_owned()
+            + &paragraph.repeat(fuzukue_server_protocol::MAX_DOCUMENT_BYTES / paragraph.len() + 1);
         let path = dir.join("long.md");
         fs::write(&path, &long)?;
         self.open_editor_file(cx, "long.md").await?;
@@ -411,6 +569,338 @@ impl Runner {
         self.wait_editor(cx, "shorter manuscript", |viewer, cx| {
             viewer.is_editable_text() && viewer.shot_working_source(cx) == INTRODUCTION
         }).await?;
+        self.verify_long_paper(&dir, cx).await?;
+        self.verify_lists_and_tables(&dir, cx).await?;
+        self.verify_inline_math(&dir, cx).await?;
+        self.verify_large_root(&dir, cx).await
+    }
+
+    async fn verify_inline_math(&self, dir: &Path, cx: &mut AsyncApp) -> Result<()> {
+        let name = "orbits.tex";
+        let source = r"\documentclass{article}
+\usepackage{tikz,hyperref}
+\begin{document}
+\section{Orbit \texorpdfstring{$r_0$}{initial radius}}
+The \emph{period $T_i$} is measured in days.
+For $n$ observations see \cite[Table~$k+1$]{survey}.
+\begin{figure}
+\begin{tikzpicture}
+\draw (0,0) -- (2,0) node[right] {$v_x$};
+\end{tikzpicture}
+\caption{Velocity along the orbit.}
+\end{figure}
+\begin{thebibliography}{9}
+\bibitem{survey} A. Smith, Orbits in $R^3$, 2020.
+\end{thebibliography}
+\end{document}
+";
+        fs::write(dir.join(name), source)?;
+        self.open_editor_file(cx, name).await?;
+        self.wait_tex_fragment(cx, "$R^3$").await?;
+        self.capture(cx, "paper-inline.png")?;
+        self.capture_narrow_editor(cx, "paper-inline-narrow.png").await?;
+        self.edit_formulas(
+            dir, name, source, "$n$",
+            &[
+                ("$r_0$", "$2r_0$", "paper-heading-edit.png"),
+                ("$T_i$", "$2T_i$", "paper-emphasis-edit.png"),
+                ("$k+1$", "$2k+1$", "paper-note-edit.png"),
+                ("$v_x$", "$2v_x$", "paper-label-edit.png"),
+                ("$R^3$", "$2R^3$", "paper-entry-edit.png"),
+            ],
+            cx,
+        ).await?;
+        self.capture(cx, "paper-inline-reopened.png")
+    }
+
+    async fn verify_lists_and_tables(&self, dir: &Path, cx: &mut AsyncApp) -> Result<()> {
+        let name = "samples.tex";
+        let source = r"\documentclass{article}
+\usepackage{enumitem,booktabs}
+\begin{document}
+\section{Sample means}
+\begin{enumerate}[label=\textup{(\roman*)}]
+\item Measure $x_i$ at each station.
+\begin{itemize}
+\item Record the time $t_i$.
+\item Repeat for $n$ samples.
+\end{itemize}
+\item Compute the mean $\bar{x}$.
+\end{enumerate}
+\begin{table}[ht]
+\centering
+\begin{tabular}{lcr}
+\toprule
+Station & Samples & Mean \\
+\midrule
+North & $n_1$ & $a_1$ \\
+South & $n_2$ & $a_2$ \\
+\bottomrule
+\end{tabular}
+\caption{Station means for $n_1+n_2$ observations.}
+\end{table}
+\end{document}
+";
+        fs::write(dir.join(name), source)?;
+        self.open_editor_file(cx, name).await?;
+        self.resize_scenario(cx, 1140., 940.).await?;
+        self.wait_tex_fragment(cx, "$n_1+n_2$").await?;
+        self.capture(cx, "paper-structures.png")?;
+        self.capture_narrow_editor(cx, "paper-structures-narrow.png")
+            .await?;
+        self.edit_formulas(
+            dir, name, source, "$n_1$",
+            &[
+                ("$t_i$", "$2t_i$", "paper-item-edit.png"),
+                ("$a_2$", "$2a_2$", "paper-cell-edit.png"),
+            ],
+            cx,
+        ).await?;
+        self.wait_tex_fragment(cx, "$n_1+n_2$").await?;
+        self.capture(cx, "paper-structures-reopened.png")
+    }
+
+    async fn edit_formulas(
+        &self,
+        dir: &Path,
+        name: &str,
+        source: &str,
+        still_typeset: &str,
+        edits: &[(&str, &str, &str)],
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let mut draft = source.to_owned();
+        for &(formula, updated, shot) in edits {
+            let bounds = self.wait_tex_fragment(cx, formula).await?;
+            let left = point(bounds.left() + bounds.size.width / 4., bounds.center().y);
+            cx.update_window(self.handle, |_, window, cx| super::click_at(window, cx, left))?;
+            self.wait_editor(cx, "open only the selected formula", |v, cx| {
+                v.shot_tex_state(cx) == Some((Some(formula), ""))
+            })
+            .await?;
+            self.wait_tex_fragment(cx, still_typeset).await?;
+            self.capture(cx, shot)?;
+            self.paste_editor(cx, "2")?;
+            let next = draft.replace(formula, updated);
+            self.wait_editor(cx, "edit within structure", |v, cx| {
+                v.shot_working_source(cx) == next
+            })
+            .await?;
+            self.key(cx, "ctrl-z")?;
+            self.wait_editor(cx, "restore original formula bytes", |v, cx| {
+                v.shot_working_source(cx) == draft
+            })
+            .await?;
+            self.key(cx, "ctrl-y")?;
+            self.key(cx, "ctrl-home")?;
+            self.wait_tex_fragment(cx, updated).await?;
+            draft = next;
+        }
+        self.save_and_reopen(dir, name, source, &draft, cx).await?;
+        for &(_, updated, _) in edits {
+            self.wait_tex_fragment(cx, updated).await?;
+        }
+        Ok(())
+    }
+
+    async fn verify_large_root(&self, dir: &Path, cx: &mut AsyncApp) -> Result<()> {
+        let limit = fuzukue_server_protocol::MAX_DOCUMENT_BYTES - math_audit::MARKER.len();
+        let mut source = String::from(
+            "\\documentclass{article}\n\\title{観測記録}\n\\begin{document}\n\\maketitle\n\\section{観測}\n",
+        );
+        let paragraph = "観測した時刻と位置を記録し、二つの測定値の差を調べる。\n".repeat(8)
+            + "距離を $d(x,y)$ とする。\n\n";
+        let end = "\n\\end{document}\n";
+        while source.len() + paragraph.len() + end.len() < limit {
+            source.push_str(&paragraph);
+        }
+        source.push('%');
+        source.push_str(&"x".repeat(limit - source.len() - end.len()));
+        source.push_str(end);
+        fs::write(dir.join("large.tex"), &source)?;
+        self.open_editor_file(cx, "large.tex").await?;
+        self.wait_editor(cx, "large editable root", |v, cx| {
+            v.is_editable_text() && v.shot_working_source(cx) == source
+                && v.shot_tex_segments().is_some()
+        }).await?;
+        self.wait_tex_fragment(cx, "$d(x,y)$").await?;
+        self.verify_manuscript_save(dir, "large.tex", &source, cx).await
+    }
+
+    async fn verify_long_paper(&self, dir: &Path, cx: &mut AsyncApp) -> Result<()> {
+        use crate::appearance::{select, Appearance};
+        use gpui_kit::{px, ScrollDelta, ScrollEvent};
+
+        let mut source = String::from(
+            r"\documentclass{article}
+\title{Limits of Circular Observations}
+\author{Aya Mori}
+\begin{document}
+\begin{abstract}
+We study sequences of observations on a circle. After unwrapping each
+trajectory, we compare the distribution of its increments with the
+distribution obtained by reversing time. A sample of $n$ observations
+retains the direction of travel even in the presence of noise.
+\end{abstract}
+\maketitle
+\section{Introduction}
+The sensors record angles at regular intervals. We start with a single path.
+",
+        );
+        for i in 1..=32 {
+            source.push_str(&format!(
+                "\n\\subsection{{Experiment {i}}}\nWe sample the path at a rate of {i} Hz. \
+                 For each pair of successive observations we record the shorter arc and its direction.\n"
+            ));
+        }
+        source.push_str("\\end{document}\n");
+        let path = dir.join("circular.tex");
+        fs::write(&path, &source)?;
+        self.resize_scenario(cx, 1180., 820.).await?;
+        self.update(cx, |_, window, cx| select(Appearance::Dark, window, cx))?;
+        self.open_editor_file(cx, "circular.tex").await?;
+        self.wait_editor(cx, "long editable paper", |viewer, cx| {
+            viewer.is_editable_text()
+                && viewer.shot_working_source(cx) == source
+                && viewer.shot_manuscript().is_some()
+        })
+        .await?;
+        self.wait_tex_fragment(cx, "$n$").await?;
+        let prose = self.wait_tex_fragment(cx, "unwrapping").await?;
+        let paper = self
+            .update(cx, |v, _, _| v.tabs.get(v.active_tab?)?.viewer.clone())?
+            .context("Missing paper tab")?;
+        let manuscript = self
+            .update(cx, |_, _, cx| paper.read(cx).shot_manuscript())?
+            .context("Missing mixed editor")?;
+        let pane = self
+            .editor_bounds(cx, "document-tex-preview")?
+            .context("Missing viewport")?;
+        let scroll = self.update(cx, |_, _, cx| manuscript.read(cx).scroll_handle().clone())?;
+        ensure!(scroll.max_offset().y > pane.size.height && scroll.offset().y == px(0.));
+        cx.update_window(self.handle, |_, window, cx| {
+            super::click_at(window, cx, prose.center())
+        })?;
+        self.key(cx, "home")?;
+        let location = |cx: &mut AsyncApp| self.update(cx, |_, _, cx| paper.read(cx).shot_synctex_caret(cx));
+        ensure!(
+            location(cx)? == Some((6, 1)),
+            "Wrong SyncTeX position in abstract"
+        );
+        self.paste_editor(cx, "Draft ")?;
+        ensure!(
+            self.update(cx, |_, _, cx| paper.read(cx).shot_working_source(cx))?
+                == source.replace("We study", "Draft We study"),
+            "Wrong abstract edit"
+        );
+        self.key(cx, "ctrl-z")?;
+        let selection = self.update(cx, |_, _, cx| manuscript.read(cx).selection())?;
+        self.capture(cx, "paper-abstract-top.png")?;
+        let start = point(pane.right() - px(8.), pane.top() + px(20.));
+        let end = point(start.x, pane.center().y);
+        for event in [
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: start,
+                ..Default::default()
+            }),
+            PlatformInput::MouseDown(MouseDownEvent {
+                position: start,
+                click_count: 1,
+                ..Default::default()
+            }),
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: end,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                position: end,
+                click_count: 1,
+                ..Default::default()
+            }),
+        ] {
+            cx.update_window(self.handle, |_, window, cx| {
+                window.dispatch_event(event, cx);
+                window.draw(cx).clear(cx);
+            })?;
+        }
+        let dragged = scroll.offset().y;
+        ensure!(
+            (0.4..0.7).contains(&(-dragged / scroll.max_offset().y)),
+            "Thumb drag failed: {dragged:?}"
+        );
+        self.capture(cx, "paper-abstract-dragged.png")?;
+        cx.update_window(self.handle, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: pane.center(),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(90.))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        })?;
+        ensure!(scroll.offset().y > dragged, "Wheel failed after drag");
+        self.key(cx, "pagedown")?;
+        ensure!(scroll.offset().y < dragged, "Page Down failed after wheel");
+        ensure!(
+            self.update(cx, |_, window, cx| {
+                paper
+                    .read(cx)
+                    .edit_focus(cx)
+                    .is_some_and(|f| f.is_focused(window))
+                    && manuscript.read(cx).selection() == selection
+            })?,
+            "Scrolling moved the caret or took focus"
+        );
+        self.update(cx, |_, window, cx| select(Appearance::Light, window, cx))?;
+        self.key(cx, "ctrl-end")?;
+        self.editor_bounds(cx, "document-tex-preview")?;
+        self.capture(cx, "paper-abstract-light.png")?;
+        let caret = self
+            .update(cx, |_, _, cx| {
+                let editor = manuscript.read(cx);
+                editor.source_bounds(editor.selection().range())
+            })?
+            .context("Missing end caret")?;
+        ensure!(
+            caret.top() >= pane.top() && caret.bottom() <= pane.bottom(),
+            "End caret outside viewport: {caret:?} in {pane:?}"
+        );
+        self.key(cx, "ctrl-home")?;
+        self.wait_tex_fragment(cx, "$n$").await?;
+        self.paste_editor(cx, "New ")?;
+        ensure!(
+            location(cx)? == Some((2, 12)),
+            "Wrong SyncTeX position in edited title"
+        );
+        let expected = source.replace("Limits of", "New Limits of");
+        self.key(cx, "ctrl-s")?;
+        self.wait_editor(cx, "title save", |v, cx| {
+            v.shot_working_source(cx) == expected && !v.saving() && !v.has_unsaved_changes(cx)
+        })
+        .await?;
+        ensure!(
+            fs::read_to_string(path)? == expected,
+            "Saving rewrote front matter"
+        );
+        self.click(cx, "toggle-document-source")?;
+        self.wait_document_button(cx, "document-source-editor").await?;
+        ensure!(self.update(cx, |_, _, cx| paper.read(cx).shot_working_source(cx))? == expected);
+        let title_first = expected
+            .replace("\\maketitle\n", "")
+            .replace("\\begin{abstract}", "\\maketitle\n\\begin{abstract}");
+        self.key(cx, "ctrl-a")?;
+        self.paste_editor(cx, &title_first)?;
+        self.click(cx, "toggle-document-source")?;
+        self.wait_tex_fragment(cx, "$n$").await?;
+        ensure!(self.update(cx, |_, _, cx| paper.read(cx).shot_working_source(cx))? == title_first);
+        ensure!(
+            location(cx)? == Some((2, 12)),
+            "Source round trip lost the title caret"
+        );
+        self.capture(cx, "paper-title-first.png")?;
         Ok(())
     }
 
@@ -700,9 +1190,11 @@ impl Runner {
         let before = format!("\\begin{{equation}}\n{PAPER_FORMULA}\n\\label{{eq:lengths}}\\end{{equation}}");
         self.wait_tex_fragment(cx, &before).await?;
         self.wait_tex_fragment(cx, r"\(\len{u+v}\)").await?;
+        self.wait_tex_fragment(cx, r"\(\spread(\Family)=\Tensor{n}\)").await?;
         self.wait_tex_fragment(cx, r"\eqref{eq:lengths}").await?;
         self.wait_tex_fragment(cx, r"\ref{sec:example}").await?;
         self.capture(cx, "paper-editor-numbering.png")?;
+        self.capture_narrow_editor(cx, "paper-manuscript-narrow.png").await?;
         self.click(cx, "toggle-document-reference")?;
         self.click(cx, "pick-document-reference")?;
         self.pick_editor_reference(cx, dir, "reference.pdf").await?;
@@ -1025,6 +1517,26 @@ impl Runner {
             "Leaving the formula did not re-typeset it"
         );
         self.capture(cx, "paper-editor-retypeset.png")?;
+        self.capture_narrow_editor(cx, "paper-reference-narrow.png")
+            .await?;
+        let manuscript = self
+            .update(cx, |_, _, cx| paper.read(cx).shot_manuscript())?
+            .unwrap();
+        let selection = self.update(cx, |_, _, cx| manuscript.read(cx).selection())?;
+        self.select_sidebar_tab(cx, 1).await?;
+        self.select_sidebar_tab(cx, 3).await?;
+        self.wait_tex_fragment(cx, &edited).await?;
+        ensure!(
+            self.update(cx, |_, window, cx| {
+                let viewer = paper.read(cx);
+                viewer.edit_focus(cx).is_some_and(|f| f.is_focused(window))
+                    && viewer.shot_manuscript().as_ref() == Some(&manuscript)
+                    && manuscript.read(cx).selection() == selection
+            })?,
+            "Tab switch lost the TeX draft or caret"
+        );
+        let dirty_button = self.check_editor_toolbar(cx)?;
+        let dirty_page = self.editor_bounds(cx, "document-tex-manuscript")?;
         ensure!(
             fs::read_to_string(dir.join("paper-editor-section.tex"))? == PAPER_SECTION,
             "TeX draft reached disk before save"
@@ -1061,11 +1573,63 @@ impl Runner {
         self.wait_tex_fragment(cx, EXAMPLE_FORMULA).await?;
         self.wait_for_pdf(cx).await?;
         self.capture(cx, "paper-editor-saved.png")?;
+        ensure!(
+            self.check_editor_toolbar(cx)? == dirty_button
+                && self.editor_bounds(cx, "document-tex-manuscript")? == dirty_page,
+            "Successful save shifted the toolbar or manuscript"
+        );
         self.click(cx, "toggle-document-source")?;
         self.wait_document_button(cx, "document-source-editor").await?;
         ensure!(
             self.update(cx, |_, _, cx| paper.read(cx).shot_working_source(cx) == PAPER)?,
             "Explicit source lost the preamble or include commands"
+        );
+        self.capture(cx, "paper-source.png")?;
+        self.capture_narrow_editor(cx, "paper-source-narrow.png").await?;
+        // Change the root before the selected child. The assembled manuscript
+        // must resume inside that child, taking the new byte offsets into account.
+        self.key(cx, "ctrl-home")?;
+        for _ in 0..9 {
+            self.key(cx, "down")?;
+        }
+        self.key(cx, "home")?;
+        let paragraph =
+            "直交する二つのベクトルを考える。ここでは長さの二乗に着目し、成分ごとの関係から等式を導く。\n";
+        self.paste_editor(cx, paragraph)?;
+        self.key(cx, "shift-left")?;
+        self.check_editor_toolbar(cx)?;
+        let raw = self
+            .update(cx, |_, window, cx| {
+                paper.read(cx).shot_source_position(window, cx)
+            })?
+            .context("Expected a focused TeX source draft")?;
+        self.click(cx, "toggle-document-source")?;
+        self.wait_tex_fragment(cx, &edited).await?;
+        self.capture(cx, "paper-japanese.png")?;
+        ensure!(
+            self.update(cx, |_, window, cx| {
+                let viewer = paper.read(cx);
+                let current = viewer.shot_manuscript().unwrap();
+                let state = current.read(cx);
+                state.source().contains(paragraph)
+                    && state.selection().head.byte == selection.head.byte + paragraph.len()
+                    && viewer.edit_focus(cx).is_some_and(|f| f.is_focused(window))
+            })?,
+            "Rebuilding the TeX projection lost the child caret"
+        );
+        self.click(cx, "toggle-document-source")?;
+        self.check_editor_toolbar(cx)?;
+        ensure!(
+            self.update(cx, |_, window, cx| paper
+                .read(cx)
+                .shot_source_position(window, cx))?
+                == Some(raw),
+            "Manuscript preview reset TeX source selection or focus"
+        );
+        self.key(cx, "ctrl-z")?;
+        ensure!(
+            self.update(cx, |_, _, cx| paper.read(cx).shot_working_source(cx))? == PAPER,
+            "TeX source undo lost the original preamble or includes"
         );
         self.click(cx, "toggle-document-source")?;
         self.wait_tex_fragment(cx, &edited).await?;

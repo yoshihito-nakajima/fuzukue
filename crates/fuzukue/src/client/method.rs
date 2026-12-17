@@ -247,7 +247,7 @@ impl Method {
                     Ok(file) => {
                         let _ = this.client.update(cx, |client, cx| {
                             if !client.reading_active
-                                && !client.files_panes.main_active
+                                && client.files_panes.active.is_none()
                                 && client.method_source().as_ref() == Some(&this.file)
                             {
                                 client.open_document_id(file.id, window, cx);
@@ -308,7 +308,7 @@ impl Method {
         let client = self.client.upgrade()?;
         let client = client.read(cx);
         if !self.local_reader_available() || client.method_source().as_ref() != Some(&self.file)
-            || client.files_panes.main_active || client.reading_active {
+            || client.files_panes.active.is_some() || client.reading_active {
             return None;
         }
         if let Some(parent) = client.tabs.get(client.active_tab?)?.document.as_ref()?.parent.as_ref() {

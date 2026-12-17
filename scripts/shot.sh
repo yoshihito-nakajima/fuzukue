@@ -241,10 +241,16 @@ SETTINGS
 
 client_target=$(bash scripts/worker-cargo.sh --target-path)
 export FUZUKUE_WORKER_TARGET_DIR="$client_target"
+profile=debug
+build_flags=()
+if [[ $editor_fixture == true && ${FUZUKUE_SHOT_EDITOR_RELEASE:-} == 1 ]]; then
+    profile=release
+    build_flags+=(--release)
+fi
 RUST_FONTCONFIG_DLOPEN=1 LIBRARY_PATH="$run/link${LIBRARY_PATH:+:$LIBRARY_PATH}" \
-    bash scripts/worker-cargo.sh build --locked --manifest-path "$root/crates/fuzukue/Cargo.toml" \
+    bash scripts/worker-cargo.sh build --locked "${build_flags[@]}" --manifest-path "$root/crates/fuzukue/Cargo.toml" \
         --features headless-shot,fuzukue-client --bin fuzukue-client >&2
-client=$client_target/debug/fuzukue-client
+client=$client_target/$profile/fuzukue-client
 # Another Toryo job can replace the shared client while we build the fixture server.
 if [[ ( $stem == fuzukue-client || $editor_fixture == true || $research_fixture == true ) && $client_target == /build/target && -z $attachment_address ]]; then
     # Method locates the fuzukue-server executable beside the client.
@@ -285,13 +291,17 @@ elif [[ $rename_fixture == true ]]; then
     if ((${#launcher[@]})); then server_group=-$server; else server_group=$server; fi
 elif [[ $mode == fuzukue-client ]]; then
     server_target=$client_target
-    bash "$root/scripts/worker-cargo.sh" build --locked --manifest-path "$root/Cargo.toml" -p fuzukue-server >&2
+    bash "$root/scripts/worker-cargo.sh" build --locked "${build_flags[@]}" --manifest-path "$root/Cargo.toml" -p fuzukue-server >&2
     fixture_documents=
     if [[ $tabs_fixture == true ]]; then
         copy_fixture "$root/examples/rich-document" "$run/document"
         fixture_documents=$run/document
     elif [[ $editor_fixture == true ]]; then
-        mkdir -p "$run/document"
+        if [[ -n ${FUZUKUE_SHOT_MATH_AUDIT:-} ]]; then
+            copy_fixture "$FUZUKUE_SHOT_MATH_AUDIT" "$run/document"
+        else
+            mkdir -p "$run/document"
+        fi
         fixture_documents=$run/document
     elif [[ -z $attachment_address ]]; then
         mkdir -p "$run/document/notes/chapter2" "$run/document/notes/chapter10"
@@ -305,6 +315,8 @@ elif [[ $mode == fuzukue-client ]]; then
             cp -- "$root/tests/fixtures/study-reader/pages.slides.json" "$fixture_documents/other.slides.json"
             cp -- "$root/tests/fixtures/study-reader/garden.study.md" "$fixture_documents/庭 1.study.md"
             cp -- "$root/tests/fixtures/study-reader/source.pdf" "$fixture_documents/garden.pdf"
+            mkdir -p "$fixture_documents/target/job-sample/ja"
+            cp -- "$fixture_documents/図 1.png" "$fixture_documents/target/job-sample/ja/comment-review.png"
             # Exercise the real desktop launcher without a browser, WSL interop or fallbacks.
             mkdir "$run/browser"
             ln -s "$(command -v import)" "$run/browser/import"
@@ -365,7 +377,7 @@ PYTHON
         FUZUKUE_SERVER_FIXTURE_DOCUMENTS="$fixture_documents" \
         FUZUKUE_SERVER_FIXTURE_LEGACY_ROOTS="$legacy_fixture_roots" \
         FUZUKUE_SHOT_SAVE_OUTCOME="$run/save-outcome.json" \
-        "$server_target/debug/fuzukue-server" "$run/state/fuzukue-server.json" >"$run/server.log" 2>&1 &
+        "$server_target/$profile/fuzukue-server" "$run/state/fuzukue-server.json" >"$run/server.log" 2>&1 &
     server=$!
     server_group=$server
 fi
@@ -471,11 +483,31 @@ PY
         "${capture[@]}"
     fi
 )
-if [[ $editor_fixture == true && ${FUZUKUE_SHOT_CITATIONS:-} == 1 ]]; then
+if [[ $editor_fixture == true && -n ${FUZUKUE_SHOT_TEX_PROFILE:-} ]]; then
+    [[ -s $out/profile.tsv && -s $out/memory.tsv ]] || { echo "Missing TeX profile" >&2; exit 1; }
+elif [[ $editor_fixture == true && -n ${FUZUKUE_SHOT_MATH_AUDIT:-} ]]; then
+    [[ -s $out/math.json && -s $out/math.png ]] || { echo "Missing math audit" >&2; exit 1; }
+elif [[ $editor_fixture == true && ${FUZUKUE_SHOT_MANUSCRIPT_COMMENTS:-} == 1 ]]; then
+    for stage in selection draft review narrow stale missing; do
+        [[ -s $out/comment-$stage.png ]] || { echo "Missing comment capture $stage" >&2; exit 1; }
+    done
+elif [[ $editor_fixture == true && ${FUZUKUE_SHOT_EDITOR_WRAP:-} == 1 ]]; then
+    for editor in markdown manuscript tex; do
+        for width in 420 1280; do
+            [[ -s $out/$editor-wrap-$width.png ]] || { echo "Missing $editor wrap capture at $width" >&2; exit 1; }
+        done
+    done
+elif [[ $editor_fixture == true && ${FUZUKUE_SHOT_CITATIONS:-} == 1 ]]; then
     for stage in counts locations jump; do
         [[ -s $out/citation-$stage.png ]] || { echo "Missing citation capture $stage" >&2; exit 1; }
     done
 elif [[ $editor_fixture == true && ${FUZUKUE_SHOT_FILES:-} != 1 ]]; then
+    for stage in paper-structures paper-structures-narrow paper-item-edit paper-cell-edit \
+        paper-structures-reopened paper-inline paper-inline-narrow paper-heading-edit \
+        paper-emphasis-edit paper-note-edit paper-label-edit paper-entry-edit \
+        paper-inline-reopened oversized-draft reopened; do
+        [[ -s $out/$stage.png ]] || { echo "Missing manuscript capture $stage" >&2; exit 1; }
+    done
     for stage in slides move swap positioned reopened; do
         [[ -s $out/beamer-$stage.png ]] || { echo "Missing Beamer capture $stage" >&2; exit 1; }
     done

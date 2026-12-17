@@ -105,16 +105,19 @@ Windows 実機では、隔離した接続先で Tab、Enter、矢印キー、Esc
 
 同じシナリオで、Markdown の貼り付け、取り消し、やり直しの後に入力原文を照合します。太字の表示は `chat-input-bold.png`、太字の内側にカーソルを置いた編集状態は `chat-input-bold-edit.png`、コードブロックは `chat-input-code.png`、日本語の見出し、箇条書き、リンクは `chat-input-japanese.png` に保存します。送信待ちの編集欄は `FUZUKUE_SHOT_FOLLOWUPS=1` の `desk-followup-edit.png` で確認できます。Windows 実機では日本語 IME の候補ウィンドウが強調記号を表示した後もカーソルに追従することを確認します。
 
-`FUZUKUE_SHOT_CHAT_LINKS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、通常のチャット返信に Markdown リンクを表示します。絶対パスの `DELIVERY.md`、日本語と空白を含む PNG の `file:` URL、ワークスペース相対パスをクリックまたはタップし、右ペインのプレビューを `chat-link-delivery.png`、`chat-link-image.png`、`chat-link-relative.png` に保存します。存在しないファイルの案内は `chat-link-unavailable.png` で確認できます。
+`FUZUKUE_SHOT_CHAT_LINKS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、利用者の発言と分割受信した返信を幅 1280 px で、復元した会話を幅 480 px で表示します。`chat-links.png` と `chat-links-narrow.png` で、Markdown リンク、URL の折り返し、日本語の句読点の前で下線が終わることを確認できます。利用者の発言は Markdown の記号と空白を残します。
 
 `bash scripts/shot.sh tests/shots/chatlinks.json` では、架空の「庭 1.slides.json」を一覧で選ばずに開き、編集、別の資料と欠落時の保護、「資料」から同じリンクで「編集」に戻って取り消し、狭幅表示を検査します。「庭 1.study.md」は教材の操作列が出ることを確認します。
 
 Mac と Windows 実機では、隔離した接続先に [根拠付きのスライド](../tests/fixtures/study-reader/evidence.slides.json) と [教材](../tests/fixtures/study-reader/garden.study.md) を上記の名前で置き、通常幅と幅 420 px 程度のペインで同じ操作を確認します。Mac はクリックと ⌘Z、Windows はタッチと Ctrl+Z、150% 表示も試します。日本語の入力途中での再表示、読み込み中のリンク切り替え、権限のないリンクで編集中の内容が残ること、保存先の選択をキャンセルしてから別名保存しても原本が変わらないことを確認します。
 
-HTTP と HTTPS は隔離した PATH の `xdg-open` に渡った引数を検査します。実際のブラウザーは起動しません。右クリックとドラッグ選択で開かないことを検査し、選択中の画面を `chat-link-selection.png` に撮影します。未対応のリンクとブラウザー起動失敗の案内は `chat-link-unsupported.png` と `chat-link-browser-error.png` で確認できます。Windows 実機では既定ブラウザーの起動、タッチの長押し、複数環境の選択、別端末からの認証接続で同じホストのファイルが表示されることを確認します。
+返信中の画像は代替テキストをリンクとして表示します。画像を囲むリンクがあるときはその宛先を開きます。架空の作業結果 `file:///…/target/job-sample/ja/comment-review.png`、絶対パスの `DELIVERY.md`、日本語と空白を含む PNG の `file:` URL、相対パスをクリックまたはタップし、右ペインを `chat-link-review.png`、`chat-link-delivery.png`、`chat-link-image.png`、`chat-link-relative.png` に保存します。存在しない画像と文書の案内は `chat-link-missing-image.png` と `chat-link-unavailable.png` で確認できます。
+
+HTTP と HTTPS は隔離した PATH の `xdg-open` に渡った引数を検査します。実際のブラウザーは起動しません。コード内の URL、右クリック、ボタンを離すだけの操作、ドラッグ選択、タッチスクロールで開かないことを検査します。選択中の画面を `chat-link-selection.png` に撮影し、コピーした Markdown の宛先と選択後のタップも検査します。未対応のリンクとブラウザー起動失敗の案内は `chat-link-unsupported.png` と `chat-link-browser-error.png` で確認できます。Windows 実機では既定ブラウザーの起動、タッチの長押し、複数環境の選択、別端末からの認証接続で同じホストのファイルが表示されることを確認します。
 
 `FUZUKUE_SHOT_FILES=1 bash scripts/shot.sh --fuzukue-client <出力先>` は、
-「ファイル」メニューから Files タブを開き、フィクスチャの「観測 Notes」
+「ファイル」メニューから右ペインだけを開いてサイドバーにタブが増えないことを確認します。
+右ペインを閉じ、［＋］の「ファイル一覧を開く」からフィクスチャの「観測 Notes」
 フォルダーにある UTF-8 テキストをプレビューします。メインペインを
 `files-main.png` に、右ペインの一覧を `files-right-listing.png` に保存します。
 右ペインで別のファイルを選択し、Enter で開いて両方のプレビューを `files-right.png` に保存します。
@@ -145,6 +148,16 @@ HTTP と HTTPS は隔離した PATH の `xdg-open` に渡った引数を検査�
 
 文書のソース切り替えと右資料ペインは `bash scripts/shot.sh --fuzukue-client-editor <出力先>` で確認できます。Toryo 上の架空の文書、PDF、画像を使い、上部ツールバー、ソース表示、資料ペインの文書別設定、タブを閉じて開き直したときの復元を検証します。クライアント側にコピーのないパスを `--document` で開き、保存時の競合、復旧通知、資料の再読み込みも確認します。
 
+原稿の編集では `FUZUKUE_HARNESS_LANG=ja` を付け、日本語の Markdown のプレビュー、ソース、ブロックを `markdown-review.png`、`markdown-source.png`、`markdown-block.png` で確認します。`markdown-resumed.png` は長い下書きで逆方向に選択し、プレビューから戻った直後の画面です。選択範囲・向き・スクロール位置・フォーカスを照合し、別タブから戻った後の置換と取り消しも検査します。
+
+`bash scripts/shot.sh tests/shots/editor-wrap.json` は幅 420 px と 1280 px で、Markdown ソース（`markdown`）、TeX 原稿（`manuscript`）、TeX ソース（`tex`）を検査します。英数字・句読点・結合文字を含む改行のない日本語の段落で、上下キーが表示上の隣の行へ移ること、Shift を押したまま選択の起点を越えて往復できること、濁点やアクセントが分離しないことを確認します。TeX 原稿では冒頭と数式の間で同じ語の幅を照合します。
+
+変換中の画面は `markdown-ime-420.png`、取り消して逆向きの選択に戻った画面は `markdown-wrap-420.png` です。ほかの形式や幅では接頭辞と末尾の数値が変わります。GPUI の入力ハンドラーに未確定文字の更新、空文字による取消、確定を送り、変換中の保存・表示切り替えの抑止、確定後の取り消しとやり直し、プレビューや別タブから戻ったときの選択とフォーカスを検査します。Windows 実機では日本語 IME の候補送り、折り返し位置での候補ウィンドウ、Enter での確定と Esc での取消を確認します。
+
+幅 420 px のソースと資料の上下表示は `markdown-source-narrow.png`、`markdown-reference-narrow.png`、`paper-manuscript-narrow.png`、`paper-reference-narrow.png`、`paper-source-narrow.png` で確認します。TeX は子ファイルを編集中にタブを切り替え、選択位置とフォーカス、保存前後のツールバーと本文の位置を照合します。`paper-japanese.png` では主原稿のソースに日本語の段落を加え、読み込み先の同じ語にカーソルが戻ることを検査します。引用シナリオでは `citation-tools-narrow.png` のメニューから引用検索を開きます。Windows 実機では日本語 IME の候補位置、変換中のモード切り替えと保存の抑止を確認します。
+
+[TeX 原稿の選択コメント](manuscript-comments.md) の検証には `FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh tests/shots/manuscript-comments.json` を使います。別行立ての数式から本文をまたいでインライン数式まで逆向きに選択し、コピーとコメントの引用に区切りを含む TeX が残ることを確認します。`comment-selection.png` は選択直後、`comment-draft.png` は入力中、`comment-review.png` と `comment-narrow.png` は通常幅と 420 px の下書き一覧、`comment-stale.png` は原稿を編集して位置が変わった状態です。`comment-missing.png` では会話から開いた原稿で引用箇所を置き換え、元の引用と送信先が残っていることを確認します。入力と送信先選択のキャンセル、引用への移動、付け直し、保存と再オープンも検査します。架空の会話が応答中で送信を拒否した場合に下書きが残り、再送で指定した会話だけに一通届くことを照合します。英語表示は `FUZUKUE_HARNESS_LANG=en` で確認できます。
+
 `scripts/shot.sh tests/shots/save-conflict.json` は、原稿に外部の変更を加え、保存時の競合、差分、下書きのコピーと TeX の子ファイルの競合を検査します。
 
 `scripts/shot.sh tests/shots/pdf-annotation.json` は、ファイルから開いた架空の PDF で「ハイライト」から緑を選び、文字をドラッグして日本語メモを保存します。同じハイライトを開いてメモを修正し、タブを閉じて開き直してから復元と削除を確認します。PDF のバイト列も照合します。画像は `pdf-annotation-note.png`、`pdf-annotation-highlight.png`、`pdf-annotation-reopened.png` です。Windows 実機では日本語 IME の候補の位置と確定、タッチでの色選択と文字範囲の指定、高 DPI とリサイズ後の座標、同じ PDF での Ctrl+クリックによる SyncTeX の逆引きと注釈の共存を確認してください。
@@ -157,6 +170,8 @@ HTTP と HTTPS は隔離した PATH の `xdg-open` に渡った引数を検査�
 
 同じ原稿タブで数式をクリックし、その式だけを TeX で表示した画面を `paper-editor-inline-tex.png` に撮影します。式の一部を選択して書き換え、取り消しとやり直しを経て、本文に戻った画面が `paper-editor-retypeset.png` です。Ctrl+S で保存した後は `\input` 先の変更範囲と、主原稿および `\include` 先の内容・更新時刻が変わらないことを検査し、`paper-editor-saved.png` に撮影します。ツールバーから明示的に開いたソースには、主原稿のプリアンブルと読み込み命令がそのまま残ります。最後に、子ファイルの外部変更があるときに保存しても下書きと外部の内容が保たれ、編集を取り消すと外部変更が反映されることを確認します。
 
+`scripts/shot.sh tests/shots/paper.json` では長い原稿をファイルタブから開き、`abstract` が `\maketitle` より前にある場合の表題、著者、要旨、節番号をダーク表示で撮影します。先頭が `paper-abstract-top.png`、右端のつまみをドラッグした後が `paper-abstract-dragged.png`、ライト表示で末尾に移動した状態が `paper-abstract-light.png` です。ホイールと Page Down での移動、フォーカスとカーソルの保持、要旨の編集と取り消し、表題の保存結果を検査します。ソースで `\maketitle` を要旨の前に移し、原稿に戻った状態が `paper-title-first.png` です。
+
 数式の置換に日本語を含む分数を使う場合は `scripts/shot.sh tests/shots/sudare-japanese-editor.json`、行列なら `scripts/shot.sh tests/shots/sudare-structural-edit.json` を実行します。置換直後の画面は `paper-editor-replacement.png` です。
 
 `--fuzukue-client-editor` シナリオの最後で [Beamer 編集](beamer.md) も検証します。使い捨ての slides.tex で段落の移動と交換、項目の移動、既存の自由配置と変換した段落のドラッグ、取り消しとやり直し、ページ順変更、保存と再オープンを行います。出力は `beamer-slides.png`、`beamer-move.png`、`beamer-swap.png`、`beamer-positioned.png`、`beamer-reopened.png` です。Windows 実機ではスワイプと長押しドラッグの区別、ペン操作、IME の確定位置も確認します。
@@ -165,11 +180,17 @@ HTTP と HTTPS は隔離した PATH の `xdg-open` に渡った引数を検査�
 
 Toryo の Linux テストで出力先を省略した場合、エディタのシナリオは終了後も画像を確認できるよう、共有ビルド領域の `/build/target/editor-shots.XXXXXXXX/` に撮影します。同じ条件で `--fuzukue-client` のフィクスチャは `/build/target/client-shots.XXXXXXXX/` に保存します。実際のディレクトリ名は実行ごとに標準出力に表示されます。
 
-「フォルダーを開く…」と「新しいファイル…」は、`FUZUKUE_HARNESS_LANG=ja scripts/shot.sh tests/shots/folder-actions.json` で確認できます。画像名は `dev-folder-*.png` です。メインメニュー（`menu`）からフォルダーをたどって「このフォルダーを開く」を選び（`open`）、サイドバーのメニュー（`sidebar`）から「新しいファイル…」を開きます。作成先だけを並べた最初の列（`root`）、ホバーで子と孫の列を表示した状態（`new`）、作成先のパスと名前入力（`name`）、同名エラー（`error`）、名前を直して開いたファイル（`created`）を確認できます。
+「フォルダーを開く…」と「新しいファイル…」は、`FUZUKUE_HARNESS_LANG=ja scripts/shot.sh tests/shots/folder-actions.json` で確認できます。画像名は `dev-folder-*.png` です。メインメニュー（`menu`）からフォルダーをたどって「このフォルダーを開く」を選び（`open`）、［＋］メニュー（`add`）から「新しいファイル…」を開きます。作成先だけを並べた最初の列（`root`）、ホバーで子と孫の列を表示した状態（`new`）、作成先のパスと名前入力（`name`）、同名エラー（`error`）、名前を直して開いたファイル（`created`）を確認できます。
+
+同じシナリオで、一覧を開く前のサイドバーを `dev-sidebar-empty.png`、編集中の文書から「Notes」タブに戻った状態を `dev-sidebar-folder.png`、チャットの下書きを残して一覧を閉じた状態を `dev-sidebar-closed.png` に保存します。一覧を閉じた後に未保存のソースを保存して内容を照合し、チャットの下書きも検査します。
+
+同名の「Drafts」を別々に開き、会話から元の選択とプレビューに戻った画面を `folder-tabs.png`、幅 420 px でフォルダーの［…］から「新しいタブで開く」を選ぶ画面を `folder-tabs-narrow.png` に保存します。同じ幅でサイドバーを開いた状態は `folder-tabs-sidebar-narrow.png` です。［＋］からの繰り返し表示、中クリック、戻る・進む、並び順とスクロール位置、選択中と背面のタブを閉じて開き直す操作も検査します。
 
 `scripts/shot.sh tests/shots/open-file.json` ではタイトルバーの「ファイル」から「ファイルを開く…」を選びます。登録済みのフォルダーとワークスペースの一覧を `dev-file-roots.png`、`Notes` → `Archive` とたどった状態を `dev-file-open.png`、さらに `Drafts` を展開した状態を `dev-file-deep.png`、`main.tex` を開いた画面を `dev-file-opened.png` に保存します。Ctrl+O から長い一覧の末尾に移動し、Esc で検索欄にフォーカスが戻ることと、検索画面からも同じメニューで文書を開けることを確認します。
 
 どちらのシナリオでも列の位置、既存ファイルの内容、ソースの編集と保存、タップと Esc、矢印キーと Enter でのワークスペース直下への作成も検査します。`folder-actions.json` では画像の編集不可の案内を `dev-folder-uneditable.png` に保存します。英語では `FUZUKUE_HARNESS_LANG=en` と別の出力先を指定します。Windows 実機では IME の変換確定、タッチでの階層移動、認証済みの別端末から作成したファイルの保存と再読み込みを確認してください。
+
+`folder-actions.json` の `dev-workspace-*.png` では［＋］メニューのホバー（`hover`）、幅 420 px でのメニューとタップ操作（`add`、`recent`、`touch`）、会話から開いた PDF と履歴（`paper`、`history`）、移動後の案内（`missing`）を確認できます。応答担当のフィクスチャから実際の MCP と Toryo を通して `open_paper` を呼びます。単なる言及、対象外のパス、重複した呼び出し、下書きの保護も検査します。履歴の永続性と順序は `--fuzukue-client-restart` で検査します。
 
 ファイル名変更は `FUZUKUE_HARNESS_LANG=en bash scripts/shot.sh --fuzukue-client-rename <出力先>` で確認できます。日本語は `FUZUKUE_HARNESS_LANG=ja` と別の出力先を指定します。同じフィクスチャに新しいクライアントプロセスを接続し直してタブの復元まで検証します。比較項目は [ファイル名変更の GUI 比較](editor-tabs-design.md#ファイル名変更の-gui-比較) を参照してください。
 
@@ -239,6 +260,54 @@ Mac と Windows 実機で [根拠を読む操作](slide-editor.md#回答の根�
 - 上部の Tab と Enter、折り返したタブ、拡大と縦横スクロール、出典の切り替え、関連用語の別名から定義への移動と用語集全体の表示を確認します。
 - 日本語 IME の変換中は候補と入力を保ち、確定後に開きます。ポップアップ内の矢印・削除・取り消し・保存で原稿が変化しないこと、閉じるボタンと Esc で元の選択、入力位置、スクロール、履歴に戻ることを確認します。別名保存後も 2 枚で、再度同じ出典を開けることを確認します。
 - PDF 未指定時と、合成 PDF を「PDF」で明示的に選んだ後を比較します。2 件目の出典から 2 ページ目をプレビューし、元の PDF の位置が動かないことを確認します。発表中に番号・原文・注記・発表者ノートが出ないこと、Esc 後の復帰を確認します。
+
+## TeX 原稿の表示時間を比較する
+
+Linux で明示的に実行する計測です。通常の撮影や `--all` では起動しません。リポジトリの外に専用の入力ディレクトリを用意し、`small`、`large`、`split` の各サブディレクトリに原稿のコピーを `audit.tex` として置きます。`split` では子ファイルも相対位置を保ってコピーします。各ケースでフォルダーの先頭付近にルートファイルが表示され、冒頭で左右移動と英字入力ができ、5 回分スクロールできる原稿を使います。`introduction.md` は撮影用に予約しています。出力先は入力ともリポジトリとも別の未作成のディレクトリにします。原稿名や本文が含まれる可能性のあるログや画像は非公開で管理してください。
+
+```sh
+bash scripts/shot.sh --check-deps
+python3 -I -B scripts/profile-tex.py --cases "$CASES" --out "$OUT"
+```
+
+日本語 UI、ダークテーマ、1300 × 1020、固定フォントの Xvfb と Lavapipe で `scripts/shot.sh --fuzukue-client-editor` を使います。`FUZUKUE_SHOT_EDITOR_RELEASE=1` でクライアントとフィクスチャサーバーを release ビルドし、`FUZUKUE_SHOT_TEX_PROFILE` に操作ごとの回数を渡します。計測ごとに新しい作業コピーを開き、編集を取り消して保存せず閉じます。元のコピーのハッシュ、読み込んだ本文とソースマップ、タブ復帰時のエンティティ、スクロール・選択・下書きの変化、閉じたエディターの解放を検査します。
+
+- 既定では順番をずらしながら各原稿を 20 回開きます。最初の 5 回にタブ復帰、変更なしの再描画、132 px のスクロール、左右キー、英字 1 文字の入力をそれぞれ 5 回ずつ実行します。試走には `--launches 1 --interactive 1 --rounds 2 --captures` を指定できます。撮影は計測区間の外ですが、本計測とは別に実行します。
+- 開始点はファイル行やタブのクリック、各入力の送出直前、または明示的な `Window::draw` の直前です。終了点は編集可能な原稿の描画を含む最初のプラットフォーム描画呼び出しから戻った時点です。読み込み中のプレビューだけの描画、入力処理前の同期描画も所要時間に含めます。対象位置の検索、完了確認の待ち、記録の書き出しは除外します。ディスプレイへの実際の表示時刻は測りません。
+- `summary.tsv` に中央値と nearest-rank p95、全文組版の合計・最大・中央値を出力します。各回の `profile.tsv` では `builds` は編集用の全文組版、`preview_builds` は読み込み中の全文組版です。表のセルは別の全文組版として数えません。`cache_bytes` は数式のキー文字列、描画命令と字形メッシュ等の概算で、マップの管理領域や文書の行は含みません。`memory.tsv` の RSS はプロセス全体の KiB 値で、閉じた後もアロケーターや描画系が確保済みのメモリを保持することがあります。
+- 段落の差分組版を実行した回数は `incremental`、組み直した段落数は `rebuilt`、先頭・末尾から再利用した段落数は `retained_prefix` と `retained_suffix` です。各操作の値は `profile.tsv`、中央値は `summary.tsv` で比較します。全文組版のときも段落に分けられる場合は `rebuilt` に全段落数が入ります。変更なしの再描画ではこれらの値は 0 です。
+- ここでの段落は、折り返しの計算が独立する表示単位です。本文の改行（CR、LF、CRLF）で区切り、空行も数えます。インデントや列幅を共有するリストや表は一緒に組み直します。構文解析と投影は原稿全体に行い、参照番号やマクロ展開結果を含む差分の先頭から末尾までを組み直します。行の高さの累積、数式の整列、ソース順の索引も毎回更新します。
+
+## 編集中の TeX 数式を同じ原稿で比較する
+
+`bash scripts/shot.sh --fuzukue-client-editor` では、架空の原稿の入れ子のリスト、左・中央・右揃えの表、キャプションの数式を `paper-structures.png` と幅 420 px の `paper-structures-narrow.png` に撮影します。項目とセルの式をクリックし、その式だけが TeX になる様子を `paper-item-edit.png` と `paper-cell-edit.png` で確認できます。それぞれの編集と取り消し、やり直しの後に Ctrl+S で保存し、ディスク上と再オープン後の原稿が期待するバイト列と一致することを検査します。両方の変更が組版に反映された画面は `paper-structures-reopened.png` です。
+
+`paper-inline.png` と幅 420 px の `paper-inline-narrow.png` では、見出しの `\texorpdfstring` の第 1 引数、強調、引用のオプション、TikZ のラベル、文献項目の数式を確認します。見出しには PDF しおり用の第 2 引数を重ねません。引用キーと描画命令はソースのまま残し、図形の配置は再現しません。5 か所の式を順にクリックした画像が `paper-heading-edit.png`、`paper-emphasis-edit.png`、`paper-note-edit.png`、`paper-label-edit.png`、`paper-entry-edit.png` です。編集、取り消し、やり直しと保存前後のバイト列を検査し、再オープン後の組版を `paper-inline-reopened.png` に撮影します。
+
+通常の `bash scripts/shot.sh --fuzukue-client-editor` は架空の原稿だけを使います。単一の日本語 TeX 原稿では 256 KiB を 1 バイト超える下書きの保存拒否（`oversized-draft.png`）、取り消し、上限ちょうどでの保存と再オープン（`reopened.png`）を検証します。`paper-editor-numbering.png` で、親ファイルの演算子宣言と書体・テンソルのマクロが子ファイルでも組版されることを確認できます。集計と範囲の対応だけを架空のデータで検査するには `python3 -I -B scripts/test-audit-editable-math.py` を実行します。
+
+手元の原稿を使う比較は明示的に実行します。`scripts/audit-editable-math.py` は #223 形式の独立した数式一覧を再利用します。原稿、一覧、ログ、PNG は非公開のまま、リポジトリの外に置いてください。通常のテストや `--all` では実行しません。
+
+1. `PAPERS` に原稿の共通親ディレクトリ、`BASELINE` に比較元のディレクトリ、`OUT` に未作成の出力ディレクトリを指定します。比較元と原稿の下には出力できません。
+2. 以前に分割した原稿も標準ではそのまま開きます。保存も検証する原稿の ID を `--round-trip ID` で指定します。指定した一時コピーだけで、計測後に日本語の挿入、取り消し、やり直し、保存、タブを閉じて再オープンし、編集中とディスクのバイト列を比較します。各段階で数式の描画状態、展開後の式、対応するファイルと挿入分を補正したバイト範囲が元と一致することも検査します。
+3. 次のコマンドで全件を検査します。`--paper ID` を繰り返すと対象を絞れます。`--targets` は省略可能です。指定する場合は撮影ごとに `ID 投影後のバイト位置` を 1 行に書きます。後続のラベルは無視します。
+
+```sh
+bash scripts/shot.sh --check-deps
+python3 -I -B scripts/audit-editable-math.py \
+  --papers "$PAPERS" --baseline "$BASELINE" --out "$OUT" \
+  --round-trip "$ID_A" --round-trip "$ID_B" --targets "$BASELINE/targets"
+```
+
+比較元には次の 3 ファイルを置きます。原稿が変わった場合、位置や分母を使い回さず、対象版で一覧を作り直します。
+
+- `inputs.sha256` は主原稿と読み込み先の SHA-256 と `PAPERS` からの相対パスを空白で区切ります。主原稿ごとに別のディレクトリを使い、そこから下の対象ファイルだけを列挙します。
+- `loading.tsv` は `paper`（英数字、ハイフン、下線からなる ID）、`root`（主原稿の相対パス）、`independent_units`（単位数）を含めます。
+- `inventory.tsv` は `paper`, `location`（相対パス:行:列）, `source_byte_start`, `source_byte_end`（UTF-8 の半開区間）, `kind`, `measured_route`（`direct` または `split copy`）, `status`（`typeset` または `raw`）, `cause` を含めます。区切り込みで 1 式を 1 単位とし、`align` と `align*` は行単位、内部の配列などは外の式に含めます。任意の `source` 列では改行を ⏎、タブを ⇥ で表し、CR を除きます。`first_blocker` 列があれば、組版できた式の描画入力にそのコマンドが残っていないことも確認します。
+
+原本の SHA-256 を実行前後に照合します。各原稿を一時コピーし、個別のループバックサーバーで `scripts/shot.sh --fuzukue-client-editor` を実行します。補足として分割経路を再現する場合に限り、`--split ID=バイト位置`（改行直後を 0 始まりで指定）を使います。この場合は、まず元の大きさで編集可能か読み取り専用かを確かめ、末尾を `\input` で読み込むコピーを別タブに開きます。ファイルの上限は変更しません。読み込みが完了し、選択がなく、カーソルが式の外にあり、編集中の数式も IME 入力もない状態で、編集用 SudaRe のソースマップと描画済みレイアウトを照合します。対応が一意に決まらない式や、一覧にない数式断片があれば検査を中止します。
+
+`comparison.tsv` には投影後の範囲と比較前後の状態が残ります。`painted` は式の断片あり、`renderer` は描画段階での失敗、`projection` は式の範囲がソースのまま、`enclosing text` は式を含む広い範囲がテキストのままの状態です。`baseline_route` と `current_route` で前回と今回の読み込み方法を区別し、経路の組み合わせごとに集計します。各 ID の下の `math.png`、`at-*.png`、再オープン後の `reopened.png`、分割前の `before-split.png` または `read-only.png` を開き、書体、添字、演算子の間隔、式番号、折り返しを目視します。断片数だけでは字形や位置の正しさは判定できません。
 
 ## Linux の準備
 

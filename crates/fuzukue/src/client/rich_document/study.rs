@@ -2284,7 +2284,7 @@ mod tests {
                     view.update(cx, |viewer, cx| {
                         assert!(viewer.study.is_none());
                         viewer.receive_content(
-                            Ok(Content::Text(DocumentSnapshot::new(FIXTURE.into()))),
+                            Ok(Content::Text(DocumentSnapshot::new(FIXTURE.into()), crate::document_content::TextAccess::Edit)),
                             window,
                             cx,
                         );

@@ -15,6 +15,7 @@ pub(crate) enum TextStyle {
     Prose,
     Bold,
     Italic,
+    Emphasis,
     Source,
     Theorem,
     Missing,
@@ -22,14 +23,34 @@ pub(crate) enum TextStyle {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Alignment {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Column {
+    pub alignment: Alignment,
+    // Thousandths of the available line width, zero for a natural-width column.
+    pub width: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Block {
     Inline,
+    Heading(HeadingLevel),
     Start,
     End,
     Both,
+    ListStart,
+    Item,
+    ListEnd,
+    Cell { column: Column, first: bool, rule: bool },
+    TableEnd { rule: bool },
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Part {
     pub span: SourceRange,
     pub text: String,
@@ -37,7 +58,7 @@ pub(crate) struct Part {
     pub block: Block,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum PartKind {
     // A single hit target, regardless of the length of its displayed text.
     Generated(TextStyle),
@@ -361,7 +382,11 @@ pub(crate) fn clip(parts: &mut Vec<Part>, source: &str, visible: SourceRange) {
         if span != part.span {
             part.text = span.slice(source).unwrap().to_owned();
             part.span = span;
-            part.kind = PartKind::Text(TextStyle::Source);
+            // Plain prose can share a run with the spaces masking the preamble
+            // or document delimiters. Trimming it must not switch fonts.
+            if !matches!(part.kind, PartKind::Text(TextStyle::Prose)) {
+                part.kind = PartKind::Text(TextStyle::Source);
+            }
         }
         true
     });

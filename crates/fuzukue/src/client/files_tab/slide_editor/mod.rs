@@ -281,7 +281,7 @@ impl FilesTab {
         window: Option<AnyWindowHandle>,
         cx: &mut Context<Self>,
     ) {
-        let (Listing::Rows(rows), Some(folder)) = (&self.listing, &self.folder) else {
+        let (Listing::Rows(rows), Some(folder)) = (&self.listing, &self.history.current) else {
             return;
         };
         let Some(row) = rows.get(index) else { return };

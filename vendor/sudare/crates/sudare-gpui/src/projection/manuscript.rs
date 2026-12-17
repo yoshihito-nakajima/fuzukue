@@ -1,12 +1,15 @@
 //! Number a host manuscript once per revision. Only the projection changes.
 //! All hits, selections, clipboard ranges and edits use the original TeX.
 mod equations;
+mod inline;
+mod lists;
+mod tables;
 #[cfg(test)]
 mod tests;
 
 use super::*;
 use std::collections::HashMap;
-use sudare_core::{OpaqueReason, Token, TokenKind};
+use sudare_core::{CommandId, OpaqueReason, Token, TokenKind};
 
 #[derive(Clone)]
 struct Target {
@@ -27,6 +30,7 @@ struct Counters {
     subsection: usize,
     // A shared \newtheorem uses the same entry as its parent theorem.
     values: HashMap<String, (usize, Option<HeadingLevel>)>,
+    aliases: HashMap<String, String>,
     theorems: HashMap<String, Theorem>,
 }
 
@@ -92,7 +96,33 @@ impl Counters {
         })
     }
 
-    fn declare(&mut self, mut args: Args<'_>) -> Option<usize> {
+    fn counter(&self, name: &str) -> Option<String> {
+        let name = self.aliases.get(name).map_or(name, String::as_str);
+        if self.values.contains_key(name) {
+            Some(name.to_owned())
+        } else {
+            self.theorems.get(name)?.counter.clone()
+        }
+    }
+
+    fn declare(&mut self, command: &str, mut args: Args<'_>) -> Option<usize> {
+        if command == r"\newaliascnt" {
+            let name = args.required()?;
+            let counter = self.counter(args.required()?)?;
+            self.aliases.insert(name.into(), counter);
+            return Some(args.end());
+        }
+        if command == r"\numberwithin" {
+            let counter = self.counter(args.required()?)?;
+            let level = match args.required()? {
+                "chapter" if self.chapters => HeadingLevel::Chapter,
+                "section" => HeadingLevel::Section,
+                "subsection" => HeadingLevel::Subsection,
+                _ => return None,
+            };
+            self.values.get_mut(&counter)?.1 = Some(level);
+            return Some(args.end());
+        }
         let starred = args.take(TokenKind::Star);
         let name = args.required()?;
         let shared = args.optional();
@@ -106,11 +136,7 @@ impl Counters {
         let counter = if starred {
             None
         } else if let Some(other) = shared {
-            Some(if self.values.contains_key(other) {
-                other.to_owned()
-            } else {
-                self.theorems.get(other)?.counter.clone()?
-            })
+            Some(self.counter(other)?)
         } else {
             let parent = match within {
                 None => None,
@@ -204,6 +230,37 @@ impl<'a> Args<'a> {
     fn optional(&mut self) -> Option<&'a str> {
         self.literal(TokenKind::OpenBracket, TokenKind::CloseBracket)
     }
+
+    // Unlike a label key, an option or column specification can contain
+    // commands and nested groups. Brackets inside braces are literal here.
+    fn group(&mut self, optional: bool) -> Option<SourceRange> {
+        use TokenKind::*;
+        let mut args = *self;
+        if !args.take(if optional { OpenBracket } else { OpenBrace }) {
+            return None;
+        }
+        let start = args.end();
+        let mut braces = 0usize;
+        let mut brackets = 0usize;
+        for t in &args.tokens[args.at..] {
+            args.at += 1;
+            if braces == 0
+                && ((!optional && t.kind == CloseBrace)
+                    || (optional && brackets == 0 && t.kind == CloseBracket))
+            {
+                *self = args;
+                return Some(SourceRange::new(start, t.span.start));
+            }
+            match t.kind {
+                OpenBrace => braces += 1,
+                CloseBrace => braces = braces.checked_sub(1)?,
+                OpenBracket if optional && braces == 0 => brackets += 1,
+                CloseBracket if optional && braces == 0 => brackets -= 1,
+                _ => {}
+            }
+        }
+        None
+    }
 }
 
 #[derive(Default)]
@@ -215,6 +272,10 @@ struct Builder {
     // Only these parts depend on labels further down the document.
     references: Vec<usize>,
     formulas: Vec<(usize, bool)>,
+    enumerations: usize,
+    bullets: usize,
+    tables: usize,
+    in_cell: bool,
 }
 
 pub(crate) fn manuscript(doc: &Snapshot, chapters: bool, math_preview: bool) -> Vec<Part> {
@@ -240,12 +301,27 @@ pub(crate) fn manuscript(doc: &Snapshot, chapters: bool, math_preview: bool) -> 
             part.text = "??".into();
         }
     }
+    let mut macros = doc.math_expander();
     for (index, aligned) in b.formulas {
         if let PartKind::Math {
-            body, spans, align, ..
+            body,
+            spans,
+            align,
+            number,
         } = &mut b.parts[index].kind
         {
-            (*body, *align) = equations::formula_body(doc, spans.body, &b.labels, aligned);
+            if let Some(input) = equations::formula_body(
+                doc,
+                spans.body,
+                &b.labels,
+                aligned,
+                number.as_deref(),
+                &mut macros,
+            ) {
+                (*body, *align) = input;
+            } else {
+                b.parts[index].kind = PartKind::Text(TextStyle::Source);
+            }
         }
     }
     b.parts
@@ -263,7 +339,9 @@ fn reference(labels: &HashMap<String, Target>, command: &str, key: &str) -> Opti
     let target = labels.get(key)?;
     Some(if command.starts_with(r"\eqref") {
         format!("({})", target.number)
-    } else if command.starts_with(r"\autoref") {
+    } else if command.starts_with(r"\cref") && target.name == "Equation" {
+        format!("Equation ({})", target.number)
+    } else if command.starts_with(r"\autoref") || command.starts_with(r"\cref") {
         format!("{} {}", target.name, target.number)
     } else {
         target.number.clone()
@@ -289,16 +367,24 @@ impl Builder {
     ) -> Option<usize> {
         let mut args = Args::after(doc, node.span.start);
         let command = &doc.source()[node.span.start..args.end()];
-        if command == r"\newtheorem" {
-            return self.counters.declare(args);
+        if matches!(command, r"\newtheorem" | r"\newaliascnt" | r"\numberwithin") {
+            return self.counters.declare(command, args);
+        }
+        if command == r"\texorpdfstring" && matches!(style, TextStyle::Heading(_)) {
+            return self.heading_alternative(doc.source(), node.span, args, style);
         }
         if !matches!(
             command,
-            r"\label" | r"\ref" | r"\eqref" | r"\autoref" | r"\cite"
+            r"\label" | r"\ref" | r"\eqref" | r"\autoref" | r"\cref" | r"\cite"
         ) {
             return None;
         }
-        let key = args.required()?;
+        let Some(key) = args.required() else {
+            if self.math_preview && command == r"\cite" {
+                return self.citation_notes(doc.source(), node.span, args, style);
+            }
+            return None;
+        };
         if args.end() != node.span.end {
             return None;
         }
@@ -327,6 +413,12 @@ impl Builder {
             open: &|_| false,
             skip: 0,
         };
+        // Write into the same buffer so adjacent text tokens shape as one run.
+        let mut project = |parts: &mut Vec<Part>, node: &Node, style| {
+            ordinary.parts = std::mem::take(parts);
+            ordinary.nodes(std::slice::from_ref(node), style, None);
+            *parts = std::mem::take(&mut ordinary.parts);
+        };
         let mut skip = 0;
         for node in doc.nodes() {
             if node.span.start < skip {
@@ -352,13 +444,28 @@ impl Builder {
                         Block::Start,
                     );
                     for child in &node.children.last().unwrap().children {
-                        if matches!(child.kind, NodeKind::Command(CommandId::Reference) | NodeKind::Opaque(OpaqueReason::UnknownCommand))
-                            && self.command(doc, child, current.as_ref(), style).is_some()
+                        if child.span.slice(source) == Some(r"\\") {
+                            // The title is a source-backed starred heading. End
+                            // the line once, even when a source newline follows.
+                            self.generated(child.span, String::new(), style, Block::End);
+                            continue;
+                        }
+                        if self.math_preview
+                            && let Some(spans) = child.math_spans()
+                            && renderer_candidate(child)
+                        {
+                            self.math(source, spans, Block::Heading(level), None, false);
+                            continue;
+                        }
+                        if matches!(
+                            child.kind,
+                            NodeKind::Command(CommandId::Reference | CommandId::TextFormatting)
+                                | NodeKind::Opaque(OpaqueReason::UnknownCommand)
+                        ) && self.command(doc, child, current.as_ref(), style).is_some()
                         {
                             continue;
                         }
-                        ordinary.nodes(std::slice::from_ref(child), style, None);
-                        self.parts.append(&mut ordinary.parts);
+                        project(&mut self.parts, child, style);
                     }
                     self.generated(
                         SourceRange::new(title.end, node.span.end),
@@ -367,6 +474,15 @@ impl Builder {
                         Block::End,
                     );
                     continue;
+                }
+                NodeKind::Command(CommandId::TextFormatting) => {
+                    if source[node.span.start..node.span.end].starts_with(r"\texorpdfstring") {
+                        push_text(&mut self.parts, source, node.span, TextStyle::Source, false);
+                        continue;
+                    }
+                    if self.math_preview && self.emphasis(doc, node).is_some() {
+                        continue;
+                    }
                 }
                 NodeKind::Command(CommandId::Declaration | CommandId::Reference)
                 | NodeKind::Opaque(OpaqueReason::UnknownCommand) => {
@@ -380,45 +496,65 @@ impl Builder {
                     if self.environment(doc, node.span, depth).is_some() {
                         continue;
                     }
-                }
-                NodeKind::Math(kind) if self.math_preview && !node.math_has_supported_syntax() => {
-                    let spans = node.math_spans().unwrap();
-                    if tokens(doc, spans.body).iter().any(|t| {
-                        matches!(
-                            t.span.slice(source),
-                            Some(r"\ref" | r"\eqref" | r"\autoref")
-                        )
-                    }) {
-                        let display = matches!(kind, MathKind::Brackets | MathKind::DisplayDollar);
-                        self.math(source, spans, display, None, false);
+                    // Keep the whole structure editable if parsing its rows failed.
+                    if matches!(
+                        environment_bounds(doc, node.span),
+                        Some(("enumerate" | "itemize" | "tabular" | "table" | "table*", _))
+                    ) {
+                        push_text(&mut self.parts, source, node.span, TextStyle::Source, false);
                         continue;
                     }
                 }
+                NodeKind::Math(kind)
+                    if self.math_preview
+                        && !matches!(kind, MathKind::Environment { .. })
+                        && renderer_candidate(node) =>
+                {
+                    // Resolve even nested formulas against the entire manuscript
+                    // so they see parent macros and forward references.
+                    let display = matches!(kind, MathKind::Brackets | MathKind::DisplayDollar);
+                    let block = if display { Block::Both } else { Block::Inline };
+                    self.math(source, node.math_spans().unwrap(), block, None, false);
+                    continue;
+                }
                 _ => {}
             }
-            ordinary.nodes(std::slice::from_ref(node), TextStyle::Prose, None);
-            self.parts.append(&mut ordinary.parts);
+            project(&mut self.parts, node, TextStyle::Prose);
         }
     }
 
     fn environment(&mut self, doc: &Snapshot, span: SourceRange, depth: usize) -> Option<()> {
         let source = doc.source();
-        let mut args = Args::after(doc, span.start);
-        if &source[span.start..args.end()] != r"\begin" {
-            return None;
+        let (name, body) = environment_bounds(doc, span)?;
+        match name {
+            "thebibliography" | "figure" | "figure*" | "tikzpicture" if self.math_preview => {
+                self.source_environment(source, span, body, name);
+                return Some(());
+            }
+            "enumerate" | "itemize" => return self.list(doc, span, body, name, depth),
+            "table" | "table*" => return self.table(doc, span, body, depth),
+            "tabular" if !self.in_cell => return self.tabular(doc, span, body, depth),
+            _ => {}
         }
-        let name = args.required()?;
-        let close = tokens(doc, span)
-            .iter()
-            .rev()
-            .find(|t| t.span.slice(source) == Some(r"\end"))?;
-        let mut end = Args::after(doc, close.span.start);
-        if end.required()? != name || end.end() != span.end || close.span.start < args.end() {
-            return None;
-        }
-        if matches!(name, "equation" | "equation*" | "align" | "align*") {
-            let body = SourceRange::new(args.end(), close.span.start);
+        if matches!(name, "equation" | "equation*" | "align" | "align*" | "gather" | "gather*") {
             self.equations(doc, span, body, name);
+            return Some(());
+        }
+        if name == "abstract" {
+            let style = TextStyle::Heading(HeadingLevel::Subsection);
+            self.generated(
+                SourceRange::new(span.start, body.start),
+                "Abstract".into(),
+                style,
+                Block::Both,
+            );
+            self.environment_body(source, body, None, depth);
+            self.generated(
+                SourceRange::new(body.end, span.end),
+                String::new(),
+                style,
+                Block::End,
+            );
             return Some(());
         }
 
@@ -437,27 +573,21 @@ impl Builder {
         if let Some(t) = &target {
             heading.push_str(&format!(" {}", t.number));
         }
+        let mut args = Args::after(doc, body.start - 1);
         if let Some(note) = args.optional() {
             heading.push_str(&format!(" ({note})"));
         }
         heading.push_str(". ");
         let start = args.end();
-        let body = &source[start..close.span.start];
         self.generated(
             SourceRange::new(span.start, start),
             heading,
             TextStyle::Theorem,
             Block::Start,
         );
-        // The lossless parser deliberately treats unknown environments as opaque.
-        // Parse the supported body and lift its local byte ranges.
-        let base = self.parts.len();
-        self.visit(&Snapshot::parse(body.to_owned()), target, depth + 1);
-        for part in &mut self.parts[base..] {
-            part.shift(start);
-        }
+        self.environment_body(source, SourceRange::new(start, body.end), target, depth);
         self.generated(
-            SourceRange::new(close.span.start, span.end),
+            SourceRange::new(body.end, span.end),
             String::new(),
             TextStyle::Theorem,
             Block::End,
@@ -465,11 +595,25 @@ impl Builder {
         Some(())
     }
 
+    // The lossless parser treats unknown environments as opaque. Parse the
+    // supported body and lift every local range back to manuscript bytes.
+    fn environment_body(&mut self, source: &str, body: SourceRange, target: Option<Target>, depth: usize) {
+        let base = self.parts.len();
+        self.visit(
+            &Snapshot::parse(source[body.start..body.end].to_owned()),
+            target,
+            depth + 1,
+        );
+        for part in &mut self.parts[base..] {
+            part.shift(body.start);
+        }
+    }
+
     fn math(
         &mut self,
         source: &str,
         spans: MathSpans,
-        display: bool,
+        block: Block,
         number: Option<String>,
         align: bool,
     ) {
@@ -483,20 +627,72 @@ impl Builder {
                 number,
                 align: None,
             },
-            block: if display { Block::Both } else { Block::Inline },
+            block,
         });
     }
 }
 
+fn environment_bounds(doc: &Snapshot, span: SourceRange) -> Option<(&str, SourceRange)> {
+    let source = doc.source();
+    let mut args = Args::after(doc, span.start);
+    if &source[span.start..args.end()] != r"\begin" {
+        return None;
+    }
+    let name = args.required()?;
+    // A mismatched nested end can leave a malformed node whose last
+    // command happens to close the outer environment.
+    if span.end == source.len() && doc.diagnostics().iter().any(|d| {
+        d.span == span && d.kind == sudare_core::DiagnosticKind::UnclosedEnvironment
+    }) {
+        return None;
+    }
+    let close = tokens(doc, span)
+        .iter()
+        .rev()
+        .find(|t| t.span.slice(source) == Some(r"\end"))?;
+    let mut end = Args::after(doc, close.span.start);
+    if end.required()? != name || end.end() != span.end || close.span.start < args.end() {
+        return None;
+    }
+    Some((name, SourceRange::new(args.end(), close.span.start)))
+}
+
+// Let RaTeX decide command coverage and single-token arguments. Keep
+// definitions, failed expansions and parser resource limits under core control.
+fn renderer_candidate(node: &Node) -> bool {
+    match node.kind {
+        NodeKind::MacroDefinition => false,
+        NodeKind::Opaque(reason) => matches!(
+            reason,
+            OpaqueReason::UnknownCommand
+                | OpaqueReason::UnknownEnvironment
+                | OpaqueReason::Malformed
+        ),
+        _ => node.children.iter().all(renderer_candidate),
+    }
+}
+
+fn shifted(span: SourceRange, by: usize) -> SourceRange {
+    SourceRange::new(span.start + by, span.end + by)
+}
+
+fn shifted_math(spans: MathSpans, by: usize) -> MathSpans {
+    MathSpans { whole: shifted(spans.whole, by), body: shifted(spans.body, by) }
+}
+
 impl Part {
     fn shift(&mut self, by: usize) {
-        let offset = |s: SourceRange| SourceRange::new(by + s.start, by + s.end);
-        self.span = offset(self.span);
+        self.span = shifted(self.span, by);
         if let PartKind::Math { spans, .. } = &mut self.kind {
-            spans.whole = self.span;
-            spans.body = offset(spans.body);
+            *spans = shifted_math(*spans, by);
         }
     }
+}
+
+fn trimmed(source: &str, start: usize, end: usize) -> SourceRange {
+    let text = source[start..end].trim_start();
+    let start = end - text.len();
+    SourceRange::new(start, start + text.trim_end().len())
 }
 
 fn tokens(doc: &Snapshot, span: SourceRange) -> &[Token] {

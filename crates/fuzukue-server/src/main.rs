@@ -272,7 +272,7 @@ fn handle(s: &mut State, q: Q) -> R {
             let mut local = Hello::local(&[
                 negotiation::CONVERSATION_MODEL_CHOICES, negotiation::ROLE_MODEL_SETTINGS,
                 negotiation::CHAT_DEFAULTS, negotiation::TORYO_WORKSPACE_SLOTS,
-                negotiation::UNLIMITED_JOB_CONCURRENCY,
+                negotiation::UNLIMITED_JOB_CONCURRENCY, negotiation::LARGE_DOCUMENTS,
             ]);
             if std::env::var_os("FUZUKUE_SHOT_CITATIONS").is_some() {
                 local.capabilities.extend([negotiation::CITATIONS.to_owned(), negotiation::CITATION_LOCATIONS.to_owned(), negotiation::CITATION_LITERATURE.to_owned()]);

@@ -51,6 +51,7 @@ mod files_tab;
 mod font_preferences;
 mod fonts;
 mod github;
+mod manuscript_comments;
 mod memo;
 mod preferences;
 mod reading;
@@ -237,6 +238,7 @@ struct Client {
     tab_session: Option<tabs::Session>,
     activating: Option<EditorTab>,
     pending_created_tabs: Vec<(EditorTab, String, u64)>,
+    pending_papers: std::collections::VecDeque<(EditorTab, String)>,
     inactivity: tab_inactivity::TabInactivity,
     closing_tab: Option<EditorTab>,
     document_paths: Result<DocumentPaths, String>,
@@ -244,6 +246,7 @@ struct Client {
     close_request: Option<CloseRequest>,
     document_error: Option<String>,
     creation_notice: Option<String>,
+    manuscript_comments: HashMap<String, manuscript_comments::Comments>,
     document_commands: HashMap<String, document_commands::DocumentCommand>,
     edit_reviews: HashMap<fuzukue_server_protocol::DocumentEditReference, document_commands::EditReview>,
     transcript: Option<Transcript>,
@@ -372,6 +375,7 @@ impl Client {
             tab_session: None,
             activating: None,
             pending_created_tabs: Vec::new(),
+            pending_papers: Default::default(),
             inactivity: Default::default(),
             closing_tab: None,
             document_paths: Err(String::new()),
@@ -379,6 +383,7 @@ impl Client {
             close_request: None,
             document_error: None,
             creation_notice: None,
+            manuscript_comments: HashMap::new(),
             document_commands: HashMap::new(),
             edit_reviews: HashMap::new(),
             transcript: None,
@@ -1024,9 +1029,14 @@ impl Client {
         draft.post = Some(post);
         draft.error = None;
         let address = self.address;
+        let source = self.selected_opening.clone();
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
-            let result = wire::command(address, &request).await;
+            let (result, stream) = match wire::post(address, source.as_ref(), request).await {
+                Ok((response, stream)) => (Ok(response), stream),
+                Err(error) => (Err(error), None),
+            };
+            let accepted = matches!(&result, Ok(Response::Accepted { thread_id, .. }) if *thread_id == id);
             let _ = view.update_in(cx, |this, window, cx| {
                 let draft = this.drafts.get_mut(&id).expect("posted draft");
                 let Some(post) = draft.post.as_mut().filter(|post| post.id == request_id) else {
@@ -1077,6 +1087,16 @@ impl Client {
                 }
                 cx.notify();
             });
+            if let (true, Some(source), Some(mut stream)) = (accepted, source, stream) {
+                if let Ok(Response::PaperRequested { client_request_id, document_id }) = stream.receive().await {
+                    let _ = view.update_in(cx, |this, window, cx| {
+                        if this.address == address && request_id == client_request_id {
+                            this.pending_papers.push_back((source, document_id));
+                            this.open_queued_documents(window, cx);
+                        }
+                    });
+                }
+            }
         })
         .detach();
     }
@@ -1353,7 +1373,7 @@ impl Client {
                     rems(0.75),
                 )
                 .when(!text.is_empty(), |bubble| bubble.child(chat_message::source(
-                    index, self.selected.as_deref().unwrap_or_default(), line.cursor, text, self.locale,
+                    index, self.selected.as_deref().unwrap_or_default(), line.cursor, text, self.locale, cx.weak_entity(), cx,
                 )))
                 .when(!line.attachments.is_empty(), |bubble| {
                     bubble.child(self.message_files(&line.attachments, cx))
@@ -1400,7 +1420,7 @@ impl Client {
                                     .ghost()
                                     .disabled(self.tab_busy)
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_document_id(id.clone(), window, cx);
+                                        this.open_chat_document(id.clone(), window, cx);
                                     }))
                             })),
                     )
@@ -1826,7 +1846,7 @@ impl Client {
             (search, true)
         } else if self.right_area == Some(RightArea::History) {
             (self.history_panel(cx), true)
-        } else if let Some(files) = self.files_panes.main().filter(|_| self.files_panes.main_active) {
+        } else if let Some(files) = self.files_panes.main() {
             (files.clone().into_any_element(), true)
         } else if let Some(reading) = self.reading_tab.as_ref().filter(|_| self.reading_active) {
             (reading.clone().into_any_element(), true)

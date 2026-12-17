@@ -295,6 +295,7 @@ impl Store {
         tabs::init_usage(&tx)?;
         tabs::migrate_memos(&tx)?;
         tabs::init_inactivity(&tx)?;
+        documents::init_recents(&tx)?;
         document_renames::migrate(&tx)?;
         todos::init_worker_links(&tx)?;
         todos::init_literature_reviews(&tx)?;
