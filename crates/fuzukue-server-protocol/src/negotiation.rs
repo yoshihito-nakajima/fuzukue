@@ -25,6 +25,8 @@ pub const UPDATE_STATUS: &str = "update_status";
 pub const CONVERSATION_MODEL_CHOICES: &str = "conversation_model_choices";
 pub const TORYO_WORKSPACE_SLOTS: &str = "toryo_workspace_slots";
 pub const CHAT_DEFAULTS: &str = "chat_defaults";
+/// Chat defaults accept zero for unlimited thread admission and workspace scheduling.
+pub const UNLIMITED_JOB_CONCURRENCY: &str = "unlimited_job_concurrency";
 pub const ROLE_MODEL_SETTINGS: &str = "role_model_settings";
 pub const ROLE_MODEL_STREAM: &str = "role_model_stream";
 pub const CONVERSATION_MODEL_SETTINGS: &str = "conversation_model_settings";

@@ -244,7 +244,10 @@ impl Toryo {
                 "include_directories":include_directories, "slots":slots,
             }),
             "workspace_slots_set",
-        ).await?;
+        ).await.with_context(|| {
+            let setting = if slots == 0 { "unlimited slots".to_owned() } else { format!("{slots} slots") };
+            format!("Toryo did not confirm {setting} for workspace scheduling")
+        })?;
         Ok(())
     }
 

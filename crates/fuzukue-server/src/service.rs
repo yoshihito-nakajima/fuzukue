@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use fuzukue_server_protocol::{
     ConversationModelSelection, DocumentEditContext, DocumentLocator, DocumentRoute, EditorTab,
     EventBody, ModelRole, PermissionMode, Request, Response,
+    validate_active_job_limit, validate_toryo_workspace_slots,
 };
 use fuzukue_server_protocol::negotiation::{self, Hello};
 use serde_json::Value;
@@ -401,7 +402,7 @@ impl Server {
 
     async fn sync_workspace_slots(&self) {
         // Routes may come online after the server or reconnect after a setting change.
-        let mut failed = std::collections::HashSet::new();
+        let mut failed = std::collections::HashMap::new();
         loop {
             let slots = self.settings.chat_defaults().toryo_slots_per_workspace;
             let mut updates = JoinSet::new();
@@ -416,7 +417,7 @@ impl Server {
                 let Ok((host, result)) = update else { continue };
                 match result {
                     Ok(()) => { failed.remove(&host); }
-                    Err(error) if failed.insert(host.clone()) => {
+                    Err(error) if failed.insert(host.clone(), slots) != Some(slots) => {
                         eprintln!("fuzukue-server set workspace slots on {host}: {error:#}");
                     }
                     Err(_) => {}
@@ -844,6 +845,7 @@ impl Server {
                         negotiation::ROLE_MODEL_SETTINGS,
                         negotiation::ROLE_MODEL_STREAM,
                         negotiation::CHAT_DEFAULTS, negotiation::TORYO_WORKSPACE_SLOTS,
+                        negotiation::UNLIMITED_JOB_CONCURRENCY,
                         negotiation::REGENERATE_REPLY,
                         negotiation::CONVERSATION_ALERTS,
                         negotiation::CHAT_TITLE_UPDATES,
@@ -1417,21 +1419,19 @@ impl Server {
                 settings: self.settings.chat_defaults(),
             },
             Request::SetChatDefaults { default_permission_mode, max_active_jobs_per_thread, toryo_slots_per_workspace } => {
-                if max_active_jobs_per_thread.is_some_and(|limit| {
-                    !fuzukue_server_protocol::ACTIVE_JOB_LIMIT_RANGE.contains(&limit)
-                }) {
-                    return Ok(error("invalid_request", "The active job limit must be between 1 and 16"));
+                if let Some(Err(message)) = max_active_jobs_per_thread.map(validate_active_job_limit) {
+                    return Ok(error("invalid_request", message));
                 }
-                if toryo_slots_per_workspace.is_some_and(|slots| {
-                    !fuzukue_server_protocol::TORYO_SLOTS_PER_WORKSPACE_RANGE.contains(&slots)
-                }) {
-                    return Ok(error("invalid_request", "The workspace slot count must be between 1 and 8"));
+                if let Some(Err(message)) = toryo_slots_per_workspace.map(validate_toryo_workspace_slots) {
+                    return Ok(error("invalid_request", message));
                 }
-                Response::ChatDefaults {
-                    settings: self.settings.save_chat_defaults(
-                        &self.home, default_permission_mode, max_active_jobs_per_thread, toryo_slots_per_workspace,
-                    )?,
+                let settings = self.settings.save_chat_defaults(
+                    &self.home, default_permission_mode, max_active_jobs_per_thread, toryo_slots_per_workspace,
+                )?;
+                if max_active_jobs_per_thread.is_some() || toryo_slots_per_workspace.is_some() {
+                    self.notify_jobs();
                 }
+                Response::ChatDefaults { settings }
             }
             Request::CreateThread { title } => Response::Thread {
                 thread: self.store.create_with_permission(

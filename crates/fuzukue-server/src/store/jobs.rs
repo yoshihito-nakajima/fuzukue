@@ -6,6 +6,7 @@ use fuzukue_server_protocol::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::num::NonZeroU32;
 use toryo_core::AgentOutcome;
 
 mod compact;
@@ -323,12 +324,15 @@ impl Store {
                 }
                 jobs.push(job);
             }
-            let occupied = jobs.iter().filter(|row| {
-                !matches!(row["state"].as_str(), Some("waiting_dependency" | "dependency_held"))
-            }).count() as u32;
+            let thread_queue_free = NonZeroU32::new(defaults.max_active_jobs_per_thread).map(|limit| {
+                let occupied = jobs.iter().filter(|row| {
+                    !matches!(row["state"].as_str(), Some("waiting_dependency" | "dependency_held"))
+                }).count();
+                (limit.get() as usize).saturating_sub(occupied)
+            });
             Ok(serde_json::json!({
-                "thread_queue_free": defaults.max_active_jobs_per_thread.saturating_sub(occupied),
-                "workspace_concurrency_limit": defaults.toryo_slots_per_workspace,
+                "thread_queue_free": thread_queue_free,
+                "workspace_concurrency_limit": NonZeroU32::new(defaults.toryo_slots_per_workspace),
                 "jobs": jobs,
             }))
         })
@@ -411,13 +415,15 @@ impl Store {
             }
             ensure!(!existing, "TODO already exists. Review its state before using closes");
             orchestration::validate(tx, thread, spec)?;
-            let count: u32 = tx.query_row(
-                "SELECT count(*) FROM worker_jobs WHERE thread_id = ?1 AND outcome IS NULL
-                 AND json_extract(remote, '$.dependency_state') IS NULL",
-                [thread], |row| row.get(0),
-            )?;
             let dependent = start && spec["after"].as_array().is_some_and(|ids| !ids.is_empty());
-            ensure!(count < limit || dependent, "This thread has reached its limit of {limit} active jobs");
+            if let Some(limit) = NonZeroU32::new(limit).filter(|_| !dependent) {
+                let count: i64 = tx.query_row(
+                    "SELECT count(*) FROM worker_jobs WHERE thread_id = ?1 AND outcome IS NULL
+                     AND json_extract(remote, '$.dependency_state') IS NULL",
+                    [thread], |row| row.get(0),
+                )?;
+                ensure!(count < i64::from(limit.get()), "This thread has reached its limit of {limit} active jobs");
+            }
             todos::check_ready_to_close(tx, thread, spec)?;
             if start && turn.source() == "worker_event" {
                 todos::check_continuation(tx, turn, spec)?;

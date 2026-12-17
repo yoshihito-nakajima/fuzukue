@@ -4,7 +4,7 @@ use fuzukue_server_protocol::{
     server_home::{default_home, DEFAULT_PORT, USER_HOME_VAR},
     ChatDefaults, DEFAULT_MAX_ACTIVE_JOBS_PER_THREAD, DevelopmentEnvironment, DocumentRoot,
     EnvironmentConnection, PermissionMode, RunningWorkLanguage,
-    TORYO_SLOTS_PER_WORKSPACE_RANGE, default_toryo_slots_per_workspace,
+    default_toryo_slots_per_workspace, validate_active_job_limit, validate_toryo_workspace_slots,
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -224,10 +224,8 @@ impl Settings {
         )
         .context("Invalid fuzukue-server configuration")?;
         settings.github.validate()?;
-        ensure!(
-            TORYO_SLOTS_PER_WORKSPACE_RANGE.contains(&settings.toryo_slots_per_workspace),
-            "toryo_slots_per_workspace must be between 1 and 8"
-        );
+        validate_active_job_limit(settings.max_active_jobs_per_thread).map_err(anyhow::Error::msg)?;
+        validate_toryo_workspace_slots(settings.toryo_slots_per_workspace).map_err(anyhow::Error::msg)?;
         let saved: SavedChatDefaults = toml::from_str(&read_chat_defaults(home)?.to_string())
             .context("Invalid saved chat defaults")?;
         let mut defaults = settings.configured_chat_defaults();
@@ -235,13 +233,11 @@ impl Settings {
             defaults.default_permission_mode = mode;
         }
         if let Some(limit) = saved.max_active_jobs_per_thread {
-            ensure!(fuzukue_server_protocol::ACTIVE_JOB_LIMIT_RANGE.contains(&limit),
-                "The active job limit must be between 1 and 16");
+            validate_active_job_limit(limit).map_err(anyhow::Error::msg)?;
             defaults.max_active_jobs_per_thread = limit;
         }
         if let Some(slots) = saved.toryo_slots_per_workspace {
-            ensure!(TORYO_SLOTS_PER_WORKSPACE_RANGE.contains(&slots),
-                "toryo_slots_per_workspace must be between 1 and 8");
+            validate_toryo_workspace_slots(slots).map_err(anyhow::Error::msg)?;
             defaults.toryo_slots_per_workspace = slots;
         }
         *settings.chat_defaults_override.get_mut().unwrap() = Some(defaults);
@@ -347,19 +343,13 @@ impl Settings {
             next.default_permission_mode = mode;
         }
         if let Some(limit) = job_limit {
-            ensure!(
-                fuzukue_server_protocol::ACTIVE_JOB_LIMIT_RANGE.contains(&limit),
-                "The active job limit must be between 1 and 16"
-            );
+            validate_active_job_limit(limit).map_err(anyhow::Error::msg)?;
             document["max_active_jobs_per_thread"] = value(i64::from(limit));
             next.max_active_jobs_per_thread = limit;
         }
 
         if let Some(slots) = workspace_slots {
-            ensure!(
-                TORYO_SLOTS_PER_WORKSPACE_RANGE.contains(&slots),
-                "toryo_slots_per_workspace must be between 1 and 8"
-            );
+            validate_toryo_workspace_slots(slots).map_err(anyhow::Error::msg)?;
             document["toryo_slots_per_workspace"] = value(i64::from(slots));
             next.toryo_slots_per_workspace = slots;
         }

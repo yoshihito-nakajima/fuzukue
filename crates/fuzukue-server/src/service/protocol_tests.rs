@@ -2,15 +2,7 @@ use super::{document_tests::fixture, *};
 use serde_json::json;
 use tokio::{net::TcpStream, time::timeout};
 
-#[tokio::test]
-async fn chat_defaults_survive_regenerated_config_and_apply_to_new_chats() -> Result<()> {
-    use fuzukue_server_protocol::{ChatDefaults, PermissionMode};
-
-    let home = tempfile::tempdir()?;
-    let config_path = home.path().join("config.toml");
-    std::fs::write(
-        &config_path,
-        r#"# Keep the owner settings.
+const CHAT_DEFAULTS_TEST_CONFIG: &str = r#"# Keep the owner settings.
 [models]
 front = "fixture"
 [toryo]
@@ -21,8 +13,15 @@ user = "worker"
 bridge = "/toryo-server"
 socket = "/toryo.sock"
 owner_key_file = "owner-key"
-"#,
-    )?;
+"#;
+
+#[tokio::test]
+async fn chat_defaults_survive_regenerated_config_and_apply_to_new_chats() -> Result<()> {
+    use fuzukue_server_protocol::{ChatDefaults, PermissionMode};
+
+    let home = tempfile::tempdir()?;
+    let config_path = home.path().join("config.toml");
+    std::fs::write(&config_path, CHAT_DEFAULTS_TEST_CONFIG)?;
     let generated_config = std::fs::read_to_string(&config_path)?;
     let server = Arc::new(fixture(home.path())?);
     let (client_stream, server_stream) = tokio::io::duplex(4096);
@@ -78,10 +77,8 @@ owner_key_file = "owner-key"
     )
     .await?;
     assert_eq!(reply(&mut io).await?["code"], "invalid_request");
-    for slots in [0, 9] {
-        request(&mut io, json!({"op":"set_chat_defaults", "toryo_slots_per_workspace":slots})).await?;
-        assert_eq!(reply(&mut io).await?["code"], "invalid_request");
-    }
+    request(&mut io, json!({"op":"set_chat_defaults", "toryo_slots_per_workspace":9})).await?;
+    assert_eq!(reply(&mut io).await?["code"], "invalid_request");
     assert_eq!(std::fs::read_to_string(&preferences)?, saved_defaults);
     assert_eq!(std::fs::read_to_string(&config_path)?, next_config);
     assert_eq!(server.settings.chat_defaults(), updated);
@@ -116,6 +113,172 @@ owner_key_file = "owner-key"
     );
     drop(io);
     task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unlimited_chat_defaults_negotiate_persist_and_preserve_permissions() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let config = home.path().join("config.toml");
+    let preferences = home.path().join("chat-defaults.toml");
+    std::fs::write(&config, format!("max_active_jobs_per_thread = 16\n{CHAT_DEFAULTS_TEST_CONFIG}"))?;
+    // Older saved settings did not contain workspace slots.
+    std::fs::write(&preferences, "default_permission_mode = 'confirm'\n")?;
+    let mut server = fixture(home.path())?;
+    server.settings = Settings::load_with_routes(home.path(), None)?;
+    let server = Arc::new(server);
+    let (client_stream, server_stream) = tokio::io::duplex(4096);
+    let (input, output) = tokio::io::split(server_stream);
+    let serving = server.clone();
+    let task = tokio::spawn(async move { serving.client(input, output).await });
+    let mut io = BufReader::new(client_stream);
+
+    let ack = hello(&mut io, Hello::local(&[negotiation::UNLIMITED_JOB_CONCURRENCY])).await?;
+    assert_eq!(ack["enabled_capabilities"], json!([negotiation::UNLIMITED_JOB_CONCURRENCY]));
+    request(&mut io, json!({"op":"get_chat_defaults"})).await?;
+    assert_eq!(reply(&mut io).await?["settings"], json!({
+        "default_permission_mode":"confirm",
+        "max_active_jobs_per_thread":16,
+        "toryo_slots_per_workspace":3,
+    }));
+    let existing = server.store.create_with_permission("Existing", PermissionMode::Plan)?;
+
+    request(&mut io, json!({"op":"set_chat_defaults", "max_active_jobs_per_thread":0})).await?;
+    assert_eq!(reply(&mut io).await?["settings"], json!({
+        "default_permission_mode":"confirm",
+        "max_active_jobs_per_thread":0,
+        "toryo_slots_per_workspace":3,
+    }));
+    timeout(Duration::from_secs(1), server.wake_jobs.notified()).await?;
+    request(&mut io, json!({"op":"set_chat_defaults", "toryo_slots_per_workspace":0})).await?;
+    let unlimited = reply(&mut io).await?["settings"].clone();
+    assert_eq!(unlimited, json!({
+        "default_permission_mode":"confirm",
+        "max_active_jobs_per_thread":0,
+        "toryo_slots_per_workspace":0,
+    }));
+    timeout(Duration::from_secs(1), server.wake_jobs.notified()).await?;
+    let saved = std::fs::read_to_string(&preferences)?;
+    for (key, excessive) in [("max_active_jobs_per_thread", 17), ("toryo_slots_per_workspace", 9)] {
+        for number in [json!(excessive), json!(-1), json!(0.5), json!("0"), json!(u64::MAX)] {
+            let mut update = json!({"op":"set_chat_defaults", "default_permission_mode":"allow_all"});
+            update[key] = number;
+            request(&mut io, update).await?;
+            assert_eq!(reply(&mut io).await?["code"], "invalid_request");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&preferences)?, saved);
+    request(&mut io, json!({"op":"get_chat_defaults"})).await?;
+    assert_eq!(reply(&mut io).await?["settings"], unlimited);
+    assert_eq!(json!(Settings::load_with_routes(home.path(), None)?.chat_defaults()), unlimited);
+    assert_eq!(server.store.get(&existing.id)?.unwrap().permission_mode, PermissionMode::Plan);
+    request(&mut io, json!({"op":"create_thread", "title":"New"})).await?;
+    assert_eq!(reply(&mut io).await?["thread"]["permission_mode"], "confirm");
+
+    request(&mut io, json!({"op":"set_chat_defaults", "max_active_jobs_per_thread":4, "toryo_slots_per_workspace":8})).await?;
+    let finite = reply(&mut io).await?["settings"].clone();
+    assert_eq!(finite, json!({
+        "default_permission_mode":"confirm",
+        "max_active_jobs_per_thread":4,
+        "toryo_slots_per_workspace":8,
+    }));
+    assert_eq!(json!(Settings::load_with_routes(home.path(), None)?.chat_defaults()), finite);
+    drop(io);
+    task.await??;
+    Ok(())
+}
+
+#[test]
+fn unlimited_chat_defaults_load_from_config_and_reject_invalid_saved_values() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let config = home.path().join("config.toml");
+    let preferences = home.path().join("chat-defaults.toml");
+    let valid = "max_active_jobs_per_thread = 0\ntoryo_slots_per_workspace = 0";
+    std::fs::write(&config, format!("{valid}\n{CHAT_DEFAULTS_TEST_CONFIG}"))?;
+    let settings = Settings::load_with_routes(home.path(), None)?.chat_defaults();
+    assert_eq!(settings.max_active_jobs_per_thread, 0);
+    assert_eq!(settings.toryo_slots_per_workspace, 0);
+    for (field, value) in [("max_active_jobs_per_thread", "17"), ("toryo_slots_per_workspace", "9"),
+        ("max_active_jobs_per_thread", "-1"), ("toryo_slots_per_workspace", "1.5")] {
+        std::fs::write(&preferences, format!("{field} = {value}\n"))?;
+        assert!(Settings::load_with_routes(home.path(), None).is_err());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unlimited_workspace_slots_sync_sends_zero_and_requires_the_toryo_ack() -> Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let home = tempfile::tempdir()?;
+    let bridge = home.path().join("bridge");
+    let calls = home.path().join("calls");
+    fs::write(&calls, "")?;
+    fs::write(&bridge, r#"#!/bin/sh
+printf '%s\n' '{"type":"authenticated"}'
+IFS= read -r request || exit 1
+printf '%s\n' "$request" >> "$2"
+case "$request" in
+    *'"include_directories":false'*) printf '%s\n' '{"type":"error","value":"InvalidRequest"}' ;;
+    *) printf '%s\n' '{"type":"workspace_slots_set"}' ;;
+esac
+"#)?;
+    fs::set_permissions(&bridge, fs::Permissions::from_mode(0o700))?;
+    fs::write(home.path().join("owner-key"), "fixture-key")?;
+    fs::write(home.path().join("config.toml"), format!(r#"
+        [models]
+        front = "fixture"
+        [toryo]
+        host = "fixture-toryo"
+        project_workspace = "project"
+        project_model = "fixture"
+        owner_key_file = "owner-key"
+        distro = "fixture"
+        user = "fixture"
+        bridge = {bridge:?}
+        socket = {calls:?}
+    "#))?;
+    let mut server = fixture(home.path())?;
+    server.settings = Settings::load_with_routes(home.path(), None)?;
+    let server = Arc::new(server);
+    let syncing = server.clone();
+    let sync = tokio::spawn(async move { syncing.sync_workspace_slots().await });
+    let expected = |slots, workspace, include_directories| json!({
+        "op":"agent", "owner_key":"fixture-key", "call":{
+            "op":"set_workspace_slots", "workspace":workspace,
+            "include_directories":include_directories, "slots":slots,
+        }
+    });
+    for (index, slots) in [3, 0, 2].into_iter().enumerate() {
+        if index != 0 {
+            let response = server.dispatch(Request::SetChatDefaults {
+                default_permission_mode: None,
+                max_active_jobs_per_thread: None,
+                toryo_slots_per_workspace: Some(slots),
+            })?;
+            assert!(matches!(response, Response::ChatDefaults { settings } if settings.toryo_slots_per_workspace == slots));
+        }
+        let frame = timeout(Duration::from_secs(3), async {
+            loop {
+                let log = fs::read_to_string(&calls)?;
+                if let Some(line) = log.split_terminator('\n').nth(index).filter(|_| log.ends_with('\n')) {
+                    return Ok::<Value, anyhow::Error>(serde_json::from_str(line)?);
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await??;
+        assert_eq!(frame, expected(slots, "project", true));
+    }
+    sync.abort();
+    let route = server.settings.workspace(Some("fixture-toryo"))?;
+    let rejection = route.set_workspace_slots(Some("directory"), false, 0).await.unwrap_err();
+    assert!(rejection.to_string().contains("did not confirm unlimited slots"));
+    assert!(rejection.downcast_ref::<crate::bridge::RemoteError>().is_some());
+    let log = fs::read_to_string(&calls)?;
+    let frames: Vec<Value> = log.lines().map(serde_json::from_str).collect::<serde_json::Result<_>>()?;
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[3], expected(0, "directory", false));
     Ok(())
 }
 

@@ -80,6 +80,22 @@ pub const ACTIVE_JOB_LIMIT_RANGE: std::ops::RangeInclusive<u32> = 1..=16;
 
 pub const TORYO_SLOTS_PER_WORKSPACE_RANGE: std::ops::RangeInclusive<u32> = 1..=8;
 
+pub fn validate_active_job_limit(limit: u32) -> Result<(), &'static str> {
+    if limit == 0 || ACTIVE_JOB_LIMIT_RANGE.contains(&limit) {
+        Ok(())
+    } else {
+        Err("The active job limit must be 0 (unlimited) or between 1 and 16")
+    }
+}
+
+pub fn validate_toryo_workspace_slots(slots: u32) -> Result<(), &'static str> {
+    if slots == 0 || TORYO_SLOTS_PER_WORKSPACE_RANGE.contains(&slots) {
+        Ok(())
+    } else {
+        Err("The workspace slot count must be 0 (unlimited) or between 1 and 8")
+    }
+}
+
 pub const fn default_toryo_slots_per_workspace() -> u32 {
     3
 }
@@ -87,7 +103,9 @@ pub const fn default_toryo_slots_per_workspace() -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatDefaults {
     pub default_permission_mode: PermissionMode,
+    /// Zero removes the per-thread admission and dispatch limit.
     pub max_active_jobs_per_thread: u32,
+    /// Zero requests unlimited scheduling on each Toryo workspace.
     #[serde(default = "default_toryo_slots_per_workspace")]
     pub toryo_slots_per_workspace: u32,
 }
@@ -408,7 +426,9 @@ pub enum Request {
     GetChatDefaults,
     SetChatDefaults {
         default_permission_mode: Option<PermissionMode>,
+        /// Omit to keep the current setting. Zero opts into unlimited admission.
         max_active_jobs_per_thread: Option<u32>,
+        /// Omit to keep the current setting. Zero opts into unlimited workspace scheduling.
         #[serde(skip_serializing_if = "Option::is_none")]
         toryo_slots_per_workspace: Option<u32>,
     },

@@ -14,6 +14,7 @@ use std::{
 use fuzukue_server_protocol::{
     negotiation::{self, Hello}, DocumentCreation, Event, EventBody as E, Pending, PromptKind, Request as Q, Response as R,
     ConversationBackend, ConversationModelOption, ConversationModelSelection, ModelRole, Thread, ThreadSummary,
+    validate_active_job_limit, validate_toryo_workspace_slots,
 };
 
 #[derive(Deserialize)]
@@ -94,15 +95,13 @@ fn handle(s: &mut State, q: Q) -> R {
         Q::ReconnectBackend { thread_id, .. } => R::Accepted { thread_id, cursor: 0 },
         Q::GetChatDefaults => R::ChatDefaults { settings: s.chat_defaults },
         Q::SetChatDefaults { default_permission_mode, max_active_jobs_per_thread, toryo_slots_per_workspace } => {
-            if toryo_slots_per_workspace.is_some_and(|slots| {
-                !fuzukue_server_protocol::TORYO_SLOTS_PER_WORKSPACE_RANGE.contains(&slots)
-            }) {
-                return error("invalid_request", "The workspace slot count must be between 1 and 8");
+            if let Some(Err(message)) = max_active_jobs_per_thread.map(validate_active_job_limit) {
+                return error("invalid_request", message);
+            }
+            if let Some(Err(message)) = toryo_slots_per_workspace.map(validate_toryo_workspace_slots) {
+                return error("invalid_request", message);
             }
             if let Some(limit) = max_active_jobs_per_thread {
-                if !fuzukue_server_protocol::ACTIVE_JOB_LIMIT_RANGE.contains(&limit) {
-                    return error("invalid_request", "The active job limit must be between 1 and 16");
-                }
                 s.chat_defaults.max_active_jobs_per_thread = limit;
             }
             if let Some(slots) = toryo_slots_per_workspace {
@@ -270,7 +269,11 @@ fn handle(s: &mut State, q: Q) -> R {
             None => error("not_found", "thread not found"),
         },
         Q::Hello { offer } => {
-            let mut local = Hello::local(&[negotiation::CONVERSATION_MODEL_CHOICES, negotiation::ROLE_MODEL_SETTINGS, negotiation::CHAT_DEFAULTS, negotiation::TORYO_WORKSPACE_SLOTS]);
+            let mut local = Hello::local(&[
+                negotiation::CONVERSATION_MODEL_CHOICES, negotiation::ROLE_MODEL_SETTINGS,
+                negotiation::CHAT_DEFAULTS, negotiation::TORYO_WORKSPACE_SLOTS,
+                negotiation::UNLIMITED_JOB_CONCURRENCY,
+            ]);
             if std::env::var_os("FUZUKUE_SHOT_CITATIONS").is_some() {
                 local.capabilities.extend([negotiation::CITATIONS.to_owned(), negotiation::CITATION_LOCATIONS.to_owned(), negotiation::CITATION_LITERATURE.to_owned()]);
             }
@@ -891,6 +894,47 @@ fn fixture() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_advertises_unlimited_and_preserves_zero_in_saved_chat_defaults() -> anyhow::Result<()> {
+        use fuzukue_server_protocol::{ChatDefaults, PermissionMode};
+
+        let mut state = State::default();
+        state.chat_defaults.default_permission_mode = PermissionMode::Confirm;
+        let hello = |state: &mut State, capabilities: &[&str]| {
+            let R::HelloAck { ack } = handle(state, Q::Hello { offer: Hello::local(capabilities) }) else {
+                panic!("Expected HelloAck");
+            };
+            ack
+        };
+        let previous = hello(&mut state, &[negotiation::CHAT_DEFAULTS]);
+        assert!(previous.supports(negotiation::CHAT_DEFAULTS));
+        assert!(!previous.supports(negotiation::UNLIMITED_JOB_CONCURRENCY));
+        assert!(hello(&mut state, &[negotiation::UNLIMITED_JOB_CONCURRENCY])
+            .supports(negotiation::UNLIMITED_JOB_CONCURRENCY));
+
+        let set = |state: &mut State, limit, slots| handle(state, Q::SetChatDefaults {
+            default_permission_mode: None,
+            max_active_jobs_per_thread: Some(limit),
+            toryo_slots_per_workspace: Some(slots),
+        });
+        let R::ChatDefaults { settings } = set(&mut state, 0, 0) else {
+            panic!("Expected ChatDefaults");
+        };
+        assert_eq!(settings, ChatDefaults {
+            default_permission_mode: PermissionMode::Confirm,
+            max_active_jobs_per_thread: 0,
+            toryo_slots_per_workspace: 0,
+        });
+        assert!(matches!(set(&mut state, 1, 9), R::Error { code, .. } if code == "invalid_request"));
+        assert!(matches!(set(&mut state, 17, 1), R::Error { code, .. } if code == "invalid_request"));
+        let mut reloaded = serde_json::from_slice(&serde_json::to_vec(&state)?)?;
+        assert!(matches!(handle(&mut reloaded, Q::GetChatDefaults), R::ChatDefaults { settings: actual } if actual == settings));
+        assert!(matches!(set(&mut reloaded, 1, 8), R::ChatDefaults { settings }
+            if settings.max_active_jobs_per_thread == 1 && settings.toryo_slots_per_workspace == 8));
+        Ok(())
+    }
+
     fn post(s: &mut State, id: &str, key: &str, text: &str) -> R {
         handle(
             s,

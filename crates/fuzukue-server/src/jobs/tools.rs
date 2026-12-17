@@ -285,6 +285,8 @@ struct JobBatch {
     jobs: Vec<Value>,
 }
 
+const MAX_DELEGATE_BATCH: usize = 16;
+
 fn check_skills(server: &Server, route: &crate::settings::Toryo, skills: &[String]) -> Result<()> {
     // A batch without explicit skills needs no directory walks for validation.
     if !skills.is_empty() {
@@ -421,7 +423,7 @@ pub(crate) fn call(
             let turn = store.active_turn(thread)?.context("No active desk turn")?;
             let JobBatch { jobs } = serde_json::from_value(args)?;
             let len = jobs.len();
-            ensure!((1..=16).contains(&len), "Supply 1 to 16 independent jobs");
+            ensure!((1..=MAX_DELEGATE_BATCH).contains(&len), "Supply 1 to {MAX_DELEGATE_BATCH} independent jobs");
             // Reuse the single-job validation, authorization and transaction for
             // every entry. A blocked item must not roll back independent work.
             let mut results = Vec::with_capacity(jobs.len());
@@ -688,8 +690,8 @@ pub(crate) fn definitions() -> Vec<Value> {
     entry["properties"]["closes"]["minItems"] = json!(1);
     tools.push(tool(
         "delegate_batch",
-        "Queue authorized jobs. Use disjoint closes or new_todo as in delegate. generation requires a single job. Results in order. Retry only errors.",
-        json!({"jobs":{"type":"array","items":entry,"minItems":1,"maxItems":16}}), &["jobs"], false,
+        "Queue authorized jobs. Use multiple batches for more than 16 jobs. Use disjoint closes or new_todo as in delegate. generation requires a single job. Results in order. Retry only errors.",
+        json!({"jobs":{"type":"array","items":entry,"minItems":1,"maxItems":MAX_DELEGATE_BATCH}}), &["jobs"], false,
     ));
     tools
 }
@@ -1063,6 +1065,80 @@ mod tests {
         assert_eq!(db.dispatch_context(&thread, &defaults)?["thread_queue_free"], 1);
         assert_eq!(db.todo_list(&thread, true)?.iter().find(|t| t.id == done).unwrap().evidence.as_deref(), Some("Checked"));
         assert_eq!(db.todo_list(&thread, true)?.iter().find(|t| t.id == overflow).unwrap().state, "todo");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlimited_admission_dispatches_multiple_batches_and_respects_dependencies() -> Result<()> {
+        use std::collections::HashSet;
+
+        let (home, server) = delegate_fixture()?;
+        server.settings.save_chat_defaults(home.path(), None, Some(0), None)?;
+        let db = &server.store;
+        let thread = db.create("Independent work")?.id;
+        db.admit(&thread, "request", "Start independent work")?;
+        let call_tool = |name, args| call(&server, &thread, name, args, None);
+        let batch = |jobs: &[Value]| call_tool("delegate_batch", json!({"jobs":jobs}));
+        let jobs: Vec<_> = (1..=21).map(|index| {
+            let text = format!("Independent task {index}");
+            json!({"instruction":text,"new_todo":{"text":text}})
+        }).collect();
+        let context = || db.dispatch_context(&thread, &server.settings.chat_defaults());
+
+        assert_eq!(context()?["thread_queue_free"], Value::Null);
+        assert_eq!(context()?["workspace_concurrency_limit"], 3);
+        assert!(batch(&jobs).is_err());
+        assert!(db.todo_list(&thread, true)?.is_empty());
+        let first = batch(&jobs[..16])?;
+        assert!(first["results"].as_array().unwrap().iter().all(|job| job["created"] == true));
+        let mut claimed = HashSet::new();
+        let first_ready = db.dispatchable_workers(&claimed, 0)?;
+        assert_eq!(first_ready.len(), 16);
+        claimed.extend(first_ready.iter().map(|job| job.id.clone()));
+
+        let second = batch(&jobs[16..])?;
+        assert!(second["results"].as_array().unwrap().iter().all(|job| job["created"] == true));
+        let second_ready = db.dispatchable_workers(&claimed, 0)?;
+        assert_eq!(second_ready.len(), 5);
+        claimed.extend(second_ready.into_iter().map(|job| job.id));
+        assert_eq!(claimed.len(), 21);
+        assert!(db.dispatchable_workers(&claimed, 0)?.is_empty());
+        assert!(batch(&jobs[16..])?["results"].as_array().unwrap().iter()
+            .all(|job| job["created"] == false));
+
+        let parent = &first_ready[0];
+        let failed_parent = &first_ready[1];
+        let child = call_tool("delegate", json!({"instruction":"After success","after":[parent.id]}))?;
+        let held = call_tool("delegate", json!({"instruction":"After failure","after":[failed_parent.id]}))?;
+        let draft = call_tool("delegate", json!({"instruction":"Draft work","start":false}))?;
+        assert_eq!(child["job"]["status"], "waiting_dependency");
+        assert_eq!(held["job"]["status"], "waiting_dependency");
+        assert_eq!(draft["job"]["status"], "draft");
+        assert!(db.dispatchable_workers(&claimed, 0)?.is_empty());
+
+        server.settings.save_chat_defaults(home.path(), None, Some(2), Some(0))?;
+        assert_eq!(context()?["thread_queue_free"], 0);
+        assert_eq!(context()?["workspace_concurrency_limit"], Value::Null);
+        assert!(call_tool("delegate", json!({"instruction":"Beyond the restored finite limit"})).is_err());
+        db.checkpoint_worker(parent, Some(r#"{"reported_outcome":"no_change"}"#), &[])?;
+        db.finish_worker(parent, "completed", "", None, None, None)?;
+        db.finish_worker(failed_parent, "failed", "", None, None, None)?;
+        let held_id = held["job_id"].as_str().unwrap();
+        assert_eq!(db.worker_status(&thread, Some(held_id))?[0].status, "dependency_held");
+        assert!(db.dispatchable_workers(&claimed, 2)?.is_empty());
+
+        server.settings.save_chat_defaults(home.path(), None, Some(0), None)?;
+        call_tool("start_job", json!({"job_id":draft["job_id"]}))?;
+        let ready = db.dispatchable_workers(&claimed, 0)?;
+        assert_eq!(ready.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(),
+            [child["job_id"].as_str().unwrap(), draft["job_id"].as_str().unwrap()]);
+        let snapshot = context()?;
+        assert_eq!(snapshot["thread_queue_free"], Value::Null);
+        assert_eq!(snapshot["workspace_concurrency_limit"], Value::Null);
+        assert_eq!(snapshot["jobs"].as_array().unwrap().len(), 22);
+        assert!(snapshot["jobs"].as_array().unwrap().iter()
+            .any(|job| job["id"] == held_id && job["state"] == "dependency_held"));
         Ok(())
     }
 
