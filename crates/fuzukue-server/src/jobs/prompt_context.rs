@@ -66,6 +66,98 @@ fn omit_notification_body(event: &Value, reports: &mut Map<String, Value>) {
 pub(super) fn compact(input: &mut Value) {
     defer_long_specs(input);
     compact_lossless(input);
+    compact_worker_notifications(input);
+}
+
+fn compact_worker_notifications(input: &mut Value) {
+    if input["request_source"] != "worker_event" {
+        return;
+    }
+    let Some(event) = input.get_mut("worker_event") else {
+        return;
+    };
+    compact_applied_approvals(event);
+    if let Some(events) = event
+        .get_mut("also_completed")
+        .and_then(Value::as_array_mut)
+    {
+        for event in events {
+            compact_applied_approvals(event);
+        }
+    }
+}
+
+const OMITTED_APPROVALS: &str = "omitted_applied_approval_count";
+
+fn compact_applied_approvals(event: &mut Value) {
+    // The job ID lets the desk recover the original list through job_status.
+    if event["type"] != "worker_event"
+        || !event["job_id"].as_str().is_some_and(valid_identifier)
+        || event.get(OMITTED_APPROVALS).is_some()
+    {
+        return;
+    }
+    let Some(inputs) = event["inputs"]
+        .as_array()
+        .filter(|inputs| inputs.len() >= 2)
+    else {
+        return;
+    };
+
+    // Include receipts of every kind and state when checking for ambiguity.
+    let mut request_counts = BTreeMap::new();
+    let mut input_counts = BTreeMap::new();
+    for receipt in inputs {
+        if let Some(request) = receipt["request_id"].as_str() {
+            *request_counts.entry(request).or_insert(0) += 1;
+        }
+        if let Some(id) = receipt["input_id"].as_i64() {
+            *input_counts.entry(id).or_insert(0) += 1;
+        }
+    }
+    let retained: Vec<_> = inputs
+        .iter()
+        .filter(|receipt| {
+            let Some((request, id)) = ordinary_applied_approval(receipt) else {
+                return true;
+            };
+            request_counts[request] != 1
+                || input_counts[&id] != 1
+                || event["prompt_id"] == request
+                || event["request_id"] == request
+        })
+        .collect();
+    let count = inputs.len() - retained.len();
+    if count < 2 {
+        return;
+    }
+
+    let retained = json!(retained);
+    // The inputs key stays in place. Account for the new sibling key and comma.
+    let count_field_bytes = format!(",\"{OMITTED_APPROVALS}\":{count}").len();
+    if retained.to_string().len() + count_field_bytes < event["inputs"].to_string().len() {
+        event["inputs"] = retained;
+        event[OMITTED_APPROVALS] = json!(count);
+    }
+}
+
+fn valid_identifier(id: &str) -> bool {
+    !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn ordinary_applied_approval(receipt: &Value) -> Option<(&str, i64)> {
+    if receipt.as_object()?.len() != 4
+        || receipt["kind"] != "approval"
+        || receipt["state"] != "applied"
+    {
+        return None;
+    }
+    let request = receipt["request_id"]
+        .as_str()
+        .filter(|id| valid_identifier(id))?;
+    // Input 1 is the worker's initial instruction. The store uses signed IDs.
+    let id = receipt["input_id"].as_i64().filter(|&id| id > 1)?;
+    Some((request, id))
 }
 
 fn compact_lossless(input: &mut Value) {
@@ -335,6 +427,236 @@ fn common_fields(rows: &mut Value, candidates: Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn approval(id: u64) -> Value {
+        json!({"kind":"approval", "state":"applied", "request_id":format!("job-test-prompt-{id}-0-permission-1"), "input_id":id})
+    }
+
+    fn notification(inputs: Value) -> Value {
+        json!({
+            "request_source":"worker_event", "event_id":"worker:42", "open_todos":[],
+            "reporting_job_id":"job-test", "worker_event":{
+                "type":"worker_event", "job_id":"job-test", "status":"integration_stopped",
+                "text":"Review follow-ups", "worker_outcome":"succeeded",
+                "prompt_id":approval(12)["request_id"], "request_id":approval(13)["request_id"],
+                "integration":{"status":"stopped","after":3}, "followups":{"pending":2},
+                "inputs":inputs
+            }
+        })
+    }
+
+    fn approval_prompt_bytes(case: &str, before: &Value, after: &Value) -> (usize, usize) {
+        let before = before.to_string().len();
+        let after = after.to_string().len();
+        println!("approval_prompt_bytes case={case} before={before} after={after}");
+        (before, after)
+    }
+
+    #[test]
+    fn approval_receipts_are_compacted_independently_in_mixed_notifications() {
+        let mut kept = vec![
+            json!({"kind":"instruction","state":"applied","message_id":27,"request_id":"correction","input_id":8}),
+            json!({"kind":"answer","state":"applied","request_id":"question","input_id":9}),
+            json!({"kind":"future_kind","state":"applied","request_id":"other","input_id":10}),
+            json!({"kind":"approval","state":"applied","request_id":"extended","input_id":11,"reason":null}),
+            approval(12),
+            approval(13),
+        ];
+        for (id, state) in (14..).zip([
+            "queued",
+            "pending",
+            "acknowledged",
+            "unconfirmed",
+            "failed",
+            "undelivered",
+            "future_state",
+        ]) {
+            let mut receipt = approval(id);
+            receipt["state"] = json!(state);
+            kept.push(receipt);
+        }
+        let mut inputs = vec![approval(2)];
+        inputs.extend(kept.clone());
+        inputs.push(approval(3));
+        let mut before = notification(json!(inputs));
+        before["worker_event"]["also_completed"] = json!([
+            {"type":"worker_event","job_id":"job-second","status":"completed","inputs":[approval(2),approval(3),approval(4),kept[0]]},
+            {"type":"worker_event","job_id":"job-third","status":"completed","inputs":[approval(2)]},
+            {"type":"worker_event","job_id":"job-fourth","status":"completed","inputs":[]}
+        ]);
+
+        let mut after = before.clone();
+        compact(&mut after);
+        let mut expected = before.clone();
+        expected["worker_event"]["inputs"] = json!(kept);
+        expected["worker_event"][OMITTED_APPROVALS] = json!(2);
+        expected["worker_event"]["also_completed"][0]["inputs"] = json!([kept[0]]);
+        expected["worker_event"]["also_completed"][0][OMITTED_APPROVALS] = json!(3);
+        assert_eq!(after, expected);
+        let (before_bytes, after_bytes) = approval_prompt_bytes("mixed", &before, &after);
+        assert!(after_bytes < before_bytes);
+        compact(&mut after);
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn malformed_or_ambiguous_approval_receipts_stay_inline() {
+        let mut duplicate_request = approval(3);
+        duplicate_request["request_id"] = approval(2)["request_id"].clone();
+        duplicate_request["state"] = json!("pending");
+        let mut duplicate_input = approval(4);
+        duplicate_input["request_id"] = json!("different-request");
+        duplicate_input["extra"] = json!(true);
+        let mut invalid = vec![
+            json!(null),
+            json!("approval"),
+            approval(2),
+            duplicate_request,
+            approval(4),
+            duplicate_input,
+        ];
+        for (field, values) in [
+            (
+                "request_id",
+                vec![
+                    json!(null),
+                    json!(42),
+                    json!(""),
+                    json!(" "),
+                    json!("two words"),
+                    json!("a\nb"),
+                ],
+            ),
+            (
+                "input_id",
+                vec![
+                    json!(null),
+                    json!(0),
+                    json!(1),
+                    json!(-1),
+                    json!(22.5),
+                    json!("22"),
+                    json!(u64::MAX),
+                ],
+            ),
+        ] {
+            for value in values {
+                let mut receipt = approval(22);
+                receipt[field] = value;
+                invalid.push(receipt);
+            }
+            let mut missing = approval(22);
+            missing.as_object_mut().unwrap().remove(field);
+            invalid.push(missing);
+        }
+
+        let mut inputs = invalid.clone();
+        inputs.extend([approval(5), approval(6)]);
+        let valid_event = notification(json!([approval(5), approval(6)]))["worker_event"].clone();
+        let mut without_job = valid_event.clone();
+        without_job.as_object_mut().unwrap().remove("job_id");
+        let mut existing_count = valid_event;
+        existing_count[OMITTED_APPROVALS] = Value::Null;
+        let mut before = notification(json!(inputs));
+        before["worker_event"]["also_completed"] =
+            json!([false, {"inputs":{}}, without_job, existing_count]);
+        let mut after = before.clone();
+        compact(&mut after);
+        let mut expected = before.clone();
+        expected["worker_event"]["inputs"] = json!(invalid);
+        expected["worker_event"][OMITTED_APPROVALS] = json!(2);
+        assert_eq!(after, expected);
+        let (before_bytes, after_bytes) = approval_prompt_bytes("malformed", &before, &after);
+        assert!(after_bytes < before_bytes);
+        compact(&mut after);
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn empty_singleton_and_user_request_approval_data_stays_unchanged() {
+        for (case, inputs) in [
+            ("empty", json!([])),
+            ("singleton", json!([approval(2)])),
+            ("non-array", approval(2)),
+        ] {
+            let before = notification(inputs);
+            let mut after = before.clone();
+            compact(&mut after);
+            assert_eq!(after, before);
+            approval_prompt_bytes(case, &before, &after);
+        }
+        let mut before = notification(json!([approval(2), approval(3)]));
+        before["request_source"] = json!("user");
+        before["original_request"] = json!(before["worker_event"].to_string());
+        let mut after = before.clone();
+        compact(&mut after);
+        assert_eq!(after, before);
+        approval_prompt_bytes("user", &before, &after);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_approval_notification_can_recover_every_receipt_from_job_status() -> Result<()> {
+        use super::super::tools::call;
+        let home = tempfile::tempdir()?;
+        let server = crate::service::test_fixture(home.path())?;
+        let db = &server.store;
+        let thread = db.create("Approval history")?.id;
+        db.admit(&thread, "request", "Finish the job")?;
+        let (job_id, _) = db.delegate(&thread, "local", &json!({"instruction":"Check"}), 1)?;
+        let job = db.active_workers()?.pop().unwrap();
+        let mut receipts = Map::new();
+        for prompt in 2..112 {
+            let request = format!("{job_id}-prompt-{prompt}-0-permission-1");
+            assert!(db.reserve_input(&job_id, &request, "approval", None)?);
+            receipts.insert(
+                (prompt + 110).to_string(),
+                json!({"request":request, "delivery":{"state":"delivered"}}),
+            );
+        }
+        db.reconcile_inputs(&job_id, &json!({"input_receipts":receipts}))?;
+        db.checkpoint_worker(&job, Some(r#"{"reported_outcome":"no_change"}"#), &[])?;
+        assert!(db.finish_worker(&job, "completed", "Verified", None, None, None)?);
+        db.checkpoint(
+            &db.active_turn(&thread)?.unwrap(),
+            None,
+            None,
+            &[crate::jobs::Event::TurnFinished {
+                outcome: "completed".into(),
+            }],
+        )?;
+        assert!(db.admit_external_events()?);
+        let turn = db.active_turn(&thread)?.unwrap();
+        let raw: Value = serde_json::from_str(&turn.text)?;
+        assert_eq!(raw["status"], "completed");
+        assert_eq!(raw["inputs"].as_array().unwrap().len(), 110);
+        let mut before = json!({
+            "request_source":turn.source(), "event_id":turn.request_id, "worker_event":raw
+        });
+        add_open_todos(&mut before, db, &thread)?;
+        let mut after = before.clone();
+        compact(&mut after);
+
+        let mut expected = before.clone();
+        expected["worker_event"]["inputs"] = json!([]);
+        expected["worker_event"][OMITTED_APPROVALS] = json!(110);
+        assert_eq!(after, expected);
+        let (before_bytes, after_bytes) = approval_prompt_bytes("110 receipts", &before, &after);
+        assert!(after_bytes * 10 < before_bytes);
+        compact(&mut after);
+        assert_eq!(after, expected);
+        let detail = call(
+            &server,
+            &thread,
+            "job_status",
+            json!({"job_id":after["worker_event"]["job_id"]}),
+            None,
+        )?;
+        assert_eq!(detail["inputs"], raw["inputs"]);
+        assert_eq!(detail["handoff"], raw);
+        assert_eq!(db.active_turn(&thread)?.unwrap().text, turn.text);
+        Ok(())
+    }
 
     fn expand(mut input: Value) -> Value {
         if let Some(common) = input.as_object_mut().unwrap().remove("open_todo_common_fields") {
