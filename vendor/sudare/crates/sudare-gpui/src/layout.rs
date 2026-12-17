@@ -1146,7 +1146,9 @@ impl Flow {
         let mut start = 0;
         for (index, word) in text.split_word_bound_indices() {
             let end = index + word.len();
-            if self.prose && style == TextStyle::Prose && end < text.len()
+            if self.prose
+                && matches!(style, TextStyle::Prose | TextStyle::Comment)
+                && end < text.len()
                 && (word.ends_with(['（', '「', '『'])
                     || text[end..].starts_with(['、', '。', '，', '．', '）', '」', '』']))
             {
@@ -1218,6 +1220,7 @@ fn shape_with_font(
 ) -> Content {
     let (font_size, color) = match style {
         TextStyle::Prose => (BODY_SIZE, theme.text),
+        TextStyle::Comment => (BODY_SIZE, theme.muted_text),
         TextStyle::Bold => {
             face.weight = gpui_kit::FontWeight::BOLD;
             (BODY_SIZE, theme.text)

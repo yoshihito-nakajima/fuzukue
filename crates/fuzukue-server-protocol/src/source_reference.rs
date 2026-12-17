@@ -326,3 +326,6 @@ impl<'de> Deserialize<'de> for SourceReference {
         Self::checked(ReferenceV1::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
+
+/// Versioned references for selections in a saved artifact.
+pub mod versioned;

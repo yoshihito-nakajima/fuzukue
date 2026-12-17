@@ -1,6 +1,6 @@
 //! Persistent, thread-scoped work items.
 use super::Store;
-use anyhow::{ensure, Result};
+use anyhow::{Context, Result, ensure};
 use fuzukue_server_protocol::{LiteratureReviewTodo, MAX_LITERATURE_REVIEW_TODOS};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Serialize;
@@ -88,7 +88,9 @@ pub(super) fn migrate_derived_state(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_ready_to_close(tx: &Transaction<'_>, thread: &str, spec: &Value) -> Result<()> {
+pub(super) fn check_ready_to_close(
+    tx: &Transaction<'_>, thread: &str, spec: &Value, respect_draft_reservations: bool,
+) -> Result<()> {
     let Some(closes) = spec.get("closes") else { return Ok(()) };
     let ids: Vec<i64> = serde_json::from_value(closes.clone())?;
     let mut ready = tx.prepare_cached(
@@ -99,16 +101,16 @@ pub(super) fn check_ready_to_close(tx: &Transaction<'_>, thread: &str, spec: &Va
                 SELECT 1 FROM todo_worker_jobs link JOIN worker_jobs job ON job.id = link.job_id
                 WHERE link.todo_id = todo.id AND job.outcome IS NULL
             ))
-            AND (?3 OR NOT EXISTS (
+            AND (?3 OR NOT ?4 OR NOT EXISTS (
                 SELECT 1 FROM worker_job_drafts draft JOIN worker_jobs job ON job.id = draft.job_id
-                WHERE job.thread_id = todo.thread_id AND job.outcome IS NULL AND draft.start_origin IS NULL
+                WHERE job.thread_id = todo.thread_id AND job.outcome IS NULL AND NOT job.cancelled AND draft.start_origin IS NULL
                 AND (EXISTS (SELECT 1 FROM json_each(job.spec, '$.closes') WHERE value = todo.id)
                      OR EXISTS (SELECT 1 FROM json_each(job.spec, '$.refs') WHERE value = todo.id))
             ))
         )",
     )?;
     for id in ids {
-        ensure!(ready.query_row(params![thread, id, spec["allow_duplicate"] == true], |row| row.get::<_, bool>(0))?,
+        ensure!(ready.query_row(params![thread, id, spec["allow_duplicate"] == true, respect_draft_reservations], |row| row.get::<_, bool>(0))?,
             "TODO {id} is unavailable, waiting, closed, or already linked to unfinished work");
     }
     Ok(())
@@ -215,6 +217,11 @@ pub(super) fn finish_worker_links(
 }
 
 fn refresh_worker_evidence(tx: &Transaction<'_>, id: i64, may_close: bool) -> Result<bool> {
+    // A pending decision blocks completion even when the specification itself
+    // hasn't changed. Keep the report available for review in that case.
+    let may_close = may_close && !tx.query_row(
+        "SELECT waiting FROM thread_todos WHERE id = ?1", [id], |row| row.get::<_, bool>(0),
+    )?;
     let updated = tx.execute(
         "UPDATE thread_todos SET state = CASE WHEN ?2 THEN 'done' ELSE state END,
          evidence = (
@@ -600,34 +607,88 @@ impl Store {
 
     pub(crate) fn todo_spec(&self, thread: &str, id: i64, spec: &str, waiting: bool) -> Result<()> {
         ensure!(spec.len() <= 4096, "Specification must be at most 4096 bytes");
+        let spec = spec.trim();
         self.write(|tx| {
-            // A result against the old requirements must not complete a changed
-            // item. Keep its link and evidence for independent desk review.
+            let (previous, was_waiting): (String, bool) = tx.query_row(
+                "SELECT spec, waiting FROM thread_todos WHERE thread_id = ?1 AND id = ?2",
+                params![thread, id], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?.context("Unknown TODO in this thread")?;
+            if previous.trim() != spec {
+                // Retain the individual reports, including any that arrive later.
+                // Only the current revision contributes to an open item's evidence.
+                if invalidate_links(tx, id)? > 0 {
+                    refresh_worker_evidence(tx, id, false)?;
+                }
+                invalidate_drafts(tx, thread, id)?;
+            } else if was_waiting != waiting {
+                // A decision changes the authority to close, while the worker's
+                // report still applies to this specification.
+                tx.execute(
+                    "UPDATE todo_worker_jobs SET closes = 0 WHERE todo_id = ?1 AND closes
+                     AND EXISTS (SELECT 1 FROM worker_jobs WHERE id = job_id AND outcome IS NULL)",
+                    [id],
+                )?;
+            }
             tx.execute(
-                "UPDATE todo_worker_jobs SET closes = 0 WHERE todo_id = ?2 AND closes
-                 AND EXISTS (SELECT 1 FROM thread_todos WHERE thread_id = ?1 AND id = ?2
-                             AND (spec != ?3 OR waiting != ?4))
-                 AND EXISTS (SELECT 1 FROM worker_jobs WHERE id = job_id AND outcome IS NULL)",
-                params![thread, id, spec.trim(), waiting],
+                "UPDATE thread_todos SET spec = ?3, waiting = ?4 WHERE thread_id = ?1 AND id = ?2",
+                params![thread, id, spec, waiting],
             )?;
-            ensure!(tx.execute(
-                "UPDATE thread_todos SET spec=?3,waiting=?4 WHERE thread_id=?1 AND id=?2",
-                params![thread, id, spec.trim(), waiting],
-            )? == 1, "Unknown TODO in this thread");
             Ok(())
         })
     }
 
     pub(crate) fn todo_remove(&self, thread: &str, id: i64) -> Result<()> {
-        let conn = self.0.lock().unwrap();
-        ensure!(conn.execute("DELETE FROM thread_todos WHERE thread_id=?1 AND id=?2", params![thread,id])? == 1, "Unknown TODO in this thread");
-        Ok(())
+        self.write(|tx| {
+            ensure!(
+                tx.execute("DELETE FROM thread_todos WHERE thread_id = ?1 AND id = ?2", params![thread, id])? == 1,
+                "Unknown TODO in this thread"
+            );
+            // SQLite can reuse the deleted item's ID.
+            invalidate_drafts(tx, thread, id)
+        })
     }
 }
 
 fn validate_state(state: &str, evidence: Option<&str>) -> Result<()> {
     ensure!(matches!(state, "todo" | "done"), "Invalid TODO state");
     ensure!(state != "done" || evidence.is_some_and(|s| !s.trim().is_empty() && s.len() <= 4096), "Completion requires a short evidence note");
+    Ok(())
+}
+
+fn invalidate_links(tx: &Transaction<'_>, id: i64) -> Result<usize> {
+    Ok(tx.execute("UPDATE todo_worker_jobs SET eligible = 0 WHERE todo_id = ?1 AND eligible", [id])?)
+}
+
+// Drafts don't have links yet. Record the obsolete target in the local
+// checkpoint without changing the immutable request or creating an active link.
+fn invalidate_drafts(tx: &Transaction<'_>, thread: &str, id: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE worker_jobs AS job SET remote = json_set(coalesce(remote, '{}'), '$.stale_todo', ?2)
+         WHERE thread_id = ?1 AND outcome IS NULL AND NOT cancelled
+           AND EXISTS (SELECT 1 FROM worker_job_drafts WHERE job_id = job.id AND start_origin IS NULL)
+           AND (EXISTS (SELECT 1 FROM json_each(job.spec, '$.closes') WHERE value = ?2)
+             OR EXISTS (SELECT 1 FROM json_each(job.spec, '$.refs') WHERE value = ?2))",
+        params![thread, id],
+    )?;
+    Ok(())
+}
+
+pub(super) fn validate_draft(tx: &Transaction<'_>, thread: &str, spec: &str) -> Result<()> {
+    let mut stmt = tx.prepare(
+        "WITH targets(id) AS (
+             SELECT value FROM json_each(?2, '$.closes')
+             UNION SELECT value FROM json_each(?2, '$.refs')
+         )
+         SELECT targets.id, todo.state, todo.waiting FROM targets
+         LEFT JOIN thread_todos todo ON todo.id = targets.id AND todo.thread_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![thread, spec])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let state = row.get::<_, Option<String>>(1)?.with_context(|| format!("Unknown TODO {id} in this thread"))?;
+        ensure!(state != "done", "TODO {id} is already done");
+        ensure!(!row.get::<_, bool>(2)?, "TODO {id} is waiting for a decision");
+    }
     Ok(())
 }
 
@@ -638,7 +699,7 @@ fn set_state(tx: &Transaction<'_>, thread: &str, id: i64, state: &str, evidence:
             params![thread, id, state, evidence])? == 1,
         "Unknown TODO in this thread"
     );
-    tx.execute("UPDATE todo_worker_jobs SET eligible = 0 WHERE todo_id = ?1 AND eligible", [id])?;
+    invalidate_links(tx, id)?;
     Ok(())
 }
 

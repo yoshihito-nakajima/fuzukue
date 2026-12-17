@@ -2385,6 +2385,7 @@ dependencies = [
  "ttf-parser",
  "unicode-properties",
  "unicode-script",
+ "unicode-segmentation",
  "ureq",
  "url",
  "windows 0.62.2",

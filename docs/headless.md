@@ -91,7 +91,7 @@ Windows 実機では、隔離した接続先で Tab、Enter、矢印キー、Esc
 
 `FUZUKUE_SHOT_DIRECTORY_REVIEW=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、Mac の作業先の承認カードを `mac-directory-review.png` に保存します。架空のパスと作業先 ID を使い、承認・却下の両方が表示されるまで待ちます。実際の実行許可は変更しません。
 
-`FUZUKUE_SHOT_FOLLOWUPS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、架空の会話で進行中の作業と承認待ちの作業を `desk-activity.png` に、ツール実行中の送信待ち一覧を `desk-followups.png` に保存します。先頭のメッセージを開いた編集欄は `desk-followup-edit.png`、狭い画面での受付の承認待ちは `desk-approval.png` で確認できます。割り込み後も作業の一覧と停止対象が変わらず、通常幅と狭い画面で各行が重ならないことを検査します（`desk-steering.png`、`desk-steering-narrow.png`）。狭い画面で完了時の一覧の消去（`desk-complete-narrow.png`）と、次の作業の実行中、停止中、停止後の状態（`desk-running-narrow.png`、`desk-stopping-narrow.png`、`desk-stopped-narrow.png`）も確認します。承認と取り込み再試行の対象選択は `desk-batch-approval.png` と `desk-batch-integration.png` に保存します。プロバイダーには接続しません。
+`FUZUKUE_SHOT_FOLLOWUPS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、架空の会話で進行中の作業と承認待ちの作業を `desk-activity.png` に、ツール実行中の送信待ち一覧を `desk-followups.png` に保存します。先頭のメッセージを開いた編集欄は通常幅の `desk-followup-edit.png` と幅 420 px の `desk-followup-edit-narrow.png`、狭い画面での受付の承認待ちは `desk-approval.png` で確認できます。割り込み後も作業の一覧と停止対象が変わらず、通常幅と狭い画面で各行が重ならないことを検査します（`desk-steering.png`、`desk-steering-narrow.png`）。狭い画面で完了時の一覧の消去（`desk-complete-narrow.png`）と、次の作業の実行中、停止中、停止後の状態（`desk-running-narrow.png`、`desk-stopping-narrow.png`、`desk-stopped-narrow.png`）も確認します。承認と取り込み再試行の対象選択は `desk-batch-approval.png` と `desk-batch-integration.png` に保存します。未対応の接続先での送信抑止、編集をやめた後の表示、応答終了時の表示の消去も検査します。プロバイダーには接続しません。
 
 `FUZUKUE_SHOT_CONTEXT=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、架空の会話の使用率をタップし、手動圧縮のメニュー、処理中、失敗、圧縮後の使用率待ちを `context-menu.png`、`context-running.png`、`context-failed.png`、`context-awaiting.png` に保存します。選択前の送信抑止、履歴・TODO・下書きの保持、圧縮中と完了後の Dev の再起動保留理由も確認します。プロバイダーには接続しません。
 
@@ -101,17 +101,21 @@ Windows 実機では、隔離した接続先で Tab、Enter、矢印キー、Esc
 
 `FUZUKUE_SHOT_DEV_UPDATE=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、ZnO 専用の更新通知、下書きがある状態での保留、切り戻しの表示を `dev-update-available.png`、`dev-update-deferred.png`、`dev-update-rollback.png` に保存します。通知を閉じた後の再接続で再表示しないことも確かめます。同じシナリオで、ZnO の HEAD 更新要求、ビルド、両端末の保留理由、メニューを閉じた通知、HNO3 切替後の ZnO の保留、失敗、HNO3 の表示を `dev-head-{request,build,wait,banner,promoted,error,host}.png` に保存します。ZnO の接続待ちと、HNO3 での中継再起動待ち、再起動上限、端末確認の再試行中にローカル版へ切り替えられる状態は `dev-head-relay-{offline,wait,error,local}.png` に保存します。テスト用メタデータを使用し、ダウンロード・交換は行いません。
 
-`FUZUKUE_SHOT_CHAT_MARKDOWN=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、利用者の発言から返信の太字の途中までドラッグした画面を `chat-markdown-selection.png` に保存します。Ctrl+C の結果に空行と強調記号が含まれること、利用者の発言を全選択すると入力どおりにコピーできることも検査します。
+`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh tests/shots/user-markdown.json` は、送信直後の発言を幅 1280 px で `user-markdown.png` に、履歴から復元した発言を幅 480 px で `user-markdown-narrow.png` に保存します。吹き出し内の見出し、和欧間の空き、強調、改行、リスト、リンク、引用、数式とコードを確認します。どちらの幅でも、全選択で Markdown 原文を、コードのコピーボタンで字下げや空白を含むコードだけを取り出せることを検査します。
+
+`FUZUKUE_SHOT_CHAT_MARKDOWN=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、上記の画像に加え、利用者の発言から返信の太字の途中までドラッグした画面を `chat-markdown-selection.png` に保存します。Ctrl+C の結果に空行と強調記号が含まれることも検査します。
 
 同じシナリオで、Markdown の貼り付け、取り消し、やり直しの後に入力原文を照合します。太字の表示は `chat-input-bold.png`、太字の内側にカーソルを置いた編集状態は `chat-input-bold-edit.png`、コードブロックは `chat-input-code.png`、日本語の見出し、箇条書き、リンクは `chat-input-japanese.png` に保存します。送信待ちの編集欄は `FUZUKUE_SHOT_FOLLOWUPS=1` の `desk-followup-edit.png` で確認できます。Windows 実機では日本語 IME の候補ウィンドウが強調記号を表示した後もカーソルに追従することを確認します。
 
-`FUZUKUE_SHOT_CHAT_LINKS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、利用者の発言と分割受信した返信を幅 1280 px で、復元した会話を幅 480 px で表示します。`chat-links.png` と `chat-links-narrow.png` で、Markdown リンク、URL の折り返し、日本語の句読点の前で下線が終わることを確認できます。利用者の発言は Markdown の記号と空白を残します。
+和欧間の空きは、同じ下書きを幅 1280 px の `chat-input-spacing.png` と幅 420 px の `chat-input-spacing-narrow.png` で比較します。日本語と英数字、インライン数式の境界を確認し、コード内や入力済みの空白、折り返しの行頭に余分な空きがないことを確かめます。折り返しに応じた入力欄の高さと、全選択してコピーした原文も検査します。`scripts/shot.sh tests/shots/chat.json` では、送信された Markdown と承認を断った後の下書きを入力原文と照合します。
 
 `bash scripts/shot.sh tests/shots/chatlinks.json` では、架空の「庭 1.slides.json」を一覧で選ばずに開き、編集、別の資料と欠落時の保護、「資料」から同じリンクで「編集」に戻って取り消し、狭幅表示を検査します。「庭 1.study.md」は教材の操作列が出ることを確認します。
 
 Mac と Windows 実機では、隔離した接続先に [根拠付きのスライド](../tests/fixtures/study-reader/evidence.slides.json) と [教材](../tests/fixtures/study-reader/garden.study.md) を上記の名前で置き、通常幅と幅 420 px 程度のペインで同じ操作を確認します。Mac はクリックと ⌘Z、Windows はタッチと Ctrl+Z、150% 表示も試します。日本語の入力途中での再表示、読み込み中のリンク切り替え、権限のないリンクで編集中の内容が残ること、保存先の選択をキャンセルしてから別名保存しても原本が変わらないことを確認します。
 
-返信中の画像は代替テキストをリンクとして表示します。画像を囲むリンクがあるときはその宛先を開きます。架空の作業結果 `file:///…/target/job-sample/ja/comment-review.png`、絶対パスの `DELIVERY.md`、日本語と空白を含む PNG の `file:` URL、相対パスをクリックまたはタップし、右ペインを `chat-link-review.png`、`chat-link-delivery.png`、`chat-link-image.png`、`chat-link-relative.png` に保存します。存在しない画像と文書の案内は `chat-link-missing-image.png` と `chat-link-unavailable.png` で確認できます。
+`FUZUKUE_SHOT_CHAT_LINKS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、利用者の発言と分割受信した返信を幅 1280 px で、復元した会話を幅 480 px で表示します。`chat-links.png` と `chat-links-narrow.png` で、Markdown リンクのラベル、URL の折り返し、日本語の句読点の前で下線が終わることを確認できます。
+
+発言と返信の Markdown 画像は自動で読み込まず、代替テキストをリンクとして表示します。画像を囲むリンクがあるときはその宛先を開きます。架空の作業結果 `file:///…/target/job-sample/ja/comment-review.png`、絶対パスの `DELIVERY.md`、日本語と空白を含む PNG の `file:` URL、相対パスをクリックまたはタップし、右ペインを `chat-link-review.png`、`chat-link-delivery.png`、`chat-link-image.png`、`chat-link-relative.png` に保存します。存在しない画像と文書の案内は `chat-link-missing-image.png` と `chat-link-unavailable.png` で確認できます。
 
 HTTP と HTTPS は隔離した PATH の `xdg-open` に渡った引数を検査します。実際のブラウザーは起動しません。コード内の URL、右クリック、ボタンを離すだけの操作、ドラッグ選択、タッチスクロールで開かないことを検査します。選択中の画面を `chat-link-selection.png` に撮影し、コピーした Markdown の宛先と選択後のタップも検査します。未対応のリンクとブラウザー起動失敗の案内は `chat-link-unsupported.png` と `chat-link-browser-error.png` で確認できます。Windows 実機では既定ブラウザーの起動、タッチの長押し、複数環境の選択、別端末からの認証接続で同じホストのファイルが表示されることを確認します。
 
@@ -172,11 +176,15 @@ HTTP と HTTPS は隔離した PATH の `xdg-open` に渡った引数を検査�
 
 `scripts/shot.sh tests/shots/paper.json` では長い原稿をファイルタブから開き、`abstract` が `\maketitle` より前にある場合の表題、著者、要旨、節番号をダーク表示で撮影します。先頭が `paper-abstract-top.png`、右端のつまみをドラッグした後が `paper-abstract-dragged.png`、ライト表示で末尾に移動した状態が `paper-abstract-light.png` です。ホイールと Page Down での移動、フォーカスとカーソルの保持、要旨の編集と取り消し、表題の保存結果を検査します。ソースで `\maketitle` を要旨の前に移し、原稿に戻った状態が `paper-title-first.png` です。
 
+同じシナリオで、本文にカーソルを置いた `paper-percent-light.png` と、コメント内に置いた `paper-percent-dark.png` を撮影します。行頭や本文の後の `%` から行末までが本文と異なる色で読めること、`\%`、`\verb` と `verbatim` 内の `%` にコメント色が付かないことを確認します。冒頭のコメントを選択してコピーし、`%` を含む原文と照合します。書き換え、取り消しとやり直しを経て保存し、ディスク上と再オープン後の原稿を期待するバイト列と照合します。幅 420 px の `paper-percent-narrow.png` では保存したコメントと長い行の折り返しを確認できます。
+
 数式の置換に日本語を含む分数を使う場合は `scripts/shot.sh tests/shots/sudare-japanese-editor.json`、行列なら `scripts/shot.sh tests/shots/sudare-structural-edit.json` を実行します。置換直後の画面は `paper-editor-replacement.png` です。
 
 `--fuzukue-client-editor` シナリオの最後で [Beamer 編集](beamer.md) も検証します。使い捨ての slides.tex で段落の移動と交換、項目の移動、既存の自由配置と変換した段落のドラッグ、取り消しとやり直し、ページ順変更、保存と再オープンを行います。出力は `beamer-slides.png`、`beamer-move.png`、`beamer-swap.png`、`beamer-positioned.png`、`beamer-reopened.png` です。Windows 実機ではスワイプと長押しドラッグの区別、ペン操作、IME の確定位置も確認します。
 
 `FUZUKUE_SHOT_CITATIONS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client-editor <出力先>` は引用検索と挿入、診断、引用箇所への移動を検証します。複数キーのうちカーソル位置のキーから主原稿へ移動した後、検索結果の件数（`citation-counts.png`）をクリックしてファイル別の一覧（`citation-locations.png`）を開きます。「文献の主張と対応群」を開き、架空の文献と校合ストアから読み込んだ主張、版の候補、査読者不明の来歴と対応群を `citation-literature.png` に保存します。引用箇所へ戻り、読み込み先の章で該当キーを選択した画面を `citation-jump.png` に保存します。
+
+同じシナリオの「要確認」では、版の表記の一致・不一致（`citation-review.png`）、依存する主張と版の情報不足（`citation-review-claim.png`）、反証に使った文献の引用先（`citation-review-related.png`）を確認します。反証の出典だけを別の版に変更すると、古い一覧から手法のカードへ移動できないことも検査します。
 
 Toryo の Linux テストで出力先を省略した場合、エディタのシナリオは終了後も画像を確認できるよう、共有ビルド領域の `/build/target/editor-shots.XXXXXXXX/` に撮影します。同じ条件で `--fuzukue-client` のフィクスチャは `/build/target/client-shots.XXXXXXXX/` に保存します。実際のディレクトリ名は実行ごとに標準出力に表示されます。
 

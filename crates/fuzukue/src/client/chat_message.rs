@@ -1,6 +1,5 @@
 use fuzukue_i18n::{FluentArgs, Locale};
 use gpui_kit::{
-    base::SelectableText,
     component::{h_flex, menu::{ContextMenuExt as _, PopupMenuItem}, v_flex},
     div,
     prelude::*,
@@ -20,11 +19,7 @@ pub(super) fn source(
     // Row indices are recycled when paging or switching tabs. Keep the
     // selection tied to the actual event and outside the file controls.
     let id = format!("source-{thread}-{cursor}");
-    let run = if text.contains("://") || text.contains('[') {
-        super::chat_reply::user(id, text.clone(), client, cx).into_any_element()
-    } else {
-        SelectableText::verbatim(id, text.clone()).document_order(cursor).into_any_element()
-    };
+    let run = super::chat_reply::user(id, index, text.clone(), locale.text("chat-copy-code"), client, cx);
     div()
         .id(format!("conversation-user-{index}"))
         .min_w_0()
@@ -218,58 +213,78 @@ mod tests {
     fn chat_followup_user_selection_and_copy_keep_exact_markdown() {
         let chat = start();
         assert_eq!(chat.lines[0].text, MARKDOWN);
+        #[cfg(target_os = "macos")]
+        {
+            let cx = gpui_kit::TestAppContext::single();
+            let handle = cx.update(open_source);
+            cx.run_until_parked();
+            cx.update(|cx| check_source_selection(handle, cx));
+        }
+        #[cfg(not(target_os = "macos"))]
         crate::test_app::headless()
             .with_assets(gpui_kit::assets::Assets)
             .run(|cx| {
-                gpui_kit::init(cx);
-                let (handle, _view) = gpui_kit::open_window(
-                    WindowOptions {
-                        show: false,
-                        ..Default::default()
-                    },
-                    cx,
-                    |_, cx| cx.new(|_| SourceView),
-                )
-                .unwrap();
-                cx.update_window(handle.into(), |_, window, cx| {
-                    window.draw(cx).clear(cx);
-                    window.dispatch_event(
-                        PlatformInput::MouseDown(MouseDownEvent {
-                            position: point(px(1.), px(8.)),
-                            button: MouseButton::Left,
-                            click_count: 1,
-                            ..Default::default()
-                        }),
-                        cx,
-                    );
-                    let end = point(px(260.), px(8.));
-                    window.dispatch_event(
-                        PlatformInput::MouseMove(MouseMoveEvent {
-                            position: end,
-                            pressed_button: Some(MouseButton::Left),
-                            ..Default::default()
-                        }),
-                        cx,
-                    );
-                    window.dispatch_event(
-                        PlatformInput::MouseUp(MouseUpEvent {
-                            position: end,
-                            button: MouseButton::Left,
-                            click_count: 1,
-                            ..Default::default()
-                        }),
-                        cx,
-                    );
-                    window.draw(cx).clear(cx);
-                    let range = TextSelection::clipboard_text(window, cx);
-                    assert_eq!(range.trim_end_matches('\n'), "  **日本語**  ");
-                    assert_eq!(range, TextSelection::selected_text(window, cx));
-                })
-                .unwrap();
+                let handle = open_source(cx);
+                check_source_selection(handle, cx);
                 cx.spawn(async move |cx| {
                     cx.update(|cx| cx.quit());
                 })
                 .detach();
             });
+    }
+
+    fn open_source(cx: &mut gpui_kit::App) -> gpui_kit::AnyWindowHandle {
+        gpui_kit::init(cx);
+        let (handle, _) = gpui_kit::open_window(
+            WindowOptions { show: false, ..Default::default() },
+            cx,
+            |_, cx| cx.new(|_| SourceView),
+        )
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+        handle.into()
+    }
+
+    fn check_source_selection(handle: gpui_kit::AnyWindowHandle, cx: &mut gpui_kit::App) {
+        cx.update_window(handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position: point(px(1.), px(8.)),
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            let end = point(px(260.), px(8.));
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: end,
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position: end,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+            let range = TextSelection::clipboard_text(window, cx);
+            assert_eq!(range.trim(), "**日本語**");
+            assert_eq!(range, TextSelection::selected_text(window, cx));
+
+            let focus = window.focused(cx).expect("Selection should focus the message");
+            focus.dispatch_action(&gpui_kit::base::input::SelectAll, window, cx);
+            window.draw(cx).clear(cx);
+            assert_eq!(TextSelection::clipboard_text(window, cx), MARKDOWN);
+        })
+        .unwrap();
     }
 }
