@@ -57,9 +57,27 @@ JSON の `routes` はこの順で、経路ごとの `total`、`returned`、`trun
 
 閲覧・引用・翻訳・図表転載・配布の許諾とその根拠を個別に確認します。原文と訳の収録は確認済みの根拠と明示的な収録許諾（`rights: permitted`、権利根拠を示す `rights_note`）がそろった範囲に限ります。論旨がまとまる段落群で原文と忠実な訳を対応させ、数値・限定・留保を保ちます。訳注と自分の解説は分けます。許諾が不明なら出典と確認状況を残し、原文・訳・図表の収録を控えます。
 
-## 報告書とローカル保存
+## 報告書の三つの問い
 
-問い01には自分の言葉で答えます。先行実験で何を対象に何をいつ投与し、作用・分化にどんな影響があったかを PMID と図番号で示し、今回との共通点と相違点を述べます。薬剤が経路のどこに作用し、増殖期の処理で何を介してどの mRNA の増減を予想したか、その根拠と限界を述べます。根拠が同じ比較でそろわなければ予想を保留します。スライドを依頼された場合は 1 点 1 枚を目安にします。
+`report.answers` を使うと第7講に問い01〜03がそろいます。旧 v1 には `"answers": {}` を `report` の中に追加できます。省略した項目は未確認のままです。確認した事実、予想、考察を自分の言葉で分け、原文・対訳・講義メモを回答欄に移しません。解析ファイルや画像の探索・取り込みは行いません。
+
+### 問い01　先行実験と今回への予想
+
+主論文の PMID・DOI と Figure・パネル・Methods を示し、同じ比較で確認した標的活性、下流応答、分化の測定を区別します。上記のモデル・試薬・培養・時系列の各条件には `current.citations` と `experiments[].conditions.citations` で個別に出典を付けます。`field` は該当項目、`source` は今回の記録名または文献実験の確認済み直接根拠 ID、`locator` はその項目を読んだ箇所です。製品の表示を論文の供給元に転記しません。
+
+`answers.paper` の `experiment` に先行実験、`comparison` に今回との共通点・相違点、`mediator` に増殖期の処理から転写に至る仲介因子の仮説を書きます。各項目は `{"status":"observed","value":{"text":"自分の説明","evidence":["根拠ID"]}}` の形です。`report.links` の経路と、`report.mrna` の遺伝子・増減方向・根拠を対応させます。標的の活性変化だけから mRNA の方向を決めません。根拠が同じ比較でそろわなければ予想を保留します。
+
+### 問い02　今回の結果は評価できるか
+
+`answers.observations` に試験 ID（`test_id`）、解析元（`analysis_source`）、プレート（`plate`）を記録します。今回観察した密度（`density`）、細胞死（`death`）、`myog`、`mhc`、`g`、`d` はそれぞれ `value.text` と `value.locator` で追えるようにします。密度・細胞死の影響を踏まえ、評価の可否（`evaluability`）とその理由・判定箇所を示します。G・D の意味や測定対象は記号から補いません。
+
+未確認は `not_checked`、対象外は `not_applicable`。確認範囲に記載なし（`unreported`）、データなし（`no_data`）、一覧に非掲載（`unlisted`）、有意差なし（`not_significant`、NS）、未測定と明記（`not_measured`）には、観察欄で `value` を省いて `locator` を付けます。非掲載から未測定や NS を推定せず、NS を変化なしと読み替えません。
+
+### 問い03　予想との照合と残る説明
+
+`answers.discussion.g` と `d` で照合先の予想（`mrna` または `phenotype`）と理由を別々に指定します。問い02で同じ対象の方向を確認できた場合に限り、観察欄の `outcome` と `direction` を明記します。予想と観察の一致・不一致と、因果関係の判断を分けます。増殖（`growth`）、密度（`density`）、ストレス（`stress`）、他の標的（`other_targets`）を介する間接効果、説明を切り分ける手掛かり（`distinguishers`）、未解決の点（`unknowns`）を問い01と同じ出典付きの書式で書きます。問い02の参照は `observations.g` などとします。追加の確認案を実測として扱いません。
+
+## ローカル保存
 
 次のサブコマンドを `fuzukue-server research-harness literature --root DIR` に続けます。単体版は `fuzukue-cards --root DIR literature` に続けます。
 
@@ -69,6 +87,6 @@ inhibitor plan NAME
 inhibitor save NAME --confirm SHA256
 ```
 
-`init` で作った `inhibitors/NAME.json` に確認内容を記入します。リポジトリ内の入力仕様は `docs/inhibitor-case.md` にあり、`tests/fixtures/inhibitor-case/inhibitors/lecture.json` は主論文選定と図表を読む合成例、同じディレクトリの `demo.json` は適用を保留する合成例です。
+`init` で作った `inhibitors/NAME.json` に確認内容を記入します。リポジトリ内の入力仕様は `docs/inhibitor-case.md`、三問の合成例は `docs/examples/inhibitor-case/inhibitors/answers.json` です。旧 v1 の `tests/fixtures/inhibitor-case/inhibitors/lecture.json` は主論文選定と図表を読む合成例、同じディレクトリの `demo.json` は適用を保留する合成例です。
 
-`plan` の `selection.primary` と `readiness` を個別に確認します。出力は第0講〜第7講です。第1講（`01_製品情報`）に製品情報を置き、第2講（Background）と第3講（Citations）では掲載欄を分けます。第7講（`07_報告書の論点整理`）は提示された問い01だけを扱い、未提示の問い02・03を補いません。保存の許可と対象版を確認し、同じ計画の確認値で `save` を実行します。出力は `collections/NAME/SHA256/` にまとまり、`NAME.study.md` を含みます。
+`plan` の主比較 `selection.primary`、予想の `readiness`、三問の各項目の `answer_status` を個別に確認します。出力は第0講〜第7講です。第1講（`01_製品情報`）に製品情報を置き、第2講（Background）と第3講（Citations）では掲載欄を分けます。保存の許可と対象版を確認し、同じ計画の確認値で `save` を実行します。第7講（`07_報告書の論点整理/README.md`）と `NAME.study.md` は `collections/NAME/SHA256/` にまとまります。スライドを依頼された場合は 1 点 1 枚を目安にします。

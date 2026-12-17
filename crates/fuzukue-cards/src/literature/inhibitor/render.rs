@@ -7,6 +7,7 @@ use serde::Serialize;
 use super::super::evidence::{
     markdown, present, ComparisonRow, ComparisonRows, ComparisonValue, Reading, Relation,
 };
+use super::answers::AnswerReport;
 use super::assessment::{experiment, Assessment, Gap};
 use super::model::*;
 use super::selection::Primary;
@@ -62,6 +63,7 @@ pub(super) fn files(
     case: &Case,
     index: &EvidenceIndex<'_>,
     assessment: &Assessment<'_>,
+    answers: Option<&AnswerReport>,
 ) -> Result<BTreeMap<String, String>> {
     let bodies = [
         current(case, &assessment.current),
@@ -71,7 +73,7 @@ pub(super) fn files(
         overview(case, Role::Basic, assessment),
         comparison(case, assessment),
         mechanism(case, index, assessment),
-        report(case, index, assessment),
+        report(case, index, assessment, answers),
     ];
     let evidence_sections = case
         .sources
@@ -208,6 +210,9 @@ fn current(case: &Case, rows: &ComparisonRows<'_>) -> String {
             body.push('\n');
         }
         write!(body, "{}：{}", row.label, show_condition(row)).unwrap();
+        if let Some(citation) = case.current.citation(row.key) {
+            write!(body, " {citation}").unwrap();
+        }
     }
     write!(
         body,
@@ -938,7 +943,12 @@ fn mrna_gap(
     }
 }
 
-fn report(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>) -> String {
+fn report(
+    case: &Case,
+    index: &EvidenceIndex<'_>,
+    assessment: &Assessment<'_>,
+    answers: Option<&AnswerReport>,
+) -> String {
     let mut body = format!("報告書 01　{}", case.title);
     for (label, id) in [("試料 ID", &case.sample_id), ("実験ラン ID", &case.run_id)] {
         if let Some(id) = present(id) {
@@ -946,7 +956,12 @@ fn report(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>) -
         }
     }
     write!(body, "\n\n要点\n{}", briefing(case, assessment)).unwrap();
-    write!(body, "\n\n今回の処置\n{}", treatment(&assessment.current)).unwrap();
+    write!(
+        body,
+        "\n\n今回の処置\n{}",
+        treatment(&assessment.current, answers.map(|_| &case.current))
+    )
+    .unwrap();
     write!(
         body,
         "\n{}\n\n{}",
@@ -966,7 +981,7 @@ fn report(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>) -
             exp.title,
             attribution(source),
             evidence.location.display(),
-            treatment(&comparison.rows)
+            treatment(&comparison.rows, answers.map(|_| &exp.conditions))
         )
         .unwrap();
         write!(body, "\n先行実験では、{}", addition(&exp.conditions)).unwrap();
@@ -1110,9 +1125,17 @@ fn report(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>) -
     } else {
         body.push_str("\n各接続の資料・評価は 06 を参照。");
     }
-    if assessment.gaps.is_empty() {
+    if let Some(answers) = answers {
+        write!(
+            body,
+            "\n\n{}\n\n{}\n\n{}",
+            answers.paper, answers.observations, answers.discussion
+        )
+        .unwrap();
+    }
+    if assessment.gaps.is_empty() && answers.is_none() {
         body.push_str("\n\n入力上の不足・適用上の注意は検出されなかった。");
-    } else {
+    } else if !assessment.gaps.is_empty() {
         body.push_str("\n\n不足情報と適用上の注意");
         let mut by_scope = BTreeMap::<&str, Vec<&Gap>>::new();
         for gap in &assessment.gaps {
@@ -1149,7 +1172,26 @@ fn addition(conditions: &Conditions) -> String {
     }
 }
 
-fn treatment(rows: &ComparisonRows<'_>) -> String {
+fn treatment(rows: &ComparisonRows<'_>, detailed: Option<&Conditions>) -> String {
+    if let Some(conditions) = detailed {
+        let mut body = String::new();
+        for row in rows.iter() {
+            write!(body, "{}　{}", row.label, show_condition_value(row)).unwrap();
+            if let Some(citation) = conditions.citation(row.key) {
+                write!(body, " {citation}").unwrap();
+            } else if row.reading.observed().is_some() {
+                body.push_str(" ［項目の出典未確認］");
+            }
+            body.push('\n');
+        }
+        write!(
+            body,
+            "刺激との前後関係　{}",
+            conditions.relative_to_stimulus()
+        )
+        .unwrap();
+        return body;
+    }
     let keys = [
         "drug",
         "medium",

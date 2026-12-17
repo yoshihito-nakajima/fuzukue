@@ -1075,3 +1075,376 @@ fn inhibitor_case_background_preference_and_eligibility() {
     assert!(has_gap(&fallback, "listing_unconfirmed"));
     assert_eq!(fallback["readiness"]["mrna"], false);
 }
+
+fn answers() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../docs/examples/inhibitor-case/inhibitors/answers.json"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn inhibitor_case_three_answers_share_auditable_evidence_in_both_formats() {
+    let root = case_root();
+    let mut v = answers();
+    put(root.path(), &v);
+    let ready = plan(root.path());
+    assert_eq!(ready, plan(root.path()));
+    assert_eq!(ready["readiness"], json!({"mrna":true,"phenotype":true}));
+    let status = &ready["answer_status"];
+    assert_eq!(status["paper.citations.supplier"], "cited");
+    assert_eq!(status["current.citations.supplier"], "cited");
+    assert_eq!(status["paper.mediator"], "observed");
+    assert_eq!(status["discussion.g"], "compared");
+    assert_eq!(status["discussion.d"], "compared");
+    assert!(!ready.to_string().contains("SYNTHETIC-TEST"));
+    let out = save(root.path(), &ready);
+    let data = study(&out);
+    let lecture = data["sections"][7]["lecture"].as_str().unwrap();
+    let report = fs::read_to_string(out.join(STAGES[7]).join("README.md")).unwrap();
+    assert!(report.contains(&evidence::markdown(lecture)));
+    let (paper, rest) = lecture.split_once("報告書 02").unwrap();
+    let (obs, discussion) = rest.split_once("報告書 03").unwrap();
+    for phrase in [
+        "報告書 01",
+        "PMID 000000000",
+        "DOI 10.0000/fictional",
+        "Figure イ（パネル A）",
+        "Methods 架空の方法表",
+        "架空種ララ",
+        "架空の芽組織",
+        "初代細胞",
+        "架空工房",
+        "架空液 S",
+        "架空の濃さ 青",
+        "架空の濃さ 緑",
+        "架空培地ロ",
+        "架空血清イ",
+        "架空密度",
+        "架空液群",
+        "増殖中",
+        "-2 分（刺激を 0 分とした添加時刻）",
+        "曝露時間（長さ）　3 分",
+        "洗浄・除去時刻　+1 分",
+        "播き直し時刻　+2 分",
+        "Q の活性が低かった",
+        "下流の架空信号 R",
+        "芽の形の指標が低かった",
+        "今回との共通点・相違点",
+        "R を介して X",
+        "X の mRNA：減少方向",
+    ] {
+        assert!(paper.contains(phrase), "{phrase}");
+    }
+    let comparison = data["sections"][5]["lecture"].as_str().unwrap();
+    for line in [paper, comparison] {
+        let supplier = line
+            .lines()
+            .filter(|s| s.starts_with("供給元"))
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(supplier.contains("［模擬記録／票試薬欄2］"));
+        assert!(supplier.contains("［activity／方法試薬欄2］"));
+        assert!(!supplier.contains("方法試薬欄3"));
+    }
+    for phrase in [
+        "SYNTHETIC-TEST",
+        "架空集計表ロ",
+        "架空プレート甲",
+        "欄1 密度",
+        "欄2 死細胞",
+        "評価可",
+        "欄3 判定",
+        "欄4 Myog",
+        "欄5 MHC",
+        "欄6 G",
+        "欄7 D",
+    ] {
+        assert!(obs.contains(phrase), "{phrase}");
+    }
+    for phrase in [
+        "観察は減少方向 ［欄6 G］。方向が一致",
+        "観察は増加方向 ［欄7 D］。方向が異なる",
+        "直接作用とは断定できない",
+        "増殖の差",
+        "密度の範囲内",
+        "ストレスの有無",
+        "Q 以外",
+        "同じ密度の記録",
+        "今回の R の寄与は未解決",
+    ] {
+        assert!(discussion.contains(phrase), "{phrase}");
+    }
+    v["report"]["answers"]["observations"]["plate"]["value"] = json!("別の合成プレート");
+    put(root.path(), &v);
+    assert!(failed(run(
+        root.path(),
+        &["save", "demo", "--confirm", token(&ready)]
+    ))
+    .contains("stale"));
+}
+
+#[test]
+fn inhibitor_case_partial_answers_distinguish_absence_ns_and_not_measured() {
+    let root = case_root();
+    success(run(root.path(), &["init", "demo"]));
+    let mut v: Value =
+        serde_json::from_slice(&fs::read(root.path().join("inhibitors/demo.json")).unwrap())
+            .unwrap();
+    let blank = plan(root.path());
+    for key in [
+        "paper.mediator",
+        "paper.doi",
+        "observations.test_id",
+        "observations.g",
+        "discussion.d",
+    ] {
+        assert_eq!(blank["answer_status"][key], "not_checked", "{key}");
+    }
+    v["report"]["answers"] = json!({
+        "observations":{
+            "density":{"status":"no_data","locator":"架空欄1"},
+            "death":{"status":"unreported","locator":"架空欄2"},
+            "myog":{"status":"unlisted","locator":"架空欄3"},
+            "mhc":{"status":"not_measured","locator":"架空欄4"},
+            "g":{"status":"not_significant","locator":"架空欄5"},
+            "d":{"status":"not_applicable"}
+        },
+        "discussion":{"g":{"status":"observed","value":{"prediction":"mrna","reasoning":"UNSUPPORTED"}}}
+    });
+    put(root.path(), &v);
+    let held = plan(root.path());
+    let status = &held["answer_status"];
+    assert_eq!(status["observations.g"], "not_significant");
+    assert_eq!(status["observations.myog"], "unlisted");
+    assert_eq!(status["observations.mhc"], "not_measured");
+    assert_eq!(status["observations.density"], "no_data");
+    assert_eq!(status["discussion.g"], "held");
+    let data = study(&save(root.path(), &held));
+    let text = data["sections"][7]["lecture"].as_str().unwrap();
+    for phrase in [
+        "PMID　未確認",
+        "DOI　未確認",
+        "標的活性　直接測定は未確認",
+        "細胞密度　データなし ［架空欄1］",
+        "細胞死　確認範囲に記載なし ［架空欄2］",
+        "Myog　確認した一覧に掲載なし ［架空欄3］",
+        "MHC　未測定と明記 ［架空欄4］",
+        "G　NS（有意差なし） ［架空欄5］",
+        "D　該当なし",
+        "試験 ID　未確認",
+        "評価の可否（入力者の判断）　未確認",
+        "G（問い02）　保留",
+    ] {
+        assert!(text.contains(phrase), "{phrase}");
+    }
+    assert!(!text.contains("UNSUPPORTED"));
+    put(root.path(), &lecture());
+    let old = plan(root.path());
+    assert!(old.get("answer_status").is_none());
+    assert!(!study(&save(root.path(), &old))["sections"][7]["lecture"]
+        .as_str()
+        .unwrap()
+        .contains("報告書 02"));
+}
+
+#[test]
+fn inhibitor_case_answer_gates_apply_to_each_observation_and_prediction() {
+    let root = case_root();
+    for (field, value, d_compared) in [
+        (
+            "/observations/g",
+            json!({"status":"not_significant","locator":"合成欄"}),
+            true,
+        ),
+        (
+            "/observations/g",
+            json!({"status":"unlisted","locator":"合成表"}),
+            true,
+        ),
+        ("/observations/g/outcome", json!("別の項目"), true),
+        ("/observations/g/direction", json!("uncertain"), true),
+        ("/discussion/g/value/prediction", json!("phenotype"), true),
+        (
+            "/observations/plate",
+            json!({"status":"not_checked"}),
+            false,
+        ),
+        (
+            "/observations/evaluability/value/evaluable",
+            json!(false),
+            false,
+        ),
+        ("/paper/mediator/value/evidence", json!(["activity"]), false),
+    ] {
+        let mut v = answers();
+        let form = &mut v["report"]["answers"];
+        *form.pointer_mut(field).unwrap() = value;
+        form["discussion"]["g"]["value"]["reasoning"] = json!("UNSUPPORTED");
+        put(root.path(), &v);
+        let held = plan(root.path());
+        assert_eq!(held["answer_status"]["discussion.g"], "held", "{field}");
+        assert_eq!(
+            held["answer_status"]["discussion.d"] == "compared",
+            d_compared,
+            "{field}"
+        );
+        let data = study(&save(root.path(), &held));
+        assert!(!data.to_string().contains("UNSUPPORTED"));
+    }
+    let mut v = answers();
+    v["current"]["cell_model"]["value"] = json!("合成細胞株");
+    v["report"]["answers"]["paper"]["mediator"]["value"]["text"] = json!("UNSUPPORTED");
+    put(root.path(), &v);
+    let held = plan(root.path());
+    assert_eq!(held["readiness"]["mrna"], false);
+    assert_eq!(held["answer_status"]["paper.mediator"], "held");
+    assert_eq!(held["answer_status"]["discussion.d"], "held");
+    let data = study(&save(root.path(), &held));
+    let report = data["sections"][7]["lecture"].as_str().unwrap();
+    assert!(report.contains("合成細胞株") && report.contains("初代細胞"));
+    assert!(!data.to_string().contains("UNSUPPORTED"));
+}
+
+#[test]
+fn inhibitor_case_answers_reject_untraceable_fields_and_contradictory_states() {
+    let root = case_root();
+    for (path, value) in [
+        ("/current/citations/0/field", json!("typo")),
+        ("/current/citations/0/field", json!("drug")),
+        ("/current/citations/0/locator", json!("")),
+        (
+            "/sources/1/experiments/0/conditions/citations/0/source",
+            json!("label"),
+        ),
+        ("/sources/1/evidence/0/verified", json!(false)),
+        ("/sources/1/evidence/0/comparison/minute", json!(4)),
+        (
+            "/report/answers/paper/comparison/value/evidence",
+            json!(["missing"]),
+        ),
+        (
+            "/report/answers/paper/mediator/value/evidence",
+            json!(["observations.d"]),
+        ),
+        (
+            "/report/answers/discussion/growth/value/evidence",
+            json!([]),
+        ),
+        (
+            "/report/answers/discussion/density/value/evidence",
+            json!(["observations.typo"]),
+        ),
+        (
+            "/report/answers/discussion/stress/value/evidence",
+            json!(["shape", "shape"]),
+        ),
+        (
+            "/report/answers/observations/death",
+            json!({"status":"no_data","value":"HIDDEN","locator":"A"}),
+        ),
+        (
+            "/report/answers/observations/g",
+            json!({"status":"unlisted"}),
+        ),
+        (
+            "/report/answers/observations/d",
+            json!({"status":"not_checked","direction":"increase"}),
+        ),
+        ("/report/answers/observations/g/outcome", Value::Null),
+        (
+            "/report/answers/observations/g/value",
+            json!(["HIDDEN", "A"]),
+        ),
+        (
+            "/report/answers/observations/d/value/locator",
+            json!("<script>HIDDEN</script>"),
+        ),
+        (
+            "/report/answers/observations/evaluability/value/locator",
+            json!(" "),
+        ),
+        (
+            "/report/answers/observations/test_id/value",
+            json!("HIDDEN\nX"),
+        ),
+    ] {
+        let mut v = answers();
+        *v.pointer_mut(path).unwrap() = value;
+        put(root.path(), &v);
+        assert!(
+            !failed(run(root.path(), &["plan", "demo"])).contains("HIDDEN"),
+            "{path}"
+        );
+    }
+    assert!(!root.path().join("collections").exists());
+}
+
+#[test]
+fn inhibitor_case_answers_keep_permissions_and_claims_separate() {
+    let root = case_root();
+    let mut v = answers();
+    v["sources"][0]["evidence"][0]["verified"] = json!(false);
+    v["product"]["claims"][0]["statement"] = json!("HIDDEN_LABEL");
+    let paper = &mut v["sources"][1];
+    paper["evidence"][0]["blocks"] =
+        json!([{"original":"HIDDEN_RAW","translation":"HIDDEN_TRANSLATION"}]);
+    paper["evidence"][0]["lecture_notes"] = json!("HIDDEN_NOTES");
+    paper["evidence"][2]["verified"] = json!(false);
+    paper["evidence"][2]["summary"] = json!("HIDDEN_SUMMARY");
+    v["report"]["links"][2]["strength"] = json!("indirect");
+    v["report"]["answers"]["paper"]["experiment"]["value"] =
+        json!({"text":"HIDDEN_CLAIM","evidence":["activity","label"]});
+    v["report"]["answers"]["discussion"]["stress"]["value"] =
+        json!({"text":"HIDDEN_STRESS","evidence":["message"]});
+    v["report"]["answers"]["discussion"]["d"]["value"]["reasoning"] = json!("HIDDEN_REASON");
+    put(root.path(), &v);
+    let held = plan(root.path());
+    assert!(has_gap(&held, "label_evidence_unverified"));
+    for key in [
+        "paper.experiment",
+        "paper.mediator",
+        "discussion.stress",
+        "discussion.d",
+    ] {
+        assert_eq!(held["answer_status"][key], "held", "{key}");
+    }
+    let out = save(root.path(), &held);
+    for file in held["files"].as_array().unwrap() {
+        assert!(
+            !fs::read_to_string(out.join(file["path"].as_str().unwrap()))
+                .unwrap()
+                .contains("HIDDEN")
+        );
+    }
+}
+
+#[test]
+fn inhibitor_case_unlisted_is_a_limit_and_g_d_have_no_implicit_endpoint() {
+    let root = case_root();
+    let mut v = answers();
+    let form = &mut v["report"]["answers"];
+    form["observations"]["g"] = json!({"status":"unlisted","locator":"架空の一覧"});
+    form["discussion"]["growth"]["value"]["text"] = json!("HIDDEN_EFFECT");
+    form["discussion"]["unknowns"]["value"] = json!({
+        "text":"一覧だけでは G の測定有無は不明。", "evidence":["observations.g"]
+    });
+    form["observations"]["d"]["outcome"] = json!("芽の形の指標");
+    form["discussion"]["d"]["value"]["prediction"] = json!("phenotype");
+    v["current"]["citations"].as_array_mut().unwrap().remove(0);
+    put(root.path(), &v);
+    let first = plan(root.path());
+    let status = &first["answer_status"];
+    assert_eq!(status["current.citations.species"], "not_checked");
+    assert_eq!(status["paper.citations.species"], "cited");
+    assert_eq!(status["discussion.growth"], "held");
+    assert_eq!(status["discussion.unknowns"], "observed");
+    assert_eq!(status["discussion.g"], "held");
+    assert_eq!(status["discussion.d"], "compared");
+    let data = study(&save(root.path(), &first));
+    let report = data["sections"][7]["lecture"].as_str().unwrap();
+    assert!(report.contains("架空種ララ ［項目の出典未確認］"));
+    assert!(report.contains("一覧だけでは G の測定有無は不明。"));
+    assert!(report.contains("D（問い02）　分化の表現型／芽の形の指標"));
+    assert!(!data.to_string().contains("HIDDEN_EFFECT"));
+}

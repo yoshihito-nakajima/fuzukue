@@ -1,8 +1,21 @@
-# 阻害剤 1 製品の比較と報告書 01
+# 阻害剤 1 製品の比較と報告書 01〜03
+
+第7講の三問を通して読むには、[三問を記入した合成例 answers.json](examples/inhibitor-case/inhibitors/answers.json) を使います。架空の文献と模擬記録だけで、先行実験に基づく予想、今回の観察、予想との照合を分けて追えます。G と D の指すものは定義していません。この例では両方に同じ架空の対象を明記し、片方は予想と同方向、もう片方は逆方向にしています。
+
+```sh
+mkdir -p ./inhibitor-pilot/inhibitors
+cp docs/examples/inhibitor-case/inhibitors/answers.json ./inhibitor-pilot/inhibitors/answers.json
+fuzukue-cards --root ./inhibitor-pilot literature inhibitor plan answers
+fuzukue-cards --root ./inhibitor-pilot literature inhibitor save answers --confirm SHA256
+```
+
+最後の `SHA256` は計画を確認してから、その計画の `sha256` の値に置き換えます。三問は `collections/answers/SHA256/07_報告書の論点整理/README.md` と `answers.study.md` の第7講に同じ内容で収録されます。
+
+入力は引き続き v1 です。`init` は `report.answers` に未確認のひな形を用意します。既存の `report` に `"answers": {}` を追加すると、部分入力でも三問を表示できます。`answers` を省いた従来の入力では報告書 01 と従来の計画形式を維持します。追加のファイル、解析表、プレート画像、URL は読み込みません。
 
 ## 一つの比較を読むための入力
 
-最初に [主論文と図を読む合成例 lecture.json](../tests/fixtures/inhibitor-case/inhibitors/lecture.json) を開いてください。下の手順で `demo` を `lecture` に置き換えると、主論文の選定から口頭説明、報告書まで確認できます。製品ページのパス、掲載箇所、文献番号、数値はすべて説明用の架空の値です。外部照会は行いません。空の `init` から始める場合も、この例の `sources[2]` と `report` が記入見本です。
+[主論文と図を読む合成例 lecture.json](../tests/fixtures/inhibitor-case/inhibitors/lecture.json) では、下の手順で `demo` を `lecture` に置き換えると、主論文の選定から口頭説明、報告書まで確認できます。製品ページのパス、掲載箇所、文献番号、数値はすべて説明用の架空の値です。外部照会は行いません。この例の `sources[2]` と `report.links` が主比較の記入見本です。
 
 1. 製品の表示名は `product.label` に残します。品番やウェル名を含むときは薬剤名を `product.compound` に別記します。省略時はラベル全体を使います。`current.drug`、実験の `conditions.drug`、比較の `drug` を同じ表記にそろえます。標的名だけの一致や部分一致は採用しません。
 2. 一次論文は `kind: primary`。製品ページで実際に掲載を確かめたら、その論文の `tocris` に `product`（薬剤名）、`page`（Tocris 製品ページの HTTPS URL）、`locator`（欄内の項目番号など）、`verified: true` を記録します。`role` は Background References なら `background`、Citations なら `citation`。掲載確認と論文中の使用確認は別です。
@@ -90,6 +103,18 @@ fuzukue-cards --root ./inhibitor-pilot literature inhibitor save demo --confirm 
 
 時刻は分化誘導開始を 0 とした整数分を使い、採取時刻は昇順で重複のない配列にします。曝露時間 `duration_minutes` は長さを表す非負の整数です。定性的な添加記録は時刻が未確認でも表示されます。刺激と添加の両方に時刻がある場合は刺激に対する添加の前後を計算します。曝露終了、洗浄、除去、播き直し、継続曝露、ストック濃度、最終濃度は個別に入力します。比較は表記に基づくので、同値として照合したい場合は根拠を確認し、単位と表記をそろえます。
 
+### 条件ごとの出典
+
+`current.citations` と各 `experiments[].conditions.citations` は任意の配列です。1 条件につき 1 要素を置きます。例えば次は文献の供給元を読んだ箇所です。
+
+```json
+{"field":"supplier","source":"activity","locator":"方法試薬欄2"}
+```
+
+`field` は上表の条件名です。今回の `source` は手元の記録名、文献側はその原著・実験・比較に属する検証済みの直接根拠 ID です。文献側は Methods と結果の対応が必要で、図を伴う比較では図の読解も検証します。`locator` に該当する欄、段落などを書きます。同じ Methods でも供給元、溶媒、ストック、最終濃度は別々に記録します。供給元を製品表示から、細胞株か初代かを細胞名から推定しません。
+
+第5講は左右にそれぞれの出典を付けます。三問を有効にした第7講は両方の全条件、刺激を基準とする添加時刻、各出典を示し、値だけを記入した項目には「項目の出典未確認」と表示します。出典の有無は条件値の一致判定を変えません。
+
 ### 原文・訳・注
 
 `rights` は `permitted`、`restricted`、`unverified` のいずれかです。原文と訳の収録には確認済みの根拠、`permitted`、および権利根拠を示す `rights_note` が必要です。確認済みの資料の `summary` には自分の言葉で抽出した事実を書きます。引用や訳文を入れるのは `blocks[]` の `original` と `translation` です。最小のまとまった論証ごとに段落の並びをそろえ、各ブロックに任意の `translation_notes` を付けます。講義メモは `lecture_notes` に置きます。制限付き・権利未確認の原文や訳・注は出力から除外されます。根拠自体が未確認の場合は本文と要約も除外されます。出典、箇所、権利状態、確認状況は残ります。
@@ -101,6 +126,73 @@ fuzukue-cards --root ./inhibitor-pilot literature inhibitor save demo --confirm 
 資料内での直接測定と、今回への直接の根拠は別々に表示されます。直接の適用には対応する測定を行った一次研究と一致する比較条件が必要です。部分的な一致や間接の資料は、確認した範囲と理由を記録できます。培地切替のような介入差や別モデルでの測定は比較に残り、今回の薬剤の根拠としての適用は保留されます。
 
 `report.mrna` と `report.phenotype` は任意で、各々に `outcome`、`direction`、`rationale` を記録します。方向は `increase`、`decrease`、`no_clear_change`、`uncertain` です。比較可能な同じ薬剤の一次研究と、対象までつながる確認済みの根拠がそろったとき、入力した方向と理由を条件付きで載せます。未入力または根拠が不足する方向は保留し、確認が要る測定・条件を末尾にまとめます。
+
+## 三問の追記欄 `report.answers`
+
+入力するのは自分の要約、記録の所在と考察です。引用・訳・講義メモの収録許諾は従来の出典単位で扱います。回答欄に移し替えません。各項目の省略は `not_checked`（未確認）、確認した範囲で記述がなければ `unreported`、対象外は `not_applicable` です。これらには `value` を付けません。以下の例はすべて合成です。
+
+### 問い01　`paper`
+
+書誌は `sources[]` の著者・年・PMID・DOI、図・パネル・Methods・結果は同じ比較の `evidence[].location` に記録します。標的活性、下流応答、分化はそれぞれの `measure` と `summary` で示します。主比較で直接の測定を確認できない項目は未確認のままです。
+
+| 項目 | 自分の言葉で書く内容 |
+| --- | --- |
+| `experiment` | 先行実験の対象、処置、比較群・時点と実測の要点 |
+| `comparison` | 今回と共通する条件、異なる条件、適用の限界 |
+| `mediator` | 経路上で何を介して、どの転写に影響すると予想したか。仲介は仮説として記録 |
+
+各欄に一つ以上の根拠 ID を付けます。次は `mediator` の例です。
+
+```json
+{"status":"observed","value":{"text":"架空信号 R が X の転写を仲介する可能性がある。","evidence":["signal","message"]}}
+```
+
+この書式の `observed` は説明を記入した状態を表します。仮説が実証されたという意味はありません。すべての ID が明示した主比較の確認済み直接根拠であることを照合します。仲介因子の説明には `report.links` の `pathway` で使った経路の根拠と、遺伝子を特定した適用可能な `report.mrna` が必要です。方向は予想欄に一度だけ書きます。別実験や製品表示を根拠に混ぜた説明は保留となります。
+
+### 問い02　`observations`
+
+1 ケースは 1 組の試験 ID（`test_id`）、解析元の記録名（`analysis_source`）、プレート（`plate`）を共有します。各々を `{"status":"observed","value":"模擬記録名"}` の形で記入します。別の試験・解析元・プレートの値を合成しません。試料 ID や実験ラン ID からの自動補完はありません。
+
+培養条件としての密度と、今回の観察時の密度（`density`）を区別します。細胞死（`death`）、`myog`、`mhc`、`g`、`d` も観察ごとに記録します。観察した場合は `value.text` に比較対象、測定したもの、値や方向を自分の言葉で書き、`value.locator` に行・列や区画などを指定します。G・D の意味、測定の種類、対照は記号から決めません。評価の可否には理由と判定箇所を付けます。次は部分入力の例です。
+
+```json
+{
+  "density": {"status":"observed","value":{"text":"両群とも模擬目盛の範囲内。","locator":"集計欄1"}},
+  "death": {"status":"no_data","locator":"欠測欄2"},
+  "evaluability": {"status":"observed","value":{"evaluable":false,"text":"死細胞指標の記録が不足。","locator":"判定欄3"}},
+  "myog": {"status":"unlisted","locator":"掲載一覧4"},
+  "mhc": {"status":"not_measured","locator":"測定項目表5"},
+  "g": {"status":"not_significant","locator":"判定表6"},
+  "d": {"status":"not_checked"}
+}
+```
+
+| 観察欄の状態 | 意味 |
+| --- | --- |
+| `no_data` | データがない。測定したかどうかはこの情報からは不明 |
+| `unlisted` | 確認した一覧にない。掲載基準の外にある可能性も残る |
+| `not_significant` | 解析元で NS と判定された。変化がないことの証明にはならない |
+| `not_measured` | 測定していないと明記されている |
+| `unreported` | 確認した範囲で記述が見つからない |
+
+この 5 状態では項目直下の `locator` が必須です。`value` や方向を付けません。`not_checked` と `not_applicable` は `status` のみです。数値の有無や一覧の掲載だけから統計判断を導きません。
+
+### 問い03　`discussion`
+
+G と D それぞれについて、対象と方向が確認できた場合に限り、観察の `outcome` と `direction` を対で指定します。次の 1 行目は `observations.g`、2 行目は対応する `discussion.g` の値です。
+
+```jsonl
+{"status":"observed","value":{"text":"架空液群より低い。","locator":"集計欄6"},"outcome":"X の mRNA","direction":"decrease"}
+{"status":"observed","value":{"prediction":"mrna","reasoning":"この一致だけで R の関与は確定できない。"}}
+```
+
+`prediction` に `mrna` または `phenotype` を明記します。試験 ID・解析元・プレートがそろい、評価可と記録され、問い01の仲介仮説と選んだ予想の根拠がそろった場合に、予想と観察の `outcome` を完全一致で照合します。両方の方向が `increase` または `decrease` の場合だけ一致・不一致と理由を示します。異なる対象、方向不明、NS、欠測などの場合はその照合を保留し、理由の草稿を出力しません。観察の記録は問い02に残ります。
+
+増殖（`growth`）、密度（`density`）、ストレス（`stress`）、他の標的（`other_targets`）を介した間接効果をそれぞれ検討し、区別する手掛かり（`distinguishers`）と未解決の点（`unknowns`）を分けます。書式は問い01と同じです。根拠には主比較の ID のほか、出所を記入した問い02の `observations.density`、`observations.death`、`observations.evaluability`、`observations.myog`、`observations.mhc`、`observations.g`、`observations.d` を指定できます。上表の 5 状態を引けるのは `unknowns` に限ります。予想との一致だけで直接作用とは断定できません。
+
+### 計画の読み方
+
+`plan` の `answer_status` は各欄の状態を返します。例えば `paper.citations.supplier` の `cited` は出典あり、`discussion.g` の `compared` は照合済み、`held` は入力した説明や照合を保留した状態です。個別出典の有無、主論文の選定、予想の `readiness`、今回の評価可否は別の判断です。存在しない参照や重複した ID、欠測と値の併記などは入力エラーになります。文章の真偽や記録との一致は入力者が確かめます。
 
 ## 保存と検証
 

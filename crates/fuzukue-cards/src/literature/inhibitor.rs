@@ -1,4 +1,5 @@
 //! Explicit local inhibitor case snapshots. No corpus scan or network access.
+mod answers;
 mod assessment;
 mod model;
 mod panel;
@@ -99,10 +100,16 @@ fn prepare(root: &Path, name: &str, input: &Path) -> Result<Prepared> {
     let case: Case = serde_json::from_slice(&data).map_err(redact_json)?;
     // Serde also accepts positional struct arrays. The v1 input uses named fields.
     let shape: Value = serde_json::from_slice(&data).map_err(redact_json)?;
-    check_shape(&shape, "")?;
+    check_shape(&shape, "", false)?;
     let index = case.validate()?;
     let assessment = Assessment::new(&case, &index);
-    let files = render::files(name, &case, &index, &assessment)?;
+    let answers = case
+        .report
+        .answers
+        .as_ref()
+        .map(|a| a.compile(&case, &index, &assessment))
+        .transpose()?;
+    let files = render::files(name, &case, &index, &assessment, answers.as_ref())?;
     let input_hash = hash(&data);
     let manifest = files
         .iter()
@@ -120,7 +127,7 @@ fn prepare(root: &Path, name: &str, input: &Path) -> Result<Prepared> {
     ))?);
     let destination = PathBuf::from("collections").join(name).join(&seal);
     let existing = checked_metadata(root, &destination)?;
-    let summary = json!({
+    let mut summary = json!({
         "name": name, "input": input, "input_sha256": input_hash, "sha256": seal,
         "destination": destination, "destination_exists": existing.is_some(), "files": manifest,
         "counts": {
@@ -133,6 +140,9 @@ fn prepare(root: &Path, name: &str, input: &Path) -> Result<Prepared> {
         "missing_evidence": assessment.gaps,
         "selection": assessment.selection,
     });
+    if let Some(answers) = answers {
+        summary["answer_status"] = json!(answers.status);
+    }
     Ok(Prepared {
         seal,
         files,
@@ -162,11 +172,11 @@ fn redact_json(error: serde_json::Error) -> anyhow::Error {
     )
 }
 
-fn check_shape(node: &Value, key: &str) -> Result<()> {
+fn check_shape(node: &Value, key: &str, in_answers: bool) -> Result<()> {
     match node {
         Value::Object(map) => {
             for (key, value) in map {
-                check_shape(value, key)?;
+                check_shape(value, key, in_answers || key == "answers")?;
             }
         }
         Value::Array(array) => {
@@ -177,18 +187,18 @@ fn check_shape(node: &Value, key: &str) -> Result<()> {
                         | "authors"
                         | "blocks"
                         | "claims"
+                        | "citations"
                         | "evidence"
                         | "experiments"
                         | "glossary"
                         | "links"
                         | "related_evidence"
                         | "sources"
-                        | "value"
-                ),
+                ) || (key == "value" && !in_answers),
                 "unexpected positional array in inhibitor input"
             );
             for item in array {
-                check_shape(item, "")?;
+                check_shape(item, "", in_answers)?;
             }
         }
         _ => {}
@@ -204,7 +214,7 @@ fn template(name: &str) -> Result<String> {
         "sources": [], "glossary": [],
         "report": {
             "links": model::Step::ORDER.map(|step| json!({"step":step.key(),"strength":"unknown","evidence":[],"reasoning":null})),
-            "mrna": null, "phenotype": null
+            "mrna": null, "phenotype": null, "answers": answers::Answers::default()
         }
     });
     // The packaged binary enables serde_json/preserve_order through the

@@ -65,7 +65,7 @@ fn located(e: &Evidence) -> bool {
         && (present(&e.location.results).is_some() || present(&e.location.figure).is_some())
 }
 
-fn supported(e: &Evidence, exp: &Experiment) -> bool {
+pub(super) fn supported(e: &Evidence, exp: &Experiment) -> bool {
     if e.experiment.as_ref() != Some(&exp.id) || e.comparison != exp.comparison || !located(e) {
         return false;
     }

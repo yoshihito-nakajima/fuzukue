@@ -4,9 +4,10 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::super::evidence::{
-    line, optional_lines, present, text, url, ComparisonRow, ComparisonRows, ComparisonValue,
-    Location, Panel, Reading, Rights,
+    line, optional_lines, present, text, url, Citation, ComparisonRow, ComparisonRows,
+    ComparisonValue, Location, Panel, Reading, Rights,
 };
+use super::answers::Answers;
 use super::panel::{Contrast, Deg, Tocris};
 
 #[derive(Deserialize)]
@@ -46,6 +47,15 @@ pub(super) struct Claim {
     pub related_evidence: Vec<String>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ConditionCitation {
+    field: String,
+    // A local record label for current, an evidence ID for a paper.
+    source: String,
+    locator: String,
+}
+
 macro_rules! conditions {
     (text { $($field:ident : $label:literal),+ $(,)? }
      minutes { $($minute:ident : $time:literal),+ $(,)? }) => {
@@ -55,18 +65,23 @@ macro_rules! conditions {
             $(pub $field: Reading<String>,)+
             $(pub $minute: Reading<i32>,)+
             pub sampling_minutes: Reading<Vec<i32>>,
+            pub citations: Vec<ConditionCitation>,
         }
 
         impl Conditions {
             pub fn rows(&self) -> ComparisonRows<'_> {
-                ComparisonRows::new(vec![
+                let rows = vec![
                     $(ComparisonRow::new(stringify!($field), $label,
                         self.$field.map(|value| ComparisonValue::Text(value))),)+
                     $(ComparisonRow::new(stringify!($minute), $time,
                         self.$minute.map(|&n| ComparisonValue::Integer(n))),)+
                     ComparisonRow::new("sampling_minutes", "採取時刻",
                         self.sampling_minutes.map(|times| ComparisonValue::Integers(times))),
-                ]).expect("conditions have unique, nonempty keys")
+                ].into_iter().map(|row| match self.citation(row.key) {
+                    Some(citation) => row.with_citation(citation),
+                    None => row,
+                }).collect();
+                ComparisonRows::new(rows).expect("conditions have unique, nonempty keys")
             }
 
             pub fn label(key: &str) -> Option<&'static str> {
@@ -79,6 +94,12 @@ macro_rules! conditions {
             }
 
             fn validate(&self) -> Result<()> {
+                let mut fields = BTreeSet::new();
+                for citation in &self.citations {
+                    ensure!(Self::label(&citation.field).is_some(), "unknown condition citation field");
+                    ensure!(fields.insert(&citation.field), "duplicate condition citation");
+                    Citation::new(&citation.source, &citation.locator)?;
+                }
                 $(if let Some(value) = self.$field.observed() {
                     line(value).context(stringify!($field))?;
                 })+
@@ -120,6 +141,13 @@ conditions! {
 }
 
 impl Conditions {
+    pub fn citation(&self, key: &str) -> Option<Citation<'_>> {
+        self.citations
+            .iter()
+            .find(|c| c.field == key)
+            .map(|c| Citation::new(&c.source, &c.locator).expect("validated condition citation"))
+    }
+
     pub fn relative_to_stimulus(&self) -> String {
         if let (Some(addition), Some(stimulus)) = (
             self.addition_minute.observed(),
@@ -381,9 +409,10 @@ pub(super) struct Report {
     pub links: Vec<Link>,
     pub mrna: Option<Prediction>,
     pub phenotype: Option<Prediction>,
+    pub answers: Option<Answers>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Direction {
     Increase,
@@ -610,6 +639,15 @@ impl Source {
                 optional_lines([&experiment.fit_reason])?;
             }
             experiment.conditions.validate()?;
+            for citation in &experiment.conditions.citations {
+                ensure!(
+                    self.kind == SourceKind::Primary && self.evidence.iter().any(|e|
+                        e.id == citation.source && e.strength == Strength::Direct
+                            && present(&e.location.methods).is_some()
+                            && super::selection::supported(e, experiment)),
+                    "condition citation requires verified direct evidence in this experiment and comparison"
+                );
+            }
             if let Some(comparison) = &experiment.comparison {
                 comparison.validate()?;
             }

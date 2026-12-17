@@ -1,0 +1,227 @@
+{
+  "version": 1,
+  "title": "合成例　虚構剤 Z と架空の芽（実在の研究・記録を含まない）",
+  "product": {
+    "label": "虚構剤 Z",
+    "manufacturer": "架空工房",
+    "target": "架空標的 Q",
+    "claims": [
+      {"statement": "架空の表示では Q が標的。", "label_evidence": "label", "related_evidence": ["activity"]}
+    ]
+  },
+  "current": {
+    "species": {"status": "observed", "value": "架空種ララ"},
+    "tissue": {"status": "observed", "value": "架空の芽組織"},
+    "cell": {"status": "observed", "value": "架空芽細胞"},
+    "cell_model": {"status": "observed", "value": "初代細胞"},
+    "drug": {"status": "observed", "value": "虚構剤 Z"},
+    "supplier": {"status": "observed", "value": "架空工房"},
+    "solvent": {"status": "observed", "value": "架空液 S"},
+    "stock": {"status": "observed", "value": "架空の濃さ 青"},
+    "final_concentration": {"status": "observed", "value": "架空の濃さ 緑"},
+    "medium": {"status": "observed", "value": "架空培地ロ"},
+    "serum": {"status": "observed", "value": "架空血清イ 1目盛"},
+    "density": {"status": "observed", "value": "架空密度 3目盛"},
+    "control": {"status": "observed", "value": "架空液群"},
+    "addition_stage": {"status": "observed", "value": "増殖中"},
+    "addition_timing": {"status": "observed", "value": "刺激前"},
+    "stimulus": {"status": "observed", "value": "架空刺激ハ"},
+    "wash_removal": {"status": "observed", "value": "架空液の除去あり"},
+    "replating": {"status": "observed", "value": "播き直しあり"},
+    "sampling": {"status": "observed", "value": "芽の指標"},
+    "continued_exposure": {"status": "observed", "value": "除去で終了"},
+    "addition_minute": {"status": "observed", "value": -2},
+    "duration_minutes": {"status": "observed", "value": 3},
+    "stimulus_minute": {"status": "observed", "value": 0},
+    "removal_minute": {"status": "observed", "value": 1},
+    "replating_minute": {"status": "observed", "value": 2},
+    "sampling_minutes": {"status": "observed", "value": [5]},
+    "citations": [
+      {"field": "species", "source": "模擬記録", "locator": "票由来欄1"},
+      {"field": "tissue", "source": "模擬記録", "locator": "票由来欄2"},
+      {"field": "cell", "source": "模擬記録", "locator": "票由来欄3"},
+      {"field": "cell_model", "source": "模擬記録", "locator": "票由来欄4"},
+      {"field": "drug", "source": "模擬記録", "locator": "票試薬欄1"},
+      {"field": "supplier", "source": "模擬記録", "locator": "票試薬欄2"},
+      {"field": "solvent", "source": "模擬記録", "locator": "票試薬欄3"},
+      {"field": "stock", "source": "模擬記録", "locator": "票試薬欄4"},
+      {"field": "final_concentration", "source": "模擬記録", "locator": "票試薬欄5"},
+      {"field": "medium", "source": "模擬記録", "locator": "票環境欄1"},
+      {"field": "serum", "source": "模擬記録", "locator": "票環境欄2"},
+      {"field": "density", "source": "模擬記録", "locator": "票環境欄3"},
+      {"field": "control", "source": "模擬記録", "locator": "票群一覧"},
+      {"field": "addition_stage", "source": "模擬記録", "locator": "票時間欄1"},
+      {"field": "addition_timing", "source": "模擬記録", "locator": "票時間欄2"},
+      {"field": "stimulus", "source": "模擬記録", "locator": "票時間欄3"},
+      {"field": "wash_removal", "source": "模擬記録", "locator": "票時間欄4"},
+      {"field": "replating", "source": "模擬記録", "locator": "票時間欄5"},
+      {"field": "sampling", "source": "模擬記録", "locator": "票測定欄1"},
+      {"field": "continued_exposure", "source": "模擬記録", "locator": "票時間欄6"},
+      {"field": "addition_minute", "source": "模擬記録", "locator": "票時間欄7"},
+      {"field": "duration_minutes", "source": "模擬記録", "locator": "票時間欄8"},
+      {"field": "stimulus_minute", "source": "模擬記録", "locator": "票時間欄9"},
+      {"field": "removal_minute", "source": "模擬記録", "locator": "票時間欄10"},
+      {"field": "replating_minute", "source": "模擬記録", "locator": "票時間欄11"},
+      {"field": "sampling_minutes", "source": "模擬記録", "locator": "票測定欄2"}
+    ]
+  },
+  "sources": [
+    {
+      "id": "box", "kind": "manufacturer", "role": "product",
+      "title": "架空の外箱", "provenance": "この例のための合成表示", "rights": "restricted",
+      "evidence": [
+        {
+          "id": "label", "measure": "label", "verified": true, "strength": "direct",
+          "location": {"other": "外箱の標的欄"}, "summary": "表示上の標的は Q。"
+        }
+      ]
+    },
+    {
+      "id": "paper", "kind": "primary", "role": "citation", "rights": "restricted",
+      "title": "架空の芽での二群比較", "authors": ["架空 著者ロ"], "year": 2099,
+      "pmid": "000000000", "doi": "10.0000/fictional", "provenance": "書誌も本文も説明用の合成資料",
+      "experiments": [
+        {
+          "id": "buds", "title": "芽の架空指標の比較",
+          "fit": "matched", "fit_reason": "群と採取時点を含む記録条件は共通。",
+          "comparison": {"drug": "虚構剤 Z", "treated": "架空 Z 群", "control": "架空液群", "minute": 5},
+          "use_evidence": "activity",
+          "conditions": {
+            "species": {"status": "observed", "value": "架空種ララ"},
+            "tissue": {"status": "observed", "value": "架空の芽組織"},
+            "cell": {"status": "observed", "value": "架空芽細胞"},
+            "cell_model": {"status": "observed", "value": "初代細胞"},
+            "drug": {"status": "observed", "value": "虚構剤 Z"},
+            "supplier": {"status": "observed", "value": "架空工房"},
+            "solvent": {"status": "observed", "value": "架空液 S"},
+            "stock": {"status": "observed", "value": "架空の濃さ 青"},
+            "final_concentration": {"status": "observed", "value": "架空の濃さ 緑"},
+            "medium": {"status": "observed", "value": "架空培地ロ"},
+            "serum": {"status": "observed", "value": "架空血清イ 1目盛"},
+            "density": {"status": "observed", "value": "架空密度 3目盛"},
+            "control": {"status": "observed", "value": "架空液群"},
+            "addition_stage": {"status": "observed", "value": "増殖中"},
+            "addition_timing": {"status": "observed", "value": "刺激前"},
+            "stimulus": {"status": "observed", "value": "架空刺激ハ"},
+            "wash_removal": {"status": "observed", "value": "架空液の除去あり"},
+            "replating": {"status": "observed", "value": "播き直しあり"},
+            "sampling": {"status": "observed", "value": "芽の指標"},
+            "continued_exposure": {"status": "observed", "value": "除去で終了"},
+            "addition_minute": {"status": "observed", "value": -2},
+            "duration_minutes": {"status": "observed", "value": 3},
+            "stimulus_minute": {"status": "observed", "value": 0},
+            "removal_minute": {"status": "observed", "value": 1},
+            "replating_minute": {"status": "observed", "value": 2},
+            "sampling_minutes": {"status": "observed", "value": [5]},
+            "citations": [
+              {"field": "species", "source": "activity", "locator": "方法由来欄1"},
+              {"field": "tissue", "source": "activity", "locator": "方法由来欄2"},
+              {"field": "cell", "source": "activity", "locator": "方法由来欄3"},
+              {"field": "cell_model", "source": "activity", "locator": "方法由来欄4"},
+              {"field": "drug", "source": "activity", "locator": "方法試薬欄1"},
+              {"field": "supplier", "source": "activity", "locator": "方法試薬欄2"},
+              {"field": "solvent", "source": "activity", "locator": "方法試薬欄3"},
+              {"field": "stock", "source": "activity", "locator": "方法試薬欄4"},
+              {"field": "final_concentration", "source": "activity", "locator": "方法試薬欄5"},
+              {"field": "medium", "source": "activity", "locator": "方法環境欄1"},
+              {"field": "serum", "source": "activity", "locator": "方法環境欄2"},
+              {"field": "density", "source": "activity", "locator": "方法環境欄3"},
+              {"field": "control", "source": "activity", "locator": "方法群一覧"},
+              {"field": "addition_stage", "source": "activity", "locator": "方法時間欄1"},
+              {"field": "addition_timing", "source": "activity", "locator": "方法時間欄2"},
+              {"field": "stimulus", "source": "activity", "locator": "方法時間欄3"},
+              {"field": "wash_removal", "source": "activity", "locator": "方法時間欄4"},
+              {"field": "replating", "source": "activity", "locator": "方法時間欄5"},
+              {"field": "sampling", "source": "activity", "locator": "方法測定欄1"},
+              {"field": "continued_exposure", "source": "activity", "locator": "方法時間欄6"},
+              {"field": "addition_minute", "source": "activity", "locator": "方法時間欄7"},
+              {"field": "duration_minutes", "source": "activity", "locator": "方法時間欄8"},
+              {"field": "stimulus_minute", "source": "activity", "locator": "方法時間欄9"},
+              {"field": "removal_minute", "source": "activity", "locator": "方法時間欄10"},
+              {"field": "replating_minute", "source": "activity", "locator": "方法時間欄11"},
+              {"field": "sampling_minutes", "source": "activity", "locator": "方法測定欄2"}
+            ]
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "id": "activity", "experiment": "buds", "measure": "target_activity",
+          "comparison": {"drug": "虚構剤 Z", "treated": "架空 Z 群", "control": "架空液群", "minute": 5},
+          "verified": true, "strength": "direct", "summary": "架空 Z 群で Q の活性が低かった。",
+          "location": {"figure": "イ", "panel": "A", "methods": "架空の方法表と活性欄", "results": "結果イ"},
+          "panel": {
+            "search": "架空図イの凡例と本文で群名を照合。",
+            "legend": {"status":"observed","value":{"text":"丸印は各群の平均。","locator":"図イ A 凡例"}},
+            "groups": {"status":"observed","value":{"text":"架空 Z 群と架空液群。","locator":"図イ A 横軸"}},
+            "observation": {"status":"observed","value":{"text":"架空 Z 群の丸印が下側。","locator":"図イ A 丸印"}}
+          }
+        },
+        {
+          "id": "signal", "experiment": "buds", "measure": "pathway",
+          "comparison": {"drug": "虚構剤 Z", "treated": "架空 Z 群", "control": "架空液群", "minute": 5},
+          "verified": true, "strength": "direct", "summary": "架空 Z 群で下流の架空信号 R が低かった。",
+          "location": {"methods": "信号欄", "results": "結果ロ"}
+        },
+        {
+          "id": "message", "experiment": "buds", "measure": "transcription", "gene": "架空芽 X",
+          "comparison": {"drug": "虚構剤 Z", "treated": "架空 Z 群", "control": "架空液群", "minute": 5},
+          "verified": true, "strength": "direct", "summary": "架空 Z 群で X の転写指標が低かった。",
+          "location": {"methods": "転写欄", "results": "結果ハ"}
+        },
+        {
+          "id": "rna", "experiment": "buds", "measure": "mrna", "gene": "架空芽 X",
+          "comparison": {"drug": "虚構剤 Z", "treated": "架空 Z 群", "control": "架空液群", "minute": 5},
+          "verified": true, "strength": "direct", "summary": "架空 Z 群で X の mRNA 量が低かった。",
+          "location": {"methods": "量の欄", "results": "結果ニ"}
+        },
+        {
+          "id": "shape", "experiment": "buds", "measure": "differentiation",
+          "comparison": {"drug": "虚構剤 Z", "treated": "架空 Z 群", "control": "架空液群", "minute": 5},
+          "verified": true, "strength": "direct", "summary": "架空 Z 群で芽の形の指標が低かった。",
+          "location": {"methods": "形の欄", "results": "結果ホ"}
+        }
+      ]
+    }
+  ],
+  "report": {
+    "links": [
+      {"step": "target_activity", "strength": "direct", "evidence": ["activity"], "reasoning": "測定対象は Q の活性。"},
+      {"step": "pathway", "strength": "direct", "evidence": ["signal"], "reasoning": "同じ二群で R を測定。"},
+      {"step": "transcription", "strength": "direct", "evidence": ["message"], "reasoning": "同じ時点で X の転写指標を測定。"},
+      {"step": "mrna", "strength": "direct", "evidence": ["rna"], "reasoning": "残った量も測定。"},
+      {"step": "differentiation", "strength": "direct", "evidence": ["shape"], "reasoning": "形の指標は別の測定。"}
+    ],
+    "mrna": {"gene": "架空芽 X", "outcome": "X の mRNA", "direction": "decrease", "rationale": "先行比較で転写と量がともに低かったため。"},
+    "phenotype": {"outcome": "芽の形の指標", "direction": "decrease", "rationale": "同条件で形の指標が低かったため。"},
+    "answers": {
+      "paper": {
+        "experiment": {"status":"observed","value":{"text":"架空刺激前の二群を比べ、Q の活性と芽の形を別々に読んだ。","evidence":["activity","shape"]}},
+        "comparison": {"status":"observed","value":{"text":"今回も同じ初代細胞と対照を使い、記録された添加時刻に差はない。","evidence":["activity"]}},
+        "mediator": {"status":"observed","value":{"text":"増殖中の処理で Q の下流の R を介して X の転写が変わる可能性がある。","evidence":["activity","signal","message"]}}
+      },
+      "observations": {
+        "test_id": {"status": "observed", "value": "SYNTHETIC-TEST"},
+        "analysis_source": {"status": "observed", "value": "架空集計表ロ"},
+        "plate": {"status": "observed", "value": "架空プレート甲"},
+        "density": {"status":"observed","value":{"text":"両群とも模擬目盛の範囲内。","locator":"欄1 密度"}},
+        "death": {"status":"observed","value":{"text":"両群の死細胞指標は同じ目盛。","locator":"欄2 死細胞"}},
+        "evaluability": {"status": "observed", "value": {"evaluable": true, "text": "合成例の判定欄で両群を読める。", "locator": "欄3 判定"}},
+        "myog": {"status":"observed","value":{"text":"架空指標は左の群が低い。","locator":"欄4 Myog"}},
+        "mhc": {"status":"observed","value":{"text":"架空指標は左の群が高い。","locator":"欄5 MHC"}},
+        "g": {"status": "observed", "value": {"text": "架空液群より低い。","locator": "欄6 G"}, "outcome": "X の mRNA", "direction": "decrease"},
+        "d": {"status": "observed", "value": {"text": "架空液群より高い。","locator": "欄7 D"}, "outcome": "X の mRNA", "direction": "increase"}
+      },
+      "discussion": {
+        "g": {"status": "observed", "value": {"prediction": "mrna", "reasoning": "この一致だけで R の関与は確定できない。"}},
+        "d": {"status": "observed", "value": {"prediction": "mrna", "reasoning": "逆方向であり、単一の説明では足りない。"}},
+        "growth": {"status":"observed","value":{"text":"増殖の差でも量が変わる可能性が残る。","evidence":["observations.g"]}},
+        "density": {"status":"observed","value":{"text":"密度の範囲内の差も候補に残る。","evidence":["observations.density"]}},
+        "stress": {"status":"observed","value":{"text":"死細胞の指標からストレスの有無までは言えない。","evidence":["observations.death"]}},
+        "other_targets": {"status":"observed","value":{"text":"Q 以外の関与はこの活性比較だけでは除けない。","evidence":["activity"]}},
+        "distinguishers": {"status":"observed","value":{"text":"同じ密度の記録でも方向の違いが残るかが手掛かり。","evidence":["observations.density","observations.g","observations.d"]}},
+        "unknowns": {"status":"observed","value":{"text":"今回の R の寄与は未解決。","evidence":["signal","observations.d"]}}
+      }
+    }
+  }
+}
