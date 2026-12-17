@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "section": "bays",
+  "purpose": "図から読める違いと、その理由の推測を分ける",
+  "context": [{"label": "観測方法（架空）", "url": "https://example.org/method"}],
+  "image": {"file": "tide-bars.png", "permitted": true, "rights": "架空教材の図を再利用可"},
+  "annotation": "左の青い棒が東、右の緑の棒が西。",
+  "observation": "東の棒のほうが高い。",
+  "hypothesis": "風向きが影響したのかもしれない。"
+}

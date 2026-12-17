@@ -23,6 +23,11 @@ pub fn pdf(json: &str) -> Result<Vec<u8>> {
     pdf::write(&prepare(json, pdf::advance, pdf::math_advance)?)
 }
 
+/// Check export limits and decode embedded media without writing a package.
+pub fn validate(json: &str) -> Result<()> {
+    prepare(json, pdf::advance, pdf::math_advance).map(|_| ())
+}
+
 // Private projection only. Unknown metadata is skipped, never interpreted.
 #[derive(Deserialize)]
 struct Input {
@@ -337,7 +342,7 @@ fn advance(c: char) -> f64 {
     }
 }
 
-fn normalize_text(text: &str) -> String {
+pub(crate) fn normalize_text(text: &str) -> String {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\t', "    ")

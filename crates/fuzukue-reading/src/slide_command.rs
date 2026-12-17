@@ -8,11 +8,12 @@ use anyhow::{bail, ensure, Context, Result};
 use fuzukue_reading::{deck, deck::Deck, deck_export};
 
 pub const USAGE: &str = r#"reading-companion slides import INPUT.tex [--images DIR] --out NEW.slides.json
-reading-companion slides import INPUT.study.md --out NEW.slides.json
+reading-companion slides import INPUT.study.md [--evidence SPEC.json [--images DIR]] --out NEW.slides.json
 reading-companion slides edit DECK.slides.json --patch PATCH.json --out NEW.slides.json
 reading-companion slides validate DECK.slides.json
 reading-companion slides export DECK.slides.json --out NEW.pdf|NEW.pptx|NEW.tex
 
+--evidence selects one section by ID, e.g. {"version":1,"section":"pier","purpose":"潮位を比べる"}.
 Private files only. No overwrite, network access or TeX execution.
 Only --images enables local PNG/JPEG reads beneath DIR. TeX writes sibling images.
 Patch v1 example (absolute points, top left, one edit per slide/item pair):
@@ -25,14 +26,19 @@ pub fn run(
     out: Option<&Path>,
     patch: Option<&Path>,
     images: Option<&Path>,
+    evidence: Option<&Path>,
 ) -> Result<bool> {
     ensure!(
         patch.is_none() || command == "edit",
         "--patch requires edit"
     );
     ensure!(
-        images.is_none() || (command == "import" && suffix(input, ".tex")),
-        "--images requires import INPUT.tex"
+        evidence.is_none() || (command == "import" && suffix(input, ".study.md")),
+        "--evidence requires import INPUT.study.md"
+    );
+    ensure!(
+        images.is_none() || evidence.is_some() || (command == "import" && suffix(input, ".tex")),
+        "--images requires TeX import or --evidence"
     );
     if command == "validate" {
         ensure!(out.is_none(), "validate takes no --out");
@@ -49,7 +55,7 @@ pub fn run(
         );
     }
     let deck = match command {
-        "import" => import(input, images)?,
+        "import" => import(input, images, evidence)?,
         "edit" => {
             let path = patch.context("--patch is required")?;
             ensure!(suffix(path, ".json"), "expected PATCH.json");
@@ -62,7 +68,11 @@ pub fn run(
     if command == "export" {
         export(&deck, out)?;
     } else {
-        files::write(out, deck::to_json(&deck)?.as_bytes())?;
+        let json = deck::to_json(&deck)?;
+        if evidence.is_some() {
+            deck_export::validate(&json)?;
+        }
+        files::write(out, json.as_bytes())?;
     }
     println!("wrote private slides to {}", out.display());
     Ok(true)
@@ -84,9 +94,20 @@ fn load(input: &Path) -> Result<Deck> {
     deck::parse(&files::text(input, deck::MAX_JSON)?)
 }
 
-fn import(input: &Path, images: Option<&Path>) -> Result<Deck> {
+fn import(input: &Path, images: Option<&Path>, evidence: Option<&Path>) -> Result<Deck> {
     if suffix(input, ".study.md") {
-        return deck::from_study(&files::text(input, 1024 * 1024)?);
+        let study = files::text(input, 1024 * 1024)?;
+        if let Some(path) = evidence {
+            ensure!(suffix(path, ".json"), "expected evidence SPEC.json");
+            let spec = files::text(path, deck::MAX_EVIDENCE_SPEC)?;
+            return deck::from_study_evidence(&study, &spec, |name| {
+                files::figure(
+                    images.context("a local figure requires --images DIR")?,
+                    name,
+                )
+            });
+        }
+        return deck::from_study(&study);
     }
     ensure!(
         suffix(input, ".tex"),

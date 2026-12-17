@@ -13,6 +13,48 @@ reading-companion slides validate talk.slides.json
 - `--images figures` は `\includegraphics{plot/a.png}` に対して `figures/plot/a.png` の読み込みを許可する。許可した PNG・JPEG だけを置く。省略時は未添付の枠が残る。指定時に対象が欠けている場合は失敗する。画像は各 8 MiB、合計 20 MiB まで。画像と出力の経路にはシンボリックリンクを使わない。
 - study では出典、参照位置、利用条件を保持する。収録許可の明示がない原文・引用・対訳・注記は除外し、該当ページに `warning` を残す。参照 PDF は開かない。
 
+## 根拠を 1 枚にまとめる
+
+`slides import INPUT.study.md --evidence SPEC.json [--images DIR] --out NEW.slides.json` は、検証済みの study v1 から指定した節だけを 1 枚にする。`--evidence` を省くと従来どおり全節を変換し、長い講義は複数枚に分ける。どちらも編集用のスライド v1 を出力する。
+
+リポジトリのルートから、[架空の観測実習](../crates/fuzukue-reading/examples/evidence.study.md) と [1 枚分の指定](../crates/fuzukue-reading/examples/evidence.json) を使って試せる。図は同梱の架空の棒グラフを使う。
+
+```sh
+examples=crates/fuzukue-reading/examples
+out=$(mktemp -d ./evidence.XXXXXX)
+reading-companion slides import "$examples/evidence.study.md" \
+  --evidence "$examples/evidence.json" --images "$examples/beamer-columns" \
+  --out "$out/bays.slides.json"
+reading-companion slides validate "$out/bays.slides.json"
+reading-companion slides export "$out/bays.slides.json" --out "$out/bays.pdf"
+reading-companion slides export "$out/bays.slides.json" --out "$out/bays.pptx"
+```
+
+図を収録しないときは `image` と `--images` を省く。次の例では日誌の参照位置とページを残し、右側に記入欄を作る。
+
+```sh
+echo '{"version":1,"section":"logbook","purpose":"測定位置を確かめる","explanation":""}' > "$out/locator.json"
+reading-companion slides import "$examples/evidence.study.md" \
+  --evidence "$out/locator.json" --out "$out/logbook.slides.json"
+```
+
+指定ファイルは UTF-8 の JSON オブジェクト（64 KiB まで）。必須項目は `version`（整数 1）、`section`（`sections[].id` と完全一致する文字列）、`purpose`（自分で書いた目的）。節の番号や見出しでは選べない。study 全体の検証後に対象を選ぶ。未知のキー、重複、`null`、不明な ID、収まらない本文はエラーになり、出力を作らない。
+
+| 配置 | 入力と編集 |
+| --- | --- |
+| 上段 | 節のタイトル、出典名と `source.url`、目的。`context` に `{"label":"観測方法","url":"https://example.org/method"}` 形式の補足リンクを 2 件まで追加できる。リンクは HTTP(S) のみ。 |
+| 左 | `figure`、`source.location`、ページを参照箇所に残す。`annotation` は自分で書く図注。画像なしなら「図版未添付」と明記する。PDF の相対パスは `study.pdf` に残す。 |
+| 右 | `explanation` 省略時は節の `lecture` 全文、指定時はその文だけを表示する。空文字は記入欄。`observation`（観察）と `hypothesis`（仮説）は別々の欄で、省略時は空欄。講義からの推測や分類はしない。 |
+| 下段 | 出典の利用条件と、画像を指定した場合は図版の利用条件。原文・引用・対訳・ノートは全節変換と同じ収録判定を使う。 |
+
+阻害剤の教材なら、根拠資料の節の実際の ID を `section` に写し、`purpose` に比較の目的、`context` に製品ページなどの補足リンクを置く。図で確かめた記述だけを `observation` に、今回への予想は `hypothesis` に分ける。未確認なら記入欄のまま残す。潮位の教材と同じ指定を使え、章名や講義の定型句には依存しない。旧形式の比較表の認識は `study-print` に限る。
+
+**図版の収録は別途許可を確かめる。** `image` を指定するときは `{"file":"tide-bars.png","permitted":true,"rights":"架空教材の図を再利用可"}` のようにファイル名、許可の明示、根拠を記す。加えて節の `source.rights` が既存の収録許可条件（`原文・訳文の収録可`、その直後に全角括弧で根拠を添えたもの、または `架空の教材。転載・改変可。`）を満たす必要がある。本文の許可だけで図の使用権は判断できない。指定ファイルにも収録できる文だけを書く。
+
+`--images` には許可した画像だけを置いたディレクトリを渡す。配下の相対 PNG・JPEG 名だけを受け付け、シンボリックリンク、親参照、URL、欠落・破損した画像は拒否する。1 枚 8 MiB、各辺 8,192 px、800 万画素まで。画像全体を縦横比を保って配置し、元のバイト列を正本に埋め込む。リンク先の取得、参照 PDF の読み込みは行わない。
+
+例のスライド ID は `bays:1`。後述のパッチ形式で `annotation`、`explanation`、`observation`、`hypothesis` などを個別に編集できる。変換時には 10 pt まで縮小しても収まらない欄をエラーで知らせる。長い講義は原稿を残したまま、短い説明を `explanation` に明記するか、全節変換を使う。折り返しは概算で、編集後の収まりは出力先でも確認する。
+
 ## 人や AI が書くパッチ
 
 スライドと項目の `id` を正本から拾い、同じ組への変更を一つにまとめる。下の例は図の移動・拡縮・切り抜きと結論の書き換えを同時に行う。

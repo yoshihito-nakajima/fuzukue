@@ -343,21 +343,6 @@ fn unsupported(s: &str) -> bool {
     plain(s).contains('\\')
 }
 
-fn relative(path: &str) -> bool {
-    path.len() <= 512
-        && path.split('/').all(|part| {
-            !part.is_empty()
-                && !part.starts_with('.')
-                && !part.ends_with(['.', ' '])
-                && part
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || " -_.".contains(c))
-        })
-        && path.rsplit_once('.').is_some_and(|(_, ext)| {
-            matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpeg" | "jpg")
-        })
-}
-
 fn attribution(comment: &str) -> String {
     // Harness card paths may be absolute. Retain the ID, pin and line locator.
     let text = comment.split("; card:").next().unwrap().trim();
@@ -456,7 +441,7 @@ impl Frame<'_> {
         Ok(())
     }
     fn image(&mut self, path: &str, original: &str, options: &str) -> Result<()> {
-        if !relative(path) {
+        if !assets::relative(path) {
             return self.raw(if path.contains(['/', '\\', ':']) {
                 r"\includegraphics{[外部パス省略]}"
             } else {

@@ -69,21 +69,25 @@ pub(super) fn text(path: &Path, limit: usize) -> Result<String> {
 
 pub(super) fn import_images(tex: &str, dir: &Path) -> Result<Deck> {
     let root = directory(dir)?;
-    deck::from_beamer_with_resolver(tex, |name| {
-        let relative = Path::new(name);
-        ensure!(
-            relative
-                .components()
-                .all(|c| matches!(c, Component::Normal(_))),
-            "expected relative image name"
-        );
-        let path = root.join(relative);
-        let parent = directory(path.parent().context("missing image directory")?)?;
-        ensure!(parent.starts_with(&root), "image outside --images");
-        read(&path, deck::MAX_IMAGE)
-            .map(Some)
-            .with_context(|| format!("read image {name:?}"))
-    })
+    deck::from_beamer_with_resolver(tex, |name| image(&root, name).map(Some))
+}
+
+pub(super) fn figure(dir: &Path, name: &str) -> Result<Vec<u8>> {
+    image(&directory(dir)?, name)
+}
+
+fn image(root: &Path, name: &str) -> Result<Vec<u8>> {
+    let relative = Path::new(name);
+    ensure!(
+        relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_))),
+        "expected relative image name"
+    );
+    let path = root.join(relative);
+    let parent = directory(path.parent().context("missing image directory")?)?;
+    ensure!(parent.starts_with(root), "image outside --images");
+    read(&path, deck::MAX_IMAGE).with_context(|| format!("read image {name:?}"))
 }
 
 fn parent(path: &Path) -> Result<PathBuf> {

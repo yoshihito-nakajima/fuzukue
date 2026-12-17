@@ -46,7 +46,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<bool> {
     let command = command.replace('-', "_");
     let (options, switches, count): (&[&str], &[&str], _) = match command.as_str() {
         "study" | "study_print" => (&["out"], &[], 1),
-        "slides" => (&["out", "patch", "images"], &[], 2),
+        "slides" => (&["out", "patch", "images", "evidence"], &[], 2),
         "build_companion" => (&["out", "template"], &[], 1),
         "check_companion" => (&["workspace", "max-kb"], &["no-dom", "allow-pending"], 2),
         "check_outline" | "check_section_record" | "indicator" => (&[], &[], 1),
@@ -115,6 +115,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<bool> {
             path("out"),
             path("patch"),
             path("images"),
+            path("evidence"),
         ),
         "study" => study_command::build(input, required("out")?),
         "study_print" => study_command::print(input, required("out")?),

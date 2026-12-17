@@ -68,7 +68,7 @@ struct Source {
     pdf: String,
     #[serde(
         default,
-        deserialize_with = "page",
+        deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
     page: Option<u32>,
@@ -78,8 +78,21 @@ struct Source {
     original: String,
 }
 
-fn page<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
-    u32::deserialize(d).map(Some)
+fn permits_excerpts(rights: &str) -> bool {
+    const PERMITTED: &str = "原文・訳文の収録可";
+    let rights = rights.trim();
+    // The existing v1 permission can include a nonempty parenthesized basis.
+    rights == PERMITTED
+        || rights == "架空の教材。転載・改変可。"
+        || rights
+            .strip_prefix(PERMITTED)
+            .and_then(|note| note.strip_prefix('（'))
+            .and_then(|note| note.strip_suffix('）'))
+            .is_some_and(|note| !note.trim().is_empty())
+}
+
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 fn required(strings: &[&str]) -> Result<()> {
@@ -109,24 +122,24 @@ fn local(name: &str, suffix: &str) -> Result<()> {
 
 // Derive also accepts positional arrays for structs. The interchange only
 // allows arrays for these named lists, and HTML checks need decoded strings.
-fn check_fields(value: &serde_json::Value, key: &str, html: &Regex) -> Result<()> {
+fn check_fields(value: &serde_json::Value, key: &str, lists: &[&str]) -> Result<()> {
+    static HTML: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)<(?:/?[a-z][a-z0-9:-]*(?:\s[^>]*)?/?|![^>]*)>").unwrap()
+    });
     match value {
         serde_json::Value::Object(fields) => {
             for (name, field) in fields {
-                check_fields(field, name, html)?;
+                check_fields(field, name, lists)?;
             }
         }
         serde_json::Value::Array(items) => {
-            ensure!(
-                matches!(key, "sections" | "related" | "terms" | "aliases"),
-                "unexpected positional array"
-            );
+            ensure!(lists.contains(&key), "unexpected positional array");
             for item in items {
-                check_fields(item, "", html)?;
+                check_fields(item, "", lists)?;
             }
         }
         serde_json::Value::String(text) => {
-            ensure!(!html.is_match(text), "study fields must be plain text")
+            ensure!(!HTML.is_match(text), "study fields must be plain text")
         }
         _ => {}
     }
@@ -147,8 +160,11 @@ fn parse(input: &str) -> Result<Study> {
         "expected study v1 with sections"
     );
     required(&[&study.id, &study.title])?;
-    let html = Regex::new(r"(?i)<(?:/?[a-z][a-z0-9:-]*(?:\s[^>]*)?/?|![^>]*)>")?;
-    check_fields(&serde_json::from_str(json)?, "", &html)?;
+    check_fields(
+        &serde_json::from_str(json)?,
+        "",
+        &["sections", "related", "terms", "aliases"],
+    )?;
     for term in &study.terms {
         required(&[&term.term, &term.definition])?;
         for alias in &term.aliases {
