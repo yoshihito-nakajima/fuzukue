@@ -1,0 +1,19 @@
+{
+  "version": 1, "title": "東西の観測（架空）",
+  "slides": [
+    {
+      "id": "compare", "study": {"section":"log","page":4},
+      "items": [
+        {"id":"heading","kind":"text","x":64,"y":64,"w":800,"h":80,"text":"観測記録","bold":true,"font_size":36},
+        {"id":"point","kind":"text","x":64,"y":184,"w":800,"h":156,"text":"測定値を比べる前に、時刻と基準面を確かめる。","font_size":28}
+      ]
+    },
+    {
+      "id": "next",
+      "items": [
+        {"id":"heading","kind":"text","x":64,"y":64,"w":800,"h":80,"text":"次の観測","bold":true,"font_size":36},
+        {"id":"point","kind":"text","x":64,"y":184,"w":800,"h":156,"text":"明日も同じ差になるかは未確認。","font_size":28}
+      ]
+    }
+  ]
+}

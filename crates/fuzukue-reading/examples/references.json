@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "items": [
+    {"slide":"compare","item":"point","sections":["log","chart"]},
+    {"slide":"next","item":"point","sections":["chart","log"]}
+  ],
+  "include": ["method"],
+  "figures": [
+    {"section":"chart","file":"tide-bars.png","permitted":true,"rights":"架空の実習図。自作のため使用可。"}
+  ]
+}

@@ -92,3 +92,46 @@ assert_eq!(deck::from_beamer(&bundle.tex)?, deck);
 長い講義は 1 行 26 文字・11 行を目安に続きのページへ分ける。各ページで出典を維持し、`explanation` の本文を順につなげると元の講義に戻る。見出しや注記の枠は 10 ポイントまで縮小し、収まらない場合はエラーで知らせる。字幅は概算。節 ID は 200 バイト、出典や目的などの見出しは各 4096 バイトまで。
 
 私的印刷と同じ収録許可の明示がある場合だけ、各節の先頭ページでノートを `notes`、原文・引用・対訳を `excerpts` に保持する。収録できない記載があれば除外し、スライドの `warning` に理由を残す。用語集や関連原稿はスライドに展開しない。元の study は別に保管する。
+
+## 項目から読む埋め込み教材
+
+既存の紙面に、項目からたどれる私的な参照先を加える。作成例は [slides enrich](slides-cli.md#既存のスライドに参照先を付ける) を参照。スライドのバージョンは 1 のまま。以下の 3 キーは Rust の `extra` に保持し、JSON では指定の階層に直接置く。
+
+|位置とキー|内容|
+|---|---|
+|原稿の `evidence_study`|フェンスなしの [Study v1](study-export.md) オブジェクト。`version`、`id`、`title`、`terms`、`sections` を書く。用語・別名・定義を保持し、用語がなければ `terms: []`。関連ファイルの `related` とローカルの `source.pdf` は収録しない。|
+|原稿の `evidence_figures`|任意。節 ID をキー、`{"src":"data:image/png;base64,...","rights":"自作の図","permitted":true}` を値とするオブジェクト。JPEG は `data:image/jpeg;base64,`。1 節につき 1 点。節の `figure` は従来どおり図表の説明文。|
+|項目の `evidence_sections`|任意。例は `["chart","log"]`。読みたい順に、収録した節の ID を重複なく 1 件以上並べる。別の項目やページでも同じ節を参照できる。|
+
+`evidence_study` がないときは残りの 2 キーも省く。手書きの正本も読み込み・保存時に検証する。重複した JSON キー、キーの階層違い、存在しない節、許可のない抜粋・図、不正な URL や画像はエラー。旧来の `slide.study.section` は埋め込み範囲の外を指してもよい。無関係な本文を補うために別の節を自動選択することはない。
+
+### Rust での読み方
+
+外部 JSON は `fuzukue_reading::deck::parse` で読む。`deck::read_evidence(deck: &deck::Deck) -> anyhow::Result<Option<deck::Evidence>>` は参照先と収録権限を再検証し、所有権のある読み取り用データを返す。埋め込みなしは `Ok(None)`、不正な場合は `Err`。同じ原稿内で使い回し、参照内容を変更したら取り直す。
+
+```rust
+use fuzukue_reading::deck;
+
+fn references(input: &str, slide_id: &str, item_id: &str) -> anyhow::Result<Vec<String>> {
+    let deck = deck::parse(input)?;
+    let Some(data) = deck::read_evidence(&deck)? else { return Ok(vec![]) };
+    let Some(slide) = deck.slides.iter().find(|s| s.id == slide_id) else { return Ok(vec![]) };
+    let Some(item) = slide.items.iter().find(|i| i.id == item_id) else { return Ok(vec![]) };
+    Ok(data.for_item(slide, item).into_iter().map(|s| {
+        let src = &s.source;
+        let page = src.page.map_or_else(|| "ページ不明".into(), |p| format!("p. {p}"));
+        format!("{} · {} · {}", src.title, src.location, page)
+    }).collect())
+}
+```
+
+- `Evidence` の公開フィールドは `id`、`title`、`terms: Vec<study::Term>`。`sections() -> &[study::Section]` は補足を含む元の教材順。`section(&str) -> Option<&study::Section>` と `figure(&str) -> Option<&deck::EvidenceFigure>` は節 ID で引く。図は検証済みの `src`、`rights`、`permitted` を持つ。
+- `for_item(&deck::Slide, &deck::Item) -> Vec<&study::Section>` に同じ原稿のページと項目を渡す。項目指定がなければ `slide.study.section` に一致する収録節を返す。該当なしは空。埋め込みがない場合も従来の `slide.study.page`、`pdf_page`、出典やリンクはそのまま利用できる。項目を同じ原稿内でコピーすると参照順も維持される。
+- `study::Section` の `chapter`、`title`、`lecture`、`figure` と `source` の出典名・位置・ページ・URL・利用条件を原文どおり扱う。`permits_excerpts()` が偽なら原文・引用・対訳・注記は「収録許可なし」。真でも `source.original`、`source.quote`、`translation`、`notes` の空欄は「未収録」と区別する。図がなければ「図版未添付」、未確認の内容は未確認のまま示す。
+- 表示は読書用に限り、検証済みの文字列をプレーンテキストとして扱う。生の `extra` を描画しない。URL は HTTP(S) の出典情報として扱い、自動取得やローカルファイルの解決は行わない。発表画面には 3 キーの内容を載せない。
+
+### 制限と書き出し
+
+教材は空白を詰めた JSON で 1 MiB、各文字列は 256 KiB、教材・節の ID は 256 バイト、URL は 8,192 バイトまで。図版の利用条件は 4,096 バイトまで。図は 1 点 8 MiB・各辺 8,192 px・800 万画素、参照図全体で 20 MiB・2,400 万画素まで。書き出しと同じ復号器で画素を検査する。Base64 も含めた正本全体に通常の 32 MiB などの上限が適用される。
+
+PDF・PPTX にはこの 3 キーを出力しない。元の紙面や出典、PPTX の発表メモにあらかじめ書かれた内容は従来どおり出力される。**編集用 JSON と Beamer 末尾の復元用コメントには参照内容と元の図のバイト列が残る。** 参照図だけを組版用の別ファイルに書き出すことはない。

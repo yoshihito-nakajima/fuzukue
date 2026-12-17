@@ -9,25 +9,35 @@ use fuzukue_reading::{deck, deck::Deck, deck_export};
 
 pub const USAGE: &str = r#"reading-companion slides import INPUT.tex [--images DIR] --out NEW.slides.json
 reading-companion slides import INPUT.study.md [--evidence SPEC.json [--images DIR]] --out NEW.slides.json
+reading-companion slides enrich DECK.slides.json --study INPUT.study.md --map MAP.json [--images DIR] --out NEW.slides.json
 reading-companion slides edit DECK.slides.json --patch PATCH.json --out NEW.slides.json
 reading-companion slides validate DECK.slides.json
 reading-companion slides export DECK.slides.json --out NEW.pdf|NEW.pptx|NEW.tex
 
 --evidence selects one section by ID, e.g. {"version":1,"section":"pier","purpose":"潮位を比べる"}.
+enrich adds private references, e.g. {"version":1,"items":[{"slide":"s1","item":"i1","sections":["pier","peak"]}]}.
 Private files only. No overwrite, network access or TeX execution.
 Only --images enables local PNG/JPEG reads beneath DIR. TeX writes sibling images.
 Patch v1 example (absolute points, top left, one edit per slide/item pair):
 {"version":1,"edits":[{"slide":"s1","item":"i1","x":40,"y":80,"w":300,"h":200},{"slide":"s1","item":"i2","text":"説明"}]}
 See docs/slides-cli.md for crop, group, rotate and format limits."#;
 
-pub fn run(
+pub fn run<'a>(
     command: &str,
     input: &Path,
-    out: Option<&Path>,
-    patch: Option<&Path>,
-    images: Option<&Path>,
-    evidence: Option<&Path>,
+    option: impl Fn(&str) -> Option<&'a Path>,
 ) -> Result<bool> {
+    let (out, patch, images, evidence) = (
+        option("out"),
+        option("patch"),
+        option("images"),
+        option("evidence"),
+    );
+    let (study, map) = (option("study"), option("map"));
+    ensure!(
+        command == "enrich" || (study.is_none() && map.is_none()),
+        "--study and --map require enrich"
+    );
     ensure!(
         patch.is_none() || command == "edit",
         "--patch requires edit"
@@ -37,8 +47,11 @@ pub fn run(
         "--evidence requires import INPUT.study.md"
     );
     ensure!(
-        images.is_none() || evidence.is_some() || (command == "import" && suffix(input, ".tex")),
-        "--images requires TeX import or --evidence"
+        images.is_none()
+            || evidence.is_some()
+            || command == "enrich"
+            || (command == "import" && suffix(input, ".tex")),
+        "--images requires TeX import, --evidence or enrich"
     );
     if command == "validate" {
         ensure!(out.is_none(), "validate takes no --out");
@@ -48,7 +61,7 @@ pub fn run(
         return Ok(true);
     }
     let out = out.context("--out is required")?;
-    if matches!(command, "import" | "edit") {
+    if matches!(command, "import" | "enrich" | "edit") {
         ensure!(
             suffix(out, ".slides.json"),
             "expected --out NEW.slides.json"
@@ -56,6 +69,23 @@ pub fn run(
     }
     let deck = match command {
         "import" => import(input, images, evidence)?,
+        "enrich" => {
+            let study = study.context("--study is required")?;
+            let map = map.context("--map is required")?;
+            ensure!(suffix(study, ".study.md"), "expected INPUT.study.md");
+            ensure!(suffix(map, ".json"), "expected MAP.json");
+            deck::enrich(
+                load(input)?,
+                &files::text(study, 1024 * 1024)?,
+                &files::text(map, deck::MAX_EVIDENCE_SPEC)?,
+                |name| {
+                    files::figure(
+                        images.context("a local figure requires --images DIR")?,
+                        name,
+                    )
+                },
+            )?
+        }
         "edit" => {
             let path = patch.context("--patch is required")?;
             ensure!(suffix(path, ".json"), "expected PATCH.json");

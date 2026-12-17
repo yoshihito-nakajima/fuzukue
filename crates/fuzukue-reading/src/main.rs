@@ -18,7 +18,7 @@ use fuzukue_reading::{html, prose, review, review::Language};
 const USAGE: &str = "reading-companion build_companion SPEC --out HTML [--template HTML]
 reading-companion study INPUT.study.md --out OUTPUT.html
 reading-companion study-print INPUT.study.md --out OUTPUT.html
-reading-companion slides import|edit|validate|export ... (see slides --help)
+reading-companion slides import|enrich|edit|validate|export ... (see slides --help)
 reading-companion check_companion SPEC HTML [--workspace ROOT] [--max-kb N] [--no-dom] [--allow-pending]
 reading-companion check_outline SPEC
 reading-companion build_section_page RECORD --out DIR [--base DIR] [--original PDF]
@@ -46,7 +46,11 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<bool> {
     let command = command.replace('-', "_");
     let (options, switches, count): (&[&str], &[&str], _) = match command.as_str() {
         "study" | "study_print" => (&["out"], &[], 1),
-        "slides" => (&["out", "patch", "images", "evidence"], &[], 2),
+        "slides" => (
+            &["out", "patch", "images", "evidence", "study", "map"],
+            &[],
+            2,
+        ),
         "build_companion" => (&["out", "template"], &[], 1),
         "check_companion" => (&["workspace", "max-kb"], &["no-dom", "allow-pending"], 2),
         "check_outline" | "check_section_record" | "indicator" => (&[], &[], 1),
@@ -109,14 +113,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<bool> {
     let required = |key: &str| path(key).with_context(|| format!("--{key} is required"));
 
     match command.as_str() {
-        "slides" => slide_command::run(
-            &positions[0],
-            Path::new(&positions[1]),
-            path("out"),
-            path("patch"),
-            path("images"),
-            path("evidence"),
-        ),
+        "slides" => slide_command::run(&positions[0], Path::new(&positions[1]), path),
         "study" => study_command::build(input, required("out")?),
         "study_print" => study_command::print(input, required("out")?),
         "build_companion" => companion::build(input, required("out")?, path("template")),
