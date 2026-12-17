@@ -144,6 +144,12 @@ pub trait Runner: Send + Sync + 'static {
         None
     }
 
+    /// Only a runner with a revalidated, fixed Rust installation may opt in.
+    #[cfg(target_os = "macos")]
+    fn configured_cargo_bin(&self) -> Option<&Path> {
+        None
+    }
+
     /// Run the owner's configured test on a private copy of the job's files.
     fn run_configured_test(
         &self,

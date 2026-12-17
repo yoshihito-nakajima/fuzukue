@@ -6,6 +6,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, mpsc};
+#[cfg(target_os = "macos")]
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
@@ -69,6 +74,25 @@ pub(crate) struct BuildCopies {
     admissions: Mutex<Admissions>,
     ready: Condvar,
     reap: mpsc::SyncSender<()>,
+    #[cfg(target_os = "macos")]
+    seeds: Arc<AtomicUsize>,
+}
+
+/// A disposable, server-private directory. No build slot or maintenance
+/// lease stays occupied while the worker is editing between calls.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub(crate) struct SeedDirectory {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) budget: u64,
+    count: Arc<AtomicUsize>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SeedDirectory {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl BuildCopies {
@@ -134,6 +158,39 @@ impl BuildCopies {
             admissions: Mutex::new(Admissions::default()),
             ready: Condvar::new(),
             reap,
+            #[cfg(target_os = "macos")]
+            seeds: Arc::default(),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn seed_capacity(&self) -> usize {
+        let free = available_space(&self.root).unwrap_or(0);
+        self.settings
+            .output_dirs(free)
+            .saturating_sub(self.settings.parallelism(free))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn reserve_seed(&self) -> Option<SeedDirectory> {
+        let capacity = self.seed_capacity();
+        if capacity == 0 {
+            return None;
+        }
+        // Startup already retires these directories after an interrupted run.
+        let dir = tempfile::Builder::new()
+            .prefix(".retiring-")
+            .tempdir_in(&self.root)
+            .ok()?;
+        self.seeds
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used < capacity).then_some(used + 1)
+            })
+            .ok()?;
+        Some(SeedDirectory {
+            dir,
+            budget: self.settings.estimated_output_bytes,
+            count: self.seeds.clone(),
         })
     }
 

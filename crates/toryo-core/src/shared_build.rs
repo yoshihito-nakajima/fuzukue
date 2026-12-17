@@ -128,7 +128,14 @@ impl Inner {
         if fs::create_dir(&output).is_err() {
             return RunOutcome::StartFailed;
         }
-        let (result, _) = self.run_with_cache(workspace, context, &output, false);
+        let (result, _) = self.run_with_cache(
+            workspace,
+            context,
+            &output,
+            false,
+            #[cfg(target_os = "macos")]
+            None,
+        );
         if matches!(result, RunOutcome::Unknown { .. }) {
             copy.keep();
         }
@@ -162,6 +169,7 @@ impl Inner {
         context: RunContext<'_>,
         output: &Path,
         configured_test: bool,
+        #[cfg(target_os = "macos")] worker_tests: Option<&mut macos::cargo_reuse::Session>,
     ) -> (RunOutcome, Option<Duration>) {
         let Ok(worker) = self.worker_cache(workspace) else {
             return (RunOutcome::StartFailed, None);
@@ -211,6 +219,16 @@ impl Inner {
             }
         }
         if configured_test {
+            #[cfg(target_os = "macos")]
+            if let Some(session) = worker_tests {
+                return session.run(
+                    &self.build_copies,
+                    self.runner.as_ref(),
+                    context,
+                    output,
+                    &target,
+                );
+            }
             self.runner.run_configured_test_timed(context, output, &target)
         } else {
             (self.runner.run_cached(context, output, &target), None)
@@ -245,6 +263,7 @@ impl Inner {
         test: &TestSpec,
         stop: &StopToken,
         allow_network: bool,
+        #[cfg(target_os = "macos")] worker_tests: Option<&mut macos::cargo_reuse::Session>,
     ) -> Result<(BuildReport, Option<TestedCopy<'_>>), Error> {
         let execution = self.test_execution(entry, test, stop)?;
         let started = now();
@@ -316,6 +335,8 @@ impl Inner {
             },
             &output,
             true,
+            #[cfg(target_os = "macos")]
+            worker_tests,
         );
         if matches!(outcome, RunOutcome::Unknown { .. }) {
             copy.keep();

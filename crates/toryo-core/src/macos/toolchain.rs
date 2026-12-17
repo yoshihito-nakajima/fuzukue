@@ -99,7 +99,9 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
-    fn only_exact_configured_cargo_uses_the_unchanged_pin() {
+    fn cargo_reuse_only_exact_configured_cargo_uses_the_unchanged_pin() {
+        use crate::{MacosSeatbeltRunner, Runner};
+
         let root = tempfile::tempdir().unwrap();
         let bin = toolchain(&root.path().canonicalize().unwrap()).unwrap();
         fs::create_dir_all(&bin).unwrap();
@@ -114,12 +116,19 @@ mod tests {
             assert_eq!(pinned.resolve(name).unwrap(), None);
         }
         assert_eq!(Cargo::System.resolve("cargo").unwrap(), None);
+        let runner = MacosSeatbeltRunner {
+            cargo: Cargo::pin(bin.clone()),
+            unavailable: None,
+        };
+        assert_eq!(runner.configured_cargo_bin(), Some(bin.as_path()));
         fs::rename(bin.join("rustc"), bin.join("old")).unwrap();
+        assert!(runner.configured_cargo_bin().is_none());
         assert!(pinned.resolve("cargo").is_err());
         symlink(bin.join("old"), bin.join("rustc")).unwrap();
         assert!(Cargo::pin(bin.clone()).resolve("cargo").is_err());
         fs::remove_file(bin.join("rustc")).unwrap();
         fs::copy(bin.join("old"), bin.join("rustc")).unwrap();
+        assert!(runner.configured_cargo_bin().is_none());
         assert!(pinned.resolve("cargo").is_err());
         fs::set_permissions(bin.join("cargo"), fs::Permissions::from_mode(0o777)).unwrap();
         assert!(Cargo::pin(bin).resolve("cargo").is_err());

@@ -27,12 +27,19 @@ For a follow-up instruction, report a fresh outcome with a new request_id coveri
 struct BuildTool {
     // Cloned by every request for one job attempt. Other jobs keep their
     // independent build slots and candidate verification is never skipped.
-    running: Arc<tokio::sync::Mutex<Option<TestReceipt>>>,
+    running: Arc<tokio::sync::Mutex<TestSession>>,
     inner: Arc<Inner>,
     entry: JobEntry,
     test: TestSpec,
     stop: StopToken,
     allow_network: bool,
+}
+
+#[derive(Debug, Default)]
+struct TestSession {
+    receipt: Option<TestReceipt>,
+    #[cfg(target_os = "macos")]
+    cargo: macos::cargo_reuse::Session,
 }
 
 /// One acknowledgement per worker turn. Retrying a lost response refers to
@@ -301,8 +308,8 @@ async fn handle(
 }
 
 fn admit_test(
-    running: Arc<tokio::sync::Mutex<Option<TestReceipt>>>,
-) -> Result<tokio::sync::OwnedMutexGuard<Option<TestReceipt>>, Value> {
+    running: Arc<tokio::sync::Mutex<TestSession>>,
+) -> Result<tokio::sync::OwnedMutexGuard<TestSession>, Value> {
     // Do not enqueue another copy while the first call is running.
     running.try_lock_owned().map_err(|_| json!({"isError":true, "content":[{"type":"text","text":
         "Tests are already running for this job. Wait for that result. If files changed, run tests again afterwards."}]}))
@@ -310,7 +317,7 @@ fn admit_test(
 
 #[test]
 fn duplicate_test_skips_only_the_same_inflight_job() {
-    let running: Arc<tokio::sync::Mutex<Option<TestReceipt>>> = Arc::default();
+    let running: Arc<tokio::sync::Mutex<TestSession>> = Arc::default();
     let guard = admit_test(running.clone()).unwrap();
     let duplicate = admit_test(running.clone()).unwrap_err();
     assert_eq!(duplicate["isError"], true);
@@ -320,13 +327,7 @@ fn duplicate_test_skips_only_the_same_inflight_job() {
 }
 
 #[cfg(all(test, unix))]
-#[tokio::test]
-async fn run_tests_retries_one_success_only_for_the_same_offline_attempt() {
-    use std::fs;
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    let (core, mut entry, mut test, _) = shared_build::timeout_tests::setup(&root);
-    test.argv[0] = "receipt".into();
+fn offline_worker(core: &ToryoCore, mut entry: JobEntry, test: TestSpec) -> BuildTool {
     let request: AgentRequest = serde_json::from_value(json!({
         "workspace":entry.job.ws, "snapshot":entry.job.input.id, "adapter":"codex",
         "model":"ordinary", "instruction":"fixture", "permissions":{"mode":"Writable"}
@@ -348,19 +349,49 @@ async fn run_tests_retries_one_success_only_for_the_same_offline_attempt() {
         .state
         .jobs
         .insert(entry.job.id.clone(), entry.clone());
-    let dir = core.inner.store.job(&entry);
-    let work = dir.join("work");
-    fs::create_dir_all(&work).unwrap();
-    let source = work.join("source");
-    fs::write(&source, "pass").unwrap();
-    let tool = BuildTool {
+    BuildTool {
         running: Arc::default(),
         inner: core.inner.clone(),
         entry,
         test,
         stop: StopToken::default(),
         allow_network: false,
-    };
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn cargo_reuse_fresh_mcp_requests_run_tests_and_new_attempt_starts_cold() {
+    use macos::cargo_reuse::tests::{check, Fixture};
+    let fixture = Fixture::new();
+    let worker = || offline_worker(&fixture.core, fixture.entry.clone(), fixture.test.clone());
+    let tool = worker();
+    for (id, worker, fresh) in [
+        ("one", tool.clone(), 0),
+        ("two", tool.clone(), 4),
+        ("three", worker(), 0),
+    ] {
+        let result = run_tests(worker, Some(id.into())).await;
+        assert_eq!(result["isError"], false, "{result}");
+        let report = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        check(&report, fresh, true);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn run_tests_retries_one_success_only_for_the_same_offline_attempt() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (core, entry, mut test, _) = shared_build::timeout_tests::setup(&root);
+    test.argv[0] = "receipt".into();
+    let dir = core.inner.store.job(&entry);
+    let work = dir.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let source = work.join("source");
+    fs::write(&source, "pass").unwrap();
+    let tool = offline_worker(&core, entry, test);
     let count = || fs::read_dir(dir.join("tests")).unwrap().count();
     let retry = || run_tests(tool.clone(), Some("same".into()));
     assert_eq!(retry().await["isError"], false);
@@ -376,7 +407,7 @@ async fn run_tests_retries_one_success_only_for_the_same_offline_attempt() {
 
     {
         let mut guard = tool.running.lock().await;
-        let receipt = guard.as_mut().unwrap();
+        let receipt = guard.receipt.as_mut().unwrap();
         assert!(!receipt.matches(&tool, "other", &work));
         receipt.environment[0] ^= 1;
         assert!(!receipt.matches(&tool, "same", &work));
@@ -421,7 +452,7 @@ async fn run_tests(tool: BuildTool, request: Option<String>) -> Value {
         let mut guard = guard;
         let dir = tool.inner.store.job(&tool.entry);
         let work = dir.join("work");
-        if let (Some(id), Some(receipt)) = (&request, guard.as_ref()) {
+        if let (Some(id), Some(receipt)) = (&request, &guard.receipt) {
             if receipt.matches(&tool, id, &work) {
                 return Ok((
                     false,
@@ -433,12 +464,16 @@ async fn run_tests(tool: BuildTool, request: Option<String>) -> Value {
                 ));
             }
         }
-        *guard = None;
+        guard.receipt = None;
         let attempt = request
             .as_ref()
             .and_then(|_| tool.attempt())
             .map(|a| (a, test_environment()));
         let mut next = None;
+        // Move the one-shot seed out before even preflight. An error, stop
+        // or failed result must not leave a previous success available.
+        #[cfg(target_os = "macos")]
+        let mut cargo = std::mem::take(&mut guard.cargo);
         let report = tool
             .inner
             .test_tree(
@@ -448,6 +483,8 @@ async fn run_tests(tool: BuildTool, request: Option<String>) -> Value {
                 &tool.test,
                 &tool.stop,
                 tool.allow_network,
+                #[cfg(target_os = "macos")]
+                (!tool.allow_network).then_some(&mut cargo),
             )
             .map(|(report, copy)| {
                 if let (true, Some(id), Some((attempt, environment)), Some(copy)) =
@@ -476,7 +513,11 @@ async fn run_tests(tool: BuildTool, request: Option<String>) -> Value {
         };
         tool.inner
             .record_configured_test(&tool.entry.job.id, report.ok())?;
-        *guard = next;
+        guard.receipt = next;
+        #[cfg(target_os = "macos")]
+        if !result.0 && tool.stop.reason().is_none() {
+            guard.cargo = cargo;
+        }
         Ok::<_, Error>(result)
     })
     .await;

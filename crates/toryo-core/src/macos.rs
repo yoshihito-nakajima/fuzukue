@@ -10,6 +10,7 @@ use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
 use std::path::Path;
 use std::time::Duration;
 
+pub(crate) mod cargo_reuse;
 mod launch;
 mod toolchain;
 #[cfg(test)]
@@ -181,6 +182,10 @@ impl Runner for MacosSeatbeltRunner {
         // may still change while the request waits for a shared build slot.
         (!program.contains('/') && !test_executable_exists(program, Path::new("/")))
             .then(|| missing_test_executable(program))
+    }
+
+    fn configured_cargo_bin(&self) -> Option<&Path> {
+        self.cargo.resolve("cargo").ok().flatten()
     }
 
     fn run_configured_test(
@@ -498,26 +503,23 @@ fn run_in_sandbox(
         let relative = cwd.strip_prefix(&work).map_err(io::Error::other)?;
         crate::build_copies::link_outputs(&work, relative, output)?;
     }
-    let mut env = Vec::new();
-    if let Some(output) = &output {
-        env.extend(crate::build_copies::build_env(
-            &output.join("target"),
-            &cwd.join(crate::build_copies::LATEX),
-        ));
-    }
-    if let Some(cache) = offline_cache {
-        match crate::offline_cargo::configure(cache, &work, &scratch, &context.command.argv) {
-            Ok(Some(home)) => {
-                env.push(("CARGO_HOME", home.into_os_string()));
-                env.push(("CARGO_NET_OFFLINE", "true".into()));
-            }
-            Ok(None) => {}
-            Err(error) => {
-                fs::write(context.stderr, format!("Could not prepare offline Cargo sources: {error}\n"))?;
-                return Ok(RunOutcome::StartFailed);
-            }
+    let mut env = match build_environment(
+        &work,
+        &cwd,
+        &scratch,
+        output.as_deref(),
+        offline_cache,
+        &context.command.argv,
+    ) {
+        Ok(env) => env,
+        Err(error) => {
+            fs::write(
+                context.stderr,
+                format!("Could not prepare offline Cargo sources: {error}\n"),
+            )?;
+            return Ok(RunOutcome::StartFailed);
         }
-    }
+    };
     // Keep the system PATH and the private Cargo home. Only the direct
     // configured invocation gets the three paths from the trusted install.
     let mut pinned;
@@ -563,6 +565,30 @@ fn run_in_sandbox(
         let _ = save_log(stderr_read, context.stderr);
     }
     Ok(outcome)
+}
+
+fn build_environment(
+    work: &Path,
+    cwd: &Path,
+    scratch: &Path,
+    output: Option<&Path>,
+    offline_cache: Option<&Path>,
+    argv: &[String],
+) -> io::Result<Vec<(&'static str, OsString)>> {
+    let mut env = Vec::new();
+    if let Some(output) = output {
+        env.extend(crate::build_copies::build_env(
+            &output.join("target"),
+            &cwd.join(crate::build_copies::LATEX),
+        ));
+    }
+    if let Some(cache) = offline_cache {
+        if let Some(home) = crate::offline_cargo::configure(cache, work, scratch, argv)? {
+            env.push(("CARGO_HOME", home.into_os_string()));
+            env.push(("CARGO_NET_OFFLINE", "true".into()));
+        }
+    }
+    Ok(env)
 }
 
 fn started(outcome: &RunOutcome) -> bool {

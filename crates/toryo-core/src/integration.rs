@@ -736,6 +736,8 @@ impl ToryoCore {
                     .agent
                     .as_ref()
                     .is_some_and(|agent| agent.test_network()),
+                #[cfg(target_os = "macos")]
+                None,
             )?;
             test_copy = copy;
             if stop.reason().is_some() {
