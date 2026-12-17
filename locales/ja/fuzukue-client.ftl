@@ -888,3 +888,17 @@ slides-evidence-pair = PDF のページを見るには「PDF」で資料を組�
 slides-evidence-out = 縮小
 slides-evidence-in = 拡大
 slides-evidence-fit = 幅に合わせる
+
+document-dock-side = 左右に並べる
+document-dock-side-short = 左右
+document-dock-below = 下にチャット
+document-dock-below-short = 上下
+document-dock-only = 文書のみ
+document-dock-only-short = 文書
+document-dock-restore = チャットを表示
+document-dock-collapse = 入力欄のみ
+document-dock-collapse-short = 入力
+document-dock-expand = 履歴を表示
+document-dock-expand-short = 履歴
+document-dock-original = 元の配置
+document-dock-original-short = 初期配置

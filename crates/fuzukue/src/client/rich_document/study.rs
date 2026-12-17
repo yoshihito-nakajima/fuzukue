@@ -1187,7 +1187,8 @@ impl Viewer {
             .role(gpui_kit::Role::Group)
             .aria_label(locale.text("editor-study-modes"))
             .flex()
-            .flex_wrap()
+            .when(!self.chat_below, |row| row.flex_wrap())
+            .when(self.chat_below, |row| row.overflow_x_scroll())
             .items_center()
             .gap_1()
             .children(
@@ -1249,8 +1250,10 @@ impl Viewer {
         let compare = state.progress.mode == Mode::Compare;
         let show_material = state.progress.mode != Mode::Pdf;
         let tools = div()
+            .id("study-tools")
             .flex()
-            .flex_wrap()
+            .when(!self.chat_below, |row| row.flex_wrap())
+            .when(self.chat_below, |row| row.overflow_x_scroll())
             .items_center()
             .gap_1()
             .child(

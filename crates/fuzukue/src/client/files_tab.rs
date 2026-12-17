@@ -99,7 +99,7 @@ enum ChatFile {
 impl From<DocumentFile> for ChatFile {
     fn from(file: DocumentFile) -> Self {
         let path = &file.locator.relative_path;
-        if matches!(file.media(), Media::Pdf) || path.ends_with(".study.md") {
+        if file.opens_in_reader() {
             return Self::Document(file.id);
         }
         let name = path.rsplit('/').next().unwrap_or_default();
@@ -116,6 +116,41 @@ impl From<DocumentFile> for ChatFile {
 }
 
 impl FilesPanes {
+    #[cfg(all(target_os = "macos", any(test, feature = "study-window-check")))]
+    pub(super) fn install_dock_fixture(
+        &mut self, pane: Pane, source: DocumentFile, locale: Locale,
+        window: &mut Window, cx: &mut Context<Client>,
+    ) {
+        use slide_editor::{Loaded, Mode, Workspace};
+        let bytes = include_bytes!("../../../../tests/fixtures/study-reader/evidence.slides.json");
+        let loaded = Loaded::from_bytes("garden.slides.json", bytes.to_vec()).unwrap();
+        let client = cx.weak_entity();
+        let tab = cx.new(|cx| {
+            let address = "127.0.0.1:1".parse().unwrap();
+            let mut tab = FilesTab::new(client, pane, address, locale, window, cx);
+            let deck = Workspace::embed_loaded(loaded, locale, Mode::Read, None, cx);
+            tab.slide_view = Some(cx.new(|cx| crate::rich_document::Viewer::for_slides(
+                deck.clone(), locale, address, None, cx,
+            )));
+            tab.slides = Some(deck);
+            tab.slide_source = Some(source);
+            tab
+        });
+        match pane {
+            Pane::Main => self.main = Some(tab),
+            Pane::Right => self.right = Some(tab),
+        }
+    }
+
+    pub(super) fn displayed_slides(&self, pane: Pane, cx: &gpui_kit::App) -> Option<Entity<super::rich_document::Viewer>> {
+        let tab = match pane {
+            Pane::Main => self.main()?,
+            Pane::Right => self.right()?,
+        }.read(cx);
+        if tab.reference_only { return None; }
+        tab.slide_view.clone()
+    }
+
     pub(super) fn cancel_chat_slides(&self, cx: &mut gpui_kit::App) {
         if let Some(tab) = self.right() {
             tab.update(cx, |tab, cx| tab.cancel_chat_slides(cx));
@@ -274,13 +309,17 @@ impl Client {
         let tab = entity
             .get_or_insert_with(|| {
                 let client = cx.weak_entity();
-                cx.new(|cx| {
+                let files = cx.new(|cx| {
                     let mut tab = FilesTab::new(client, pane, self.address, self.locale, window, cx);
                     tab.view = preferences::load(&pane.preferences_path(&super::client_state_dir()))
                         .unwrap_or_default();
                     tab.load_listing(cx);
                     tab
-                })
+                });
+                // A deck can finish loading, exit or be covered by a preview without
+                // changing the active tab. Re-evaluate placement on those transitions.
+                cx.observe(&files, |_, _, cx| cx.notify()).detach();
+                files
             })
             .clone();
         match pane {
@@ -289,12 +328,16 @@ impl Client {
                 self.activating = None;
                 self.files_panes.main_active = true;
                 self.sidebar_search.visible = false;
-                self.clear_conversation();
+                self.dock.prefer_right = false;
+                self.chat_link_task = None;
                 if self.right_area == Some(RightArea::History) {
                     self.select_right_area(None, cx);
                 }
             }
-            Pane::Right => self.select_right_area(Some(RightArea::Files), cx),
+            Pane::Right => {
+                self.dock.prefer_right = true;
+                self.select_right_area(Some(RightArea::Files), cx);
+            }
         }
         tab.update(cx, |tab, cx| {
             if tab.reference_only {
@@ -334,6 +377,7 @@ impl Client {
             }
             Pane::Right => {
                 self.chat_link_task = None;
+                self.dock.prefer_right = false;
                 self.files_panes.right = None;
                 self.select_right_area(None, cx);
                 self.tab_focus.focus(window, cx);

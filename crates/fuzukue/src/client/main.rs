@@ -37,6 +37,7 @@ mod connections;
 mod document_browser;
 mod document_commands;
 mod document_content;
+mod document_dock;
 mod literature;
 mod method;
 #[path = "../draft_copy.rs"]
@@ -128,6 +129,7 @@ async fn read_thread(
 
 struct Draft {
     input: Entity<TextareaState>,
+    input_rows: usize,
     post: Option<Post>,
     error: Option<String>,
     action_pending: bool,
@@ -216,6 +218,7 @@ struct Client {
     method: Option<Entity<method::Method>>,
     method_conversation: Option<EditorTab>,
     files_panes: files_tab::FilesPanes,
+    dock: document_dock::Dock,
     selected_opening: Option<EditorTab>,
     tab_busy: bool,
     tab_session: Option<tabs::Session>,
@@ -290,7 +293,22 @@ impl Client {
         cx: &mut Context<Self>,
     ) -> Self {
         Self::install_tab_handlers(window, cx);
-        let locale = client_locale();
+        let mut client = Self::disconnected(address, client_locale(), &client_state_dir(), window, cx);
+        client._alert_watch = alerts::watch(address, window, cx);
+        client._update_watch = client_push::watch(address, window, cx);
+        client.developer = developer::Panel::start(window, cx);
+        client._rate_limit_watch = rate_limits::watch(address, cx);
+        client.document_paths = DocumentPaths::load().map_err(|err| format!("{err:#}"));
+        client.start_draft_session(document, window, cx);
+        client.refresh_github_account(cx);
+        client
+    }
+
+    // The isolated window check exercises the same view without starting any services.
+    fn disconnected(
+        address: SocketAddr, locale: Locale, profile: &std::path::Path,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) -> Self {
         let sidebar_search = sidebar::Search::new(locale, window, cx);
 
         let scroll = ListState::new(0, ListAlignment::Top, px(160.));
@@ -302,20 +320,20 @@ impl Client {
                 });
             }
         });
-        let mut client = Self {
+        Self {
             address,
-            connection_file: client_state_dir().join(connections::FILE_NAME),
+            connection_file: profile.join(connections::FILE_NAME),
             #[cfg(any(windows, all(target_os = "linux", feature = "headless-shot")))]
             launcher: None,
             locale,
             sidebar_search,
-            sidebar: sidebar::Sidebar::load(),
-            sound_setting: cx.new(|_| alerts::SoundSetting::load(client_state_dir().join("sounds-muted"))),
-            _alert_watch: alerts::watch(address, window, cx),
-            _update_watch: client_push::watch(address, window, cx),
+            sidebar: sidebar::Sidebar::load_from(profile),
+            sound_setting: cx.new(|_| alerts::SoundSetting::load(profile.join("sounds-muted"))),
+            _alert_watch: Task::ready(()),
+            _update_watch: Task::ready(()),
             client_update: Default::default(),
-            developer: developer::Panel::start(window, cx),
-            _rate_limit_watch: rate_limits::watch(address, cx),
+            developer: None,
+            _rate_limit_watch: Task::ready(()),
             rate_limit_reset: None,
             rate_limits: Vec::new(),
             github: Default::default(),
@@ -335,6 +353,7 @@ impl Client {
             method: None,
             method_conversation: None,
             files_panes: files_tab::FilesPanes::default(),
+            dock: document_dock::Dock::new(profile, cx),
             selected_opening: None,
             tab_busy: false,
             tab_session: None,
@@ -342,7 +361,7 @@ impl Client {
             pending_created_tabs: Vec::new(),
             inactivity: Default::default(),
             closing_tab: None,
-            document_paths: DocumentPaths::load().map_err(|err| format!("{err:#}")),
+            document_paths: Err(String::new()),
             tab_focus: cx.focus_handle(),
             close_request: None,
             document_error: None,
@@ -364,7 +383,7 @@ impl Client {
             work_clock: None,
             work_groups: Default::default(),
             right_area: None,
-            right_pane: right_area::PaneWidth::load(),
+            right_pane: right_area::PaneWidth::load_from(&profile.join("right-pane-width.json")),
             history: history::History::new(cx.weak_entity()),
             notice: None,
             seen_notices: Default::default(),
@@ -381,10 +400,7 @@ impl Client {
             results: HashMap::new(),
             attachment_images: HashMap::new(),
             opened_attachments: Vec::new(),
-        };
-        client.start_draft_session(document, window, cx);
-        client.refresh_github_account(cx);
-        client
+        }
     }
 
     fn create_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -458,6 +474,7 @@ impl Client {
     }
 
     fn clear_conversation(&mut self) {
+        self.dock.prefer_right = false;
         self.chat_link_task = None;
         self.reset_history_pages();
         self.watch = None;
@@ -480,18 +497,17 @@ impl Client {
         self.stream_error = None;
     }
 
-    fn select(&mut self, id: String, opening: EditorTab,
-        page: Option<fuzukue_server_protocol::ThreadPage>, window: &mut Window, cx: &mut Context<Self>,
-    ) {
+    fn ensure_draft(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let locale = self.locale;
-        self.drafts.entry(id.clone()).or_insert_with(|| {
+        self.drafts.entry(id.to_owned()).or_insert_with(|| {
             let input = cx.new(|cx| {
-                chat_input::new(7, window, cx)
+                chat_input::new(document_dock::MAX_ROWS, window, cx)
                     .placeholder(locale.text("chat-write-a-message"))
             });
             cx.observe(&input, |_, _, cx| cx.notify()).detach();
             Draft {
                 input,
+                input_rows: document_dock::MAX_ROWS,
                 post: None,
                 error: None,
                 action_pending: false,
@@ -502,6 +518,12 @@ impl Client {
                 picking_attachments: false,
             }
         });
+    }
+
+    fn select(&mut self, id: String, opening: EditorTab,
+        page: Option<fuzukue_server_protocol::ThreadPage>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.ensure_draft(&id, window, cx);
         if self.selected_opening.as_ref() == Some(&opening) {
             return;
         }
@@ -1377,7 +1399,7 @@ impl Client {
             }
         };
         div().id(format!("conversation-row-{index}")).w_full().min_w_0()
-            .child(v_flex().w_full().min_w_0().max_w(px(CHAT_COLUMN_WIDTH)).mx_auto().px(self.chat_column_padding(window))
+            .child(v_flex().w_full().min_w_0().when(!self.dock.full_width, |column| column.max_w(px(CHAT_COLUMN_WIDTH))).mx_auto().px(self.chat_column_padding(window))
                 .pb_5().child(row))
             .into_any_element()
     }
@@ -1442,7 +1464,8 @@ impl Client {
         use gpui_kit::base::ElementExt as _;
         let transcript = div()
             .id("history")
-            .focusable()
+            .debug_selector(|| "history".into())
+            .track_focus(&self.dock.history_focus)
             .on_key_down(cx.listener(|this, event, window, cx| {
                 if let Some(down) = plain_arrow(event) {
                     this.scroll_history_line(down, window, cx);
@@ -1466,11 +1489,11 @@ impl Client {
 
         v_flex()
             .relative()
-            .flex_1()
+            .w_full()
             .min_w_0()
-            .h_full()
+            .when(!self.dock.input_only, |chat| chat.h_full()
+                .child(transcript.text_selection_region(self.history_selection)))
             .bg(background)
-            .child(transcript.text_selection_region(self.history_selection))
             .children(self.selected.as_ref().and_then(|id| {
                 use fuzukue_server_protocol::ConversationBackend;
                 let backend = self.transcript.as_ref().filter(|t| !t.active)?.reconnect?;
@@ -1479,7 +1502,7 @@ impl Client {
                     ConversationBackend::Claude => "fuzukue-client-reconnect-claude",
                 };
                 let id = id.clone();
-                Some(v_flex().w_full().max_w(px(CHAT_COLUMN_WIDTH)).mx_auto().px(padding)
+                Some(v_flex().w_full().when(!self.dock.full_width, |column| column.max_w(px(CHAT_COLUMN_WIDTH))).mx_auto().px(padding)
                     .pb_2().gap_1().items_start()
                     .child(div().text_sm().child(self.locale.text(message)))
                     .child(touch_button("reconnect-backend")
@@ -1573,8 +1596,9 @@ impl Client {
                 let client = cx.weak_entity();
                 v_flex()
                     .id("chat-composer")
+                    .debug_selector(|| "chat-composer".into())
                     .w_full()
-                    .max_w(px(CHAT_COLUMN_WIDTH))
+                    .when(!self.dock.full_width, |column| column.max_w(px(CHAT_COLUMN_WIDTH)))
                     .mx_auto()
                     .px(padding)
                     .pb_2()
@@ -1601,12 +1625,14 @@ impl Client {
                                 ),
                         )
                     })
-                    .children(chat_message::queue(&self.open_work, self.locale, muted))
-                    .children(self.bulk_approval(id, cx))
-                    .children(self.followup_panel(id, cx))
+                    .when(!self.dock.input_only, |composer| composer
+                        .children(chat_message::queue(&self.open_work, self.locale, muted))
+                        .children(self.bulk_approval(id, cx))
+                        .children(self.followup_panel(id, cx)))
                     .when(!files.is_empty(), |composer| composer.child(self.pending_files(id, cx)))
-                    .children(turn_tasks::render(current_tasks, self.locale, muted))
-                    .child(self.chat_status_row(id, status, cx))
+                    .when(!self.dock.input_only, |composer| composer
+                        .children(turn_tasks::render(current_tasks, self.locale, muted))
+                        .child(self.chat_status_row(id, status, cx)))
                     .child(
                         h_flex()
                             .id("chat-input-box")
@@ -1738,7 +1764,7 @@ impl Client {
     }
 
     fn scroll_history_line(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.main_menu_open || self.close_request.is_some() || window.has_active_dialog(cx)
+        if self.dock.input_only || self.main_menu_open || self.close_request.is_some() || window.has_active_dialog(cx)
             || window.has_marked_text(cx) || self.scroll.is_scrollbar_dragging()
         {
             return;
@@ -1758,13 +1784,9 @@ impl Client {
     }
 }
 
-impl Render for Client {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sidebar.update_viewport(window);
-        let sidebar_visible = self.sidebar.visible();
-        let sidebar_width = self.sidebar.width(window);
-        let foreground = cx.theme().foreground;
-        let (content, protect_sidebar_edge) = if let Some(search) = self.search_panel(cx) {
+impl Client {
+    fn main_content(&mut self, inset: gpui_kit::Pixels, window: &mut Window, cx: &mut Context<Self>) -> (AnyElement, bool) {
+        if let Some(search) = self.search_panel(cx) {
             (search, true)
         } else if self.right_area == Some(RightArea::History) {
             (self.history_panel(cx), true)
@@ -1781,9 +1803,9 @@ impl Render for Client {
         } else {
             match self.active_document() {
                 Some(Ok(viewer)) => {
-                    if viewer.read(cx).horizontal_inset != sidebar_width {
+                    if viewer.read(cx).horizontal_inset != inset {
                         viewer.update(cx, |viewer, cx| {
-                            viewer.horizontal_inset = sidebar_width;
+                            viewer.horizontal_inset = inset;
                             cx.notify();
                         });
                     }
@@ -1802,14 +1824,26 @@ impl Render for Client {
                     (document, true)
                 }
                 Some(Err(message)) => (div().p_4().child(message).into_any_element(), false),
-                None => (self.conversation(window, cx).into_any_element(), false),
+                None => {
+                    self.dock.chat_visible = true;
+                    (self.conversation(window, cx).into_any_element(), false)
+                }
             }
-        };
+        }
+    }
+}
+
+impl Render for Client {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sidebar.update_viewport(window);
+        let sidebar_visible = self.sidebar.visible();
+        let sidebar_width = self.sidebar.width(window);
+        let foreground = cx.theme().foreground;
+        let (content, protect_sidebar_edge, right_area) = self.render_workspace(sidebar_width, window, cx);
         let (sidebar_grip, sidebar_line) = sidebar_visible
             .then(|| self.sidebar_divider(sidebar_width, protect_sidebar_edge, cx))
             .unzip();
         let minor_notice = self.minor_notice(window, cx);
-        let right_area = self.right_area_content(sidebar_width, window, cx);
         v_flex()
             .relative()
             .track_focus(&self.tab_focus)
@@ -1817,7 +1851,7 @@ impl Render for Client {
             .text_color(foreground)
             .on_drop(cx.listener(|this, paths: &gpui_kit::ExternalPaths, _, cx| {
                 this.record_active_tab_use(cx);
-                if let Some(thread) = this.selected.clone() {
+                if let Some(thread) = this.selected.clone().filter(|_| this.dock.chat_visible) {
                     this.queue_paths(thread, paths.paths().to_vec(), cx);
                 }
             }))

@@ -335,6 +335,44 @@ Windows 実機では、標準ユーザーでタスクの登録と解除、ログ
 
 `bash scripts/shot.sh tests/shots/files-reading.json` は、保存したマーカーの再表示後にスライドへの取り込みも検査します。選択画面（`files-slides-select.png`）、図形の移動と塗りの取り消し（`files-slides-edit.png`）、PDF 画像を除いた初期状態（`files-slides-review.png`）と含めた状態（`files-slides-background.png`）を確認してください。書き出しの確認を開き直すと再び画像が除かれます。狭いペインで訳文だけを取り込んだ状態は `files-slides-narrow.png` で確認できます。Windows 実機では保存先ダイアログとクリップボードの画像、PowerPoint でのテキスト・画像の編集、背景の固定とフォントの置き換えも確認してください。
 
+## 文書の下にチャットを表示する
+
+[配置の仕様](document-dock.md)に沿って、Linux では `bash scripts/shot.sh --check-deps` の後、`bash scripts/shot.sh tests/shots/chatlinks.json` を実行します。返信の相対リンクから、教材、PDF、編集中のスライドの順に開きます。`document-dock-study.png`、`document-dock-pdf.png`、`document-dock-slides.png` で上下の幅と未送信の入力、幅 420 px の `document-dock-input.png` と `document-dock-only.png` で折りたたみと復帰ボタンを確認します。編集操作を含む既存の `files-reading.json` も併用できます。
+
+macOS の GUI セッションでは、合成した会話と資料を使う専用モードを起動します。サーバーには接続しません。リポジトリのルートから次を実行します。
+
+```sh
+export CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0
+cargo test --locked --offline --manifest-path crates/fuzukue/Cargo.toml \
+  --features study-window-check --bin fuzukue-client -- document_dock
+output=$(mktemp -d)
+mkdir -p "$output/home" "$output/tmp"
+binary="${CARGO_TARGET_DIR:-crates/fuzukue/target}/debug/fuzukue-client"
+cargo build --locked --offline --manifest-path crates/fuzukue/Cargo.toml \
+  --features study-window-check --bin fuzukue-client
+capture_dock() {
+  env -i PATH=/usr/bin:/bin HOME="$output/home" TMPDIR="$output/tmp" \
+    XDG_STATE_HOME="$output/state" XDG_CONFIG_HOME="$output/config" \
+    FUZUKUE_V2_PROFILE="$output/distribution" FUZUKUE_CLIENT_STATE_DIR="$output/client" \
+    FUZUKUE_HARNESS_LANG="$1" FUZUKUE_SHOT_DOCUMENT_DOCK="$2" FUZUKUE_SHOT_DOCK_LAYOUT="$3" \
+    ${4:+FUZUKUE_SHOT_DOCUMENT_NARROW=1} \
+    "$binary" --study-window-check "$output/$1-$2-$3${4:+-420}.png"
+}
+for scene in pdf study main right; do
+  capture_dock ja "$scene" below
+  capture_dock en "$scene" below narrow
+done
+capture_dock en right side
+capture_dock ja right original
+capture_dock en main input narrow
+capture_dock ja main only narrow
+printf '%s\n' "$output"
+```
+
+`pdf` と `study` は文書タブ、`main` と `right` は「ファイル」で開いたスライドです。通常は 1200 × 780、狭幅は 420 × 780 の論理ピクセルです。上段に編集キャンバスと操作列が残り、下段がサイドバーを除いた幅全体を使うことを確認します。ファイル名は毎回未使用のものを指定します。
+
+Windows 実機では 100・150・200% の表示倍率で PDF の描画とフォント、マウス・タッチ・ペンでの境界操作、IME の候補位置と変換中の切り替え、進捗ペイン開閉後のフォーカス、複数画面での全画面発表と Esc 復帰を確認してください。
+
 ## PDF・資料・比較・編集・発表の連携
 
 macOS の GUI セッションで、合成した PDF と架空の教材だけを使います。リポジトリのルートで次のコマンドを実行します。初回のビルドとテストにはオフラインで利用できる依存関係が必要です。

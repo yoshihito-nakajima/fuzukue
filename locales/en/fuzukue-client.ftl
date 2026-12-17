@@ -888,3 +888,17 @@ slides-evidence-pair = To preview a PDF page, pair the document in PDF mode.
 slides-evidence-out = Zoom out
 slides-evidence-in = Zoom in
 slides-evidence-fit = Fit width
+
+document-dock-side = Side by side
+document-dock-side-short = Side
+document-dock-below = Chat below
+document-dock-below-short = Below
+document-dock-only = Document only
+document-dock-only-short = Solo
+document-dock-restore = Show chat
+document-dock-collapse = Input only
+document-dock-collapse-short = Input
+document-dock-expand = Show history
+document-dock-expand-short = History
+document-dock-original = Original layout
+document-dock-original-short = Reset

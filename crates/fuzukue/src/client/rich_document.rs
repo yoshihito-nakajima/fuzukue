@@ -111,6 +111,7 @@ enum Origin {
 pub(super) struct Viewer {
     path: PathBuf,
     pub(super) horizontal_inset: Pixels,
+    chat_below: bool,
     workspace: Option<Workspace>,
     remote: Option<remote::Remote>,
     read_only: bool,
@@ -176,6 +177,7 @@ impl Viewer {
             modes: Default::default(),
             path,
             horizontal_inset,
+            chat_below: false,
             workspace: None,
             remote: None,
             read_only: false,

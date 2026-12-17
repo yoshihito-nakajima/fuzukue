@@ -102,6 +102,7 @@ impl Client {
                             self.locale.text("fuzukue-client-toggle-sidebar"),
                             Icon::new(IconName::Menu).data(include_bytes!("../../assets/icons/panels-top-left.svg")),
                         )
+                        .capture_any_mouse_down(|_, window, _| window.prevent_default())
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))))
                         .child(self.title_add(cx))
                 }))

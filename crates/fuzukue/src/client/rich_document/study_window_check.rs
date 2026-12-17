@@ -12,6 +12,10 @@ pub(crate) fn run(png: PathBuf) -> Result<()> {
         "Choose a new .png path"
     );
     #[cfg(feature = "study-window-check")]
+    if let Ok(scene) = std::env::var("FUZUKUE_SHOT_DOCUMENT_DOCK") {
+        return crate::document_dock::native::capture(png, scene);
+    }
+    #[cfg(feature = "study-window-check")]
     if let Some(mode) = std::env::var_os("FUZUKUE_SHOT_DOCUMENT_MODES") {
         return super::study::document_modes::capture(png, mode.to_string_lossy().into_owned());
     }
@@ -62,6 +66,15 @@ pub(crate) enum Frame {
 pub(crate) fn capture_flow<V: gpui_kit::Render + 'static>(
     png: PathBuf,
     build: impl FnOnce(&mut gpui_kit::Context<V>) -> V + 'static,
+    step: impl FnMut(&gpui_kit::Entity<V>, &mut gpui_kit::Window, &mut gpui_kit::App) -> Result<Frame>
+        + 'static,
+) -> Result<()> {
+    capture_window(png, move |_, cx| build(cx), step)
+}
+
+pub(crate) fn capture_window<V: gpui_kit::Render + 'static>(
+    png: PathBuf,
+    build: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::Context<V>) -> V + 'static,
     mut step: impl FnMut(&gpui_kit::Entity<V>, &mut gpui_kit::Window, &mut gpui_kit::App) -> Result<Frame>
         + 'static,
 ) -> Result<()> {
@@ -85,7 +98,7 @@ pub(crate) fn capture_flow<V: gpui_kit::Render + 'static>(
             };
             let (handle, view) = gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("fuzukue study window check");
-                cx.new(build)
+                cx.new(|cx| build(window, cx))
             })
             .expect("open native study window");
             cx.activate(true);

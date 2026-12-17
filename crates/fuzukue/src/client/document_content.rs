@@ -147,6 +147,10 @@ pub(super) enum Media {
 }
 
 impl DocumentFile {
+    pub(super) fn opens_in_reader(&self) -> bool {
+        matches!(self.media(), Media::Pdf) || self.locator.relative_path.ends_with(".study.md")
+    }
+
     pub fn media(&self) -> Media {
         match self
             .locator

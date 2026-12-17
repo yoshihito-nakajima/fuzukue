@@ -109,7 +109,7 @@ impl Workspace {
             Image | Replace => self.image(matches!(tool, Replace), cx),
             Save(format, copy) => self.save(format, copy, cx),
             Edit(field) => {
-                if field == Field::Text && self.width < 640. {
+                if matches!(field, Field::Text | Field::Notes) && self.width < 640. {
                     self.panel = false
                 }
                 self.start(field, w, cx)
@@ -471,6 +471,7 @@ impl Workspace {
             .child(self.tool("add", Change(Add), cx))
             .child(self.tool("text", Change(Insert("text")), cx))
             .child(self.tool("image", Image, cx))
+            .when(self.chat_below, |r| r.child(self.tool("notes", Edit(Field::Notes), cx)))
             .children(
                 ["rect", "highlight", "note", "arrow", "math"]
                     .into_iter()
@@ -480,8 +481,10 @@ impl Workspace {
             .flex_none()
             .w_full()
             .child(header)
-            .child(tools)
-            .child(self.selection_tools(cx))
+            // In a stacked editor, share one horizontally scrollable strip.
+            // Wrapping all these operations can consume the entire canvas.
+            .child(tools.when(self.chat_below, |row| row.child(self.selection_tools(cx))))
+            .when(!self.chat_below, |v| v.child(self.selection_tools(cx)))
             .children(self.status(cx))
             .into_any_element()
     }
@@ -491,14 +494,11 @@ impl Workspace {
         use Tool::*;
         h_flex()
             .id("slides-selection-tools")
-            .w_full()
             .flex_none()
-            .flex_wrap()
+            .when(!self.chat_below, |row| row.w_full().flex_wrap().py_1()
+                .border_b_1().border_color(cx.theme().border))
             .gap_1()
             .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(cx.theme().border)
             .child(self.tool("copy-objects", Change(CopyObjects), cx))
             .child(self.tool("paste-objects", PasteObjects, cx))
             .child(self.tool("duplicate-objects", Change(DuplicateObjects), cx))
@@ -1152,7 +1152,10 @@ impl gpui_kit::Render for Workspace {
             return root.child(self.reader(cx)).children(self.evidence_popup(cx));
         }
         let compact = self.width < 640.;
-        let show = self.width >= 900. || self.panel;
+        let editing_properties = self.field.as_ref().is_some_and(|(field, _)| {
+            !matches!(field, Field::Text | Field::Notes)
+        });
+        let show = self.width >= 900. || self.panel || editing_properties;
         let m = &self.model;
         let locked = m.deck().slides.iter().flat_map(|s| &s.items).any(|i| {
             (i.rotate != 0. && i.kind != "arrow")
@@ -1178,18 +1181,19 @@ impl gpui_kit::Render for Workspace {
             .child(self.button("next", "→", Tool::Change(Action::Shift(1)), cx))
             .child(self.tool("remove", Tool::Change(Action::Remove), cx))
             .child(div().flex_none().text_sm().child(short(&m.deck().title)));
+        let show_notes = !self.chat_below || matches!(self.field, Some((Field::Notes, _)));
         let center = v_flex()
             .flex_1()
             .h_full()
             .min_w_0()
             .child(bar)
             .child(self.stage(true, cx))
-            .child(
+            .when(show_notes, |center| center.child(
                 div()
                     .w_full()
                     .p_2()
                     .child(self.field_view(Field::Notes, cx)),
-            );
+            ));
         root.on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
             if let Some(drag) = &mut this.drag {
                 if e.pressed_button == Some(MouseButton::Left) {

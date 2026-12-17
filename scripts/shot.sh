@@ -304,6 +304,7 @@ elif [[ $mode == fuzukue-client ]]; then
             cp -- "$root/tests/fixtures/study-reader/evidence.slides.json" "$fixture_documents/庭 1.slides.json"
             cp -- "$root/tests/fixtures/study-reader/pages.slides.json" "$fixture_documents/other.slides.json"
             cp -- "$root/tests/fixtures/study-reader/garden.study.md" "$fixture_documents/庭 1.study.md"
+            cp -- "$root/tests/fixtures/study-reader/source.pdf" "$fixture_documents/garden.pdf"
             # Exercise the real desktop launcher without a browser, WSL interop or fallbacks.
             mkdir "$run/browser"
             ln -s "$(command -v import)" "$run/browser/import"
