@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -19,6 +20,7 @@ macro_rules! assets {
 const ASSETS: &[(&str, &[u8])] = assets![
     "book-harness/SKILL.md",
     "literature-harness/SKILL.md",
+    "literature-harness/references/inhibitor.md",
     "slide-harness/SKILL.md",
     "method-harness/SKILL.md",
     "method-harness/assets/native-check.toml",
@@ -150,7 +152,8 @@ pub fn cli(args: impl Iterator<Item = OsString>) -> Result<()> {
         [flag] if flag == OsStr::new("--help") => println!("{usage}"),
         [command, options @ ..] if command == OsStr::new("audit-skills") => audit::check(options)?,
         [command, family, rest @ ..] if command == OsStr::new("guide") && rest.len() <= 1 => {
-            worker::guide(family, rest.first().map(OsString::as_os_str))?;
+            let bytes = worker::guide(family, rest.first().map(OsString::as_os_str))?;
+            io::stdout().lock().write_all(bytes)?;
         }
         [command, dir] if command == OsStr::new("export-worker-skills") => worker::export(Path::new(dir), None)?,
         [command, dir, flag, launcher] if command == OsStr::new("export-worker-skills") && flag == OsStr::new("--launcher") => {
@@ -168,4 +171,64 @@ pub fn cli(args: impl Iterator<Item = OsString>) -> Result<()> {
         _ => bail!("{usage}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literature_reference_matches_export_and_stays_out_of_default_instructions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let assets = root.join("skills");
+        let workers = root.join("workers");
+        let launcher = root.join("worker launcher");
+        fs::write(&launcher, "").unwrap();
+        stage(&assets).unwrap();
+        worker::export(&workers, Some(&launcher)).unwrap();
+        audit::check(&[
+            "--assets".into(),
+            assets.clone().into_os_string(),
+            "--workers".into(),
+            workers.clone().into_os_string(),
+            "--launcher".into(),
+            launcher.into_os_string(),
+        ])
+        .unwrap();
+
+        let literature = OsStr::new("literature");
+        let reference = "references/inhibitor.md";
+        let guide = worker::guide(literature, Some(OsStr::new(reference))).unwrap();
+        let full = assets.join("literature-harness");
+        assert_eq!(fs::read(full.join(reference)).unwrap(), guide);
+        let default = worker::guide(literature, None).unwrap();
+        assert_eq!(fs::read(full.join("SKILL.md")).unwrap(), default);
+        let default = std::str::from_utf8(default).unwrap();
+        assert!(default.contains("[the inhibitor guide](references/inhibitor.md)"));
+        assert!(default.contains("## Reading evidence"));
+
+        let guide = std::str::from_utf8(guide).unwrap();
+        let case_rules = ["Tocris", "bibliographic_leads", "DEG", "問い01", "rights_note"];
+        for rule in case_rules {
+            assert!(guide.contains(rule), "guide lost {rule}");
+            assert!(!default.contains(rule), "default skill includes {rule}");
+        }
+        for family in FAMILIES {
+            let dir = workers.join(format!("{family}-harness"));
+            let text = fs::read_to_string(dir.join("SKILL.md")).unwrap();
+            assert_eq!(dir.read_dir().unwrap().count(), 1);
+            assert!(text.len() < 2048, "{family} worker exceeds the size budget");
+            assert_eq!(
+                text.contains("guide literature references/inhibitor.md"),
+                *family == "literature",
+            );
+            for rule in case_rules {
+                assert!(!text.contains(rule), "{family} worker includes {rule}");
+            }
+        }
+        assert!(worker::guide(OsStr::new("writing"), Some(OsStr::new(reference))).is_err());
+        assert!(worker::guide(literature, Some(OsStr::new("references/../SKILL.md"))).is_err());
+        assert!(worker::guide(OsStr::new("writing"), Some(OsStr::new("references/cards.md"))).is_ok());
+    }
 }

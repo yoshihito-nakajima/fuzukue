@@ -9,26 +9,7 @@ Use the local `fuzukue-server` executable listed in `fuzukue-server-path.txt` in
 
 Keep real queries, result files, source cards, review details and generated indexes on the authorized local machine. Use invented examples for tests and reports. Never publish a corpus. Stay offline unless the user explicitly authorizes a particular public bibliographic search.
 
-## 阻害剤の調査
-
-阻害剤の依頼では、明示した文献庫で `inhibitor-find` を実行する。配布版の入口は `fuzukue-server research-harness literature --root DIR`、単体版は `fuzukue-cards --root DIR literature`。以下のコマンドをその後に続ける。
-
-```text
-inhibitor-find --drug TEXT [--alias TEXT]... --target TEXT [--gene TEXT]... [--background ID]... [--citation ID]... [--limit N]
-inhibitor init NAME
-inhibitor plan NAME
-inhibitor save NAME --confirm SHA256
-```
-
-1. 「本日の阻害剤」は1日1製品。対象の Tocris 製品ページで製品番号・URL・掲載欄を確認し、Background References は `--background PMID:123`、Citations は `--citation DOI:10.0000/example` のように指定する（架空例）。どちらも `PMID:数字` または `DOI:10.…/…` を1件ずつ繰り返せる。掲載未確認なら省く。コマンドはオフラインで、ページの取得・掲載確認は行わない。
-2. 同一化合物と筋分化、同一化合物の他の実験系（系不明を含む）、同じ分子標的と分化、標的と分化関連遺伝子の4経路を調べる。0件なら次の検索の手がかりを残す。経路外の書誌一致は `bibliographic_leads`、文献庫で一致しないIDは `tocris_missing`。`tocris_references` で除外や表示上限による省略と区別する。各候補の `leads` は発現・DEG・補足資料を探す箇所。掲載、名称、メーカー説明・派生語、台帳の採否から実使用・供給元・効果を推定しない。除外は除外のまま扱う。
-3. 薬剤を実際に使い、問い01を一つの比較で追える原著を主論文に1報選ぶ。該当製品の掲載論文を優先し、適切な掲載論文がなければ理由を記して他の原著を選ぶ。著者・年・PMID・DOI を控え、本文、Figure と図注、Methods、関連する Supplement の図表まで読む。細胞・薬剤・用量・時点・比較群・試料が同じ実験を通して追う。同一論文内でも別比較をつなげず、別論文の間接根拠と不足を明示する。
-   - 種・組織・細胞名・株／初代、薬剤名・供給元・製品番号・溶媒・ストック濃度・最終濃度と単位・最終溶媒濃度、誘導法・培地・血清の種類と濃度・密度・対照を照合する。
-   - 増殖・分化誘導・刺激に対する添加の前後、曝露の開始と終了・長さ、洗浄・培地交換・継続曝露・再播種、採取・測定時点を照合する。
-4. パネルごとに著者の目的、示す理由、比較と読み方、実測、解釈と限界をそのまま発表で話せる形にする。数値・単位、軸、色・記号の定義、正規化の基準と計算、標本数・誤差・統計検定と有意性を図番号・パネル・図注・Methods・補足の該当箇所に対応させる。同じ比較の発現変動遺伝子（DEG）表があれば表番号・行、群の向き、遺伝子、変化量・方向、判定閾値・補正値を示す。標的の存在、活性、下流応答、タンパク質、転写・mRNA、分化の実測と今回の予想を分ける。
-5. 読んで見当たらなければ「記載なし」、読めない、または未調査なら「未確認」。不明点は作らない。閲覧・引用・翻訳・図表転載・配布の許諾と根拠を個別に確認する。許諾範囲内で、論旨がまとまる段落群ごとに原文と忠実な訳を対応させ、数値・限定・留保を保つ。訳注と自分の解説は分ける。許諾不明なら出典と確認状況を残し、原文・訳・図表の収録を控える。
-6. 報告書の問い01には自分の言葉で答える。先行実験で何を対象に何をいつ投与し、作用・分化にどんな影響があったか（PMID・図番号）。今回と何が同じで何が違うか。薬剤が経路のどこに作用し、増殖期の処理で何を介してどの mRNA の増減を予想したか、その根拠と限界は何か。スライドなら1点1枚を目安にする。
-7. `inhibitor init NAME` で作った `inhibitors/NAME.json` に確認内容を記入し、`inhibitor plan NAME` で検証する。出力段階は第0講〜第7講。第1講（`01_製品情報`）に製品情報を置き、第2講（Background）と第3講（Citations）も生成する。第7講（`07_報告書の論点整理`）は、与えられた報告書の問い01だけを扱う。問い02・03は未提示のため、設問や回答を補わない。保存の許可と対象版を確認し、同じ計画の確認値で `inhibitor save NAME --confirm SHA256` を実行する。出力は `collections/NAME/SHA256/` にまとまり、`NAME.study.md` を含む。
+For an inhibitor investigation, open [the inhibitor guide](references/inhibitor.md) or run `fuzukue-server research-harness guide literature references/inhibitor.md`.
 
 ```sh
 fuzukue-server research-harness literature --root Corpus status
@@ -68,6 +49,12 @@ sketch:
 The renderer accepts rect, round, ellipse, line, wave, spiral, dot, arrow, brace and text. Reuse a named group of parts from `pool/stencils.yaml` with `{stencil: NAME, at: [x, y], scale: 1}`. Use plain labels and hexadecimal colors. A shared term directory set by `[terms].shared` must be under the corpus root. Local terms and stencil names take precedence. Drawings do not establish evidence.
 
 Set `[primary_classification].file` in `harness.toml` to a local YAML file with `label`, an `overview` diagram ID, `diagrams` and `items`. Supply one row for each ID in `pool/items.yaml`. Each row has `item`, `product`, `category`, `locator`, an HTTPS `url` and optional `overview` node. A `detail: [MAP, NODE]` must belong to a region whose `kind_of` is that overview node. `check` validates this registry. Use `classification --summary` for counts and `classification` for the complete register. The summary and `sketch --check` can share one `read-batch`. `classification --map ID --html` shows the map with a count toggle and linked source list. An unplaced entry stays in that list. The viewer starts offline. Opening a source link contacts an external site.
+
+## Reading evidence
+
+For each figure panel or table, record the question, why the authors included it, what was compared, how to read it, what was measured and what the result supports. Cite the source identifier and exact locations in the figure, legend, Methods, Results and supplements. Tie numbers and units to axes, scales, symbols, colors, normalization and its reference, sample sizes, uncertainty, tests and thresholds where reported.
+
+Track the model or population, intervention or exposure, reference and comparison groups, time point, sample and outcome together. Check that each source location refers to that same comparison before combining evidence. Label other comparisons or sources as indirect where applicable. Keep observations, authors' interpretations and your inferences distinct. Record where you looked, what the source omits and what remains unchecked.
 
 ## Reading and expression
 

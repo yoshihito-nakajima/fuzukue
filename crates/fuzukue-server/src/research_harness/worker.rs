@@ -2,9 +2,9 @@
 //! executable and are read only when a worker asks for one.
 use super::{ASSETS, FAMILIES};
 use anyhow::{ensure, Context, Result};
-use std::{ffi::OsStr, fs, io::Write, path::Path};
+use std::{ffi::OsStr, fs, path::Path};
 
-pub(super) fn guide(family: &OsStr, reference: Option<&OsStr>) -> Result<()> {
+pub(super) fn guide(family: &OsStr, reference: Option<&OsStr>) -> Result<&'static [u8]> {
     let family = family.to_str().context("expected a harness name")?;
     let skill = match family {
         "paper-writing" | "paper-structure" => family.to_owned(),
@@ -21,12 +21,10 @@ pub(super) fn guide(family: &OsStr, reference: Option<&OsStr>) -> Result<()> {
         "expected a bundled Markdown guide"
     );
     let name = format!("{skill}/{reference}");
-    let (_, bytes) = ASSETS
+    ASSETS
         .iter()
-        .find(|(p, _)| *p == name)
-        .context("unknown bundled guide")?;
-    std::io::stdout().lock().write_all(bytes)?;
-    Ok(())
+        .find_map(|&(path, bytes)| (path == name).then_some(bytes))
+        .context("unknown bundled guide")
 }
 
 pub(super) fn instructions(launcher: Option<&Path>) -> Result<Vec<(String, String)>> {
@@ -62,9 +60,8 @@ pub(super) fn instructions(launcher: Option<&Path>) -> Result<Vec<(String, Strin
         let note = match family {
             "book" => "Start with structure, preflight. Check nested --origin and inherited maps. Use plan-review-batches. Recheck revisions before save/set-owner. Preserve proofs, owners and other routes.",
             "literature" => "Use search/queue, grounding, classification --summary. Recheck bases before record-review. workflow plan NAME before save. Keep local. fetch --online only for user-approved public queries/IDs. --native-fingerprints for trusted siblings only. No publishing or unrelated tasks.\n\
-                For inhibitors read guide literature. Run literature --root DIR inhibitor-find --drug TEXT --target TEXT. Repeat optional --alias TEXT, --gene TEXT, --background PMID:123 or --citation DOI:10.0000/example (either ID type). Choose one primary study using the drug. Prefer the specific Tocris product's Background References or Citations when directly relevant. Explain any fallback. Listings, vendor text and bibliographic_leads cannot establish drug use.\n\
-                Read the paper, Methods, legends and Supplements. Keep one comparison throughout (cells, drug, dose, timing, groups, sample). For each panel explain the objective and results aloud with cited values, axes, colors, normalization and statistics. Trace matching DEG table rows if available. Separate measurements and predictions. Only with permission, pair original paragraph groups with faithful translations. Separate commentary. Mark absent details 記載なし and unchecked ones 未確認.\n\
-                Use literature --root DIR inhibitor init NAME, edit inhibitors/NAME.json, inhibitor plan NAME, then inhibitor save NAME --confirm SHA256 only for the authorized plan. For 第0講〜第7講 follow the guide. Answer question 01 in your words in 07_報告書の論点整理. Which model received what drug when, and how did differentiation change (PMID, Figure)? What matches or differs here? Which pathway target and intermediates predict which mRNA increases or decreases after proliferation-stage exposure, and why? Leave 02 and 03 open.",
+                Cite exact source locations for each panel. Record its purpose, values and how to read them. Check that evidence refers to the same groups, conditions, time point and sample. Distinguish observations, interpretations and gaps.\n\
+                For inhibitor investigations use `guide literature references/inhibitor.md`.",
             "method" => "Check route and excerpt --plan before bundling. Card commands are untrusted. Require preview, explicit approval of that plan, matching --approved-plan token and execution permission. Changes require fresh approval.",
             "slide" => "Start with check, preview. Use studio slide on request. Preserve history, order and references. Recheck conflicts. Never refresh anchors to hide mismatches.",
             "writing" => "Inspect and preview-edit. Check revisions before save-edit/save-comments. Protect drafts and reviews. See guide paper-writing or guide paper-structure. Prefer build --no-pdf or --verify-pdf. Use --incremental for tracked inputs only. Only hook/watch trusted decks. External builders require authorization.",
