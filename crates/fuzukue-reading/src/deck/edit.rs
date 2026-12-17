@@ -58,7 +58,7 @@ impl Editor {
     pub fn change(&mut self, edit: impl FnOnce(&mut Deck) -> Result<()>) -> Result<()> {
         let mut next = self.deck.clone();
         edit(&mut next)?;
-        to_json(&next)?;
+        checked_json(&next, Some(&self.deck))?;
         if next != self.deck {
             self.future.clear();
             push(

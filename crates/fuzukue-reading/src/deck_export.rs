@@ -28,6 +28,11 @@ pub fn validate(json: &str) -> Result<()> {
     prepare(json, pdf::advance, pdf::math_advance).map(|_| ())
 }
 
+/// Apply the same bounded pixel decoder to a private reference image.
+pub(crate) fn validate_figure(src: &str, pixels: &mut u64) -> Result<usize> {
+    picture::decode_limited(src, pixels, crate::deck::MAX_IMAGE).map(|(_, size)| size)
+}
+
 // Private projection only. Unknown metadata is skipped, never interpreted.
 #[derive(Deserialize)]
 struct Input {

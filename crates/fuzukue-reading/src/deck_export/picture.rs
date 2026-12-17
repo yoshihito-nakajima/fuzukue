@@ -28,6 +28,14 @@ fn dimensions(w: u32, h: u32, pixels: &mut u64) -> Result<(usize, usize)> {
 }
 
 pub(super) fn decode(src: &str, pixels: &mut u64) -> Result<Picture> {
+    decode_limited(src, pixels, usize::MAX).map(|(picture, _)| picture)
+}
+
+pub(super) fn decode_limited(
+    src: &str,
+    pixels: &mut u64,
+    limit: usize,
+) -> Result<(Picture, usize)> {
     let (header, data) = src
         .split_once(',')
         .context("expected embedded PNG or JPEG")?;
@@ -36,7 +44,9 @@ pub(super) fn decode(src: &str, pixels: &mut u64) -> Result<Picture> {
         "base64 image exceeds 12 MiB"
     );
     let bytes = STANDARD.decode(data).context("invalid base64 image")?;
-    match header {
+    let size = bytes.len();
+    ensure!(size <= limit, "image exceeds {limit} bytes");
+    let picture = match header {
         "data:image/jpeg;base64" => {
             ensure!(
                 bytes.starts_with(&[255, 216]) && bytes.ends_with(&[255, 217]),
@@ -67,7 +77,8 @@ pub(super) fn decode(src: &str, pixels: &mut u64) -> Result<Picture> {
         }
         "data:image/png;base64" => png(&bytes, pixels),
         _ => bail!("expected embedded PNG or JPEG"),
-    }
+    }?;
+    Ok((picture, size))
 }
 
 fn be(bytes: &[u8]) -> u32 {

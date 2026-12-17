@@ -12,8 +12,10 @@ mod beamer;
 mod edit;
 #[cfg(test)]
 mod tests;
+mod unique;
 mod write;
 
+pub use crate::study::embedded::{enrich, read_evidence, Evidence, EvidenceFigure};
 pub use crate::study::slides::from_study_evidence;
 pub use beamer::{from_beamer, from_beamer_with_resolver};
 pub use edit::{Alignment, Editor};
@@ -115,6 +117,10 @@ impl Deck {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_against(None)
+    }
+
+    fn validate_against(&self, previous: Option<&Deck>) -> Result<()> {
         ensure!(self.version == 1, "expected slides version 1");
         ensure!(
             self.slides.len() <= MAX_SLIDES,
@@ -148,7 +154,7 @@ impl Deck {
                 item.validate()?;
             }
         }
-        Ok(())
+        crate::study::embedded::validate_deck(self, previous)
     }
 }
 
@@ -265,7 +271,7 @@ impl Item {
     }
 }
 
-fn string(s: &str, limit: usize) -> Result<()> {
+pub(crate) fn string(s: &str, limit: usize) -> Result<()> {
     ensure!(
         s.len() <= limit
             && !s
@@ -275,7 +281,7 @@ fn string(s: &str, limit: usize) -> Result<()> {
     );
     Ok(())
 }
-fn id(s: &str) -> Result<()> {
+pub(crate) fn id(s: &str) -> Result<()> {
     ensure!(
         !s.trim().is_empty() && s.len() <= 256 && !s.contains(char::is_control),
         "invalid id (1–256 bytes)"
@@ -296,7 +302,7 @@ fn metadata(fields: &Extra, reserved: &[&str]) -> Result<()> {
     );
     Ok(())
 }
-fn valid_link(s: &str) -> bool {
+pub(crate) fn valid_link(s: &str) -> bool {
     static URL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"^(?i:https?)://[\p{L}\p{N}_.-]+(:[0-9]+)?([/?#][^\s\\<>"{}]*)?$"#).unwrap()
     });
@@ -341,12 +347,20 @@ fn budget(input: &str) -> Result<()> {
 pub fn parse(input: &str) -> Result<Deck> {
     budget(input)?;
     let deck: Deck = serde_json::from_str(input).context("invalid slides JSON")?;
+    if deck.extra.contains_key("evidence_study") {
+        // Flattened extras otherwise silently accept the last of two rights or IDs.
+        unique::check(input)?;
+    }
     deck.validate()?;
     Ok(deck)
 }
 
 pub fn to_json(deck: &Deck) -> Result<String> {
-    deck.validate()?;
+    checked_json(deck, None)
+}
+
+fn checked_json(deck: &Deck, previous: Option<&Deck>) -> Result<String> {
+    deck.validate_against(previous)?;
     let json = serde_json::to_string(deck)?;
     budget(&json)?;
     Ok(json)
@@ -363,10 +377,7 @@ pub(crate) fn local_figure(
     name: &str,
     resolve: impl FnOnce(&str) -> Result<Vec<u8>>,
 ) -> Result<(String, u32, u32)> {
-    ensure!(
-        assets::relative(name),
-        "expected a relative PNG or JPEG name"
-    );
+    check_figure_name(name)?;
     let (info, src) = assets::embed(&resolve(name)?)?;
     let ext = name.rsplit_once('.').unwrap().1.to_ascii_lowercase();
     ensure!(
@@ -374,4 +385,12 @@ pub(crate) fn local_figure(
         "figure extension does not match image"
     );
     Ok((src, info.width, info.height))
+}
+
+pub(crate) fn check_figure_name(name: &str) -> Result<()> {
+    ensure!(
+        assets::relative(name),
+        "expected a relative PNG or JPEG name"
+    );
+    Ok(())
 }

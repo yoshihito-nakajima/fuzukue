@@ -55,6 +55,44 @@ reading-companion slides import "$examples/evidence.study.md" \
 
 例のスライド ID は `bays:1`。後述のパッチ形式で `annotation`、`explanation`、`observation`、`hypothesis` などを個別に編集できる。変換時には 10 pt まで縮小しても収まらない欄をエラーで知らせる。長い講義は原稿を残したまま、短い説明を `explanation` に明記するか、全節変換を使う。折り返しは概算で、編集後の収まりは出力先でも確認する。
 
+## 既存のスライドに参照先を付ける
+
+`slides enrich DECK.slides.json --study INPUT.study.md --map MAP.json [--images DIR] --out NEW.slides.json` は、紙面、ページ数、発表メモを保ったまま、読書用の節と用語集を [追加フィールド](slide-format.md#項目から読む埋め込み教材) に保存する。通常の `slides import` には影響しない。
+
+次の例は[架空の 2 ページ](../crates/fuzukue-reading/examples/references.slides.json)に、[教材](../crates/fuzukue-reading/examples/references.study.md)から 2 つの出典と補足 1 節を添える。同じ項目 ID の `point` に対して、1 枚目では日誌、2 枚目では図集を先に読む。[指定ファイル](../crates/fuzukue-reading/examples/references.json)は次の内容。
+
+```json
+{
+  "version": 1,
+  "items": [
+    {"slide":"compare","item":"point","sections":["log","chart"]},
+    {"slide":"next","item":"point","sections":["chart","log"]}
+  ],
+  "include": ["method"],
+  "figures": [
+    {"section":"chart","file":"tide-bars.png","permitted":true,"rights":"架空の実習図。自作のため使用可。"}
+  ]
+}
+```
+
+リポジトリのルートで実行する。
+
+```sh
+examples=crates/fuzukue-reading/examples
+out=$(mktemp -d ./references.XXXXXX)
+reading-companion slides enrich "$examples/references.slides.json" \
+  --study "$examples/references.study.md" --map "$examples/references.json" \
+  --images "$examples/beamer-columns" --out "$out/read.slides.json"
+reading-companion slides validate "$out/read.slides.json"
+reading-companion slides export "$out/read.slides.json" --out "$out/show.pdf"
+reading-companion slides export "$out/read.slides.json" --out "$out/show.pptx"
+```
+
+- 教材はフェンス付き Study v1 全文で 1 MiB、指定ファイルは UTF-8 JSON で 64 KiB まで。`version` と `items` は必須。`slide` と `item` は既存の ID の組で指定し、`sections` に節 ID を読みたい順に 1 件以上並べる。`include` は項目に結び付けない補足の節 ID。両方を合わせて 1 節以上選ぶ。同じ項目の二重指定、同じ項目内の重複、補足との重複、未知のキーや ID はエラーになる。
+- 選んだ節だけを各 1 回、教材の順で保存する。講義の実測・仮説の表現、図表の説明、出典、位置、ページ、URL、用語集全体と別名を保つ。日誌のように収録許可の明示がない節は、原文・引用・対訳・注記を省く。指定しなかった風向の節は保存しない。
+- 図が不要なら `figures` と `--images` を省く。図は選んだ節につき 1 点まで。上記の 1 枚変換と同じく、節の収録許可に加えて図ごとの `permitted: true` と空でない `rights` が必要。`file` は許可したディレクトリ配下の相対 PNG・JPEG 名。指定があって読み込めない場合は出力を作らない。
+- 教材の PDF パス、関連原稿のパス、指定した画像のファイル名は追加しない。URL や教材内のファイルを開くこともない。既存の原稿・自由文・画像の付随情報すべてを匿名化する機能はないため、これらも事前に確認する。埋め込み済みの正本への再適用は拒否する。参照先を選び直す場合は元の正本と更新した指定ファイルを使う。
+
 ## 人や AI が書くパッチ
 
 スライドと項目の `id` を正本から拾い、同じ組への変更を一つにまとめる。下の例は図の移動・拡縮・切り抜きと結論の書き換えを同時に行う。
@@ -93,6 +131,6 @@ echo "$out"
 
 1 枚目の棒グラフは橙色の外枠が切れ、矢印の右に「8 mm 伸びた」が見える。下端の出典リンク、PowerPoint での図とラベルのグループ、2 枚目の濃紺の背景と日本語の折り返しも確認する。
 
-`validate` は正本の構造と値を検査する。画像の復号や文字数など[出力先固有の制約](slide-export.md)は書き出し時に検査する。日本語の表示は閲覧環境のフォントにも依存する。
+`validate` は正本の構造と値に加え、埋め込み教材の参照関係・収録許可・参照図の復号も検査する。紙面の画像の復号や文字数など[出力先固有の制約](slide-export.md)は書き出し時に検査する。日本語の表示は閲覧環境のフォントにも依存する。
 
 **配布前に権利と内容を確認する。** 切り抜きの外側の画素は残る。発表ノートは PPTX に入り、PDF には入らない。TeX は同じディレクトリに画像を `slide-<SHA256>.png` または `.jpg` で新規作成する。既存の同名画像があれば失敗する。末尾の復元コメントにはノートや画像を含む正本が入る。手修正した TeX は整合性検査で止まるため、変更は正本に反映する。

@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
+pub(crate) mod embedded;
 mod print;
 pub(crate) mod slides;
 pub use print::render_print;
@@ -26,11 +27,11 @@ struct Study {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Term {
-    term: String,
-    definition: String,
+pub struct Term {
+    pub term: String,
+    pub definition: String,
     #[serde(default)]
-    aliases: Vec<String>,
+    pub aliases: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -42,28 +43,35 @@ struct Related {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Section {
-    id: String,
-    chapter: String,
-    title: String,
-    source: Source,
-    lecture: String,
+pub struct Section {
+    pub id: String,
+    pub chapter: String,
+    pub title: String,
+    pub source: Source,
+    pub lecture: String,
     #[serde(default)]
-    translation: String,
+    pub translation: String,
     #[serde(default)]
-    notes: String,
+    pub notes: String,
     #[serde(default)]
-    figure: String,
+    pub figure: String,
+}
+
+impl Section {
+    /// The permission used for original, quote, translation and notes in private slides.
+    pub fn permits_excerpts(&self) -> bool {
+        permits_excerpts(&self.source.rights)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Source {
-    title: String,
-    location: String,
-    rights: String,
+pub struct Source {
+    pub title: String,
+    pub location: String,
+    pub rights: String,
     #[serde(default)]
-    url: String,
+    pub url: String,
     #[serde(default)]
     pdf: String,
     #[serde(
@@ -71,11 +79,11 @@ struct Source {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    page: Option<u32>,
+    pub page: Option<u32>,
     #[serde(default)]
-    quote: String,
+    pub quote: String,
     #[serde(default)]
-    original: String,
+    pub original: String,
 }
 
 fn permits_excerpts(rights: &str) -> bool {
@@ -155,16 +163,17 @@ fn parse(input: &str) -> Result<Study> {
         .and_then(|s| s.strip_suffix("\n```"))
         .context("expected only one fuzukue-study fenced block")?;
     let study: Study = serde_json::from_str(json).context("invalid study JSON")?;
+    validate(&study, &serde_json::from_str(json)?)?;
+    Ok(study)
+}
+
+fn validate(study: &Study, fields: &serde_json::Value) -> Result<()> {
     ensure!(
         study.version == 1 && !study.sections.is_empty(),
         "expected study v1 with sections"
     );
     required(&[&study.id, &study.title])?;
-    check_fields(
-        &serde_json::from_str(json)?,
-        "",
-        &["sections", "related", "terms", "aliases"],
-    )?;
+    check_fields(fields, "", &["sections", "related", "terms", "aliases"])?;
     for term in &study.terms {
         required(&[&term.term, &term.definition])?;
         for alias in &term.aliases {
@@ -173,7 +182,9 @@ fn parse(input: &str) -> Result<Study> {
     }
 
     let mut ids = HashSet::new();
-    let url = Regex::new(r"^(?i:https?)://[\p{L}\p{N}_.-]+(:[0-9]+)?([/?#][^\s\\]*)?$")?;
+    static URL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"^(?i:https?)://[\p{L}\p{N}_.-]+(:[0-9]+)?([/?#][^\s\\]*)?$").unwrap()
+    });
     for section in &study.sections {
         let s = &section.source;
         required(&[
@@ -188,7 +199,7 @@ fn parse(input: &str) -> Result<Study> {
         ensure!(ids.insert(&section.id), "duplicate section id");
         ensure!(s.page != Some(0), "page must start at 1");
         ensure!(
-            s.url.is_empty() || (url.is_match(&s.url) && !s.url.contains(char::is_control)),
+            s.url.is_empty() || (URL.is_match(&s.url) && !s.url.contains(char::is_control)),
             "expected HTTP(S) site URL"
         );
         if !s.pdf.is_empty() {
@@ -203,7 +214,7 @@ fn parse(input: &str) -> Result<Study> {
         );
         local(&link.path, ".study.md")?;
     }
-    Ok(study)
+    Ok(())
 }
 
 /// Validate a fenced v1 study and render a private, standalone reader.
