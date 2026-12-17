@@ -630,3 +630,391 @@ hits:
         .iter()
         .all(|r| r["leads"] == json!({}) && r["tocris_matches"] == json!({})));
 }
+
+#[test]
+fn inhibitor_find_synthetic_scan_counts_and_measurement() {
+    use sha2::{Digest, Sha256};
+    use std::{fmt::Write as _, io::Write as _, time::Instant};
+
+    let dir = corpus();
+    let root = dir.path().join("Library");
+    let config = "[schema]\n";
+    let source = "---\nid: synthetic-source\ntitle: Synthetic reference\n---\n";
+    let ledger = "ids_file: search/synthetic.txt\n";
+    put(&root, "src/synthetic-source.md", source);
+    put(&root, "search/synthetic.yaml", ledger);
+
+    let mut records = String::new();
+    for i in 0..2400 {
+        let title = [
+            "Demo41 in myoblast differentiation",
+            "Demo-41 in a synthetic model",
+            "Demo Kinase and FixtureG2 in differentiation",
+            "Synthetic control",
+        ][i % 4];
+        writeln!(
+            records,
+            "- {{id: synthetic-{i:04}, src: synthetic-source, title: '{title}', assay: 'RNA-seq'}}"
+        )
+        .unwrap();
+    }
+    put(&root, "pool/records/synthetic.yaml", &records);
+
+    let mut hits = String::new();
+    for i in 1000..2000 {
+        for _ in 0..4 {
+            writeln!(
+                hits,
+                "{{\"id\":\"PMID:{i}\",\"title\":\"Demo41 in a synthetic model\",\"abstract\":\"Synthetic evidence about differential expression\"}}"
+            )
+            .unwrap();
+        }
+    }
+    hits.push_str("DOI:10.0000/synthetic-bare\n");
+    put(&root, "search/synthetic.txt", &hits);
+
+    let invoke = || {
+        let output = cli(dir.path(), true)
+            .args(QUERY)
+            .args([
+                "--gene",
+                "FixtureG2",
+                "--background",
+                "PMID:1950",
+                "--citation",
+                "DOI:10.0000/synthetic-bare",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let stdout = invoke();
+    let mut times = [0; 5];
+    for elapsed in &mut times {
+        let start = Instant::now();
+        let sample = invoke();
+        *elapsed = start.elapsed().as_micros();
+        assert_eq!(sample, stdout);
+    }
+    times.sort_unstable();
+
+    let result: Value = serde_json::from_slice(&stdout).unwrap();
+    let counts: Vec<_> = result["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|route| route["total"].as_u64().unwrap())
+        .collect();
+    assert_eq!(counts, [600, 1600, 600, 600]);
+    assert_eq!(result["bibliographic_leads"]["total"], 1);
+    assert_eq!(result["tocris_references"]["PMID:1950"]["capped"], 0);
+    let digest = format!("{:x}", Sha256::digest(&stdout));
+    assert_eq!(
+        digest,
+        "a2706318430fa4fc6ba92f6990e6bf214e5a1667f402a467bbbd7eeb92636c22"
+    );
+    // Use the underlying stdout so the measurement is available in offline test logs.
+    writeln!(
+        std::io::stdout().lock(),
+        "synthetic discovery: routes {counts:?}, 1 bibliography, {} input bytes, {} output bytes, SHA-256 {digest}, wall µs {times:?}",
+        config.len() + source.len() + ledger.len() + records.len() + hits.len(),
+        stdout.len()
+    )
+    .unwrap();
+}
+
+fn profile_cli(base: &Path, explicit: bool) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fuzukue-cards"));
+    command.current_dir(base);
+    if explicit {
+        command.args(["--root", "Library"]);
+    }
+    command.args(["literature", "discover"]);
+    command
+}
+
+fn run_profile(base: &Path, args: &[&str]) -> Value {
+    let output = profile_cli(base, true).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+const EPITHELIAL_PROFILE: &str = r#"{
+  "version": 1,
+  "groups": [
+    {"id": "model", "terms": ["epithelial organoid"]},
+    {"id": "measurement", "terms": ["barrier integrity"]},
+    {"id": "discussion", "terms": ["review article"]}
+  ],
+  "routes": [
+    {"id": "measurement", "label": "Barrier measurements", "next_search_hint": "Check local assay terminology.",
+     "all": ["model", "measurement"], "exclude": [["discussion"]]},
+    {"id": "discussion", "label": "Review articles", "next_search_hint": "Check local review titles.",
+     "all": ["model", "discussion"]}
+  ]
+}"#;
+
+#[test]
+fn discover_profile_scans_epithelial_models_and_applies_route_exclusions() {
+    let dir = corpus();
+    let root = dir.path().join("Library");
+    put(&root, "profiles/epithelial.json", EPITHELIAL_PROFILE);
+    put(&root, "profiles/unused.json", "invalid:");
+    put(
+        &root,
+        "pool/items.yaml",
+        "invalid item schema for inhibitor-find",
+    );
+    put(
+        &root,
+        "src/epithelial.md",
+        "---\nid: epithelial\ntitle: Synthetic epithelial organoid\ndoi: 10.0000/epithelial\n---\nBarrier integrity in a synthetic fixture.\n",
+    );
+    put(
+        &root,
+        "src/discussion.md",
+        "---\nid: discussion\ntitle: Epithelial organoid review article\n---\nBarrier integrity overview.\n",
+    );
+    put(
+        &root,
+        "src/vendor.md",
+        "---\nid: vendor\ntitle: Demo41 myogenesis Demo Kinase RNA-seq DEGs\n---\n",
+    );
+    put(
+        &root,
+        "pool/records/demo.yaml",
+        r#"
+- id: a-experiment
+  src: epithelial
+  about: {system: Epithelial—organoid}
+  assay: Barrier integrity
+  loc: {figure: '1', file: originals/private.txt}
+- id: b-outside
+  src: epithelial
+  assay: Barrier integrity
+  value: {text: Derived-only label, keys: [epithelial organoid]}
+"#,
+    );
+    put(
+        &root,
+        "pool/claims/claim.md",
+        "---\nid: claim\ncontext: [a-experiment]\n---\nEpithelial organoid and barrier integrity.\n",
+    );
+
+    let profile = ["--profile", "profiles/epithelial.json"];
+    let result = run_profile(dir.path(), &profile);
+    assert_eq!(result["version"], 1);
+    assert_eq!(result["limit_per_route"], 20);
+    assert_eq!(ids(&result, 0), ["a-experiment", "epithelial", "claim"]);
+    assert_eq!(ids(&result, 1), ["discussion"]);
+    let row = &result["routes"][0]["candidates"][0];
+    assert_eq!(
+        row["matched"],
+        json!({"model": ["epithelial organoid"], "measurement": ["barrier integrity"]})
+    );
+    assert_eq!(row["citation"]["doi"], "10.0000/epithelial");
+    assert_eq!(row["locations"], json!({"loc": {"figure": "1"}}));
+    assert_eq!(row["source_ids"], json!(["epithelial"]));
+    assert_eq!(row["candidate_only"], true);
+    assert_eq!(
+        result["routes"][0]["candidates"][2]["record_ids"],
+        json!(["a-experiment"])
+    );
+    assert!(!result.to_string().contains("private"));
+    assert!(result.get("tocris_references").is_none());
+    assert!(row.get("leads").is_none());
+
+    let limited = run_profile(dir.path(), &[&profile[..], &["--limit", "1"]].concat());
+    assert_eq!(ids(&limited, 0), ["a-experiment"]);
+    assert_eq!(limited["routes"][0]["total"], 3);
+    assert_eq!(limited["routes"][0]["returned"], 1);
+    assert_eq!(limited["routes"][0]["truncated"], true);
+}
+
+#[test]
+fn discover_profile_scans_engineering_hits_with_local_screening() {
+    let dir = corpus();
+    let root = dir.path().join("Library");
+    put(
+        &root,
+        "profiles/bridges.json",
+        r#"{
+          "version": 1,
+          "groups": [
+            {"id": "bridge", "terms": ["stone arch", "masonry bridge"]},
+            {"id": "sensor", "terms": ["strain gauge"]},
+            {"id": "model", "terms": ["scale model"]},
+            {"id": "digital", "terms": ["simulation"]},
+            {"id": "inspection", "terms": ["visual inspection"]}
+          ],
+          "routes": [
+            {"id": "field", "label": "Field instrumentation", "next_search_hint": "Check field study terminology.",
+             "all": ["bridge", "sensor"], "exclude": [["model", "digital"]]},
+            {"id": "inspection", "label": "Inspection", "next_search_hint": "Check inspection terminology.",
+             "all": ["bridge", "inspection"]}
+          ]
+        }"#,
+    );
+    put(
+        &root,
+        "search/field.yaml",
+        r#"
+query: stone arch strain gauge visual inspection
+ids_file: search/field.txt
+hits:
+  'DOI:10.0000/model': {title: Stone arch strain gauge scale model simulation}
+  'DOI:10.0000/field': {title: Masonry bridge strain gauge scale model, loc: {section: Methods}}
+  'DOI:10.0000/query': {title: Synthetic unrelated study, query: stone arch strain gauge}
+decisions:
+  'DOI:10.0000/field': exclude
+  'DOI:10.0000/inline': include
+"#,
+    );
+    put(
+        &root,
+        "search/field.txt",
+        concat!(
+            "{\"id\":\"DOI:10.0000/inline\",\"title\":\"Synthetic control\"}\n",
+            "{\"id\":\"DOI:10.0000/inline\",\"title\":\"Stone arch with a strain-gauge\",\"decisions\":\"exclude\"}\n",
+            "{\"id\":\"DOI:10.0000/inline\",\"title\":\"Stone arch with a strain-gauge\",\"decisions\":\"exclude\"}\n",
+            "DOI:10.0000/field\n"
+        ),
+    );
+    put(
+        &root,
+        "search/field2.yaml",
+        "hits: {'DOI:10.0000/field': {title: Stone arch strain gauge}}\ndecisions: {'DOI:10.0000/field': include}\n",
+    );
+
+    let result = run_profile(dir.path(), &["--profile", "profiles/bridges.json"]);
+    assert_eq!(
+        ids(&result, 0),
+        [
+            "DOI:10.0000/inline",
+            "DOI:10.0000/field",
+            "DOI:10.0000/field"
+        ]
+    );
+    let rows = &result["routes"][0]["candidates"];
+    assert_eq!(rows[0]["screening"], "conflicting");
+    assert_eq!(rows[1]["screening"], "excluded");
+    assert_eq!(rows[1]["locations"]["loc"]["section"], "Methods");
+    assert_eq!(rows[2]["screening"], "included");
+    assert_eq!(rows[2]["search_id"], "field2");
+    assert_eq!(rows[2]["citation"]["doi"], "10.0000/field");
+    assert_eq!(result["routes"][1]["total"], 0);
+    assert_eq!(
+        result["routes"][1]["next_search_hint"],
+        "Check inspection terminology."
+    );
+}
+
+#[test]
+fn discover_requires_an_explicit_root_and_a_valid_bounded_profile() {
+    let dir = corpus();
+    let root = dir.path().join("Library");
+    put(&root, "profiles/valid.json", EPITHELIAL_PROFILE);
+    put(&root, "profiles/invalid.json", "{");
+    put(&root, "profiles/oversized.json", &" ".repeat(16 * 1024 + 1));
+    for (file, contents) in [
+        (
+            "version",
+            EPITHELIAL_PROFILE.replace("\"version\": 1", "\"version\": 2"),
+        ),
+        (
+            "unknown",
+            EPITHELIAL_PROFILE.replace(
+                "\"version\": 1",
+                "\"version\": 1, \"include\": \"other.json\"",
+            ),
+        ),
+        (
+            "duplicate",
+            EPITHELIAL_PROFILE.replace("\"id\": \"model\"", "\"id\": \"measurement\""),
+        ),
+        (
+            "empty",
+            EPITHELIAL_PROFILE.replace("[[\"discussion\"]]", "[[]]"),
+        ),
+        (
+            "missing_group",
+            EPITHELIAL_PROFILE.replace("[[\"discussion\"]]", "[[\"other\"]]"),
+        ),
+        (
+            "too_many_terms",
+            EPITHELIAL_PROFILE.replace(
+                "\"epithelial organoid\"",
+                &(0..129)
+                    .map(|i| format!("\"term {i}\""))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        ),
+    ] {
+        put(&root, &format!("profiles/{file}.json"), &contents);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            root.join("profiles/valid.json"),
+            root.join("profiles/link.json"),
+        )
+        .unwrap();
+    }
+
+    let run_invalid = |explicit: bool, args: &[&str], message: &str| {
+        let output = profile_cli(dir.path(), explicit)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+    };
+    run_invalid(
+        false,
+        &["--profile", "profiles/valid.json"],
+        "explicit --root",
+    );
+    run_invalid(true, &[], "expected discover --profile");
+    run_invalid(
+        true,
+        &["--profile", "profiles/valid.json", "--limit", "201"],
+        "expected --limit",
+    );
+    for (path, error) in [
+        ("profiles/missing.json", "missing input file"),
+        ("profiles/invalid.json", "invalid discovery profile"),
+        ("profiles/oversized.json", "profile exceeds 16384 bytes"),
+        (
+            "profiles/version.json",
+            "expected discovery profile version 1",
+        ),
+        ("profiles/unknown.json", "invalid discovery profile"),
+        ("profiles/duplicate.json", "duplicate group ID"),
+        ("profiles/empty.json", "distinct, defined group IDs"),
+        ("profiles/missing_group.json", "distinct, defined group IDs"),
+        ("profiles/too_many_terms.json", "profile exceeds 128 terms"),
+        ("../outside.json", "corpus-relative profile file"),
+        ("/outside.json", "corpus-relative profile file"),
+    ] {
+        run_invalid(true, &["--profile", path], error);
+    }
+    #[cfg(unix)]
+    run_invalid(true, &["--profile", "profiles/link.json"], "symbolic links");
+
+    // A malformed profile on disk has no effect on the default invocation.
+    let result = run(dir.path(), QUERY);
+    assert_eq!(result["routes"].as_array().unwrap().len(), 4);
+    assert_eq!(result["tocris_references"], json!({}));
+}
