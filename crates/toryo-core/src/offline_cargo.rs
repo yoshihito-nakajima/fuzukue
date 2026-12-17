@@ -14,6 +14,21 @@ pub(crate) fn configure(
     scratch: &Path,
     argv: &[String],
 ) -> io::Result<Option<PathBuf>> {
+    let Some((lock, vendor)) = bundle(cache, work, argv)? else {
+        return Ok(None);
+    };
+    let config = source_config(lock, &vendor)?;
+    let home = scratch.join(".cargo");
+    fs::create_dir(&home)?;
+    fs::write(home.join("config.toml"), config)?;
+    Ok(Some(home))
+}
+
+pub(crate) fn bundle(
+    cache: &Path,
+    work: &Path,
+    argv: &[String],
+) -> io::Result<Option<(File, PathBuf)>> {
     let lock_path = manifest::lock_path(work, argv)?;
     let seeds = cache.join("offline-cargo");
     if !real_directory(&seeds)? {
@@ -33,11 +48,7 @@ pub(crate) fn configure(
     }
 
     lock.rewind()?;
-    let config = source_config(lock, &vendor)?;
-    let home = scratch.join(".cargo");
-    fs::create_dir(&home)?;
-    fs::write(home.join("config.toml"), config)?;
-    Ok(Some(home))
+    Ok(Some((lock, vendor)))
 }
 
 fn real_directory(path: &Path) -> io::Result<bool> {

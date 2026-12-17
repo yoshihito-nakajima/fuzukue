@@ -310,6 +310,8 @@ impl ToryoCore {
             &item.test,
             stop,
             ws.workspace.settings.allow_network,
+            #[cfg(target_os = "macos")]
+            None,
         )?;
         let passed = report.passed;
         item.attempts.last_mut().unwrap().test = Some(report);

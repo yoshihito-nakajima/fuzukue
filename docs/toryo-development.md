@@ -52,8 +52,6 @@ Linux の設定済みテストでは、上記のいずれかの条件で Cargo �
 
 コマンドが見つからない場合は、テスト結果の `stderr` にコマンド名とサンドボックス内の `PATH` が残ります。`cargo` が見つからない場合は、サーバーの rustup の配置を確認するか、起動環境で `TORYO_RUST_TOOLCHAIN="$(rustc --print sysroot)"` を指定します。
 
-### 共有ビルドの設定
-
 ### macOS の設定済みテスト用に Cargo の依存ソースを用意する
 
 macOS では、設定済みテストごとに Seatbelt の書き込み範囲内に専用の `HOME` と `CARGO_TARGET_DIR` を用意します。ホスト側の Cargo に依存物があっても、テストはその Cargo キャッシュを自動では使いません。オフラインの `run_tests` と統合テストには、運用者がワークスペースと `Cargo.lock` ごとに用意した vendor ディレクトリを使えます。
@@ -75,6 +73,25 @@ macOS では、設定済みテストごとに Seatbelt の書き込み範囲内�
 Toryo はロックファイルが一致したときに、依存ソースの置換設定をテスト専用の Cargo home に生成します。共有する vendor には Seatbelt の書き込み許可を追加しません。対象のロックファイルや対応する vendor がない場合は、ほかの vendor を使わずに従来どおりの隔離環境で設定済みコマンドを実行します。依存不足は Cargo のテスト失敗として記録されます。テストコマンドには引き続き `--locked --offline` を指定します。Seatbelt の既存のホスト読み取り範囲は [API v0 の実行境界](design/toryo-core-api-v0.md#実行境界と承認) のとおりです。
 
 機能の反映には、この変更を含む macOS の `toryo-server` のビルドと切り替えが必要です。専用のクライアント、fuzukue-server、ランチャーの変更はありません。切り替え後は、ロックファイルを更新するたびに対応する vendor を用意すれば次回のテストから使えます。
+
+#### 同じワーカーでの再テスト
+
+Mac Dev で `TORYO_DEV_PINNED_CARGO=1` によりツールチェーンを固定しているとき、同じジョブの同じ MCP セッション内で、直前に成功したテストの依存ライブラリを再利用できます。対象は通信を許可せず、上記の vendor が見つかる `cargo test --locked --offline` または `cargo test --frozen` の直接実行です。`--manifest-path` も使えます。シェルや `env` 経由、プロジェクトルートの Cargo 設定ファイル、`--config`、明示的なターゲットやプロファイルの指定がある場合は対象外です。
+
+新しい `run_tests` では毎回ソースを複製し、新しい `output/target` に両方の Cargo 出力先を設定してテストを起動します。再実行には新しい `request_id` を使うか、ID を省略します。同じ ID での応答の再取得は別の仕組みです。別ジョブ、次のワーカーセッション、キューの試行、統合候補は必ず空の出力先から始めます。ホストの Cargo ターゲットやワークスペースの共有ターゲットはシードに使いません。Seatbelt の書き込み範囲も変わりません。
+
+- ロック内で依存先も含めて crates.io 由来と判断でき、rustc の依存ファイル一覧を vendor 内で照合できるライブラリだけが対象です。`.rlib`、`.rmeta` と Cargo が再ビルドの判定に使うファイルを新しい通常ファイルに複製します。ローカルのクレート、パス依存、ビルドスクリプト、手続きマクロの実行物、テスト実行ファイル、インクリメンタルビルド用のファイルは引き継ぎません。Cargo が再ビルドを必要と判定したライブラリも再コンパイルされます。
+- コマンド引数、複製したツリー内の `Cargo.toml`、選択したロック、vendor の差し替えや参照した依存ソースの変更を検出すると、空の出力先に戻ります。固定済みのツールが変わった場合は従来どおり起動を拒否します。vendor は実行中に変更しないでください。
+- 保存はセッションごとに最大 1 回分です。下記の出力先数から並行実行分を引いた余裕がある場合だけ、`estimated_output_bytes` を上限に保存します。準備失敗、期限切れ、空き容量不足のときも通常のテストを実行します。失敗・停止したテストの出力は保存せず、終了を検証できないコピーは従来どおり隔離します。保存分は次回に一度だけ使い、セッション終了時に破棄します。異常終了で残った一時ディレクトリはサーバーの次回起動時に回収します。
+
+macOS でのオフライン回帰試験は `cargo test --locked --offline -p toryo-core --lib -- cargo_reuse --nocapture` で実行できます。合成した vendor 4 件、パス依存 1 件、テスト対象 1 件で、初回・再実行・統合候補を同じ入力で比較します。Cargo の `compiler-artifact` の `fresh`、テストの実行結果、複製を含む `total_ms` を確認します。所要時間は実行時の負荷にも左右されます。実プロジェクトでは依存の構成により再利用できる件数が変わります。
+
+設定済みテストの中では Seatbelt を二重に起動できないため、上記の合成試験は共有ビルドの複製・出力先・オフライン設定を通し、起動部分にテスト用ランナーを使います。実際の Seatbelt での再実行と、共有ソースや並行ジョブの出力への書き込み拒否は、別途 macOS ホストで検証します。
+
+```sh
+TORYO_DEV_PINNED_CARGO=1 cargo test --locked --offline -p toryo-core --lib -- native_seatbelt_repeats_with_private_output --ignored
+cargo test --locked --offline -p toryo-core --lib -- offline_cargo_macos_configured_jobs_cannot_write_shared_sources_or_peer_output
+```
 
 ### 共有ビルドの実行枠
 

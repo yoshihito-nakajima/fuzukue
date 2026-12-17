@@ -75,6 +75,14 @@ impl Runner for Probe {
 }
 
 pub(crate) fn setup(root: &Path) -> (ToryoCore, JobEntry, TestSpec, PathBuf) {
+    let cache = build_cache::worker_root(&root.join("management"), &root.join("repo"));
+    setup_with_runner(root, Arc::new(Probe { cache }))
+}
+
+pub(crate) fn setup_with_runner(
+    root: &Path,
+    runner: Arc<dyn Runner>,
+) -> (ToryoCore, JobEntry, TestSpec, PathBuf) {
     let repo = root.join("repo");
     fs::create_dir(&repo).unwrap();
     let management = root.join("management");
@@ -82,9 +90,7 @@ pub(crate) fn setup(root: &Path) -> (ToryoCore, JobEntry, TestSpec, PathBuf) {
     let core = ToryoCore::with_components(
         &management,
         Arc::new(CopyBackend),
-        Arc::new(Probe {
-            cache: cache.clone(),
-        }),
+        runner,
         Retention::default(),
     )
     .unwrap();
@@ -139,6 +145,8 @@ fn configured_test_start_error_is_recorded_without_a_build_slot_or_source_copy()
             &test,
             &StopToken::default(),
             false,
+            #[cfg(target_os = "macos")]
+            None,
         )
         .unwrap();
     assert!(copy.is_none() && !cache.exists());
