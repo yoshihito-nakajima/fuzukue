@@ -91,6 +91,53 @@ impl Runner {
         self.wait_link_warning(cx).await?;
         self.assert_visible(cx, "files-right-preview-text", true)?;
         self.capture(cx, "chat-link-unavailable.png")?;
+
+        // The right pane is still at its roots. No deck row has been listed or selected.
+        self.link_rows(
+            cx,
+            &[
+                format!("[Garden slides](file://{path}/%E5%BA%AD%201.slides.json)"),
+                format!("[Other slides]({path}/other.slides.json)"),
+                format!("[Missing slides]({path}/missing.slides.json)"),
+                "[Garden study](./%E5%BA%AD%201.study.md)".into(),
+                format!("[Delivery]({path}/DELIVERY.md)"),
+            ],
+        )?;
+        self.link_gesture(cx, 2, Gesture::Mouse(MouseButton::Left))?;
+        self.wait_link_warning(cx).await?;
+        self.assert_visible(cx, "files-right-preview-text", true)?;
+        self.assert_visible(cx, "slides-strip", false)?;
+        self.link_gesture(cx, 0, Gesture::Mouse(MouseButton::Left))?;
+        self.wait_visible(cx, "slides-strip").await?;
+        self.assert_visible(cx, "files-right-preview-text", false)?;
+        self.click(cx, "slides-object-0")?;
+        self.key(cx, "ctrl-d")?;
+        self.wait_visible(cx, "slides-grip-1").await?;
+        self.capture(cx, "chat-link-edit.png")?;
+        for row in [1, 2] {
+            self.link_gesture(cx, row, Gesture::Mouse(MouseButton::Left))?;
+            self.wait_link_warning(cx).await?;
+            self.assert_visible(cx, "slides-grip-1", true)?;
+        }
+        self.click(cx, "slides-mode-read")?;
+        self.wait_visible(cx, "slides-read-navigation").await?;
+        self.link_gesture(cx, 0, Gesture::Tap)?;
+        self.wait_visible(cx, "slides-strip").await?;
+        self.assert_visible(cx, "slides-grip-1", true)?;
+        self.link_gesture(cx, 4, Gesture::Mouse(MouseButton::Left))?;
+        self.wait_visible(cx, "files-right-preview-text").await?;
+        self.click(cx, "files-right-preview-close")?;
+        self.wait_visible(cx, "slides-grip-1").await?;
+        self.key(cx, "ctrl-z")?;
+        self.assert_visible(cx, "slides-object-1", false)?;
+        self.resize_scenario(cx, 780., 840.).await?;
+        self.wait_visible(cx, "slides-canvas").await?;
+        self.capture(cx, "chat-link-edit-narrow.png")?;
+        self.resize_scenario(cx, 1280., 900.).await?;
+        self.link_gesture(cx, 3, Gesture::Mouse(MouseButton::Left))?;
+        self.wait_visible(cx, "study-modes").await?;
+        self.assert_visible(cx, "slides-strip", true)?;
+        self.capture(cx, "chat-link-study.png")?;
         ensure!(
             fs::read_to_string(log)?
                 == format!("{HTTP}\n{HTTPS}\nhttps://example.invalid/failure\n"),

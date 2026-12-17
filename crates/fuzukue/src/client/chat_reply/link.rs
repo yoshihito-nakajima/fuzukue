@@ -224,6 +224,7 @@ impl Client {
         cx: &mut Context<Self>,
     ) {
         self.chat_link_task = None;
+        self.files_panes.cancel_chat_slides(cx);
         window.remove_notification::<Target>(cx);
         let locale = self.locale;
         let address = self.address;
@@ -257,10 +258,12 @@ impl Client {
                         if this.close_request.is_some() || this.address != address {
                             return;
                         }
-                        match result {
-                            Ok(Some(file)) => this.preview_chat_file(file, window, cx),
-                            Ok(None) => (),
-                            Err(key) => warn(key, window, cx),
+                        let opened = result.and_then(|file| match file {
+                            Some(file) => this.preview_chat_file(file, window, cx),
+                            None => Ok(()),
+                        });
+                        if let Err(key) = opened {
+                            warn(key, window, cx);
                         }
                     });
                 }));
@@ -345,6 +348,8 @@ mod tests {
             ("DELIVERY.md", "DELIVERY.md"),
             (r"C:\Users\dev\shot.png", "C:/Users/dev/shot.png"),
             ("file:///D:/Project%20A/file.md", "D:/Project A/file.md"),
+            ("file:///D:/%E5%BA%AD%201.slides.json#page", "D:/庭 1.slides.json"),
+            ("./教材/庭%201.study.md", "教材/庭 1.study.md"),
             ("C:/Downloads/run.cmd", "C:/Downloads/run.cmd"),
             ("/tmp/run.exe", "/tmp/run.exe"),
         ] {
@@ -367,6 +372,8 @@ mod tests {
             r"\\server\share\a",
             "//server/share",
             "file://server/path",
+            "file://server/庭.slides.json",
+            "教材/%2e%2e/庭.study.md",
             "file:////server/share",
             "file://user@localhost/home/a",
             "file:relative",

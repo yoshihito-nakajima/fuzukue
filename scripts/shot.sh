@@ -301,6 +301,9 @@ elif [[ $mode == fuzukue-client ]]; then
         if [[ ${FUZUKUE_SHOT_CHAT_LINKS:-} == 1 ]]; then
             printf '# Delivery\n\nRead from the fixture server.\n' > "$fixture_documents/DELIVERY.md"
             cp -- "$root/crates/fuzukue/assets/app-icon/linux/window-icon.png" "$fixture_documents/図 1.png"
+            cp -- "$root/tests/fixtures/study-reader/pages.slides.json" "$fixture_documents/庭 1.slides.json"
+            cp -- "$root/tests/fixtures/study-reader/pages.slides.json" "$fixture_documents/other.slides.json"
+            cp -- "$root/tests/fixtures/study-reader/garden.study.md" "$fixture_documents/庭 1.study.md"
             # Exercise the real desktop launcher without a browser, WSL interop or fallbacks.
             mkdir "$run/browser"
             ln -s "$(command -v import)" "$run/browser/import"

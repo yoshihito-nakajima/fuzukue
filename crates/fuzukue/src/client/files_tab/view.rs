@@ -120,9 +120,9 @@ impl gpui_kit::Render for FilesTab {
             .child(bounds)
             .child(toolbar)
             .children(breadcrumbs)
+            .children(self.slide_error.clone().map(|error| div().px_2().text_sm().child(error)))
             .when(!matches!(self.preview, Some((_, Preview::Reader(_)))), |root| {
                 root.child(self.slide_actions(cx))
-                    .children(self.slide_error.clone().map(|error| div().px_2().text_sm().child(error)))
                     .child(
                         v_flex()
                             .flex_1()
@@ -699,7 +699,11 @@ impl FilesTab {
                                     this.preview = None;
                                     this.preview_task = None;
                                     if std::mem::take(&mut this.reference_only) {
-                                        this.request_close(window, cx);
+                                        if let Some(editor) = &this.slides {
+                                            editor.read(cx).tab_focus(cx).focus(window, cx);
+                                        } else {
+                                            this.request_close(window, cx);
+                                        }
                                     } else {
                                         this.focus.focus(window, cx);
                                     }

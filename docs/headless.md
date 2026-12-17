@@ -107,6 +107,10 @@ Windows 実機では、隔離した接続先で Tab、Enter、矢印キー、Esc
 
 `FUZUKUE_SHOT_CHAT_LINKS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client <出力先>` は、通常のチャット返信に Markdown リンクを表示します。絶対パスの `DELIVERY.md`、日本語と空白を含む PNG の `file:` URL、ワークスペース相対パスをクリックまたはタップし、右ペインのプレビューを `chat-link-delivery.png`、`chat-link-image.png`、`chat-link-relative.png` に保存します。存在しないファイルの案内は `chat-link-unavailable.png` で確認できます。
 
+`bash scripts/shot.sh tests/shots/chatlinks.json` では、架空の「庭 1.slides.json」を一覧で選ばずに開き、編集、別の資料と欠落時の保護、「資料」から同じリンクで「編集」に戻って取り消し、狭幅表示を検査します。「庭 1.study.md」は教材の操作列が出ることを確認します。
+
+Mac と Windows 実機では、隔離した接続先に [庭のスライド](../tests/fixtures/study-reader/pages.slides.json) と [教材](../tests/fixtures/study-reader/garden.study.md) を上記の名前で置き、通常幅と幅 420 px 程度のペインで同じ操作を確認します。Mac はクリックと ⌘Z、Windows はタッチと Ctrl+Z、150% 表示も試します。日本語の入力途中での再表示、読み込み中のリンク切り替え、権限のないリンクで編集中の内容が残ること、保存先の選択をキャンセルしてから別名保存しても原本が変わらないことを確認します。
+
 HTTP と HTTPS は隔離した PATH の `xdg-open` に渡った引数を検査します。実際のブラウザーは起動しません。右クリックとドラッグ選択で開かないことを検査し、選択中の画面を `chat-link-selection.png` に撮影します。未対応のリンクとブラウザー起動失敗の案内は `chat-link-unsupported.png` と `chat-link-browser-error.png` で確認できます。Windows 実機では既定ブラウザーの起動、タッチの長押し、複数環境の選択、別端末からの認証接続で同じホストのファイルが表示されることを確認します。
 
 `FUZUKUE_SHOT_FILES=1 bash scripts/shot.sh --fuzukue-client <出力先>` は、

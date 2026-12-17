@@ -11,6 +11,188 @@ fn sample() -> Result<Model> {
     Model::new(storage::import("test.slides.json", TIDE.into())?, false)
 }
 
+#[cfg(target_os = "macos")]
+fn chat_deck() -> DocumentFile {
+    DocumentFile {
+        id: "host-deck".into(),
+        locator: fuzukue_server_protocol::DocumentLocator {
+            toryo_id: "desk".into(),
+            root_id: "project".into(),
+            relative_path: "教材/潮位 1.slides.json".into(),
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn isolated_files_tab(window: &mut Window, cx: &mut App) -> Entity<FilesTab> {
+    cx.new(|cx| {
+        FilesTab::new(
+            gpui_kit::WeakEntity::new_invalid(),
+            crate::files_tab::Pane::Main,
+            "127.0.0.1:1".parse().unwrap(),
+            Locale::JAPANESE,
+            window,
+            cx,
+        )
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn slide_editor_chat_file_reuses_the_files_workspace_and_undo_history() -> Result<()> {
+    use crate::files_tab::{ChatFile, FilesPanes, Pane};
+    use gpui_kit::AppContext as _;
+
+    let source = chat_deck();
+    let app = gpui_kit::TestAppContext::single();
+    let (handle, tab) = app.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(Default::default(), cx, |window, cx| isolated_files_tab(window, cx))
+    })?;
+    let panes = FilesPanes {
+        main: Some(tab.clone()),
+        ..Default::default()
+    };
+    let ChatFile::Slides(file) = ChatFile::from(source.clone()) else {
+        panic!("Chat must use the deck loader");
+    };
+    // Run the Files loader without a listing or any network service.
+    app.update(|cx| {
+        tab.update(cx, |tab, cx| {
+            tab.listing = Listing::Unavailable;
+            let path = source.locator.relative_path.clone();
+            tab.load_slides(
+                async move { Ok(Some(Opened::import(&path, TIDE.into())?)) },
+                Some(source.clone()),
+                SlideOpen::Files { mode: Mode::Read, window: None },
+                cx,
+            );
+        })
+    });
+    app.run_until_parked();
+    app.update(|cx| cx.update_window(handle.into(), |_, window, cx| {
+        let workspace = tab.read(cx).slides.clone().unwrap();
+        assert_eq!(workspace.read(cx).mode(), Mode::Read);
+        assert!(workspace.read(cx).saved.is_none());
+        let mut other = file.clone();
+        other.locator.toryo_id = "other".into();
+        assert!(panes.open_deck(&other, cx).is_none());
+        let (pane, viewer) = panes.open_deck(&file, cx).unwrap();
+        assert!(pane == Pane::Main);
+        viewer.update(cx, |viewer, cx| viewer.edit_open_slides(window, cx));
+        assert_eq!(workspace.read(cx).mode(), Mode::Edit);
+        let before = workspace.read(cx).model.deck().clone();
+        workspace.update(cx, |editor, _| editor.model.apply(Add).unwrap());
+        let (_, reopened) = panes.open_deck(&file, cx).unwrap();
+        reopened.update(cx, |viewer, cx| viewer.edit_open_slides(window, cx));
+        assert_eq!(reopened, viewer);
+        assert_eq!(tab.read(cx).slides.as_ref(), Some(&workspace));
+        assert!(panes.slide_draft(cx));
+        workspace.update(cx, |editor, _| editor.model.apply(Undo).unwrap());
+        assert_eq!(workspace.read(cx).model.deck(), &before);
+    }))?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn slide_editor_files_row_still_requests_read_and_enforces_the_host_limit() -> Result<()> {
+    use crate::files_tab::{location, Folder};
+    use fuzukue_server_protocol::{DocumentRoot, FileEntry};
+
+    let app = gpui_kit::TestAppContext::single();
+    let (_, tab) = app.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(Default::default(), cx, |window, cx| isolated_files_tab(window, cx))
+    })?;
+    app.update(|cx| {
+        tab.update(cx, |tab, cx| {
+            let file = chat_deck();
+            tab.folder = Some(Folder {
+                root: DocumentRoot {
+                    name: "fixture".into(),
+                    toryo_id: file.locator.toryo_id.clone(),
+                    root_id: file.locator.root_id.clone(),
+                },
+                path: "教材".into(),
+            });
+            tab.listing = Listing::Rows(vec![location::row(FileEntry {
+                name: "潮位 1.slides.json".into(),
+                relative_path: file.locator.relative_path.clone(),
+                is_directory: false,
+                document_id: Some(file.id.clone()),
+                size: Some(MAX_DOCUMENT_VIEW_BYTES as u64 + 1),
+                modified: None,
+            })]);
+            tab.open_slide_row(0, cx);
+            assert!(tab.loading_deck(&file));
+            assert!(matches!(
+                &tab.slide_task.as_ref().unwrap().origin,
+                SlideOpen::Files { mode: Mode::Read, .. }
+            ));
+        });
+    });
+    app.run_until_parked();
+    app.read(|cx| {
+        let tab = tab.read(cx);
+        assert!(tab.slide_error.as_ref().unwrap().contains(tab.locale.text("slides-host")));
+        assert!(tab.slides.is_none() && tab.slide_source.is_none());
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn slide_editor_chat_file_cancellation_and_read_failure_do_not_install_a_deck() -> Result<()> {
+    let app = gpui_kit::TestAppContext::single();
+    let (_, tab) = app.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::open_window(Default::default(), cx, |window, cx| isolated_files_tab(window, cx))
+    })?;
+    app.update(|cx| {
+        tab.update(cx, |tab, cx| {
+            tab.load_slides(
+                std::future::pending(),
+                Some(chat_deck()),
+                SlideOpen::Chat { opening: None },
+                cx,
+            );
+            assert!(tab.loading_deck(&chat_deck()));
+            tab.cancel_chat_slides(cx);
+            assert!(tab.slide_task.is_none());
+            tab.load_slides(
+                async { anyhow::bail!("access denied") },
+                Some(chat_deck()),
+                SlideOpen::Files { mode: Mode::Read, window: None },
+                cx,
+            );
+            // A later link cancels only chat reads, never an explicit Files request.
+            tab.cancel_chat_slides(cx);
+            assert!(tab.slide_task.is_some());
+        });
+    });
+    app.run_until_parked();
+    app.read(|cx| {
+        let tab = tab.read(cx);
+        assert!(tab.slide_error.as_deref().unwrap().contains("access denied"));
+        assert!(tab.slides.is_none() && tab.slide_source.is_none() && tab.slide_task.is_none());
+    });
+    // A successful read arriving after the client went away must also be ignored.
+    app.update(|cx| {
+        tab.update(cx, |tab, cx| {
+            tab.load_slides(
+                async { Ok(Some(Opened::import("sample.slides.json", TIDE.into())?)) },
+                Some(chat_deck()),
+                SlideOpen::Chat { opening: None },
+                cx,
+            );
+        });
+    });
+    app.run_until_parked();
+    assert!(app.read(|cx| tab.read(cx).slides.is_none()));
+    Ok(())
+}
+
 #[test]
 fn slide_editor_controls_and_history() -> Result<()> {
     let mut m = sample()?;
