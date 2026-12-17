@@ -189,6 +189,19 @@ impl ToryoCore {
         Self::load_binary_snapshot(self.resolve_document_path(actor, workspace, relative_path)?)
     }
 
+    // Unlike the viewer, never resolve environment paths, sidecars or cached revisions.
+    #[cfg(unix)]
+    pub(crate) fn selection_snapshot(
+        &self, actor: &ActorId, workspace: &WorkspaceId, relative: &str, revision: &str,
+    ) -> Result<BinarySnapshot, Error> {
+        if workspace.0 == fuzukue_server_protocol::ENVIRONMENT_DOCUMENT_ROOT {
+            return Err(Error::Forbidden);
+        }
+        let root = self.document_root(actor, workspace)?;
+        let path = document_path(&root, relative)?;
+        selection_context_snapshot(&root, &path, revision)
+    }
+
     fn load_binary_snapshot(path: PathBuf) -> Result<BinarySnapshot, Error> {
         let file = open_document_file(&path)?;
         Self::load_open_binary_snapshot(&path, file)
@@ -389,6 +402,94 @@ fn document_path(root: &Path, relative_path: &str) -> Result<PathBuf, Error> {
         return Err(Error::OutsideWorkspace);
     }
     Ok(canonical)
+}
+
+#[cfg(unix)]
+fn selection_file_allowed(links: u64, device: u64, root_device: u64) -> bool {
+    links == 1 && device == root_device
+}
+
+#[cfg(unix)]
+fn selection_context_snapshot(root: &Path, path: &Path, revision: &str) -> Result<BinarySnapshot, Error> {
+    use std::os::unix::fs::MetadataExt;
+    let relative = path.strip_prefix(root).map_err(|_| Error::OutsideWorkspace)?;
+    let name = relative.to_str().ok_or(Error::InvalidInput)?;
+    if name
+        .split('/')
+        .any(|part| part.starts_with('.') || part.is_empty())
+    {
+        return Err(Error::Forbidden);
+    }
+    let limit = if name.ends_with(".pdf") {
+        MAX_FILE_BYTES
+    } else if name.ends_with(".study.md") {
+        1024 * 1024
+    } else if [".slides.json", ".md", ".tex", ".rs", ".lean", ".txt"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+    {
+        fuzukue_server_protocol::MAX_DOCUMENT_VIEW_BYTES as u64
+    } else {
+        return Err(Error::InvalidInput);
+    };
+    let file = open_document_file(path)?;
+    let before = file.metadata().map_err(read_error)?;
+    if before.len() > limit
+        || !selection_file_allowed(
+            before.nlink(),
+            before.dev(),
+            root.metadata().map_err(read_error)?.dev(),
+        )
+    {
+        return Err(Error::Forbidden);
+    }
+    let mut bytes = Vec::with_capacity(before.len() as usize);
+    (&file)
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    let after = file.metadata().map_err(read_error)?;
+    if bytes.len() as u64 != before.len()
+        || after.nlink() != 1
+        || before.len() != after.len()
+        || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
+        || format!("{:x}", Sha256::digest(&bytes)) != revision
+    {
+        return Err(Error::DocumentRevisionChanged);
+    }
+    Ok(BinarySnapshot {
+        bytes,
+        revision: revision.into(),
+        pdf_revision: None,
+        media_type: "application/octet-stream",
+    })
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn selection_context_checks_file_identity_and_revision() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let file = root.join("note.txt");
+    let bytes = b"garden";
+    fs::write(&file, bytes).unwrap();
+    let revision = format!("{:x}", Sha256::digest(bytes));
+    assert_eq!(
+        selection_context_snapshot(&root, &file, &revision).unwrap().bytes,
+        bytes
+    );
+    assert!(selection_context_snapshot(&root, &file, "stale").is_err());
+    assert!(document_path(&root, "../note.txt").is_err());
+    std::os::unix::fs::symlink(&file, root.join("link.txt")).unwrap();
+    assert!(document_path(&root, "link.txt").is_err());
+    // Some sandboxed filesystems forbid creating any hard link.
+    match fs::hard_link(&file, root.join("copy.txt")) {
+        Ok(()) => assert!(selection_context_snapshot(&root, &file, &revision).is_err()),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            assert!(!selection_file_allowed(2, 1, 1));
+        }
+        Err(err) => panic!("Cannot create fixture link: {err}"),
+    }
 }
 
 fn read_snapshot(path: &Path) -> Result<DocumentSnapshot, Error> {

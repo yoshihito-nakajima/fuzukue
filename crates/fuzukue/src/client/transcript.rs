@@ -118,7 +118,7 @@ impl Transcript {
                     self.diagnostic(Role::Status, "fuzukue-client-steering-unconfirmed", String::new());
                 }
             }
-            EventBody::UserMessage { text, attachments, client_request_id, regenerates, steering: None } => {
+            EventBody::UserMessage { text, attachments, client_request_id, regenerates, selection, steering: None } => {
                 self.reconnect = None;
                 self.active = true;
                 self.turn_started = Some((self.cursor, std::time::Instant::now()));
@@ -142,6 +142,10 @@ impl Transcript {
                     } else {locale.format("github-v2-forwarded", &args)};
                     self.push(Role::Status, format!("{heading}\n{}\n\n{}", super::github::comment_heading(&item.comment), item.comment.body));
                 } else if regenerates.is_none() {
+                    let text = if let Some(target) = selection {
+                        let locale = self.locale.unwrap_or(Locale::JAPANESE);
+                        format!("{}\n{text}", crate::selection_context::summary(locale, &target))
+                    } else { text };
                     self.lines.push(Line { cursor: self.cursor, role: Role::User, text, attachments, result_id: None });
                 }
             }
@@ -497,12 +501,12 @@ fn steering_keeps_the_stop_cursor_and_orders_the_final_reply_after_user_text() {
         for (index, body) in [
             EventBody::UserMessage {
                 client_request_id: "first".into(), text: "Start".into(), attachments: Vec::new(),
-                regenerates: None, steering: None,
+                selection: None, regenerates: None, steering: None,
             },
             EventBody::ReplyPreview { text: "Working".into(), replace: true },
             EventBody::UserMessage {
                 client_request_id: "correction".into(), text: "  訂正\n".into(), attachments: Vec::new(),
-                regenerates: None, steering: Some(Steering { turn_cursor: 1, confirmed }),
+                selection: None, regenerates: None, steering: Some(Steering { turn_cursor: 1, confirmed }),
             },
             EventBody::ReplyDelta { text: "Final reply".into(), document_edit: None },
         ].into_iter().enumerate() {
@@ -521,7 +525,7 @@ fn steering_keeps_the_stop_cursor_and_orders_the_final_reply_after_user_text() {
 fn failed_preview_and_reconnect_action_do_not_carry_into_the_next_request() {
     let mut transcript = Transcript::default();
     let message = |id: &str| EventBody::UserMessage {
-        client_request_id: id.into(), text: id.into(), attachments: vec![], regenerates: None, steering: None,
+        client_request_id: id.into(), text: id.into(), attachments: vec![], selection: None, regenerates: None, steering: None,
     };
     for (index, body) in [
         message("first"),
@@ -638,7 +642,7 @@ fn replay_preserves_prompt_and_job_progress_without_duplicates() {
                 client_request_id: "request".into(),
                 text: "hello".into(),
                 attachments: Vec::new(),
-                regenerates: None,
+                selection: None, regenerates: None,
                 steering: None,
             },
         },

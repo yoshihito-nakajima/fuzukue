@@ -373,6 +373,20 @@ printf '%s\n' "$output"
 
 Windows 実機では 100・150・200% の表示倍率で PDF の描画とフォント、マウス・タッチ・ペンでの境界操作、IME の候補位置と変換中の切り替え、進捗ペイン開閉後のフォーカス、複数画面での全画面発表と Esc 復帰を確認してください。
 
+### 会話に固定した選択
+
+Linux では上記の `--check-deps`、`chatlinks.json`、`files-reading.json` を使い、文書タブと Files の両方で入力欄の上に操作が残ることを確認します。macOS では上の `capture_dock` の定義と隔離した環境をそのまま使い、関数内の `env -i` に `FUZUKUE_SHOT_SELECTION_CONTEXT=1` を追加します。新しい出力先で `capture_dock ja right below` と `capture_dock en main below narrow`、`capture_dock ja pdf below`、`capture_dock en study below narrow` を実行します。上段が表示された後、実際の下書きに対象を固定してから撮影します。
+
+```sh
+export CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0
+cargo test --locked --offline -p toryo-core --lib selection_context
+cargo test --locked --offline -p fuzukue-server --lib selection_context
+cargo test --locked --offline --manifest-path crates/fuzukue/Cargo.toml \
+  --features study-window-check --bin fuzukue-client -- selection_context document_dock
+```
+
+Windows では 100・150・200% で 420 px まで狭め、折りたたんだ入力欄の解除ボタン、ペン・タッチで囲んだ PDF の図と拡大後の位置、IME 入力中の切り替え、返信中の送信抑止、会話の往復と再接続後の対象を確認します。未対応の接続先では下書きを保持することも確認します。
+
 ## PDF・資料・比較・編集・発表の連携
 
 macOS の GUI セッションで、合成した PDF と架空の教材だけを使います。リポジトリのルートで次のコマンドを実行します。初回のビルドとテストにはオフラインで利用できる依存関係が必要です。

@@ -37,6 +37,8 @@ mod chat_titles;
 mod compaction;
 pub(crate) mod client_updates;
 mod document_edits;
+#[cfg(unix)]
+mod selection_context;
 mod operator;
 #[cfg(windows)]
 mod native;
@@ -769,6 +771,8 @@ impl Server {
         let mut writing = negotiation::WritingCapabilities::default();
         let mut thread_history_pages = false;
         let mut file_stream = false;
+        #[cfg(unix)]
+        let mut selection_context = false;
         let mut create_file = false;
         let mut tab_work_events = false;
         let mut role_model_stream = false;
@@ -858,6 +862,10 @@ impl Server {
                         negotiation::CHAT_FOLLOWUPS,
                         negotiation::DESK_ACTIVITY, negotiation::JOB_ORCHESTRATION,
                     ];
+                    #[cfg(unix)]
+                    if !matches!(access, Access::Network) {
+                        capabilities.push(negotiation::SELECTION_CONTEXT);
+                    }
                     if !access.updates() {
                         capabilities.retain(|&cap| !matches!(cap, negotiation::UPDATE_STATUS | negotiation::CLIENT_PUSH_UPDATE));
                     }
@@ -874,6 +882,8 @@ impl Server {
                     negotiated_documents = Some(ack.supports(negotiation::DOCUMENT_EVENTS));
                     writing = ack.writing();
                     thread_history_pages = ack.supports(negotiation::THREAD_HISTORY_PAGES);
+                    #[cfg(unix)]
+                    { selection_context = ack.supports(negotiation::SELECTION_CONTEXT); }
                     file_stream = ack.supports(negotiation::FILE_STREAM);
                     create_file = ack.supports(negotiation::CREATE_FILE_PROTOCOL);
                     tab_work_events = ack.supports(negotiation::TAB_WORK_EVENTS);
@@ -960,6 +970,21 @@ impl Server {
                 }
                 Ok(Request::ApproveBatch { .. } | Request::RetryIntegrationBatch { .. }) if !work_caps.batch => {
                     send(&mut output, error("unsupported_capability", "Negotiate batch_work_actions first")).await?;
+                }
+                #[cfg(unix)]
+                Ok(Request::PostSelection { thread_id, client_request_id, text, attachment_ids, selection })
+                    if selection_context =>
+                {
+                    let response = self.post_selection(
+                        thread_id, client_request_id, text, attachment_ids, *selection, &access,
+                    ).await.unwrap_or_else(|_| error("selection_invalid", "Cannot verify this selection"));
+                    if matches!(response, Response::Accepted { .. }) {
+                        self.announce_changes();
+                    }
+                    send(&mut output, response).await?;
+                }
+                Ok(Request::PostSelection { .. }) => {
+                    send(&mut output, error("unsupported_capability", "Negotiate selection_context_v1 first")).await?;
                 }
                 Ok(Request::ChangeFollowup { .. }) if !work_caps.followups => {
                     send(&mut output, error("unsupported_capability", "Negotiate chat_followups first")).await?;
@@ -1655,7 +1680,7 @@ impl Server {
             | Request::CreateMemo { .. } | Request::GetMemo { .. } | Request::SaveMemo { .. } => {
                 unreachable!("handled by editor_request")
             }
-            Request::AddDevelopmentEnvironment { .. } | Request::AddReferenceFolder { .. }
+            Request::PostSelection { .. } | Request::AddDevelopmentEnvironment { .. } | Request::AddReferenceFolder { .. }
             | Request::ListGitHistory { .. } | Request::Hello { .. } | Request::UpdateStatus | Request::WatchOpenWork { .. } | Request::Subscribe { .. } | Request::GetResult { .. }
             | Request::CreateFile { .. } | Request::ListDocumentRoots | Request::ListEnvironments | Request::ListEnvironmentFiles { .. } | Request::ResolveEnvironmentPath { .. } | Request::ListFiles { .. } | Request::MigrateDocument { .. }
             | Request::ReadFileChunk { .. } | Request::ReadFileStream { .. } | Request::WatchFile { .. }
@@ -2407,14 +2432,19 @@ fn post_message(
     {
         return Ok(error("invalid_request", "Specify at most eight distinct attachments"));
     }
-    Ok(match store.admit_message(&thread_id, &client_request_id, text, attachment_ids, queue_if_busy)? {
+    let admission = store.admit_message(&thread_id, &client_request_id, text, attachment_ids, queue_if_busy)?;
+    Ok(admission_response(thread_id, client_request_id, admission))
+}
+
+fn admission_response(thread_id: String, client_request_id: String, admission: Admission) -> Response {
+    match admission {
         Admission::New(cursor) | Admission::Replay(cursor) => Response::Accepted { thread_id, cursor },
         Admission::Queued => Response::MessageQueued { thread_id, client_request_id },
         Admission::Busy => error("busy", "The desk is busy or waiting for a response"),
         Admission::Conflict => error("conflict", "The request ID was already used for a different message"),
         Admission::Missing => missing(),
         Admission::AttachmentMissing => error("not_found", "Unknown inbox attachment"),
-    })
+    }
 }
 
 fn valid_request_id(id: &str) -> bool {

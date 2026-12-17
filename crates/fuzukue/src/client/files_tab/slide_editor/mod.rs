@@ -3,6 +3,7 @@ mod evidence;
 mod model;
 mod modes;
 mod storage;
+mod selection_context;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -35,7 +36,7 @@ fn blank(locale: Locale) -> Deck {
     deck
 }
 
-pub(crate) struct Loaded(Model, Pictures, Option<Saved>);
+pub(crate) struct Loaded(Model, Pictures, Option<Saved>, Option<selection_context::Origin>);
 
 pub(super) enum SlideOpen {
     Files {
@@ -109,13 +110,18 @@ impl Loaded {
     }
 
     pub(crate) fn from_bytes(name: &str, bytes: Vec<u8>) -> Result<Self> {
-        Self::new(storage::import(name, bytes)?, None)
+        let revision = fuzukue_server_protocol::source_reference::SourceRevision::from_bytes(&bytes);
+        let mut loaded = Self::new(storage::import(name, bytes)?, None)?;
+        if name.ends_with(".slides.json") {
+            loaded.3 = Some(selection_context::Origin::new(revision, loaded.0.deck())?);
+        }
+        Ok(loaded)
     }
 
     fn new(deck: Deck, saved: Option<Saved>) -> Result<Self> {
         let model = Model::new(deck, saved.is_none())?;
         let images = storage::pictures(model.deck(), Pictures::new())?;
-        Ok(Self(model, images, saved))
+        Ok(Self(model, images, saved, None))
     }
 }
 
@@ -340,7 +346,9 @@ impl FilesTab {
                         .into_bytes()
                 };
                 smol::unblock(move || {
-                    Opened::import(&file.locator.relative_path, bytes).map(Some)
+                    let mut opened = Opened::import(&file.locator.relative_path, bytes)?;
+                    if let Some(origin) = &mut opened.slides.3 { origin.file = Some(file); }
+                    Ok(Some(opened))
                 })
                 .await
             },
@@ -485,6 +493,7 @@ impl Drag {
 
 pub(crate) struct Workspace {
     model: Model,
+    origin: Option<selection_context::Origin>,
     pictures: Pictures,
     saved: Option<Saved>,
     locale: Locale,
@@ -514,7 +523,7 @@ struct PausedEdit {
 }
 
 impl Workspace {
-    fn new(Loaded(model, pictures, saved): Loaded, locale: Locale, cx: &mut Context<Self>) -> Self {
+    fn new(Loaded(model, pictures, saved, origin): Loaded, locale: Locale, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| {
             this.replace_pictures(Pictures::new(), None, cx);
             this.release_evidence(cx);
@@ -522,6 +531,7 @@ impl Workspace {
         .detach();
         Self {
             model,
+            origin,
             pictures,
             saved,
             locale,

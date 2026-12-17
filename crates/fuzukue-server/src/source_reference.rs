@@ -17,6 +17,7 @@ use crate::confined_fs::{open_beneath, open_root};
 
 mod adapters;
 pub mod impact;
+pub(crate) mod selection_context;
 #[cfg(test)]
 #[path = "source_reference/tests.rs"]
 mod source_impact_shared_reference;
@@ -44,6 +45,21 @@ pub struct SourceBinding<'a> {
     pub kind: SourceKind,
     pub relative_path: &'a Path,
     pub allow_excerpt: bool,
+}
+
+impl SourceBinding<'_> {
+    // Shared by the local descriptor and the authenticated project-host stream.
+    fn checked_limit(&self, locator: &SourceLocator, excerpt: bool) -> Lookup<usize> {
+        if !valid_source_id(self.id)
+            || (excerpt && (!self.allow_excerpt || !locator.names_excerpt()))
+            || !locator.is_valid()
+            || !self.kind.accepts(locator)
+            || !valid_path(self.relative_path)
+        {
+            return Err(Restricted);
+        }
+        file_limit(self.kind, self.relative_path, locator)
+    }
 }
 
 /// An authorized directory opened without following symlinks. Keep it for
@@ -113,15 +129,7 @@ impl SourceScope {
         excerpt: bool,
         expected: Option<&SourceRevision>,
     ) -> Lookup<SourceReference> {
-        if !valid_source_id(binding.id)
-            || (excerpt && (!binding.allow_excerpt || !locator.names_excerpt()))
-            || !locator.is_valid()
-            || !binding.kind.accepts(locator)
-            || !valid_path(binding.relative_path)
-        {
-            return Err(Restricted);
-        }
-        let limit = file_limit(binding.kind, binding.relative_path, locator)?;
+        let limit = binding.checked_limit(locator, excerpt)?;
         let bytes = self.read(binding.relative_path, limit)?;
         let revision = SourceRevision::from_bytes(&bytes);
         if expected.is_some_and(|expected| *expected != revision) {

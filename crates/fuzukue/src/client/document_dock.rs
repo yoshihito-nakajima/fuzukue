@@ -485,6 +485,7 @@ impl Client {
                 } else {
                     chat - CONTROL_HEIGHT * 2. - px(48.)
                 };
+                let space = space - CONTROL_HEIGHT;
                 ((f32::from(space) / 24.) as usize).clamp(1, MAX_ROWS)
             } else {
                 MAX_ROWS

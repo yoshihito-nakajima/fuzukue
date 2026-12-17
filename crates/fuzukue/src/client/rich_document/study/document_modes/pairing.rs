@@ -125,7 +125,7 @@ impl Viewer {
                                 Ok(Some(Pair::Deck(Loaded::from_bytes(
                                     &name,
                                     source.into_bytes(),
-                                )?)))
+                                )?.with_source(file))))
                             })
                             .await
                         },

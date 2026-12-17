@@ -122,7 +122,7 @@ pub(super) fn deliver(tx: &Transaction<'_>, turn: &Turn, queue: Vec<ChatFollowup
     for file in &attachments {
         tx.execute("UPDATE attachments SET sent = 1 WHERE id = ?1", [&file.id])?;
     }
-    create_turn(tx, &turn.thread_id, &request, &request, &text, attachments)?;
+    create_turn(tx, &turn.thread_id, &request, &request, &text, attachments, None)?;
     Ok(())
 }
 

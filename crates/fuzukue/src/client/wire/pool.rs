@@ -109,7 +109,7 @@ fn repeatable(request: &Request) -> bool {
 }
 
 pub(crate) async fn command(address: SocketAddr, request: &Request) -> Result<Response> {
-    if matches!(request, Request::ListCitationLiterature { .. }) {
+    if matches!(request, Request::ListCitationLiterature { .. } | Request::PostSelection { .. }) {
         // Store verification can take seconds. Allow the bridge's 45 s reply
         // deadline plus transport time, keeping connection and send limits.
         let mut socket = Connection::open(address, request).await?;

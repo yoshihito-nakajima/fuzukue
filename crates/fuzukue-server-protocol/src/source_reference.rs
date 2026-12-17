@@ -10,6 +10,15 @@ pub const MAX_SOURCE_REFERENCE_JSON_BYTES: usize = 16 * 1024;
 pub const MAX_SOURCE_EXCERPT_BYTES: usize = 1024;
 const MAX_LABEL_BYTES: usize = 256;
 
+/// Project identity without transmitting host names, path spellings or workspace IDs.
+pub fn project_scope(locator: &crate::DocumentLocator) -> String {
+    let mut hash = Sha256::new();
+    hash.update((locator.toryo_id.len() as u64).to_be_bytes());
+    hash.update(locator.toryo_id.as_bytes());
+    hash.update(locator.root_id.as_bytes());
+    format!("{:x}", hash.finalize())
+}
+
 /// Opaque, grant-local keys. Colons support existing logical IDs and labels.
 pub fn valid_source_id(id: &str) -> bool {
     !id.is_empty()

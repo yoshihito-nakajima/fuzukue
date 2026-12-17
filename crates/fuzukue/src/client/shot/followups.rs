@@ -47,7 +47,7 @@ impl Runner {
                 body: EventBody::UserMessage {
                     client_request_id: "fixture".into(),
                     text: "文献の索引を照合して、通読テストも進めて。".into(),
-                    attachments: vec![], regenerates: None, steering: None,
+                    attachments: vec![], selection: None, regenerates: None, steering: None,
                 },
             });
             view.set_open_work(json!({"desk":{"cursor":1},"jobs":[]}));
@@ -87,6 +87,7 @@ impl Runner {
             ]);
             let id = view.selected.clone().unwrap();
             view.drafts.get_mut(&id).unwrap().post = Some(crate::Post {
+                selection: None,
                 id: "one".into(),
                 text: "索引は**第2版**を使って。".into(),
                 attachment_ids: vec![],
@@ -123,7 +124,7 @@ impl Runner {
                 body: EventBody::UserMessage {
                     client_request_id: "correction".into(),
                     text: "索引の重複も調べて。".into(),
-                    attachments: vec![], regenerates: None,
+                    attachments: vec![], selection: None, regenerates: None,
                     steering: Some(Steering { turn_cursor: 1, confirmed: true }),
                 },
             });
@@ -175,7 +176,7 @@ impl Runner {
                 body: EventBody::UserMessage {
                     client_request_id: "next".into(),
                     text: "結果を要約して。".into(),
-                    attachments: vec![], regenerates: None, steering: None,
+                    attachments: vec![], selection: None, regenerates: None, steering: None,
                 },
             });
             view.set_open_work(json!({"context_used_percent":43, "desk":{"cursor":5, "request_id":"next",

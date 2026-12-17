@@ -254,6 +254,9 @@ pub(super) async fn reply(
         let result = async {
             let text = request.input.to_string();
             let mut images = Vec::new();
+            if let Some(target) = server.store.turn_selection(turn)? {
+                images.extend(super::selection_image(&target, true));
+            }
             for file in &turn.attachments {
                 let path = crate::attachments::path(&server.home, file);
                 if let Some(image) = ClaudeProcess::image_content(&path, &file.media_type, file.size)

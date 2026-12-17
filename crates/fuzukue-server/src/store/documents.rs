@@ -362,7 +362,7 @@ impl Store {
                 [],
                 |row| row.get(0),
             )?;
-            let cursor = create_turn(tx, &thread_id, &turn_key, request, text, Vec::new())?;
+            let cursor = create_turn(tx, &thread_id, &turn_key, request, text, Vec::new(), None)?;
             record_receipt(tx, id, request, &operation, &thread_id, Some(cursor))?;
             Ok(DocumentOutcome::Accepted((thread_id, cursor as u64)))
         })

@@ -123,7 +123,7 @@ impl FilesPanes {
     ) {
         use slide_editor::{Loaded, Mode, Workspace};
         let bytes = include_bytes!("../../../../tests/fixtures/study-reader/evidence.slides.json");
-        let loaded = Loaded::from_bytes("garden.slides.json", bytes.to_vec()).unwrap();
+        let loaded = Loaded::from_bytes("garden.slides.json", bytes.to_vec()).unwrap().with_source(source.clone());
         let client = cx.weak_entity();
         let tab = cx.new(|cx| {
             let address = "127.0.0.1:1".parse().unwrap();

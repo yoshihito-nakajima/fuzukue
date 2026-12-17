@@ -234,7 +234,7 @@ impl Server {
         Response::FileCreated { document }
     }
 
-    fn document_route(&self, id: &str) -> Result<(DocumentLocator, Toryo), Response> {
+    pub(super) fn document_route(&self, id: &str) -> Result<(DocumentLocator, Toryo), Response> {
         match self.store.unresolved_document_rename(id)
             .map_err(|_| error("storage", "Conversation storage is unavailable"))?
             .as_deref()

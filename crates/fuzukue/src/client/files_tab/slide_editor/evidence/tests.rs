@@ -161,6 +161,41 @@ mod native {
     }
 
     #[test]
+    fn selection_context_lesson_targets_the_visible_item_evidence() -> Result<()> {
+        use fuzukue_server_protocol::{source_reference::SourceLocator, DocumentLocator};
+        let app = TestAppContext::single();
+        let loaded = fixture()?.with_source(DocumentFile {
+            id: "fixture".into(),
+            locator: DocumentLocator {
+                toryo_id: "desk".into(),
+                root_id: "project".into(),
+                relative_path: "garden.slides.json".into(),
+            },
+        });
+        let (handle, workspace) = app.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                cx.new(|cx| Workspace::new(loaded, Locale::JAPANESE, cx))
+            })
+        })?;
+        let mut visual = VisualTestContext::from_window(handle, &app);
+        visual.update(|window, cx| {
+            workspace.update(cx, |w, cx| {
+                w.model.select(0, false);
+                assert!(w.set_mode(Mode::Read, window, cx));
+                assert!(matches!(w.chat_selection().unwrap().reference.locator(),
+                    SourceLocator::Slide { id, item: None } if id == "observations"));
+                w.open_evidence(Some(0), window, cx);
+                let selection = w.chat_selection().unwrap();
+                assert!(matches!(selection.reference.locator(), SourceLocator::Evidence {
+                    id, on: Some(item), field: None
+                } if id == "chart" && item.slide == "observations" && item.item == "difference"));
+            });
+        });
+        Ok(())
+    }
+
+    #[test]
     fn slide_editor_evidence_keyboard_and_scrolled_draft_in_a_narrow_pane() -> Result<()> {
         let app = TestAppContext::single();
         let loaded = fixture()?;

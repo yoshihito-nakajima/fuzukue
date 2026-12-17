@@ -1282,3 +1282,145 @@ async fn dependency_states_require_job_orchestration_negotiation() -> Result<()>
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn selection_context_real_wire_host_admission_replay_and_regeneration() -> Result<()> {
+    use crate::bridge::TEST_SELECTION_HOST;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use fuzukue_server_protocol::source_reference::*;
+
+    let home = tempfile::tempdir()?;
+    let (connection, peer) = tokio::io::duplex(4096);
+    let key = home.path().join("fixture-key");
+    std::fs::write(&key, "synthetic")?;
+    let mut server = fixture(home.path())?;
+    server.settings = serde_json::from_value(json!({
+        "models":{"front":"desk"},
+        "toryo":[{"host":"desk","project_workspace":"project","project_model":"fixture",
+            "owner_key_file":key,"connection":{"kind":"this_pc","endpoint":"unused"}}]
+    }))?;
+    let locator = DocumentLocator {
+        toryo_id: "desk".into(),
+        root_id: "project".into(),
+        relative_path: "a.txt".into(),
+    };
+    let DocumentOutcome::Accepted(document) = server.store.register_document(&locator, "a.txt", None)? else {
+        anyhow::bail!("registration")
+    };
+    let id = server.store.create("Sample")?.id;
+    let bytes = b"not selected | mist";
+    let target = SourceReference::new(
+        project_scope(&locator),
+        document.id,
+        SourceKind::Text,
+        SourceRevision::from_bytes(bytes),
+        SourceLocator::Utf8Span { start: 15, end: 19 },
+        None,
+    )
+    .unwrap();
+    let frame = json!({"op":"post_selection","client_request_id":"ask","thread_id":id,
+        "text":"this?","selection":target});
+    let (client, transport) = tokio::io::duplex(4096);
+    let (input, output) = tokio::io::split(transport);
+    let mut client = BufReader::new(client);
+    let old = async {
+        request(&mut client, frame.clone()).await?;
+        assert_eq!(reply(&mut client).await?["code"], "unsupported_capability");
+        drop(client);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(server.client(input, output), old)?;
+    let host = async {
+        let mut stream = BufReader::new(peer);
+        let offer = Hello::local(&[negotiation::SELECTION_STREAM]);
+        request(&mut stream, json!({"type":"authenticated","hello":offer})).await?;
+        let hello = reply(&mut stream).await?;
+        let peer = serde_json::from_value(hello["offer"].clone())?;
+        request(
+            &mut stream,
+            json!({"type":"hello_ack","value":offer.negotiate(&peer).unwrap()}),
+        )
+        .await?;
+        let req = reply(&mut stream).await?;
+        let call = &req["call"];
+        assert_eq!(call["op"], "read_selection_stream");
+        assert_eq!(call["relative_path"], "a.txt");
+        assert_eq!(call["workspace"], "project");
+        request(
+            &mut stream,
+            json!({"type":"file_chunk","value":{
+                "revision":target.revision(),"offset":0,"size":bytes.len(),"data":STANDARD.encode(bytes),
+                "media_type":"application/octet-stream"
+            }}),
+        )
+        .await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (client, transport) = tokio::io::duplex(4096);
+    let (input, output) = tokio::io::split(transport);
+    let mut client = BufReader::new(client);
+    let exercise = async {
+        hello(&mut client, Hello::local(&[negotiation::SELECTION_CONTEXT])).await?;
+        let mut invalid = frame.clone();
+        invalid["selection"]["scope"] = json!("wrong");
+        request(&mut client, invalid).await?;
+        assert_eq!(reply(&mut client).await?["code"], "selection_invalid");
+        for _ in 0..2 {
+            request(&mut client, frame.clone()).await?;
+            assert_eq!(reply(&mut client).await?["type"], "accepted");
+        }
+        let mut conflict = frame.clone();
+        conflict["selection"]["locator"]["start"] = json!(16);
+        request(&mut client, conflict).await?;
+        assert_eq!(reply(&mut client).await?["code"], "conflict");
+        drop(client);
+        Ok::<_, anyhow::Error>(())
+    };
+    let serve = TEST_SELECTION_HOST.scope(Some(connection).into(), server.client(input, output));
+    tokio::try_join!(serve, host, exercise)?;
+    let turn = server.store.active_turn(&id)?.unwrap();
+    assert_eq!(turn.text, "this?");
+    assert_eq!(server.store.admit(&id, "ask", "this?")?, Admission::Conflict);
+    let frozen = server.store.turn_selection(&turn)?.unwrap();
+    assert_eq!(frozen.data, json!({"text":"mist"}));
+    let history = serde_json::to_value(server.store.get(&id)?.unwrap())?;
+    assert_eq!(history["events"][0]["selection"], json!(target));
+    assert!(!history.to_string().contains("mist"));
+    server.store.checkpoint(
+        &turn,
+        None,
+        None,
+        &[
+            EventBody::ReplyDelta {
+                text: "sample".into(),
+                document_edit: None,
+            },
+            EventBody::TurnFinished {
+                outcome: "completed".into(),
+            },
+        ],
+    )?;
+    assert!(matches!(
+        server.store.regenerate_reply(&id, 3)?,
+        Action::Accepted(_)
+    ));
+    let retry = server.store.active_turn(&id)?.unwrap();
+    assert_eq!(server.store.turn_selection(&retry)?.unwrap().reference, target);
+    assert_eq!(
+        server.store.admit_message(&id, "next", "more", &[], true)?,
+        Admission::Queued
+    );
+    server.store.checkpoint(
+        &retry,
+        None,
+        None,
+        &[EventBody::TurnFinished {
+            outcome: "completed".into(),
+        }],
+    )?;
+    let next = server.store.active_turn(&id)?.unwrap();
+    assert_eq!(next.text, "more");
+    assert!(server.store.turn_selection(&next)?.is_none());
+    Ok(())
+}

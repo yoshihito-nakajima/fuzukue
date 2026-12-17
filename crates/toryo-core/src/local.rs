@@ -333,6 +333,8 @@ async fn serve_connection(
         return send(&mut writer, Response::Error(Error::Forbidden)).await;
     }
     let local = Hello::local(&[
+        #[cfg(unix)]
+        negotiation::SELECTION_STREAM,
         negotiation::DURABLE_REPLAY, negotiation::INTEGRATION_QUEUE, negotiation::JOB_ORCHESTRATION,
         negotiation::INTEGRATION_PREFLIGHT, negotiation::INTEGRATION_RETRY, negotiation::CONFLICT_RESOLUTION,
         negotiation::FILE_STREAM, negotiation::DIRECTORY_MODE, negotiation::DIRECTORY_JOB,
@@ -341,6 +343,7 @@ async fn serve_connection(
     send(&mut writer, serde_json::json!({"type":"authenticated", "hello":local})).await?;
 
     let mut reader = BufReader::new(reader);
+    let mut selection_stream = false;
     let mut orchestration = false;
     let mut durable_replay = false;
     let mut writing = negotiation::WritingCapabilities::default();
@@ -349,6 +352,7 @@ async fn serve_connection(
             let Some(ack) = local.negotiate(&offer) else {
                 return send(&mut writer, Response::IncompatibleVersion(negotiation::UPDATE_REQUIRED.into())).await;
             };
+            selection_stream = ack.supports(negotiation::SELECTION_STREAM);
             orchestration = ack.supports(negotiation::JOB_ORCHESTRATION);
             durable_replay = ack.supports(negotiation::DURABLE_REPLAY);
             writing = ack.writing();
@@ -365,6 +369,9 @@ async fn serve_connection(
         Err(error) => return send(&mut writer, Response::Error(error)).await,
     };
 
+    if !selection_stream && matches!(request, Request::Agent { call: AgentCall::ReadSelectionStream { .. }, .. }) {
+        return send(&mut writer, Response::Error(Error::NotImplemented)).await;
+    }
     if let Request::OwnJob { owner_key: key, target } = request {
         if !owner_key.as_deref().is_some_and(|owner| owner.matches(&key)) {
             return send(&mut writer, Response::Error(Error::Forbidden)).await;

@@ -239,7 +239,13 @@ impl remote::Remote {
 
     pub(super) fn render_pdf_highlights(&self, cx: &mut Context<Viewer>) {
         if let Some(pdf) = &self.pdf {
-            let highlights = pdf_highlights(self.navigation.marker.as_ref(), self.annotations.as_ref());
+            let mut highlights = pdf_highlights(self.navigation.marker.as_ref(), self.annotations.as_ref());
+            if let Some((page, region)) = self.chat_area {
+                highlights.push(gpui_pdf::Highlight {
+                    id: u64::MAX, page, region: Some(region), occurrence: 0, quote: String::new(),
+                    color: gpui_kit::rgb(0x44aaff).into(),
+                });
+            }
             pdf.update(cx, |pdf, cx| pdf.set_highlights(highlights, cx));
         }
     }

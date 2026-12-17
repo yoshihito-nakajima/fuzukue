@@ -129,6 +129,12 @@ pub(crate) fn capture(png: PathBuf, scene: String) -> anyhow::Result<()> {
             if !surface.viewer.read(cx).dock_ready(window, cx) {
                 return Ok(Frame::Wait);
             }
+            if std::env::var_os("FUZUKUE_SHOT_SELECTION_CONTEXT").is_some() && settled == 0 {
+                view.update(cx, |client, cx| client.pin_selection(THREAD, cx));
+                ensure!(view.read(cx).drafts[THREAD].selection.is_some(), "Could not pin fixture");
+                settled += 1;
+                return Ok(Frame::Wait);
+            }
             settled += 1;
             if settled < 3 {
                 window.refresh();
@@ -246,6 +252,131 @@ mod interaction {
                 );
                 assert_eq!(client.transcript.as_ref().unwrap().lines.len(), 2);
                 assert_eq!(client.scroll.item_count(), 2);
+            });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selection_context_text_uses_utf8_bytes_of_the_actual_editor() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (_app, view, mut ui) = open("study", dir.path())?;
+        ui.update(|window, cx| {
+            let viewer = view.read(cx).displayed_document(cx).unwrap().viewer;
+            viewer.update(cx, |v, cx| v.check_selection_context_text(window, cx));
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn selection_context_item_stays_with_draft_until_removed() -> anyhow::Result<()> {
+        use fuzukue_server_protocol::source_reference::SourceLocator;
+        let dir = tempfile::tempdir()?;
+        let (app, view, mut ui) = open("right", dir.path())?;
+        click(&mut ui, "document-dock-below");
+        click(&mut ui, "slides-object-0");
+        click(&mut ui, "selection-add");
+        let pinned = app.read(|cx| view.read(cx).drafts[THREAD].selection.clone().unwrap());
+        assert!(
+            matches!(pinned.reference.locator(),SourceLocator::Slide { id, item:Some(item) }
+            if id=="observations" && item=="difference")
+        );
+        click(&mut ui, "slides-object-1");
+        click(&mut ui, "document-dock-history");
+        let handle = ui.update(|window, _| window.window_handle());
+        app.simulate_window_resize(handle, size(px(420.), px(780.)));
+        settle(&mut ui);
+        let remove = ui.debug_bounds("selection-remove").unwrap();
+        assert!(remove.right() <= px(420.) && remove.bottom() <= px(780.));
+        assert!(ui.debug_bounds("selection-target").unwrap().size.width > px(90.));
+        ui.update(|window, cx| {
+            view.update(cx, |client, cx| {
+                client.ensure_draft("other", window, cx);
+                assert!(client.drafts["other"].selection.is_none());
+                assert!(client.drafts[THREAD].selection.as_ref() == Some(&pinned));
+                let transcript = client.transcript.as_mut().unwrap();
+                transcript.active = true;
+                assert!(!client.composer_action(&client.drafts[THREAD], cx).can_submit());
+                client.transcript.as_mut().unwrap().active = false;
+            })
+        });
+        click(&mut ui, "selection-remove");
+        assert!(app.read(|cx| view.read(cx).drafts[THREAD].selection.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn selection_context_late_ack_keeps_a_changed_draft() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (app, view, mut ui) = open("main", dir.path())?;
+        click(&mut ui, "document-dock-below");
+        click(&mut ui, "selection-add");
+        let original = app.read(|cx| view.read(cx).drafts[THREAD].selection.clone().unwrap());
+        ui.update(|window, cx| {
+            view.update(cx, |client, cx| {
+                let draft = client.drafts.get_mut(THREAD).unwrap();
+                let text = draft.input.read(cx).value().to_string();
+                let mut post = crate::Post::prepare(None, text.clone(), vec![], Some(original));
+                post.sending = false;
+                let id = post.id.clone();
+                draft.post = Some(post);
+                draft.selection = None;
+                client.confirm_post(THREAD, &id, window, cx);
+                let draft = &client.drafts[THREAD];
+                assert_eq!(draft.input.read(cx).value().as_ref(), text.as_str());
+                assert!(draft.post.is_none() && draft.selection.is_none());
+            })
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn selection_context_edited_deck_cannot_fall_back_to_saved_page() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (app, view, mut ui) = open("right", dir.path())?;
+        click(&mut ui, "document-dock-below");
+        click(&mut ui, "slides-object-0");
+        ui.simulate_keystrokes("cmd-d");
+        settle(&mut ui);
+        click(&mut ui, "selection-add");
+        app.read(|cx| {
+            let client = view.read(cx);
+            assert!(client.drafts[THREAD].selection.is_none());
+            assert_eq!(
+                client.drafts[THREAD].error.as_deref(),
+                Some(client.locale.text("selection-unsaved"))
+            );
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn selection_context_study_section_and_pdf_use_real_viewer_state() -> anyhow::Result<()> {
+        use fuzukue_server_protocol::source_reference::SourceLocator;
+        for scene in ["study", "pdf"] {
+            let dir = tempfile::tempdir()?;
+            let (_app, view, mut ui) = open(scene, dir.path())?;
+            click(&mut ui, "document-dock-below");
+            ui.update(|_, cx| {
+                let viewer = view.read(cx).displayed_document(cx).unwrap().viewer;
+                viewer.update(cx, |v, cx| v.select_fixture_location(cx));
+            });
+            settle(&mut ui);
+            click(&mut ui, "selection-add");
+            ui.update(|_, cx| {
+                let selection = &view.read(cx).drafts[THREAD].selection.as_ref().unwrap().reference;
+                match selection.locator() {
+                    SourceLocator::Section { id } => assert_eq!(id, "noon"),
+                    SourceLocator::PdfPage {
+                        page,
+                        region: Some(region),
+                        ..
+                    } => {
+                        assert_eq!(page.get(), 2);
+                        assert_eq!(f32::from(region.left), 0.25);
+                    }
+                    _ => panic!("wrong viewer selection"),
+                }
             });
         }
         Ok(())

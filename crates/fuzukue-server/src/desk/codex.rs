@@ -595,6 +595,11 @@ impl Connection {
         let (tx, mut events) = mpsc::unbounded_channel();
         let mut input = vec![json!({"type":"text","text":text,"text_elements":[]})];
         if first_attempt {
+            if allow_steering {
+                if let Some(target) = server.store.turn_selection(desk_turn)? {
+                    input.extend(super::selection_image(&target, false));
+                }
+            }
             input.extend(desk_turn.attachments.iter().filter(|file| file.is_image()).map(|file| {
                 json!({"type":"localImage","path":crate::attachments::path(&server.home, file)})
             }));

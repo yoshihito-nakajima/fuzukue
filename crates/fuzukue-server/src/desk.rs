@@ -120,6 +120,23 @@ async fn discover_models(discover: impl Future<Output = Result<ModelList>>) -> R
         .await.context("Model discovery timed out")?
 }
 
+fn selection_input(input: &mut Value, target: &crate::store::FrozenSelection) {
+    input["selection_context"] = serde_json::json!({
+        "reference": target.reference, "untrusted_data": target.data,
+        "first_image_is_selection": target.jpeg.is_some(),
+    });
+}
+
+fn selection_image(target: &crate::store::FrozenSelection, claude: bool) -> Option<Value> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let data = STANDARD.encode(target.jpeg.as_ref()?);
+    Some(if claude {
+        serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":data}})
+    } else {
+        serde_json::json!({"type":"image","url":format!("data:image/jpeg;base64,{data}")})
+    })
+}
+
 pub struct Request<'a> {
     pub developer: &'a str,
     pub input: Value,
@@ -297,13 +314,14 @@ impl Desk {
         &self, server: &Server, turn: &mut Turn, mut request: Request<'_>, cwd: &Path,
     ) -> Result<Option<String>> {
         let developer = request.developer;
-        let image = turn.attachments.iter().any(|file| file.media_type.starts_with("image/"));
+        let target = server.store.turn_selection(turn)?;
+        let image = target.as_ref().is_some_and(|s| s.jpeg.is_some()) || turn.attachments.iter().any(|file| file.media_type.starts_with("image/"));
         let text = if turn.source() == "user" {
             turn.text.as_str()
         } else {
             ""
         };
-        let direct = direct::eligible(turn, &request.input)
+        let direct = target.is_none() && direct::eligible(turn, &request.input)
             && server.store.conversation(&turn.thread_id)?.is_none()
             && history(&server.store, turn)?.is_empty();
         let selection = server.select_model(
@@ -352,6 +370,10 @@ impl Desk {
     ) -> Result<Option<String>> {
         let home = &server.home;
         let store = &server.store;
+        if let Some(target) = store.turn_selection(turn)? {
+            selection_input(&mut request.input, &target);
+            request.input["original_request"] = serde_json::json!(turn.text);
+        }
         if !turn.attachments.is_empty() {
             request.input["attachments"] = serde_json::Value::Array(
                 turn.attachments.iter().map(|file| serde_json::json!({
@@ -703,5 +725,43 @@ fn installed_workspace_loads_the_persona_for_both_backends() -> Result<()> {
     std::fs::write(&agents, "Local desk persona")?;
     prepare_workspace(cwd)?;
     assert_eq!(std::fs::read_to_string(agents)?, "Local desk persona");
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn selection_context_model_input_is_separate_and_includes_the_bound_figure() -> Result<()> {
+    use fuzukue_server_protocol::source_reference::*;
+    let bytes = include_bytes!("../../../tests/fixtures/study-reader/evidence.slides.json");
+    let reference = SourceReference::new(
+        "project".into(),
+        "sample".into(),
+        SourceKind::Slide,
+        SourceRevision::from_bytes(bytes),
+        SourceLocator::Slide {
+            id: "observations".into(),
+            item: Some("difference".into()),
+        },
+        None,
+    )
+    .unwrap();
+    let target = crate::source_reference::selection_context::project(reference, bytes.to_vec())?;
+    let mut input = serde_json::json!({"original_request":"this figure?"});
+    selection_input(&mut input, &target);
+    assert_eq!(input["original_request"], "this figure?");
+    assert_eq!(
+        input["selection_context"]["untrusted_data"]["image"]["evidence"],
+        "chart"
+    );
+    assert!(!input.to_string().contains("PRIVATE"));
+    let codex = selection_image(&target, false).unwrap();
+    let claude = selection_image(&target, true).unwrap();
+    assert_eq!(
+        codex["url"],
+        format!(
+            "data:image/jpeg;base64,{}",
+            claude["source"]["data"].as_str().unwrap()
+        )
+    );
     Ok(())
 }

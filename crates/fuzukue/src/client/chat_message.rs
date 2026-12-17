@@ -95,7 +95,7 @@ mod tests {
                     size: 1,
                     uploaded_at: 0,
                 }],
-                regenerates: None,
+                selection: None, regenerates: None,
                 steering: None,
             },
         });
@@ -138,7 +138,7 @@ mod tests {
             ComposerAction::resolve("", [true].into_iter(), true, true, false),
             Answer { ready: false }
         );
-        let post = Post::prepare(None, String::new(), vec!["notes".into()]);
+        let post = Post::prepare(None, String::new(), vec!["notes".into()], None);
         assert!(matches!(post.request("thread"), Request::PostMessage {
             text, attachment_ids, queue_if_busy: true, ..
         } if text.is_empty() && attachment_ids == ["notes"]));
@@ -160,14 +160,14 @@ mod tests {
         // A partial reply keeps the same turn active until TurnFinished.
         assert_eq!(chat.thinking_since(), Some(started));
         assert!(chat.accepts_input());
-        let post = Post::prepare(None, MARKDOWN.into(), vec!["a".into()]);
+        let post = Post::prepare(None, MARKDOWN.into(), vec!["a".into()], None);
         assert!(matches!(post.request("notes"), Request::PostMessage {
             thread_id, text, queue_if_busy: true, ..
         } if thread_id == "notes" && text == MARKDOWN));
-        let retry = Post::prepare(Some(&post), MARKDOWN.into(), vec!["a".into()]);
+        let retry = Post::prepare(Some(&post), MARKDOWN.into(), vec!["a".into()], None);
         assert_eq!(retry.id, post.id);
         assert_ne!(
-            Post::prepare(Some(&post), MARKDOWN.into(), vec![]).id,
+            Post::prepare(Some(&post), MARKDOWN.into(), vec![], None).id,
             post.id
         );
         let stop = chat.stop_request("notes");

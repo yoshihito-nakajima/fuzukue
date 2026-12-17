@@ -49,7 +49,7 @@ pub(super) struct Tab {
 impl Tab {
     pub(super) fn dockable(&self) -> bool {
         self.viewer.is_some() && self.document.as_ref()
-            .is_some_and(|doc| DocumentFile::from(doc).opens_in_reader())
+            .is_some_and(|doc| DocumentFile::from(doc).opens_in_reader() || crate::selection_context::supports_text(&doc.locator.relative_path))
     }
 
     pub(super) fn has_unsaved_changes(&self, cx: &Context<Client>) -> bool {

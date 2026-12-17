@@ -2068,6 +2068,12 @@ impl PdfView {
         cx.notify();
     }
 
+    /// True even while the selected pages' text layers are still loading.
+    #[cfg(feature = "markup")]
+    pub fn has_text_selection(&self) -> bool {
+        self.text_sel.is_some()
+    }
+
     /// Resolve a single-page copy selection using the same occurrence
     /// calculation as the pen, including word and line selection gestures.
     #[cfg(feature = "markup")]

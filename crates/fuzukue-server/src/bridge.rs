@@ -3,7 +3,7 @@
 use crate::settings::Toryo;
 use anyhow::{ensure, Context, Result};
 use fuzukue_server_protocol::negotiation::{
-    Hello, HelloAck, CITATION_LITERATURE, CITATION_LOCATIONS, CONFLICT_RESOLUTION, DURABLE_REPLAY, FILE_STREAM, INCOMPATIBLE_VERSION,
+    Hello, HelloAck, SELECTION_STREAM, CITATION_LITERATURE, CITATION_LOCATIONS, CONFLICT_RESOLUTION, DURABLE_REPLAY, FILE_STREAM, INCOMPATIBLE_VERSION,
     DIRECTORY_JOB, DIRECTORY_MODE, JOB_ORCHESTRATION, INTEGRATION_QUEUE, INTEGRATION_PREFLIGHT, INTEGRATION_RETRY, UPDATE_REQUIRED, SYNCTEX_NAVIGATION, CITATIONS,
 };
 use serde::Deserialize;
@@ -110,7 +110,7 @@ impl Session {
         if let Some(peer) = greeting.hello {
             let offer = Hello::local(&[
                 DURABLE_REPLAY, JOB_ORCHESTRATION, INTEGRATION_QUEUE, INTEGRATION_PREFLIGHT, INTEGRATION_RETRY, CONFLICT_RESOLUTION,
-                FILE_STREAM, DIRECTORY_MODE, DIRECTORY_JOB,
+                FILE_STREAM, SELECTION_STREAM, DIRECTORY_MODE, DIRECTORY_JOB,
             ]).with_writing();
             let hello = toryo_core::local::Request::Hello {
                 offer: offer.clone(),
@@ -227,6 +227,11 @@ async fn read(output: &mut BufReader<impl AsyncRead + Unpin>) -> Result<Reply> {
     Ok(reply)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_SELECTION_HOST: std::cell::RefCell<Option<tokio::io::DuplexStream>>;
+}
+
 impl Toryo {
     pub async fn command(&self, command: Value, reply: &str) -> Result<Value> {
         self.call("command", command, reply).await
@@ -281,6 +286,14 @@ impl Toryo {
         response?.expect(reply)
     }
 
+    #[cfg(unix)]
+    pub(super) async fn selection_stream(&self, relative_path: &str, revision: &str) -> Result<Session> {
+        timeout(DEADLINE, self.connect("agent", json!({
+            "op":"read_selection_stream", "workspace":self.project_workspace,
+            "relative_path":relative_path, "revision":revision,
+        }))).await?
+    }
+
     pub(super) async fn file_stream(&self, locator: &fuzukue_server_protocol::DocumentLocator, watch: bool) -> Result<Session> {
         let op = if watch { "watch_file_revision" } else { "read_file_stream" };
         timeout(DEADLINE, self.connect("agent", json!({
@@ -322,6 +335,7 @@ impl Toryo {
             Some("integration_preflight") => Some(INTEGRATION_PREFLIGHT),
             Some("retry_integration") => Some(INTEGRATION_RETRY),
             Some("prepare_conflict_resolution" | "reconcile_conflict_resolution") => Some(CONFLICT_RESOLUTION),
+            Some("read_selection_stream") => Some(SELECTION_STREAM),
             Some("read_file_stream" | "watch_file_revision") => Some(FILE_STREAM),
             Some("locate_pdf" | "locate_source_in_pdf") => Some(SYNCTEX_NAVIGATION),
             Some("search_citations" | "check_citations") => Some(CITATIONS),
@@ -340,6 +354,13 @@ impl Toryo {
             "Toryo request exceeds its 1 MiB frame limit"
         );
 
+        #[cfg(test)]
+        if required_capability == Some(SELECTION_STREAM) {
+            if let Ok(stream) = TEST_SELECTION_HOST.try_with(|slot| slot.borrow_mut().take()) {
+                let (reader, writer) = tokio::io::split(stream.context("Unexpected host read")?);
+                return Session::start(reader, writer, None, &frame, required_capability).await;
+            }
+        }
         if let Some(connection) = &self.connection {
             use fuzukue_server_protocol::EnvironmentConnection;
             return match connection {

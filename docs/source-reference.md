@@ -55,6 +55,8 @@ Successful CLI output is `{"status":"resolved","reference":{...}}`. The other ou
 | `stale` | The file changed during the read or its digest differs from the saved reference. |
 | `restricted` | The input, path, file, format, scope, identity, or requested disclosure failed validation or permission checks. |
 
+See [native selection and chat turns](selection-context.md) for the frozen projection, access boundary and proposal binding.
+
 ## Research harness CLI
 
 Run from the source checkout for these synthetic examples. Omit `--root` to use the current project directory. `FILE` is relative to that root. The CLI uses one JSON locator on stdin. All lookup states return JSON on stdout, so callers must check `status`. Invocation errors such as unknown flags use the CLI's error exit.

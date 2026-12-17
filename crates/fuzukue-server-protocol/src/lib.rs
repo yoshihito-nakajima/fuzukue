@@ -579,6 +579,15 @@ pub enum Request {
         id: String,
         change: FollowupChange,
     },
+    /// Requires selection_context_v1. Always a separate turn, never a steer or answer.
+    PostSelection {
+        thread_id: String,
+        client_request_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachment_ids: Vec<String>,
+        selection: Box<source_reference::SourceReference>,
+    },
     PostMessage {
         thread_id: String,
         client_request_id: String,
@@ -1060,6 +1069,9 @@ pub enum EventBody {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Attachment>,
+        /// A path-free coordinate. Model data stays in the private turn store.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<Box<source_reference::SourceReference>>,
         /// The first user message for this request, when this turn replaces its reply.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         regenerates: Option<u64>,

@@ -19,12 +19,13 @@ pub(super) struct Remote {
     pub(super) locale: Locale,
     pub(super) writing: WritingCapabilities,
     pub(super) pdf_revision: Option<PdfRevision>,
-    revision: Option<String>,
+    pub(in crate::rich_document) revision: Option<String>,
+    pub(in crate::rich_document) chat_area: Option<(usize, gpui_pdf::NormRect)>,
     read_task: Option<Task<()>>,
     save_task: Option<Task<()>>,
     read_notice: Option<String>,
     save_notice: Option<SaveNotice>,
-    view_text: Option<Entity<EditorState>>,
+    pub(in crate::rich_document) view_text: Option<Entity<EditorState>>,
     latest: Option<DocumentSnapshot>,
     pub(super) pdf: Option<Entity<gpui_pdf::PdfView>>,
     pub(super) study_selection: Option<(usize, String)>,
@@ -103,6 +104,7 @@ impl Viewer {
             writing: WritingCapabilities::default(),
             pdf_revision: None,
             revision: None,
+            chat_area: None,
             read_task: None,
             save_task: None,
             read_notice: None,
@@ -332,6 +334,7 @@ impl Viewer {
                 }
             }
         } else if let Content::Pdf { revision, bytes, .. } = content {
+            remote.chat_area = None;
             remote.annotations = Some(pdf_annotation::Annotations::open(&remote.file, &revision, remote.locale));
             remote.revision = Some(revision);
             if let Some(pdf) = remote.pdf.take() {

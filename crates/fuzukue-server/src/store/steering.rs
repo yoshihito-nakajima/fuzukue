@@ -176,7 +176,7 @@ fn record(tx: &Transaction<'_>, turn: &Turn, request: &str, confirmed: bool) -> 
             client_request_id: request.to_owned(),
             text,
             attachments: Vec::new(),
-            regenerates: None,
+            selection: None, regenerates: None,
             steering: Some(Steering {
                 turn_cursor: turn.cursor as u64,
                 confirmed,

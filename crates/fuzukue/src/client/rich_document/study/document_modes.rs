@@ -4,6 +4,7 @@ use super::*;
 use crate::files_tab::slide_editor::{self, Mode as Slides, Workspace};
 
 mod pairing;
+mod selection_context;
 mod view;
 use pairing::Pair;
 
@@ -71,11 +72,16 @@ impl Viewer {
     ) -> Self {
         if file.locator.relative_path.ends_with(".study.md") {
             let source = include_str!("../../../../../../tests/fixtures/study-reader/garden-pdf.study.md");
-            return Self::from_source(file.locator.relative_path.into(), px(0.), source.into());
+            let mut viewer = Self::from_source(file.locator.relative_path.clone().into(), px(0.), source.into());
+            viewer.remote = Self::remote("127.0.0.1:1".parse().unwrap(), file, locale, px(0.)).remote;
+            viewer.remote.as_mut().unwrap().revision = Some(format!("{:x}", Sha256::digest(source)));
+            return viewer;
         }
         let pages = include_str!("../../../../../../tests/fixtures/study-reader/pages.slides.json");
         let mut viewer = Self::remote("127.0.0.1:1".parse().unwrap(), file, locale, px(0.));
-        viewer.apply_pair(Pair::Pdf(fuzukue_reading::deck_export::pdf(pages).unwrap()), window, cx).unwrap();
+        let bytes = fuzukue_reading::deck_export::pdf(pages).unwrap();
+        viewer.remote.as_mut().unwrap().revision = Some(format!("{:x}", Sha256::digest(&bytes)));
+        viewer.apply_pair(Pair::Pdf(bytes), window, cx).unwrap();
         viewer.remote.as_mut().unwrap().pdf = viewer.modes.pdf.take();
         viewer
     }
@@ -87,6 +93,16 @@ impl Viewer {
         }
         self.remote_pdf().is_some_and(|pdf| pdf.read(cx).page_ready(0))
             || self.study.as_ref().is_some_and(|s| s.panes_ready(self.reader_wide(window)))
+    }
+
+    #[cfg(all(target_os = "macos",test))]
+    pub(crate) fn select_fixture_location(&mut self, cx: &mut Context<Self>) {
+        if let Some(pdf) = self.remote_pdf() {
+            pdf.update(cx,|p,cx| p.go_to_page(1,cx));
+            self.remote.as_mut().unwrap().chat_area = Some((1,gpui_pdf::NormRect{x:0.25,y:0.125,w:0.5,h:0.375}));
+        } else {
+            assert!(self.return_to_study_section("noon",cx));
+        }
     }
 
     pub(crate) fn for_slides(
@@ -263,6 +279,17 @@ impl Viewer {
     ) {
         if self.primary_pdf() != Some(pdf) {
             return;
+        }
+        if let Some(remote) = self.remote.as_mut().filter(|r| r.pdf.as_ref() == Some(pdf)) {
+            if remote.chat_area.is_some_and(|(page, _)| {
+                matches!(event, PdfEvent::SelectionCleared | PdfEvent::LoadFailed | PdfEvent::PageClicked { .. }
+                    | PdfEvent::PageTextSelected { .. } | PdfEvent::ViewportClicked)
+                    || (matches!(event, PdfEvent::ReadingPositionChanged)
+                        && pdf.read(cx).reading_position().is_none_or(|p| p.page != page))
+            }) {
+                remote.chat_area = None;
+                remote.render_pdf_highlights(cx);
+            }
         }
         if matches!(event, PdfEvent::LoadFailed | PdfEvent::LockChanged) {
             cx.notify();

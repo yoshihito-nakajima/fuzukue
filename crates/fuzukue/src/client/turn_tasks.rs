@@ -188,7 +188,7 @@ mod tests {
                 text: "Synthetic prompt".into(),
                 client_request_id: request.into(),
                 attachments: vec![],
-                regenerates: None,
+                selection: None, regenerates: None,
                 steering,
             },
         }

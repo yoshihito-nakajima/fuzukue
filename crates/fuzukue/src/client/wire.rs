@@ -99,6 +99,7 @@ impl Connection {
             negotiation::DESK_REPLY_PREVIEW,
             negotiation::BATCH_WORK_ACTIONS,
             negotiation::CHAT_FOLLOWUPS,
+            negotiation::SELECTION_CONTEXT,
             negotiation::DESK_ACTIVITY, negotiation::JOB_ORCHESTRATION,
             negotiation::CLIENT_PUSH_UPDATE,
             negotiation::MANAGED_UPDATE,
@@ -165,6 +166,11 @@ impl Connection {
             && self.supports(negotiation::BATCH_WORK_ACTIONS) != Some(true)
         {
             anyhow::bail!("Server update required for batch work actions");
+        }
+        if matches!(request, Request::PostSelection { .. })
+            && self.supports(negotiation::SELECTION_CONTEXT) != Some(true)
+        {
+            anyhow::bail!("selection_context_unsupported");
         }
         if matches!(request, Request::ChangeFollowup { .. })
             && self.supports(negotiation::CHAT_FOLLOWUPS) != Some(true)
@@ -348,6 +354,46 @@ mod tests {
             connection.append_request(&mut buffer, accepted).unwrap();
             assert_eq!(buffer, format!("{}\n", serde_json::to_string(accepted).unwrap()).as_bytes());
         }
+    }
+
+    #[test]
+    fn selection_context_old_peer_receives_no_partial_post() {
+        use fuzukue_server_protocol::source_reference::*;
+        let offer = Hello::local(&[negotiation::SELECTION_CONTEXT]);
+        let mut connection = Connection {
+            stream: BufReader::new(Box::new(smol::io::Cursor::new(Vec::<u8>::new()))),
+            peer: None,
+            enrolled: false,
+            timing: None,
+        };
+        let request = Request::PostSelection {
+            thread_id: "chat".into(),
+            client_request_id: "id".into(),
+            text: "this?".into(),
+            attachment_ids: vec![],
+            selection: Box::new(
+                SourceReference::new(
+                    "desk".into(),
+                    "garden".into(),
+                    SourceKind::Text,
+                    SourceRevision::from_bytes(b"abc"),
+                    SourceLocator::Utf8Span { start: 0, end: 2 },
+                    None,
+                )
+                .unwrap(),
+            ),
+        };
+        let mut buffer = Vec::new();
+        assert!(connection.append_request(&mut buffer, &request).is_err());
+        connection.peer = offer.negotiate(&Hello::local(&[negotiation::CHAT_FOLLOWUPS]));
+        assert!(connection.append_request(&mut buffer, &request).is_err());
+        assert!(buffer.is_empty());
+        connection.peer = offer.negotiate(&offer);
+        connection.append_request(&mut buffer, &request).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Request>(&buffer).unwrap(),
+            Request::PostSelection { .. }
+        ));
     }
 
     #[test]

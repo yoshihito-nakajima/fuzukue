@@ -226,6 +226,20 @@ pub(super) fn bind(pdf: &Entity<PdfView>, locale: Locale, cx: &mut Context<Viewe
             cx,
         );
         let (view, source) = (owner.clone(), origin.clone());
+        let (area_owner, area_pdf) = (owner.clone(), origin.clone());
+        pdf.set_on_create_area(Rc::new(move |page, rect, _, window, cx| {
+            let (view, source) = (area_owner.clone(), area_pdf.clone());
+            window.defer(cx, move |_, cx| {
+                let _ = view.update(cx, |viewer, cx| {
+                    if viewer.remote_pdf().map(Entity::downgrade) != Some(source) { return }
+                    if let Some(remote) = viewer.remote.as_mut() {
+                        remote.chat_area = Some((page, rect));
+                        remote.render_pdf_highlights(cx);
+                        cx.notify();
+                    }
+                });
+            });
+        }), cx);
         pdf.set_on_create_highlight(Rc::new(
             move |page, quote, occurrence, label, window, cx| {
                 let Some(color) = COLORS

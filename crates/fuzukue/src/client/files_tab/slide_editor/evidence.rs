@@ -380,6 +380,16 @@ impl Popup {
         format!("{} / {total}", current + 1).into()
     }
 
+    pub(super) fn pinned_evidence(&self, page: usize, slide: &fuzukue_reading::deck::Slide, book: &Book) -> Option<(usize, &str)> {
+        let (origin, index) = self.origin?;
+        if page != origin || self.directory.is_some() {
+            return None;
+        }
+        let item = slide.items.get(index)?;
+        book.data.for_item(slide, item).iter()
+            .any(|s| s.id == self.id()).then_some((index, self.id()))
+    }
+
     fn id(&self) -> &str {
         &self.ids[self.current]
     }

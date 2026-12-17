@@ -30,7 +30,10 @@ mod steering;
 mod turn_tasks;
 mod worker_control;
 
-const SCHEMA_VERSION: u32 = 26;
+const SCHEMA_VERSION: u32 = 27;
+
+mod selection_context;
+pub(crate) use selection_context::FrozenSelection;
 
 pub struct Store(
     Mutex<Connection>,
@@ -397,6 +400,9 @@ impl Store {
         if version < 26 {
             steering::migrate(&tx)?;
             history_pages::index_turn_starts(&tx)?;
+        }
+        if version < 27 {
+            selection_context::migrate(&tx)?;
         }
         // The legacy, idempotent tab/rename initializers also write version 14.
         // Keep the current marker on reopen so older servers cannot skip the queue.
@@ -924,7 +930,7 @@ impl Store {
     ) -> Result<Admission> {
         let mut stopped = Vec::new();
         let admission = self.write(|tx| {
-            admit_message(tx, id, request, text, attachment_ids, queue_if_busy, Some(&mut stopped))
+            admit_message(tx, id, request, text, attachment_ids, queue_if_busy, Some(&mut stopped), None)
         })?;
         for job in stopped {
             let _ = self.3.send(job);
@@ -960,7 +966,7 @@ impl Store {
                 return Ok(Action::Conflict);
             }
             let events = events_after(tx, id, previous - 1, i64::MAX)?;
-            let Some(EventBody::UserMessage { text, attachments, regenerates, .. }) = events.first().map(|event| &event.body)
+            let Some(EventBody::UserMessage { text, attachments, regenerates, selection, .. }) = events.first().map(|event| &event.body)
                 else { return Ok(Action::Conflict) };
             let completed = events.iter().any(|event| {
                 matches!(&event.body, EventBody::TurnFinished { outcome } if outcome == "completed")
@@ -979,6 +985,7 @@ impl Store {
                 client_request_id: request_id.clone(),
                 text: text.clone(),
                 attachments: attachments.clone(),
+                selection: selection.clone(),
                 regenerates: Some(regenerates.unwrap_or(previous as u64)),
                 steering: None,
             })?;
@@ -1418,7 +1425,7 @@ fn active(conn: &Connection, id: &str) -> Result<Option<Active>> {
 }
 
 fn admit(tx: &Transaction<'_>, id: &str, request: &str, text: &str) -> Result<Admission> {
-    admit_message(tx, id, request, text, &[], false, None)
+    admit_message(tx, id, request, text, &[], false, None, None)
 }
 
 fn enqueue_external_event(tx: &Transaction<'_>, thread: &str, key: &str, text: &str) -> Result<ExternalEventAdmission> {
@@ -1437,6 +1444,7 @@ fn enqueue_external_event(tx: &Transaction<'_>, thread: &str, key: &str, text: &
 fn admit_message(
     tx: &Transaction<'_>, id: &str, request: &str, text: &str, attachment_ids: &[String],
     queue_if_busy: bool, direct_post: Option<&mut Vec<String>>,
+    selection: Option<&FrozenSelection>,
 ) -> Result<Admission> {
     if title(tx, id)?.is_none() {
         return Ok(Admission::Missing);
@@ -1461,7 +1469,8 @@ fn admit_message(
     if let Some((cursor, previous, attachments)) = previous {
         let attachments: Vec<Attachment> = serde_json::from_str(&attachments)?;
         let same_attachments = attachments.iter().map(|file| &file.id).eq(attachment_ids);
-        return Ok(if previous == text && same_attachments {
+        let same_target = selection_context::matches_target(tx, id, cursor, selection)?;
+        return Ok(if previous == text && same_attachments && same_target {
             cursor.map_or(Admission::Queued, |cursor| Admission::Replay(cursor as u64))
         } else {
             Admission::Conflict
@@ -1504,7 +1513,10 @@ fn admit_message(
         }
         return Ok(Admission::Queued);
     }
-    let cursor = create_turn(tx, id, request, request, text, attachments)?;
+    let cursor = create_turn(tx, id, request, request, text, attachments, selection)?;
+    if let Some(target) = selection {
+        target.save(tx, id, cursor)?;
+    }
     Ok(Admission::New(cursor as u64))
 }
 
@@ -1517,14 +1529,14 @@ fn promote_followup(tx: &Transaction<'_>, id: &str) -> Result<()> {
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
     ).optional()?;
     if let Some((request, text, attachments)) = next {
-        create_turn(tx, id, &request, &request, &text, serde_json::from_str(&attachments)?)?;
+        create_turn(tx, id, &request, &request, &text, serde_json::from_str(&attachments)?, None)?;
     }
     Ok(())
 }
 
 fn create_turn(
     tx: &Transaction<'_>, id: &str, request: &str, client_request: &str, text: &str,
-    attachments: Vec<Attachment>,
+    attachments: Vec<Attachment>, selection: Option<&FrozenSelection>,
 ) -> Result<i64> {
     // Background turns continue independently of the tab and its archive state.
     if !["external:", "scheduled:"].iter().any(|prefix| request.starts_with(prefix)) {
@@ -1537,6 +1549,7 @@ fn create_turn(
             client_request_id: client_request.to_owned(),
             text: text.to_owned(),
             attachments,
+            selection: selection.map(|s| Box::new(s.reference.clone())),
             regenerates: None,
             steering: None,
         },

@@ -22,7 +22,7 @@ impl Runner {
                     text: "入力から結果が出るまでの流れを図で見せて。".into(),
                     attachments: Vec::new(),
                     client_request_id: "chat-diagram-shot".into(),
-                    regenerates: None,
+                    selection: None, regenerates: None,
                     steering: None,
                 },
                 reply_delta(

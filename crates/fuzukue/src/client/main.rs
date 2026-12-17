@@ -38,6 +38,8 @@ mod document_browser;
 mod document_commands;
 mod document_content;
 mod document_dock;
+mod selection_context;
+use selection_context::Target;
 mod literature;
 mod method;
 #[path = "../draft_copy.rs"]
@@ -131,6 +133,7 @@ struct Draft {
     input: Entity<TextareaState>,
     input_rows: usize,
     post: Option<Post>,
+    selection: Option<Target>,
     error: Option<String>,
     action_pending: bool,
     compaction: Option<right_area::CompactRequest>,
@@ -176,6 +179,7 @@ impl ComposerAction {
 }
 
 struct Post {
+    selection: Option<Target>,
     id: String,
     text: String,
     attachment_ids: Vec<String>,
@@ -184,14 +188,23 @@ struct Post {
 }
 
 impl Post {
-    fn prepare(previous: Option<&Self>, text: String, attachment_ids: Vec<String>) -> Self {
+    fn prepare(previous: Option<&Self>, text: String, attachment_ids: Vec<String>, selection: Option<Target>) -> Self {
         let id = previous
-            .filter(|post| post.text == text && post.attachment_ids == attachment_ids)
+            .filter(|post| post.text == text && post.attachment_ids == attachment_ids && post.selection == selection)
             .map_or_else(|| format!("{:032x}", rand::random::<u128>()), |post| post.id.clone());
-        Self { id, text, attachment_ids, sending: true, started: std::time::Instant::now() }
+        Self { id, text, attachment_ids, selection, sending: true, started: std::time::Instant::now() }
     }
 
     fn request(&self, thread: &str) -> Request {
+        if let Some(target) = &self.selection {
+            return Request::PostSelection {
+                thread_id: thread.into(),
+                client_request_id: self.id.clone(),
+                text: self.text.clone(),
+                attachment_ids: self.attachment_ids.clone(),
+                selection: Box::new(target.reference.clone()),
+            };
+        }
         Request::PostMessage {
             thread_id: thread.into(),
             client_request_id: self.id.clone(),
@@ -509,6 +522,7 @@ impl Client {
                 input,
                 input_rows: document_dock::MAX_ROWS,
                 post: None,
+                selection: None,
                 error: None,
                 action_pending: false,
                 compaction: None,
@@ -951,6 +965,12 @@ impl Client {
     }
 
     fn composer_action(&self, draft: &Draft, cx: &gpui_kit::App) -> ComposerAction {
+        if draft.selection.is_some() && !draft.post.as_ref().is_some_and(|p| p.sending)
+            && (draft.followup_edit.is_some() || self.pending_answer(draft).is_some() || self.transcript.as_ref().is_some_and(|t| t.active)
+                || draft.input.read(cx).value().trim().is_empty())
+        {
+            return ComposerAction::Send { ready: false };
+        }
         ComposerAction::resolve(
             draft.input.read(cx).value().as_ref(),
             draft.attachments.pending.iter().map(|file| file.ready_attachment().is_some()),
@@ -969,7 +989,7 @@ impl Client {
             return;
         };
         let draft = &self.drafts[&id];
-        if queued.is_some() && (queued != self.followup_cursor() || self.pending_answer(draft).is_some()) {
+        if queued.is_some() && (draft.selection.is_some() || queued != self.followup_cursor() || self.pending_answer(draft).is_some()) {
             return;
         }
         if !self.can_send(draft) || composing(&draft.input, window, cx) {
@@ -989,7 +1009,7 @@ impl Client {
             .map(|file| file.ready_attachment().map(|stored| stored.id.clone()))
             .collect::<Option<Vec<_>>>() else { return };
         let draft = self.drafts.get_mut(&id).expect("selected draft");
-        let post = Post::prepare(draft.post.as_ref(), text, attachment_ids);
+        let post = Post::prepare(draft.post.as_ref(), text, attachment_ids, draft.selection.clone());
         let request_id = post.id.clone();
         let request = if let Some(turn_cursor) = queued {
             Request::ChangeFollowup {
@@ -1032,12 +1052,20 @@ impl Client {
                     Ok(response @ Response::Error { .. }) => {
                         // A definite rejection leaves the editable draft and
                         // files intact without holding the tab open forever.
+                        let selected = post.selection.is_some();
                         draft.post = None;
                         draft.error = Some(match response {
                             Response::Error { code, .. } if code == "busy" =>
                                 this.locale.text("chat-post-busy").to_owned(),
+                            Response::Error { code, .. } if selected && code == "unsupported_capability" =>
+                                this.locale.text("selection-unsupported").to_owned(),
+                            _ if selected => this.locale.text("selection-invalid").to_owned(),
                             response => unexpected(response).to_string(),
                         });
+                    }
+                    Err(err) if err.to_string() == "selection_context_unsupported" => {
+                        draft.post = None;
+                        draft.error = Some(this.locale.text("selection-unsupported").to_owned());
                     }
                     other => {
                         post.sending = false;
@@ -1057,6 +1085,7 @@ impl Client {
         let Some(id) = self.selected.clone() else {
             return;
         };
+        if self.drafts[&id].selection.is_some() { return; }
         let Some(pending) = self.pending_answer(&self.drafts[&id]) else {
             return;
         };
@@ -1204,10 +1233,14 @@ impl Client {
             .is_some_and(|post| post.id == request_id)
         {
             let post = draft.post.take().expect("matching post");
+            let same_target = draft.selection == post.selection;
+            if same_target {
+                draft.selection = None;
+            }
             draft.attachments.pending.retain(|file| {
                 file.stored.as_ref().is_none_or(|stored| !post.attachment_ids.contains(&stored.id))
             });
-            if draft.input.read(cx).value().as_ref() == post.text
+            if same_target && draft.input.read(cx).value().as_ref() == post.text
                 && !composing(&draft.input, window, cx)
             {
                 draft
@@ -1551,11 +1584,13 @@ impl Client {
                 let draft = &self.drafts[id];
                 let input = draft.input.clone();
                 let question = self.pending_answer(draft).map(|prompt| prompt.id.clone());
+                let target = draft.selection.clone();
                 // A tab switch or prompt transition between render and dispatch
                 // must not turn a follow-up into an answer (or vice versa).
                 let thread = id.clone();
                 let submit = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
                     if this.selected.as_ref() == Some(&thread)
+                        && this.drafts[&thread].selection == target
                         && this.pending_answer(&this.drafts[&thread]).map(|prompt| &prompt.id) == question.as_ref()
                     {
                         this.send(window, cx);
@@ -1590,7 +1625,7 @@ impl Client {
                 // A normal post can steer the current turn. The explicit menu
                 // option waits for the next turn and allows edits until delivery.
                 let queue = self.followup_cursor()
-                    .filter(|_| enabled && matches!(action, ComposerAction::Send { .. }));
+                    .filter(|_| draft.selection.is_none() && enabled && matches!(action, ComposerAction::Send { .. }));
                 let queue_label = self.locale.text("chat-queue-message");
                 let queue_thread = id.clone();
                 let client = cx.weak_entity();
@@ -1633,6 +1668,7 @@ impl Client {
                     .when(!self.dock.input_only, |composer| composer
                         .children(turn_tasks::render(current_tasks, self.locale, muted))
                         .child(self.chat_status_row(id, status, cx)))
+                    .children(self.selection_row(id, sending, cx))
                     .child(
                         h_flex()
                             .id("chat-input-box")

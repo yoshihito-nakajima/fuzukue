@@ -129,6 +129,7 @@ pub enum AgentCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<String>,
     },
+    ReadSelectionStream { workspace: crate::WorkspaceId, relative_path: String, revision: String },
     ReadFileStream { workspace: crate::WorkspaceId, relative_path: String },
     WatchFileRevision { workspace: crate::WorkspaceId, relative_path: String },
     StageAttachment {
@@ -385,9 +386,16 @@ pub(super) async fn serve(
                 }
             }
         }
-        AgentCall::ReadFileStream { workspace, relative_path } => {
+        request @ (AgentCall::ReadFileStream { .. } | AgentCall::ReadSelectionStream { .. }) => {
             let snapshot = match session.call(move |core, actor| {
-                core.binary_snapshot(actor, &workspace, &relative_path)
+                match request {
+                    AgentCall::ReadFileStream { workspace, relative_path } =>
+                        core.binary_snapshot(actor, &workspace, &relative_path),
+                    #[cfg(unix)]
+                    AgentCall::ReadSelectionStream { workspace, relative_path, revision } =>
+                        core.selection_snapshot(actor, &workspace, &relative_path, &revision),
+                    _ => Err(Error::NotImplemented),
+                }
             }).await {
                 Ok(snapshot) => snapshot,
                 Err(cause) => return Ok(Err(cause)),

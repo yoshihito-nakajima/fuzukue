@@ -276,7 +276,7 @@ impl Runner {
             for (index, body) in [
                 EventBody::UserMessage {
                     client_request_id: "fixture".into(), text: "前回の観測記録を開いて".into(),
-                    attachments: vec![], regenerates: None, steering: None,
+                    attachments: vec![], selection: None, regenerates: None, steering: None,
                 },
                 EventBody::Progress {
                     text: "Front desk: Codex app-server stopped".into(),
@@ -830,6 +830,7 @@ impl Runner {
             let draft = view.drafts.get_mut(&review).expect("review draft");
             let saved = draft.post.take();
             draft.post = Some(super::Post {
+                selection: None,
                 id: "status-layout-fixture".into(), text: String::new(), attachment_ids: Vec::new(),
                 sending: true, started: Instant::now(),
             });
@@ -860,7 +861,7 @@ impl Runner {
             active.apply(Event { cursor: 1, body: EventBody::UserMessage {
                 client_request_id: "shot-active-tasks".into(),
                 text: "Review the sample design".into(), attachments: vec![],
-                regenerates: None, steering: None,
+                selection: None, regenerates: None, steering: None,
             }});
             let (reviewing, preparing, completed, worker) = if view.locale == Locale::JAPANESE {
                 ("設計の例を照合する", "変更案をまとめる", "確認項目を整理する", "参考例を見直す")
@@ -2100,7 +2101,7 @@ impl Runner {
                         client_request_id: format!("message-{pair}"),
                         text: format!("Review heading {pair} and the related notes."),
                         attachments: Vec::new(),
-                        regenerates: None,
+                        selection: None, regenerates: None,
                         steering: None,
                     },
                 });
@@ -2192,7 +2193,7 @@ impl Runner {
                     client_request_id: "new-tail-message".into(),
                     text: "A new message at the end.".into(),
                     attachments: Vec::new(),
-                    regenerates: None,
+                    selection: None, regenerates: None,
                     steering: None,
                 },
             });
