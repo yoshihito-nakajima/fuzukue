@@ -16,8 +16,10 @@ use serde::Serialize;
 use crate::confined_fs::{open_beneath, open_root};
 
 mod adapters;
+pub mod impact;
 #[cfg(test)]
-mod tests;
+#[path = "source_reference/tests.rs"]
+mod source_impact_shared_reference;
 
 const TEXT_BYTES: usize = 4 * 1024 * 1024;
 const CARD_BYTES: usize = 1024 * 1024;
@@ -139,6 +141,11 @@ impl SourceScope {
     }
 
     fn read(&self, path: &Path, limit: usize) -> Lookup<Vec<u8>> {
+        self.read_bounded(path, limit, &mut (limit + 1))
+    }
+
+    fn read_bounded(&self, path: &Path, limit: usize, budget: &mut usize) -> Lookup<Vec<u8>> {
+        let limit = limit.min(*budget);
         let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
         let file = File::from(open_beneath(&self.root, path, flags, true).map_err(open_failure)?);
         let before = file.metadata().map_err(|_| Restricted)?;
@@ -146,10 +153,11 @@ impl SourceScope {
             return Err(Restricted);
         }
         let mut bytes = Vec::with_capacity(before.len() as usize);
-        (&file)
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Restricted)?;
+        let read = (&file)
+            .take((limit + 1).min(*budget) as u64)
+            .read_to_end(&mut bytes);
+        *budget -= bytes.len();
+        read.map_err(|_| Restricted)?;
         let after = file.metadata().map_err(|_| Restricted)?;
         if !ordinary(&after, limit) || bytes.len() > limit {
             return Err(Restricted);
@@ -214,29 +222,41 @@ fn valid_path(path: &Path) -> bool {
 }
 
 fn file_limit(kind: SourceKind, path: &Path, locator: &SourceLocator) -> Lookup<usize> {
+    if kind == SourceKind::Literature
+        && (matches!(locator, SourceLocator::Evidence { .. }) == has_suffix(path, ".md"))
+    {
+        return Err(Restricted);
+    }
+    binding_limit(kind, path)
+}
+
+fn binding_limit(kind: SourceKind, path: &Path) -> Lookup<usize> {
     let ext = path
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or_default();
-    match (kind, ext, locator) {
-        (SourceKind::Pdf, "pdf", _) => Ok(PDF_BYTES),
-        (SourceKind::Text, "txt" | "md" | "tex" | "rs" | "lean", _)
+    match (kind, ext) {
+        (SourceKind::Pdf, "pdf") => Ok(PDF_BYTES),
+        (SourceKind::Text, "txt" | "md" | "tex" | "rs" | "lean")
             if !has_suffix(path, ".study.md") =>
         {
             Ok(TEXT_BYTES)
         }
-        (SourceKind::Slide, "json", _) if has_suffix(path, ".slides.json") => {
+        (SourceKind::Slide, "json") if has_suffix(path, ".slides.json") => {
             Ok(fuzukue_reading::deck::MAX_JSON)
         }
-        (SourceKind::Study, "md", _) if has_suffix(path, ".study.md") => Ok(CARD_BYTES),
-        (SourceKind::Literature, "yaml" | "yml", SourceLocator::Evidence { .. }) => Ok(TEXT_BYTES),
-        (
-            SourceKind::Literature | SourceKind::Method | SourceKind::Writing | SourceKind::Book,
-            "md",
-            SourceLocator::Card { .. } | SourceLocator::Question { .. },
-        ) => Ok(CARD_BYTES),
+        (SourceKind::Study, "md") if has_suffix(path, ".study.md") => Ok(CARD_BYTES),
+        (SourceKind::Literature, "yaml" | "yml") => Ok(TEXT_BYTES),
+        (SourceKind::Literature | SourceKind::Method | SourceKind::Writing | SourceKind::Book, "md") => Ok(CARD_BYTES),
         _ => Err(Restricted),
     }
+}
+
+fn default_scope(root: &Path) -> Lookup<(PathBuf, SourceRevision)> {
+    let absolute = std::path::absolute(root).map_err(|_| Restricted)?;
+    let root: PathBuf = absolute.components().collect();
+    let id = SourceRevision::from_bytes(root.as_os_str().as_encoded_bytes());
+    Ok((root, id))
 }
 
 fn has_suffix(path: &Path, suffix: &str) -> bool {
@@ -280,9 +300,8 @@ pub(crate) fn cli(
     Ok(())
 }
 
-fn cli_lookup(options: CliOptions<'_>, input: impl Read) -> Lookup<SourceReference> {
-    use fuzukue_server_protocol::source_reference::MAX_SOURCE_REFERENCE_JSON_BYTES;
-    let kind = match options.kind {
+fn parse_kind(kind: &str) -> Lookup<SourceKind> {
+    Ok(match kind {
         "pdf" => SourceKind::Pdf,
         "text" => SourceKind::Text,
         "literature" => SourceKind::Literature,
@@ -292,7 +311,12 @@ fn cli_lookup(options: CliOptions<'_>, input: impl Read) -> Lookup<SourceReferen
         "slide" => SourceKind::Slide,
         "study" => SourceKind::Study,
         _ => return Err(Restricted),
-    };
+    })
+}
+
+fn cli_lookup(options: CliOptions<'_>, input: impl Read) -> Lookup<SourceReference> {
+    use fuzukue_server_protocol::source_reference::MAX_SOURCE_REFERENCE_JSON_BYTES;
+    let kind = parse_kind(options.kind)?;
     let mut bytes = Vec::new();
     input
         .take(MAX_SOURCE_REFERENCE_JSON_BYTES as u64 + 1)
@@ -308,9 +332,7 @@ fn cli_lookup(options: CliOptions<'_>, input: impl Read) -> Lookup<SourceReferen
         relative_path: options.path,
         allow_excerpt: options.excerpt,
     };
-    let absolute = std::path::absolute(options.root).map_err(|_| Restricted)?;
-    let root: PathBuf = absolute.components().collect();
-    let default_scope = SourceRevision::from_bytes(root.as_os_str().as_encoded_bytes());
+    let (root, default_scope) = default_scope(options.root)?;
     let scope = SourceScope::open(&root, options.scope.unwrap_or(default_scope.as_str()))?;
     if options.recheck {
         let reference = serde_json::from_slice(&bytes).map_err(|_| Restricted)?;

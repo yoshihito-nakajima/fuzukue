@@ -25,6 +25,7 @@ const ASSETS: &[(&str, &[u8])] = assets![
     "literature-harness/references/source-reference.md",
     "slide-harness/SKILL.md",
     "slide-harness/references/native-slides.md",
+    "slide-harness/references/source-impact.md",
     "slide-harness/references/source-reference.md",
     "method-harness/SKILL.md",
     "method-harness/assets/native-check.toml",
@@ -147,7 +148,7 @@ pub(crate) use native::{method_source_card, writing_source_card};
 
 pub fn cli(args: impl Iterator<Item = OsString>) -> Result<()> {
     let args: Vec<_> = args.collect();
-    if matches!(args.first().and_then(|value| value.to_str()), Some("studio" | "read-batch" | "book" | "literature" | "method" | "slide" | "writing" | "comment-layer" | "source-reference")) {
+    if matches!(args.first().and_then(|value| value.to_str()), Some("studio" | "read-batch" | "book" | "literature" | "method" | "slide" | "writing" | "comment-layer" | "source-reference" | "source-impact")) {
         let status = native::dispatch(&args);
         if status != 0 {
             std::process::exit(status);
@@ -185,7 +186,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_reference_guides_are_exported_audited_and_loaded_on_demand() {
+    fn source_impact_and_reference_guides_are_exported_audited_and_loaded_on_demand() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let assets = root.join("skills");
@@ -211,6 +212,15 @@ mod tests {
             assert!(worker.len() < 2048);
             assert!(!worker.contains("printf"));
             assert!(!workers.join(&name).join(reference).exists());
+        }
+        let impact = "references/source-impact.md";
+        let detail = worker::guide(OsStr::new("slide"), Some(OsStr::new(impact))).unwrap();
+        assert_eq!(fs::read(assets.join("slide-harness").join(impact)).unwrap(), detail);
+        assert!(!workers.join("slide-harness").join(impact).exists());
+        for root in [&assets, &workers] {
+            let skill = fs::read_to_string(root.join("slide-harness/SKILL.md")).unwrap();
+            assert!(skill.contains("guide slide references/source-impact.md"));
+            assert!(!skill.contains("--allow-fingerprint"));
         }
         fs::write(assets.join("book-harness").join(reference), b"changed").unwrap();
         assert!(audit::check(&args).is_err());

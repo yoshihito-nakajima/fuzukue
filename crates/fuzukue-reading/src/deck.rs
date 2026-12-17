@@ -121,6 +121,11 @@ impl Deck {
     }
 
     fn validate_against(&self, previous: Option<&Deck>) -> Result<()> {
+        self.validate_structure()?;
+        crate::study::embedded::validate_deck(self, previous)
+    }
+
+    fn validate_structure(&self) -> Result<()> {
         ensure!(self.version == 1, "expected slides version 1");
         ensure!(
             self.slides.len() <= MAX_SLIDES,
@@ -154,7 +159,7 @@ impl Deck {
                 item.validate()?;
             }
         }
-        crate::study::embedded::validate_deck(self, previous)
+        Ok(())
     }
 }
 
@@ -344,15 +349,28 @@ fn budget(input: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn parse(input: &str) -> Result<Deck> {
+fn decode(input: &str) -> Result<Deck> {
     budget(input)?;
     let deck: Deck = serde_json::from_str(input).context("invalid slides JSON")?;
     if deck.extra.contains_key("evidence_study") {
         // Flattened extras otherwise silently accept the last of two rights or IDs.
         unique::check(input)?;
     }
+    Ok(deck)
+}
+
+pub fn parse(input: &str) -> Result<Deck> {
+    let deck = decode(input)?;
     deck.validate()?;
     Ok(deck)
+}
+
+/// Parse a native deck and return its validated evidence in the same pass.
+pub fn parse_with_evidence(input: &str) -> Result<(Deck, Option<Evidence>)> {
+    let deck = decode(input)?;
+    deck.validate_structure()?;
+    let evidence = read_evidence(&deck)?;
+    Ok((deck, evidence))
 }
 
 pub fn to_json(deck: &Deck) -> Result<String> {

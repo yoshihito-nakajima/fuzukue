@@ -86,6 +86,13 @@ pub struct Source {
     pub original: String,
 }
 
+impl Source {
+    /// A manuscript locator. This does not grant access to the named file.
+    pub fn pdf_path(&self) -> Option<&str> {
+        (!self.pdf.is_empty()).then_some(self.pdf.as_str())
+    }
+}
+
 fn permits_excerpts(rights: &str) -> bool {
     const PERMITTED: &str = "原文・訳文の収録可";
     let rights = rights.trim();
@@ -219,8 +226,14 @@ fn validate(study: &Study, fields: &serde_json::Value) -> Result<()> {
 
 /// Read validated Study sections in memory without resolving their source paths.
 pub fn source_sections(input: &str) -> Result<Vec<Section>> {
+    Ok(source_document(input)?.1)
+}
+
+/// The native Study identity and sections, without opening cited files.
+pub fn source_document(input: &str) -> Result<(String, Vec<Section>)> {
     ensure!(input.len() <= 1024 * 1024, "study exceeds 1 MiB");
-    Ok(parse(input)?.sections)
+    let study = parse(input)?;
+    Ok((study.id, study.sections))
 }
 
 /// Validate a fenced v1 study and render a private, standalone reader.
