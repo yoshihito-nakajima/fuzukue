@@ -67,7 +67,7 @@ pub(super) fn instructions(launcher: Option<&Path>) -> Result<Vec<(String, Strin
             "writing" => "Inspect and preview-edit. Check revisions before save-edit/save-comments. Protect drafts and reviews. See guide paper-writing or guide paper-structure. Prefer build --no-pdf or --verify-pdf. Use --incremental for tracked inputs only. Only hook/watch trusted decks. External builders require authorization.",
             _ => unreachable!(),
         };
-        let text = format!("---\nname: {name}\n{description}\ntarget_os: {}\n---\n\nIn assigned workspace run `{program}` with `{family} --root DIR COMMAND`, `{family} --help` or `guide {family} [references/NAME.md]`. Start small. Batch with `read-batch FAMILY --root DIR READ :: FAMILY --root DIR READ`.\n{note}\nVerify diffs. Report gaps.\n", std::env::consts::OS);
+        let text = format!("---\nname: {name}\n{description}\ntarget_os: {}\n---\n\nIn assigned workspace run `{program}` with `{family} --root DIR COMMAND`, `{family} --help` or `guide {family} [references/NAME.md]`. Start small. Batch with `read-batch FAMILY --root DIR READ :: FAMILY --root DIR READ`.\n{note}\nFor scoped citations use `source-reference`. See `guide {family} references/source-reference.md` for the local lookup.\nVerify diffs. Report gaps.\n", std::env::consts::OS);
         files.push((name, text));
     }
     Ok(files)

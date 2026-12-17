@@ -87,12 +87,7 @@ struct Card {
 impl Card {
     fn read(path: PathBuf) -> Result<Self> {
         let text = read(&path)?;
-        let (front, body) = split_frontmatter(&text).context(LOCALE.front_missing.as_str())?;
-        let meta = match legacy_harness_yaml(front)? {
-            Yaml::Mapping(map) => map,
-            Yaml::Null => Mapping::new(),
-            _ => bail!("{}", LOCALE.front_not_mapping),
-        };
+        let (meta, body) = parse_card_source(&text)?;
         let mut sections: Vec<(String, String)> = Vec::new();
         for (heading, text) in card_sections(body) {
             if let Some((_, current)) = sections.iter_mut().find(|(name, _)| name == heading) {
@@ -120,6 +115,24 @@ impl Card {
     fn refs(&self, field: &str) -> Vec<&str> {
         refs(self.get(field))
     }
+}
+
+fn parse_card_source(text: &str) -> Result<(Mapping, &str)> {
+    let (front, body) = split_frontmatter(text).context(LOCALE.front_missing.as_str())?;
+    let meta = match legacy_harness_yaml(front)? {
+        Yaml::Mapping(map) => map,
+        Yaml::Null => Mapping::new(),
+        _ => bail!("{}", LOCALE.front_not_mapping),
+    };
+    Ok((meta, body))
+}
+
+pub(crate) fn method_source_card(text: &str) -> Result<(String, bool, &str)> {
+    let (front, _) = split_frontmatter(text).context(LOCALE.front_missing.as_str())?;
+    fuzukue_cards::check_source_yaml(front)?;
+    let (meta, body) = parse_card_source(text)?;
+    let id = meta.get("id").filter(|value| !value.is_null()).context("missing card id")?;
+    Ok((yaml_text(id), meta.get("kind").and_then(Yaml::as_str) == Some("ask"), body))
 }
 
 fn yaml_text(value: &Yaml) -> String {

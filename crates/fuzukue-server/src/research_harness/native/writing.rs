@@ -337,6 +337,18 @@ impl WritingCard {
     }
 }
 
+pub(crate) fn writing_source_card<'a>(
+    path: &Path,
+    text: &'a str,
+) -> Result<(String, String, &'a str)> {
+    let (front, body) = frontmatter(text).context("missing front matter")?;
+    fuzukue_cards::check_source_yaml(front)?;
+    let card = WritingCard::parse(path, text)?;
+    anyhow::ensure!(ID.is_match(&card.id), "invalid card id");
+    let label = card.label();
+    Ok((card.id, label, body))
+}
+
 fn yaml_display(value: &Yaml) -> String {
     match value {
         Yaml::Null => "None".to_owned(),

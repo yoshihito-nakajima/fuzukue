@@ -1,0 +1,8 @@
+- id: east-reading
+  src: harbor-log
+  loc: Table A
+  finding: East read 12 cm.
+- id: west-reading
+  src: harbor-log
+  loc: Table A
+  finding: West read 8 cm.

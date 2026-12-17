@@ -25,6 +25,8 @@ The standalone Book CLI exports ordered structure, course outlines and excerpts 
 
 The Slide CLI checks revisions, writes Beamer source and maps exported frames to one-based SyncTeX query lines. Only `map --pdf` needs an external `synctex` executable. [Slide reference](slide-harness.md)
 
+Use `research-harness source-reference [--root DIR] KIND FILE` for read-only references to a single authorized source. All five harnesses use the same v1 identity, revision and locator contract. [Rust API and CLI examples](source-reference.md)
+
 ## Worker setup
 
 Run `fuzukue-server research-harness export-worker-skills NEW_DIR` on the worker host. It creates five single-file skills for the current OS. The default executable is the one running the export. For versioned deployments, add `--launcher /absolute/path` to use a trusted launcher that already supplies the `research-harness` argument. Keep the launcher available to the worker. Review the generated files and install only the desired skill directories under the server’s `skills/`. Check for project overrides first. Export to a fresh directory when upgrading.

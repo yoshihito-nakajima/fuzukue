@@ -13,6 +13,8 @@ mod mail;
 mod folder_grants;
 #[cfg(unix)]
 mod research_harness;
+#[cfg(unix)]
+pub mod source_reference;
 mod pdf_audit;
 
 #[cfg(unix)]

@@ -5,6 +5,8 @@ description: Help an author develop a mathematical manuscript from Markdown card
 
 # Author-led mathematical writing
 
+For a scoped draft card section, open [the source reference guide](references/source-reference.md) or run `fuzukue-server research-harness guide writing references/source-reference.md`.
+
 Read the author's existing text, outline, linked writing memo and local style rules first. Preserve their decisions and make edits within the requested scope. Use [paper-writing](../paper-writing/SKILL.md) for notation and proof conventions and [paper-structure](../paper-structure/SKILL.md) for the argument and order.
 
 Build a fuzukue manuscript deck through `check_cards` and `build_paper`. For the standalone card layout in [the reference](references/cards.md), use `fuzukue-server research-harness writing --root DIR` followed by the operation. An exported skill can use the executable in `fuzukue-server-path.txt`. Run `fuzukue-server research-harness writing --help` for the command list. Use `init DIR` only for a new harness. The Rust commands cover the bundled cards, reader, exemplar, reference and build helpers without a Python runtime.

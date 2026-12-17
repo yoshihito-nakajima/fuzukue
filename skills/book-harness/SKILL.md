@@ -5,6 +5,8 @@ description: Inspect Book routes, plan prerequisite-aware lessons, compare and s
 
 # Book harness
 
+For a scoped original card section, open [the source reference guide](references/source-reference.md) or run `fuzukue-server research-harness guide book references/source-reference.md`.
+
 Guide: `docs/book-harness.md` in the fuzukue repository. This skill follows the migration rules of the upstream `book-harness` skill (labo-skills, PR #18, merge revision `123eb23502ff597222cb3c31bd49e48e84e4c04c`, `skills/book-harness/references/migration.md`). fuzukue does not run that skill's tools. It has its own importer and its own card layout, so read the mapping section of the guide before carrying upstream commands over.
 
 ## What fuzukue does

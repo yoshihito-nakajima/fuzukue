@@ -57,6 +57,16 @@ fuzukue-cards [--root WORKSPACE] book extract-reader PARENT --bundle DIR --expec
 fuzukue-cards [--root WORKSPACE] book reader-progress <book> --route SLUG --expected SHA256 --works FILE [--prior REPORT SHA256]... [--out FILE]
 fuzukue-cards [--root WORKSPACE] book course-structure <lecture> [--out FILE]";
 
+/// Read the identity and original Markdown body of one native or imported card.
+pub fn source_card(text: &str) -> Result<(String, Vec<String>, &str)> {
+    let (front, body) = crate::split_frontmatter(text).context("missing card front matter")?;
+    crate::check_source_yaml(front)?;
+    let fields: Value = serde_yaml::from_str(front)?;
+    let id = fields["id"].as_str().filter(|id| !id.is_empty()).context("missing card id")?;
+    let aliases = legacy::card_aliases(&fields, id)?.into_iter().map(str::to_owned).collect();
+    Ok((id.to_owned(), aliases, body))
+}
+
 /// Returns false when a sync or preflight report contains outstanding findings.
 pub fn run(workspace: &Path, args: &[String]) -> Result<bool> {
     if args.is_empty() || matches!(args, [help] if help == "--help") {

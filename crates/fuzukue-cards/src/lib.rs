@@ -25,6 +25,7 @@ pub mod literature;
 pub mod course;
 pub mod reading_sync;
 pub use markdown::{card_sections, section_range};
+pub use literature::check_source_yaml;
 mod style_lint;
 mod term_lint;
 pub mod step_ledger;

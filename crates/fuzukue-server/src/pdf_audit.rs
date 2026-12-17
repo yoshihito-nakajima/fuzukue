@@ -170,6 +170,15 @@ fn has_type(dict: &Dict<'_>, key: &str, name: &str) -> bool {
 }
 
 // Walk the catalog's tree so that unreferenced /Page objects cannot satisfy destinations.
+#[cfg(unix)]
+pub(crate) fn checked_page_count(pdf: &Pdf) -> Option<usize> {
+    let xref = pdf.xref();
+    let catalog = xref.get::<Dict>(xref.root_id())?;
+    let mut status = check(Pass);
+    let pages = page_tree(xref, &catalog, &mut status);
+    (status.status == Pass).then_some(pages.len())
+}
+
 fn page_tree<'a>(
     xref: &'a XRef,
     catalog: &Dict<'a>,

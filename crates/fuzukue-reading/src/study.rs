@@ -217,6 +217,12 @@ fn validate(study: &Study, fields: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+/// Read validated Study sections in memory without resolving their source paths.
+pub fn source_sections(input: &str) -> Result<Vec<Section>> {
+    ensure!(input.len() <= 1024 * 1024, "study exceeds 1 MiB");
+    Ok(parse(input)?.sections)
+}
+
 /// Validate a fenced v1 study and render a private, standalone reader.
 /// Does not open any paths or URLs. Sibling links assume a colocated file.
 pub fn render(input: &str) -> Result<String> {

@@ -13,10 +13,13 @@ mod method;
 mod pdf_math;
 mod writing;
 mod studio;
+pub(crate) use method::method_source_card;
+pub(crate) use writing::writing_source_card;
 
 pub(super) const USAGE: &str = "Usage: fuzukue-server research-harness <command>\n\
     \x20 studio <writing --root DIR [ID...] | slide --root WORKSPACE TALK/slide-harness.toml> [--port N]\n\
     \x20 read-batch FAMILY --root DIR READ [ARGS] [:: FAMILY --root DIR READ [ARGS] ...]\n\
+    \x20 source-reference [--root DIR] KIND FILE [--scope ID] [--id ID] [--excerpt] [--recheck]\n\
     \x20 audit-skills [--assets DIR] [--workers DIR [--launcher ABSOLUTE_PATH]]\n\
     \x20 export-worker-skills <new-dir> [--launcher ABSOLUTE_PATH]\n\
     \x20 guide <family> [references/NAME.md]\n\
@@ -72,6 +75,7 @@ fn run(args: &[OsString]) -> Result<i32> {
         let line = USAGE.lines().find(|line| line.starts_with(&prefix)).unwrap_or(USAGE);
         println!("Usage: fuzukue-server research-harness {}", line.trim_start());
         match group {
+            "source-reference" => println!("{}", crate::source_reference::HELP),
             "book" | "slide" => {
                 let help = if group == "book" { fuzukue_cards::book_harness::USAGE } else { fuzukue_cards::slide_harness::USAGE };
                 println!("{}", help.replace(&format!("fuzukue-cards [--root WORKSPACE] {group} "),
@@ -88,6 +92,25 @@ fn run(args: &[OsString]) -> Result<i32> {
             _ => {}
         }
         return Ok(if args.is_empty() { 2 } else { 0 });
+    }
+
+    if group == "source-reference" {
+        use crate::source_reference::{self, CliOptions};
+        let spec = Spec::new(source_reference::HELP, 2, 2, &["--scope", "--id"], &["--excerpt", "--recheck"]);
+        let Some(args) = spec.parse(args).map_err(|_| anyhow::anyhow!("invalid source-reference arguments"))? else {
+            println!("{}", source_reference::HELP);
+            return Ok(0);
+        };
+        source_reference::cli(CliOptions {
+            root: root.unwrap_or_else(|| Path::new(".")),
+            kind: args.pos[0],
+            path: Path::new(args.pos[1]),
+            scope: args.get("--scope"),
+            id: args.get("--id"),
+            excerpt: args.flags.contains("--excerpt"),
+            recheck: args.flags.contains("--recheck"),
+        }, io::stdin().lock(), io::stdout().lock())?;
+        return Ok(0);
     }
 
     if matches!(group, "book" | "literature" | "slide") {

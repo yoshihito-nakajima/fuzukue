@@ -5,6 +5,8 @@ description: Collect local readings with reusable workflows across Literature, M
 
 # Literature harness
 
+For a scoped claim section or record, open [the source reference guide](references/source-reference.md) or run `fuzukue-server research-harness guide literature references/source-reference.md`.
+
 Use the local `fuzukue-server` executable listed in `fuzukue-server-path.txt` in an exported skill. The standalone command `fuzukue-cards --root Corpus literature` uses the same Rust implementation. Use an explicit corpus directory without symlinks.
 
 Keep real queries, result files, source cards, review details and generated indexes on the authorized local machine. Use invented examples for tests and reports. Never publish a corpus. Stay offline unless the user explicitly authorizes a particular public bibliographic search.

@@ -21,6 +21,22 @@ pub(super) struct Route {
     aliases: BTreeMap<String, String>,
 }
 
+pub(super) fn card_aliases<'a>(fields: &'a Value, id: &str) -> Result<Vec<&'a str>> {
+    if fields["aliases"].is_null() {
+        return Ok(Vec::new());
+    }
+    fields["aliases"]
+        .as_sequence()
+        .with_context(|| format!("invalid aliases for {id}"))?
+        .iter()
+        .map(|alias| {
+            alias.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .with_context(|| format!("invalid alias for {id}"))
+        })
+        .collect()
+}
+
 impl Route {
     pub fn load(workspace: &Path, deck: &Path, cfg: &mut DeckConfig, slug: &str) -> Result<Self> {
         let mut routes = Vec::new();
@@ -126,25 +142,15 @@ impl Route {
         }
         let mut aliases = BTreeMap::new();
         for (id, fields) in &metadata {
-            if !fields["aliases"].is_null() {
-                for alias in fields["aliases"]
-                    .as_sequence()
-                    .with_context(|| format!("invalid aliases for {id}"))?
-                {
-                    let alias = alias
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .with_context(|| format!("invalid alias for {id}"))?;
-                    // import_tex.py includes the original label as an alias,
-                    // even when that label already is the canonical ID.
-                    if alias == id {
-                        continue;
-                    }
-                    ensure!(
-                        aliases.insert(alias.to_owned(), id.clone()).is_none(),
-                        "ambiguous book alias {alias}"
-                    );
+            for alias in card_aliases(fields, id)? {
+                // import_tex.py can include the canonical label as an alias.
+                if alias == id {
+                    continue;
                 }
+                ensure!(
+                    aliases.insert(alias.to_owned(), id.clone()).is_none(),
+                    "ambiguous book alias {alias}"
+                );
             }
         }
         for alias in aliases.keys() {

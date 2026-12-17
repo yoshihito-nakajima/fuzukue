@@ -216,8 +216,7 @@ impl Harness {
             for (i, row) in rows.into_iter().enumerate() {
                 let (id, fields, hash) = (|| -> Result<(String, Mapping, String)> {
                     let fields = mapping(row)?;
-                    let id = id_field(&fields, "id")?;
-                    let src = id_field(&fields, "src")?;
+                    let (id, src) = record_identity(&fields)?;
                     register(&mut seen, &id, &path)?;
                     if !sources.contains_key(&src) {
                         diagnostics.push(diagnostic(&path, &id, "src", &src, "missing"));
@@ -399,14 +398,7 @@ fn read_cards(
             ensure!(text.len() <= index::DETAIL_LIMIT, "{}: claim card exceeds the detail limit", path.display());
         }
         let card = (|| -> Result<_> {
-            let (front, body) =
-                split_frontmatter(&text).context("missing or incomplete YAML front matter")?;
-            let fields = mapping(input.parse_yaml(front)?.value)?;
-            let id = id_field(&fields, "id")?;
-            ensure!(
-                id == stem(&path)?,
-                "card ID {id:?} does not match its filename stem"
-            );
+            let (id, fields, body) = parse_card_source(&path, &text, &mut input.yaml_budget)?;
             register(seen, &id, &path)?;
             Ok((id, fields, body.to_owned()))
         })()
@@ -421,6 +413,54 @@ fn read_cards(
         );
     }
     Ok(cards)
+}
+
+fn parse_card_source<'a>(
+    path: &Path,
+    text: &'a str,
+    budget: &mut format::YamlBudget,
+) -> Result<(String, Mapping, &'a str)> {
+    let (front, body) =
+        split_frontmatter(text).context("missing or incomplete YAML front matter")?;
+    let fields = mapping(format::parse_yaml(front, budget)?.value)?;
+    let id = id_field(&fields, "id")?;
+    ensure!(
+        id == stem(path)?,
+        "card ID {id:?} does not match its filename stem"
+    );
+    Ok((id, fields, body))
+}
+
+/// Parse one selected source or claim card without loading a corpus.
+pub fn source_card<'a>(path: &Path, text: &'a str) -> Result<(String, &'a str)> {
+    let (id, _, body) = parse_card_source(path, text, &mut format::YamlBudget::default())?;
+    Ok((id, body))
+}
+
+fn record_identity(fields: &Mapping) -> Result<(String, String)> {
+    Ok((id_field(fields, "id")?, id_field(fields, "src")?))
+}
+
+/// Bound expansion before sending selected card headers to a native YAML reader.
+pub fn check_source_yaml(text: &str) -> Result<()> {
+    ensure!(text.len() <= 64 * 1024, "source card header exceeds 64 KiB");
+    format::parse_yaml(text, &mut format::YamlBudget::default()).map(drop)
+}
+
+/// Parse a selected canonical ledger without opening its source cards.
+pub fn source_records(text: &str) -> Result<Vec<(String, Mapping)>> {
+    let ParsedYaml { value: Value::Sequence(rows), .. } =
+        format::parse_yaml(text, &mut format::YamlBudget::default())?
+    else {
+        bail!("expected a list of records");
+    };
+    rows.into_iter()
+        .map(|row| {
+            let fields = mapping(row)?;
+            let (id, _) = record_identity(&fields)?;
+            Ok((id, fields))
+        })
+        .collect()
 }
 
 fn read_yaml(input: &mut Input<'_>, path: &Path) -> Result<ParsedYaml> {

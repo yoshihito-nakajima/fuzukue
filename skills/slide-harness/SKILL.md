@@ -5,6 +5,8 @@ description: Author editable presentations and lessons, or check and export exis
 
 # Slide harness
 
+For a scoped slide item, question or Study reference, open [the source reference guide](references/source-reference.md) or run `fuzukue-server research-harness guide slide references/source-reference.md`.
+
 For an editable presentation and its detailed companion, open the [native-slide authoring guide](references/native-slides.md) or run `fuzukue-server research-harness guide slide references/native-slides.md`.
 
 ## Check and export a TeX deck

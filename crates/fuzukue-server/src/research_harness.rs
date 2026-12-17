@@ -19,10 +19,13 @@ macro_rules! assets {
 
 const ASSETS: &[(&str, &[u8])] = assets![
     "book-harness/SKILL.md",
+    "book-harness/references/source-reference.md",
     "literature-harness/SKILL.md",
     "literature-harness/references/inhibitor.md",
+    "literature-harness/references/source-reference.md",
     "slide-harness/SKILL.md",
     "slide-harness/references/native-slides.md",
+    "slide-harness/references/source-reference.md",
     "method-harness/SKILL.md",
     "method-harness/assets/native-check.toml",
     "method-harness/assets/native-preview-scripts.html",
@@ -31,6 +34,7 @@ const ASSETS: &[(&str, &[u8])] = assets![
     "method-harness/assets/native.toml",
     "method-harness/agents/openai.yaml",
     "method-harness/references/harness.md",
+    "method-harness/references/source-reference.md",
     "paper-structure/SKILL.md",
     "paper-structure/agents/openai.yaml",
     "paper-writing/SKILL.md",
@@ -58,6 +62,7 @@ const ASSETS: &[(&str, &[u8])] = assets![
     "writing-harness/references/harnesses.md",
     "writing-harness/references/outputs-and-editor.md",
     "writing-harness/references/review-loop.md",
+    "writing-harness/references/source-reference.md",
 ];
 
 const FAMILIES: &[&str] = &["book", "literature", "method", "slide", "writing"];
@@ -138,10 +143,11 @@ fn load_book_facts(workspace: &Path, deck: &Path) -> Result<serde_json::Value> {
 }
 
 mod native;
+pub(crate) use native::{method_source_card, writing_source_card};
 
 pub fn cli(args: impl Iterator<Item = OsString>) -> Result<()> {
     let args: Vec<_> = args.collect();
-    if matches!(args.first().and_then(|value| value.to_str()), Some("studio" | "read-batch" | "book" | "literature" | "method" | "slide" | "writing" | "comment-layer")) {
+    if matches!(args.first().and_then(|value| value.to_str()), Some("studio" | "read-batch" | "book" | "literature" | "method" | "slide" | "writing" | "comment-layer" | "source-reference")) {
         let status = native::dispatch(&args);
         if status != 0 {
             std::process::exit(status);
@@ -177,6 +183,38 @@ pub fn cli(args: impl Iterator<Item = OsString>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_reference_guides_are_exported_audited_and_loaded_on_demand() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let assets = root.join("skills");
+        let workers = root.join("workers");
+        fs::create_dir(&assets).unwrap();
+        stage(&assets).unwrap();
+        worker::export(&workers, None).unwrap();
+        let args = [
+            "--assets".into(), assets.clone().into_os_string(),
+            "--workers".into(), workers.clone().into_os_string(),
+        ];
+        audit::check(&args).unwrap();
+        let reference = "references/source-reference.md";
+        for family in FAMILIES {
+            let name = format!("{family}-harness");
+            let skill = worker::guide(OsStr::new(family), None).unwrap();
+            let detail = worker::guide(OsStr::new(family), Some(OsStr::new(reference))).unwrap();
+            assert_eq!(fs::read(assets.join(&name).join(reference)).unwrap(), detail);
+            let route = format!("guide {family} {reference}");
+            assert!(std::str::from_utf8(skill).unwrap().contains(&route));
+            let worker = fs::read_to_string(workers.join(&name).join("SKILL.md")).unwrap();
+            assert!(worker.contains(&route));
+            assert!(worker.len() < 2048);
+            assert!(!worker.contains("printf"));
+            assert!(!workers.join(&name).join(reference).exists());
+        }
+        fs::write(assets.join("book-harness").join(reference), b"changed").unwrap();
+        assert!(audit::check(&args).is_err());
+    }
 
     #[test]
     fn literature_reference_and_slide_reference_match_exports_and_stay_on_demand() {

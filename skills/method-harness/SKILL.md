@@ -5,6 +5,8 @@ description: Read a Method route, prepare lessons and focused readings, compare 
 
 # Read a mathematical method paper
 
+For a scoped card section or question, open [the source reference guide](references/source-reference.md) or run `fuzukue-server research-harness guide method references/source-reference.md`.
+
 Set `project` to the method harness root and `route` to the reading route. For an exported skill, use the executable recorded in `fuzukue-server-path.txt` when the launcher leaves it off PATH. See [the harness reference](references/harness.md) for schemas and reader diagnostics.
 
 ```sh
