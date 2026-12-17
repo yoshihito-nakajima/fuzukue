@@ -2,7 +2,7 @@
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::assessment::fit;
+use super::super::evidence::{present, Reading};
 use super::model::*;
 use super::panel::Contrast;
 
@@ -132,6 +132,7 @@ fn candidate<'a>(
     case: &Case,
     source: &'a Source,
     exp: &'a Experiment,
+    assessed: Fit,
 ) -> Result<Primary<'a>, &'static str> {
     let c = &exp.conditions;
     let drug = c.drug.observed().ok_or("薬剤を使った記録がない")?;
@@ -146,8 +147,7 @@ fn candidate<'a>(
         return Err("製品・今回・文献の薬剤が一致しない");
     }
     if exp.fit == Fit::NotChecked
-        || (exp.comparison.is_none()
-            && !matches!(fit(&case.current, exp), Fit::Matched | Fit::Partial))
+        || (exp.comparison.is_none() && !matches!(assessed, Fit::Matched | Fit::Partial))
     {
         return Err("条件が不一致、または適用に必要な条件が未確認");
     }
@@ -239,7 +239,7 @@ fn candidate<'a>(
 }
 
 impl<'a> Selection<'a> {
-    pub fn new(case: &'a Case) -> Self {
+    pub fn new(case: &'a Case, fit: impl Fn(&Source, &Experiment) -> Fit) -> Self {
         let mut candidates = Vec::new();
         let mut eligible = Vec::new();
         for source in case
@@ -248,24 +248,25 @@ impl<'a> Selection<'a> {
             .filter(|s| s.kind == SourceKind::Primary)
         {
             for exp in &source.experiments {
-                let reason = match candidate(case, source, exp) {
+                let assessed = fit(source, exp);
+                let reason = match candidate(case, source, exp, assessed) {
                     Err(why) => format!("対象外。{why}。"),
                     Ok(p) => {
-                        let assessed = fit(&case.current, exp);
-                        let measurements = p
-                            .evidence()
-                            .filter(|e| e.strength == Strength::Direct)
-                            .map(|e| e.measure.label())
-                            .collect::<BTreeSet<_>>()
-                            .len();
-                        let deg = p.evidence().any(|e| e.deg.observed().is_some());
-                        let panels = p
-                            .evidence()
-                            .filter_map(|e| e.panel.as_ref())
-                            .filter(|panel| {
-                                panel.fields().all(|(_, _, reading)| reading.comparable())
-                            })
-                            .count();
+                        let mut measures = BTreeSet::new();
+                        let mut deg = false;
+                        let mut panels = 0;
+                        for evidence in p.evidence() {
+                            if evidence.strength == Strength::Direct {
+                                measures.insert(evidence.measure.label());
+                            }
+                            deg |= evidence.deg.observed().is_some();
+                            if evidence.panel.as_ref().is_some_and(|panel| {
+                                panel.fields().all(|field| field.reading.comparable())
+                            }) {
+                                panels += 1;
+                            }
+                        }
+                        let measurements = measures.len();
                         let reason = format!(
                             "{}。条件は{}。直接測定は {} 種類、DEG は{}、確認済みの図は {} 点。",
                             p.listing.as_deref().unwrap_or("Tocris の掲載箇所は未確認"),

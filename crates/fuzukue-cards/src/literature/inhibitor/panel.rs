@@ -1,8 +1,8 @@
-//! An observed detail carries its own locator. The search trail also covers
-//! negative findings, which must never be turned into observed values.
+//! Inhibitor-specific product listings, comparison groups and DEG measurements.
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
+use super::super::evidence::{line, present, url, Reading};
 use super::model::*;
 
 #[derive(Deserialize)]
@@ -49,82 +49,6 @@ impl Contrast {
             "{}を使った「{}」と対照の「{}」を、誘導開始から {:+} 分の時点で比べます。",
             self.drug, self.treated, self.control, self.minute
         )
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Detail {
-    text: String,
-    locator: String,
-}
-
-macro_rules! details {
-    ($($field:ident : $label:literal),+ $(,)?) => {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        pub(super) struct Panel {
-            pub search: String,
-            $(#[serde(default)] pub $field: Reading<Detail>,)+
-        }
-
-        impl Panel {
-            pub fn fields(&self) -> impl Iterator<Item = (&'static str, &'static str, &Reading<Detail>)> {
-                [$( (stringify!($field), $label, &self.$field), )+].into_iter()
-            }
-        }
-    };
-}
-
-details! {
-    question: "何を確かめたいのか",
-    purpose: "この図の役割",
-    groups: "どの群を比べるか",
-    x_axis: "横軸",
-    y_axis: "縦軸",
-    values: "読み取れる値",
-    units: "単位",
-    symbols: "点・線・記号の意味",
-    color_key: "色の意味",
-    scale_reference: "尺度と基準",
-    normalization: "何を基準に補正したか",
-    sample_size: "標本数",
-    statistics: "統計と誤差の読み方",
-    cutoffs: "判定の境界",
-    methods: "Methods で確かめたこと",
-    results: "Results で確かめたこと",
-    legend: "図の説明",
-    supplement_figure: "補足図",
-    supplement_table: "補足表",
-    supplement_row: "補足表の行",
-    observation: "図から直接わかること",
-    interpretation: "著者の解釈",
-    limitations: "ここからは言えないこと",
-    oral: "口頭で伝えるなら",
-}
-
-impl Panel {
-    fn validate(&self) -> Result<()> {
-        line(&self.search)?;
-        for (_, _, reading) in self.fields() {
-            if let Some(detail) = reading.observed() {
-                line(&detail.text)?;
-                line(&detail.locator)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn display(&self, notes_allowed: bool) -> String {
-        let mut rows = vec![format!("確認した範囲と手順　{}", self.search)];
-        for (field, label, reading) in self.fields() {
-            if field == "oral" && !notes_allowed {
-                continue;
-            }
-            let detail = reading.show(|d| format!("{} ［{}］", d.text, d.locator));
-            rows.push(format!("{label}　{detail}"));
-        }
-        rows.join("\n")
     }
 }
 

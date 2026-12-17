@@ -1,6 +1,7 @@
 //! Loading, screening and review of a canonical literature harness.
 
 pub mod cli;
+pub mod evidence;
 mod format;
 mod input;
 mod inhibitor;

@@ -4,7 +4,10 @@ use std::fmt::Write as _;
 use anyhow::{ensure, Result};
 use serde::Serialize;
 
-use super::assessment::{differing_rows, experiment, fit, Assessment, Gap};
+use super::super::evidence::{
+    markdown, present, ComparisonRow, ComparisonRows, ComparisonValue, Reading, Relation,
+};
+use super::assessment::{experiment, Assessment, Gap};
 use super::model::*;
 use super::selection::Primary;
 
@@ -61,7 +64,7 @@ pub(super) fn files(
     assessment: &Assessment<'_>,
 ) -> Result<BTreeMap<String, String>> {
     let bodies = [
-        current(case),
+        current(case, &assessment.current),
         product(case, index),
         overview(case, Role::Background, assessment),
         overview(case, Role::Citation, assessment),
@@ -70,6 +73,17 @@ pub(super) fn files(
         mechanism(case, index, assessment),
         report(case, index, assessment),
     ];
+    let evidence_sections = case
+        .sources
+        .iter()
+        .map(|source| {
+            source
+                .evidence
+                .iter()
+                .map(|evidence| evidence_section(source, evidence, assessment))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
     let mut files = BTreeMap::new();
     let mut sections = Vec::new();
     for (i, (title, body)) in STAGES.iter().zip(bodies).enumerate() {
@@ -83,15 +97,19 @@ pub(super) fn files(
         let stem = format!("{i:02}_{title}");
         let mut md = format!("# {i} {title}\n\n{}\n\n", markdown(&body));
         if let Some(role) = role {
-            for source in case.sources.iter().filter(|source| source.role == role) {
+            for (source, entries) in case
+                .sources
+                .iter()
+                .zip(&evidence_sections)
+                .filter(|(source, _)| source.role == role)
+            {
                 writeln!(
                     md,
                     "## {}\n\n{}\n",
                     markdown(&source.title),
                     markdown(&source_details(source))
                 )?;
-                for evidence in &source.evidence {
-                    let section = evidence_section(source, evidence, assessment);
+                for section in entries {
                     writeln!(
                         md,
                         "### {}\n\n{}\n",
@@ -132,12 +150,7 @@ pub(super) fn files(
             notes: None,
         });
     }
-    sections.extend(case.sources.iter().flat_map(|source| {
-        source
-            .evidence
-            .iter()
-            .map(|e| evidence_section(source, e, assessment))
-    }));
+    sections.extend(evidence_sections.into_iter().flatten());
     let study = Study {
         version: 1,
         id: name,
@@ -154,27 +167,34 @@ pub(super) fn files(
     Ok(files)
 }
 
-fn markdown(text: &str) -> String {
-    // Preserve literal plain text and paragraph boundaries. Single line breaks
-    // use Markdown hard breaks so the conditions read as separate rows.
-    text.lines()
-        .map(|line| {
-            let mut escaped = String::new();
-            // Leading spaces in user text cannot turn surrounding metadata into a code block.
-            for c in line.trim_start().chars() {
-                if c.is_ascii_punctuation() {
-                    escaped.push('\\');
+fn format_condition(key: &str, value: &ComparisonValue<'_>) -> String {
+    match value {
+        ComparisonValue::Text(text) => (*text).to_owned(),
+        ComparisonValue::Integer(n) if key == "duration_minutes" => format!("{n} 分"),
+        ComparisonValue::Integer(n) => format!("{n:+} 分"),
+        ComparisonValue::Integers(times) => {
+            let mut display = String::new();
+            for (i, n) in times.iter().enumerate() {
+                if i > 0 {
+                    display.push('、');
                 }
-                escaped.push(c);
+                write!(display, "{n:+} 分").unwrap();
             }
-            escaped
-        })
-        .collect::<Vec<_>>()
-        .join("  \n")
-        .replace("  \n  \n", "\n\n")
+            display
+        }
+    }
 }
 
-fn current(case: &Case) -> String {
+fn show_condition(row: &ComparisonRow<'_>) -> String {
+    row.reading.show(|value| format_condition(row.key, value))
+}
+
+fn show_condition_value(row: &ComparisonRow<'_>) -> String {
+    row.reading
+        .show_value(|value| format_condition(row.key, value))
+}
+
+fn current(case: &Case, rows: &ComparisonRows<'_>) -> String {
     let mut body = case.title.clone();
     if let Some(sample) = present(&case.sample_id) {
         write!(body, "\n試料 ID：{sample}").unwrap();
@@ -183,15 +203,12 @@ fn current(case: &Case) -> String {
         write!(body, "\n実験ラン ID：{run}").unwrap();
     }
     body.push_str("\n\n分化誘導開始を 0 分とする。曝露時間は時刻と区別する。\n\n");
-    body.push_str(
-        &case
-            .current
-            .rows()
-            .into_iter()
-            .map(|row| format!("{}：{}", row.label, row.display))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            body.push('\n');
+        }
+        write!(body, "{}：{}", row.label, show_condition(row)).unwrap();
+    }
     write!(
         body,
         "\n刺激との前後関係：{}",
@@ -430,13 +447,12 @@ fn evidence_section(source: &Source, evidence: &Evidence, assessment: &Assessmen
             present(&evidence.summary).unwrap()
         )
         .unwrap();
-        if let Some(panel) = &evidence.panel {
-            write!(
-                lecture,
-                "\n\n図を読む\n{}",
-                panel.display(evidence.may_reproduce(source))
-            )
-            .unwrap();
+        if let Some(panel) = evidence
+            .panel
+            .as_ref()
+            .and_then(|panel| panel.display(evidence.verified, source.rights))
+        {
+            write!(lecture, "\n\n図を読む\n{panel}").unwrap();
         }
         if let Some(gene) = &evidence.gene {
             write!(lecture, "\n遺伝子　{gene}").unwrap();
@@ -518,15 +534,23 @@ fn evidence_section(source: &Source, evidence: &Evidence, assessment: &Assessmen
     }
 }
 
-fn model_comparison(a: &[Row], b: &[Row]) -> &'static str {
-    let model = ["species", "tissue", "cell", "cell_model"];
-    let pairs = || a.iter().zip(b).filter(|(a, _)| model.contains(&a.key));
-    if pairs().any(|(a, b)| a.comparable && b.comparable && a.display != b.display) {
-        "モデル条件に差あり"
-    } else if pairs().all(|(a, b)| a.comparable && b.comparable) {
-        "モデル条件は一致"
-    } else {
+fn model_comparison(a: &ComparisonRows<'_>, b: &ComparisonRows<'_>) -> &'static str {
+    let mut held = false;
+    for key in ["species", "tissue", "cell", "cell_model"] {
+        let relation = match (a.get(key), b.get(key)) {
+            (Some(a), Some(b)) => Relation::between(&a.reading, &b.reading),
+            _ => Relation::Held,
+        };
+        match relation {
+            Relation::Different => return "モデル条件に差あり",
+            Relation::Held => held = true,
+            Relation::Same => {}
+        }
+    }
+    if held {
         "モデル条件は一部未確認"
+    } else {
+        "モデル条件は一致"
     }
 }
 
@@ -565,7 +589,7 @@ fn comparison(case: &Case, assessment: &Assessment<'_>) -> String {
     }
     body.push_str("\n\n");
     body.push_str("時刻は分化誘導開始を 0 分とする。負の値は誘導前、正の値は誘導後。曝露時間は長さ。\n比較は入力値の表記に基づく。洗浄・除去や継続曝露は、それぞれの記録を参照。");
-    let current = case.current.rows();
+    let current = &assessment.current;
     let mut count = 0;
     for source in &case.sources {
         for exp in &source.experiments {
@@ -580,39 +604,26 @@ fn comparison(case: &Case, assessment: &Assessment<'_>) -> String {
             } else {
                 "\n\n参考資料の条件"
             });
-            let paper = exp.conditions.rows();
-            let assessed = fit(&case.current, exp);
+            let paper = assessment.comparison(source, exp);
             write!(
                 body,
                 "\n\n{} ［{}／{}］\n{}。{}。適用評価：{}。",
                 exp.title,
                 source.id,
                 exp.id,
-                model_comparison(&current, &paper),
+                model_comparison(current, &paper.rows),
                 drug_comparison(&case.current, &exp.conditions),
-                assessed.label()
+                paper.fit.label()
             )
             .unwrap();
             if let Some(reason) = present(&exp.fit_reason) {
                 write!(body, "\n入力時の適用評価：{}。{reason}", exp.fit.label()).unwrap();
             }
-            let differing = differing_rows(&current, &paper)
-                .map(|(a, _)| a.key)
-                .collect::<Vec<_>>();
-            for (a, b) in current.iter().zip(paper) {
-                let relation = if differing.contains(&a.key) {
-                    "差あり"
-                } else if a.comparable && b.comparable {
-                    "共通"
-                } else {
-                    "比較保留"
-                };
-                write!(
-                    body,
-                    "\n{}：今回 {} ／ 文献 {} ［{relation}］",
-                    a.label, a.display, b.display
-                )
-                .unwrap();
+            for row in current.compare(&paper.rows) {
+                write!(body, "\n{}：", row.label()).unwrap();
+                row.write_values(&mut body, ["今回", "文献"], show_condition)
+                    .unwrap();
+                write!(body, " ［{}］", row.relation().label()).unwrap();
             }
             write!(
                 body,
@@ -662,7 +673,7 @@ fn mechanism(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>
                         write!(
                             body,
                             "\n採用外［{id}］今回への適用：{}",
-                            fit(&case.current, exp).label()
+                            assessment.comparison(source, exp).fit.label()
                         )
                         .unwrap();
                     } else {
@@ -678,7 +689,12 @@ fn mechanism(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>
                 )
                 .unwrap();
                 if let Some(exp) = experiment(source, evidence) {
-                    write!(body, "／今回への適用：{}", fit(&case.current, exp).label()).unwrap();
+                    write!(
+                        body,
+                        "／今回への適用：{}",
+                        assessment.comparison(source, exp).fit.label()
+                    )
+                    .unwrap();
                 }
             }
         } else {
@@ -752,7 +768,6 @@ fn briefing(case: &Case, assessment: &Assessment<'_>) -> String {
         body.push_str("\n同じ薬剤を使った一次研究で群と測定を照合できる根拠が不足しているため、mRNA の予想は保留します。");
         return body;
     };
-    let conditions = &primary.exp.conditions;
     let measured = |step: Step| {
         let checked = &assessment.links[&step];
         let cited = checked.link.filter(|_| checked.primary_match);
@@ -794,12 +809,11 @@ fn briefing(case: &Case, assessment: &Assessment<'_>) -> String {
         body.push_str("同じ薬剤を使った比較が確認できました。");
     }
 
-    let applicability = fit(current, primary.exp);
+    let comparison = assessment.comparison(primary.source, primary.exp);
+    let applicability = comparison.fit;
     if applicability == Fit::Matched {
         body.push_str("今回と先行実験の条件は一致します。");
     } else {
-        let current_rows = current.rows();
-        let paper_rows = conditions.rows();
         let priority = [
             "addition_minute",
             "cell",
@@ -807,7 +821,11 @@ fn briefing(case: &Case, assessment: &Assessment<'_>) -> String {
             "final_concentration",
             "sampling_minutes",
         ];
-        let mut differences = differing_rows(&current_rows, &paper_rows).collect::<Vec<_>>();
+        let mut differences = assessment
+            .current
+            .compare(&comparison.rows)
+            .filter_map(|row| row.difference())
+            .collect::<Vec<_>>();
         differences.sort_by_key(|(row, _)| {
             priority
                 .iter()
@@ -830,8 +848,8 @@ fn briefing(case: &Case, assessment: &Assessment<'_>) -> String {
                     body,
                     "{}（今回 {}／文献 {}）",
                     now.label,
-                    now.display.trim_start_matches("確認済み："),
-                    prior.display.trim_start_matches("確認済み：")
+                    show_condition_value(now),
+                    show_condition_value(prior)
                 )
                 .unwrap();
             }
@@ -928,8 +946,7 @@ fn report(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>) -
         }
     }
     write!(body, "\n\n要点\n{}", briefing(case, assessment)).unwrap();
-    write!(body, "\n\n今回の処置\n{}", treatment(&case.current)).unwrap();
-    let current_rows = case.current.rows();
+    write!(body, "\n\n今回の処置\n{}", treatment(&assessment.current)).unwrap();
     write!(
         body,
         "\n{}\n\n{}",
@@ -939,6 +956,7 @@ fn report(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>) -
     .unwrap();
     if let Some(primary) = &assessment.selection.primary {
         let (source, exp, evidence) = (primary.source, primary.exp, primary.anchor);
+        let comparison = assessment.comparison(source, exp);
         if let Some(listing) = &primary.listing {
             write!(body, "\n掲載箇所　{listing}").unwrap();
         }
@@ -948,7 +966,7 @@ fn report(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>) -
             exp.title,
             attribution(source),
             evidence.location.display(),
-            treatment(&exp.conditions)
+            treatment(&comparison.rows)
         )
         .unwrap();
         write!(body, "\n先行実験では、{}", addition(&exp.conditions)).unwrap();
@@ -970,25 +988,26 @@ fn report(case: &Case, index: &EvidenceIndex<'_>, assessment: &Assessment<'_>) -
                 .unwrap();
             }
         }
-        let b = exp.conditions.rows();
         write!(
             body,
             "\n比較。{}。{}。今回への適用は{}。",
-            model_comparison(&current_rows, &b),
+            model_comparison(&assessment.current, &comparison.rows),
             drug_comparison(&case.current, &exp.conditions),
-            fit(&case.current, exp).label()
+            comparison.fit.label()
         )
         .unwrap();
-        let differences = differing_rows(&current_rows, &b).collect::<Vec<_>>();
-        for (a, b) in &differences {
-            write!(
-                body,
-                "\n{}：今回 {} ／ 文献 {}。",
-                a.label, a.display, b.display
-            )
-            .unwrap();
-        }
-        if !differences.is_empty() {
+        let mut differences = assessment
+            .current
+            .compare(&comparison.rows)
+            .filter(|row| row.relation() == Relation::Different)
+            .peekable();
+        if differences.peek().is_some() {
+            for row in differences {
+                write!(body, "\n{}：", row.label()).unwrap();
+                row.write_values(&mut body, ["今回", "文献"], show_condition)
+                    .unwrap();
+                body.push('。');
+            }
             body.push_str("\n全項目は 05 の比較を参照。");
         }
         body.push_str("\n\n同じ比較で確認したこと");
@@ -1130,7 +1149,7 @@ fn addition(conditions: &Conditions) -> String {
     }
 }
 
-fn treatment(conditions: &Conditions) -> String {
+fn treatment(rows: &ComparisonRows<'_>) -> String {
     let keys = [
         "drug",
         "medium",
@@ -1145,17 +1164,9 @@ fn treatment(conditions: &Conditions) -> String {
         "wash_removal",
         "continued_exposure",
     ];
-    conditions
-        .rows()
-        .into_iter()
+    rows.iter()
         .filter(|row| keys.contains(&row.key))
-        .map(|row| {
-            format!(
-                "{}　{}",
-                row.label,
-                row.display.trim_start_matches("確認済み：")
-            )
-        })
+        .map(|row| format!("{}　{}", row.label, show_condition_value(row)))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1178,13 +1189,13 @@ fn attribution(source: &Source) -> String {
     display
 }
 
-fn gap_text(gap: &Gap, index: &EvidenceIndex<'_>) -> String {
+fn gap_text(gap: &Gap<'_>, index: &EvidenceIndex<'_>) -> String {
     let panel_field = index
         .get(gap.scope.as_str())
         .and_then(|(_, e)| e.panel.as_ref())
         .filter(|_| gap.code.starts_with("panel_"))
-        .and_then(|panel| panel.fields().find(|(key, _, _)| *key == gap.field))
-        .map(|(_, label, _)| label);
+        .and_then(|panel| panel.fields().find(|field| field.key == gap.field))
+        .map(|field| field.label);
     let field = panel_field.unwrap_or_else(|| match gap.field {
         "label" => "製品ラベル",
         "manufacturer" => "製造元",
@@ -1213,11 +1224,7 @@ fn gap_text(gap: &Gap, index: &EvidenceIndex<'_>) -> String {
             if let Some(step) = Step::ORDER.iter().find(|step| step.key() == key) {
                 step.label()
             } else {
-                Conditions::default()
-                    .rows()
-                    .into_iter()
-                    .find(|row| row.key == key)
-                    .map_or(key, |row| row.label)
+                Conditions::label(key).unwrap_or(key)
             }
         }
     });

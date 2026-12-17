@@ -97,6 +97,7 @@ struct PlannedFile<'a> {
 fn prepare(root: &Path, name: &str, input: &Path) -> Result<Prepared> {
     let data = read_input(root, input)?;
     let case: Case = serde_json::from_slice(&data).map_err(redact_json)?;
+    // Serde also accepts positional struct arrays. The v1 input uses named fields.
     let shape: Value = serde_json::from_slice(&data).map_err(redact_json)?;
     check_shape(&shape, "")?;
     let index = case.validate()?;
@@ -164,12 +165,6 @@ fn redact_json(error: serde_json::Error) -> anyhow::Error {
 fn check_shape(node: &Value, key: &str) -> Result<()> {
     match node {
         Value::Object(map) => {
-            if let Some(status) = map.get("status") {
-                ensure!(
-                    status == "observed" || map.len() == 1,
-                    "only observed readings can contain a value"
-                );
-            }
             for (key, value) in map {
                 check_shape(value, key)?;
             }

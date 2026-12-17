@@ -4,6 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use fuzukue_cards::literature::evidence::{
+    self, AnnotationKind, Citation, ComparisonRow, ComparisonRows, ComparisonValue, Location,
+    MissingStatus, Panel, Reading, Relation, Rights,
+};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -93,6 +97,128 @@ fn study(dir: &Path) -> Value {
 }
 
 #[test]
+fn literature_evidence_reads_and_compares_synthetic_bridge_records() {
+    let panel: Panel = serde_json::from_value(json!({
+        "search": "Reviewed the synthetic load chart and appendix",
+        "observation": {
+            "status": "observed",
+            "value": {"text": "The midspan deflection was 4 mm.", "locator": "Figure 2 A"}
+        },
+        "interpretation": {
+            "status": "observed",
+            "value": {"text": "The authors attribute the result to joint stiffness.", "locator": "Discussion §2"}
+        },
+        "units": {"status": "unreported"},
+        "oral": {
+            "status": "observed",
+            "value": {"text": "Private speaker note", "locator": "Reading notes §1"}
+        }
+    })).unwrap();
+    panel.validate().unwrap();
+    let observations: Vec<_> = panel
+        .fields()
+        .filter(|field| field.kind == AnnotationKind::Observation)
+        .filter_map(|field| field.reading.observed())
+        .map(|detail| detail.locator.as_str())
+        .collect();
+    assert_eq!(observations, ["Figure 2 A"]);
+    assert_eq!(panel.units.missing(), Some(MissingStatus::Unreported));
+    assert_eq!(panel.legend.missing(), Some(MissingStatus::NotChecked));
+    let public_panel = panel.display(true, Rights::Restricted).unwrap();
+    assert!(public_panel.contains(
+        "図から直接わかること　確認済み：The midspan deflection was 4 mm. ［Figure 2 A］"
+    ));
+    assert!(public_panel.contains("著者の解釈　確認済み：The authors attribute the result to joint stiffness. ［Discussion §2］"));
+    assert!(!public_panel.contains("Private speaker note"));
+    assert!(panel.display(false, Rights::Permitted).is_none());
+
+    let measured = |n| Reading::Observed {
+        value: ComparisonValue::Integer(n),
+    };
+    let site = ComparisonRows::new(vec![
+        ComparisonRow::new("span", "Span", measured(12)),
+        ComparisonRow::new("load", "Load", measured(4))
+            .with_citation(Citation::new("Field notebook", "Entry [B]").unwrap()),
+        ComparisonRow::new("wind", "Wind", Reading::Unreported),
+        ComparisonRow::new("coating", "Coating", Reading::NotApplicable),
+    ])
+    .unwrap();
+    let report = ComparisonRows::new(vec![
+        ComparisonRow::new("load", "Applied load", measured(5))
+            .with_citation(Citation::new("Bridge report", "Appendix (A)").unwrap()),
+        ComparisonRow::new("span", "Span", measured(12)),
+        ComparisonRow::new("coating", "Coating", Reading::NotApplicable),
+        ComparisonRow::new("bearing", "Bearing", measured(2)),
+        ComparisonRow::new("wind", "Wind", Reading::NotChecked),
+    ])
+    .unwrap();
+    let matches: Vec<_> = site.compare(&report).collect();
+    assert_eq!(
+        matches
+            .iter()
+            .map(|row| (row.key(), row.relation()))
+            .collect::<Vec<_>>(),
+        [
+            ("span", Relation::Same),
+            ("load", Relation::Different),
+            ("wind", Relation::Held),
+            ("coating", Relation::Same),
+            ("bearing", Relation::Held),
+        ],
+    );
+    let mut display = String::new();
+    matches[1]
+        .write_values(&mut display, ["Site", "Study"], |_| "rounded".into())
+        .unwrap();
+    assert_eq!(display, "Site rounded ［Field notebook／Entry [B]］ ／ Study rounded ［Bridge report／Appendix (A)］");
+    assert!(evidence::markdown(&display).contains(r"Entry \[B\]"));
+    display.clear();
+    matches[4]
+        .write_values(&mut display, ["Site", "Study"], |row| {
+            row.reading.show(ToString::to_string)
+        })
+        .unwrap();
+    assert_eq!(display, "Site 未登録 ／ Study 確認済み：2");
+}
+
+#[test]
+fn literature_evidence_validates_readings_locators_and_row_keys() {
+    for status in ["unreported", "not_checked", "not_applicable"] {
+        let input = json!({"status":status});
+        let reading: Reading<String> = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(serde_json::to_value(reading).unwrap(), input);
+        assert!(serde_json::from_value::<Reading<String>>(json!({
+            "status":status, "value":"unexpected"
+        }))
+        .is_err());
+    }
+    assert!(serde_json::from_value::<Reading<String>>(json!({"status":"observed"})).is_err());
+    let panel: Panel = serde_json::from_value(json!({
+        "search":"Reviewed the synthetic chart",
+        "observation":{"status":"observed","value":{"text":"Measured 4 mm", "locator":" "}}
+    }))
+    .unwrap();
+    assert!(panel.validate().is_err());
+    let location = Location {
+        panel: Some("A".into()),
+        ..Location::default()
+    };
+    assert!(location.validate().is_err());
+    assert!(Citation::new("Synthetic report", "Appendix A\nOther source").is_err());
+    assert!(evidence::url("https://account@example.invalid/report").is_err());
+    assert!(evidence::url("https://example.invalid/report").is_ok());
+    assert!(ComparisonRows::new(vec![
+        ComparisonRow::new("span", "Span", Reading::NotChecked),
+        ComparisonRow::new("span", "Repeated span", Reading::Unreported),
+    ])
+    .is_err());
+    assert_eq!(
+        Relation::between(&Reading::Observed { value: 0 }, &Reading::NotApplicable),
+        Relation::Different
+    );
+}
+
+#[test]
 fn inhibitor_case_pilot_comparison_and_report() {
     let root = case_root();
     put(root.path(), &example());
@@ -135,6 +261,13 @@ fn inhibitor_case_pilot_comparison_and_report() {
     }
     let data = study(&out);
     let sections = data["sections"].as_array().unwrap();
+    assert!(sections[5]["lecture"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .any(|line| {
+            line == "洗浄・除去の操作：今回 未確認 ／ 文献 該当なし ［比較保留］"
+        }));
     assert_eq!(sections[0]["chapter"], "第0講");
     assert_eq!(sections[7]["chapter"], "第7講");
     assert!(sections[0]["lecture"]
@@ -552,6 +685,7 @@ fn inhibitor_case_selected_lecture_and_auditable_report() {
         "主論文の講義",
         "図イ A 説明 第2文",
         "色の意味",
+        "図から直接わかること",
         "著者の解釈",
         "口頭で伝えるなら",
         "横線は平均",

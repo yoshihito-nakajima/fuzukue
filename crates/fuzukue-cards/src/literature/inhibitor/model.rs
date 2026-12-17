@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
-use std::sync::LazyLock;
 
 use anyhow::{ensure, Context, Result};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use super::panel::{Contrast, Deg, Panel, Tocris};
+use super::super::evidence::{
+    line, optional_lines, present, text, url, ComparisonRow, ComparisonRows, ComparisonValue,
+    Location, Panel, Reading, Rights,
+};
+use super::panel::{Contrast, Deg, Tocris};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,43 +46,6 @@ pub(super) struct Claim {
     pub related_evidence: Vec<String>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Reading<T> {
-    Observed { value: T },
-    Unreported,
-    NotChecked,
-    NotApplicable,
-}
-
-impl<T> Default for Reading<T> {
-    fn default() -> Self {
-        Self::NotChecked
-    }
-}
-
-impl<T> Reading<T> {
-    pub fn observed(&self) -> Option<&T> {
-        match self {
-            Self::Observed { value } => Some(value),
-            _ => None,
-        }
-    }
-
-    pub fn comparable(&self) -> bool {
-        matches!(self, Self::Observed { .. } | Self::NotApplicable)
-    }
-
-    pub fn show(&self, format: impl FnOnce(&T) -> String) -> String {
-        match self {
-            Self::Observed { value } => format!("確認済み：{}", format(value)),
-            Self::Unreported => "記載なし".into(),
-            Self::NotChecked => "未確認".into(),
-            Self::NotApplicable => "該当なし".into(),
-        }
-    }
-}
-
 macro_rules! conditions {
     (text { $($field:ident : $label:literal),+ $(,)? }
      minutes { $($minute:ident : $time:literal),+ $(,)? }) => {
@@ -94,20 +58,24 @@ macro_rules! conditions {
         }
 
         impl Conditions {
-            pub fn rows(&self) -> Vec<Row> {
-                vec![
-                    $(Row::new(stringify!($field), $label, &self.$field, String::clone),)+
-                    $(Row::new(stringify!($minute), $time, &self.$minute, |n| {
-                        if stringify!($minute) == "duration_minutes" {
-                            format!("{n} 分")
-                        } else {
-                            format!("{n:+} 分")
-                        }
-                    }),)+
-                    Row::new("sampling_minutes", "採取時刻", &self.sampling_minutes, |times| {
-                        times.iter().map(|n| format!("{n:+} 分")).collect::<Vec<_>>().join("、")
-                    }),
-                ]
+            pub fn rows(&self) -> ComparisonRows<'_> {
+                ComparisonRows::new(vec![
+                    $(ComparisonRow::new(stringify!($field), $label,
+                        self.$field.map(|value| ComparisonValue::Text(value))),)+
+                    $(ComparisonRow::new(stringify!($minute), $time,
+                        self.$minute.map(|&n| ComparisonValue::Integer(n))),)+
+                    ComparisonRow::new("sampling_minutes", "採取時刻",
+                        self.sampling_minutes.map(|times| ComparisonValue::Integers(times))),
+                ]).expect("conditions have unique, nonempty keys")
+            }
+
+            pub fn label(key: &str) -> Option<&'static str> {
+                match key {
+                    $(stringify!($field) => Some($label),)+
+                    $(stringify!($minute) => Some($time),)+
+                    "sampling_minutes" => Some("採取時刻"),
+                    _ => None,
+                }
             }
 
             fn validate(&self) -> Result<()> {
@@ -148,29 +116,6 @@ conditions! {
         addition_minute: "添加時刻", duration_minutes: "曝露時間（長さ）",
         stimulus_minute: "刺激時刻", removal_minute: "洗浄・除去時刻",
         replating_minute: "播き直し時刻",
-    }
-}
-
-pub(super) struct Row {
-    pub key: &'static str,
-    pub label: &'static str,
-    pub display: String,
-    pub comparable: bool,
-}
-
-impl Row {
-    fn new<T>(
-        key: &'static str,
-        label: &'static str,
-        reading: &Reading<T>,
-        format: impl FnOnce(&T) -> String,
-    ) -> Self {
-        Self {
-            key,
-            label,
-            display: reading.show(format),
-            comparable: reading.comparable(),
-        }
     }
 }
 
@@ -232,24 +177,6 @@ impl SourceKind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Rights {
-    Permitted,
-    Restricted,
-    Unverified,
-}
-
-impl Rights {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Permitted => "原文・訳文の収録可",
-            Self::Restricted => "原文・訳文の収録制限あり",
-            Self::Unverified => "原文・訳文の収録権限未確認",
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Source {
@@ -304,58 +231,6 @@ pub(super) struct Experiment {
     pub fit_reason: Option<String>,
     #[serde(default)]
     pub conditions: Conditions,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Location {
-    pub figure: Option<String>,
-    pub panel: Option<String>,
-    pub methods: Option<String>,
-    pub results: Option<String>,
-    pub other: Option<String>,
-}
-
-impl Location {
-    pub fn display(&self) -> String {
-        let mut refs = Vec::new();
-        if let Some(figure) = present(&self.figure) {
-            refs.push(match present(&self.panel) {
-                Some(panel) => format!("Figure {figure}（パネル {panel}）"),
-                None => format!("Figure {figure}"),
-            });
-        }
-        for (label, field) in [
-            ("Methods", &self.methods),
-            ("Results", &self.results),
-            ("参照箇所", &self.other),
-        ] {
-            if let Some(text) = present(field) {
-                refs.push(format!("{label} {text}"));
-            }
-        }
-        refs.join("／")
-    }
-
-    pub fn traceable(&self) -> bool {
-        present(&self.figure).is_some() || present(&self.methods).is_some()
-    }
-
-    fn validate(&self) -> Result<()> {
-        optional_lines([
-            &self.figure,
-            &self.panel,
-            &self.methods,
-            &self.results,
-            &self.other,
-        ])?;
-        ensure!(
-            present(&self.panel).is_none() || present(&self.figure).is_some(),
-            "panel requires figure"
-        );
-        ensure!(!self.display().is_empty(), "evidence requires a location");
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -427,7 +302,7 @@ pub(super) struct Evidence {
 
 impl Evidence {
     pub fn may_reproduce(&self, source: &Source) -> bool {
-        self.verified && source.rights == Rights::Permitted
+        source.rights.may_reproduce(self.verified)
     }
 }
 
@@ -548,10 +423,6 @@ pub(super) struct Term {
 
 pub(super) type EvidenceIndex<'a> = BTreeMap<&'a str, (&'a Source, &'a Evidence)>;
 
-pub(super) fn present(value: &Option<String>) -> Option<&str> {
-    value.as_deref().filter(|s| !s.trim().is_empty())
-}
-
 pub(super) fn identifier(value: &str) -> Result<()> {
     ensure!(
         (1..=80).contains(&value.len())
@@ -568,62 +439,6 @@ pub(super) fn identifier(value: &str) -> Result<()> {
                 && (upper.starts_with("COM") || upper.starts_with("LPT"))
                 && upper.as_bytes()[3].is_ascii_digit()),
         "reserved identifier"
-    );
-    Ok(())
-}
-
-fn text(value: &str) -> Result<()> {
-    static HTML: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)<(?:/?[a-z][a-z0-9:-]*(?:\s[^>]*)?/?|![^>]*)>").unwrap());
-    ensure!(
-        !value.trim().is_empty()
-            && !value.chars().any(|c| c != '\n' && c.is_control())
-            && !HTML.is_match(value),
-        "expected nonempty plain text without HTML or control characters"
-    );
-    Ok(())
-}
-
-pub(super) fn line(value: &str) -> Result<()> {
-    text(value)?;
-    ensure!(
-        value.len() <= 4096 && value.trim() == value && !value.contains('\n'),
-        "expected a trimmed single line within 4096 UTF-8 bytes"
-    );
-    Ok(())
-}
-
-fn optional_lines<const N: usize>(fields: [&Option<String>; N]) -> Result<()> {
-    for field in fields.into_iter().filter_map(present) {
-        line(field)?;
-    }
-    Ok(())
-}
-
-pub(super) fn url(value: &str) -> Result<()> {
-    static URL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r"(?i)^https?://([a-z0-9-]+(?:\.[a-z0-9-]+)*\.?)(?::([0-9]{1,5}))?(?:[/?#][^\s\\<>]*)?$"
-    ).unwrap()
-    });
-    let parts = URL
-        .captures(value)
-        .context("expected an HTTP(S) URL without credentials")?;
-    let host = parts[1].trim_end_matches('.');
-    let last = host.rsplit('.').next().unwrap_or("");
-    let numeric_host =
-        last.bytes().all(|b| b.is_ascii_digit()) || last.to_ascii_lowercase().starts_with("0x");
-    ensure!(
-        (!numeric_host || host.parse::<Ipv4Addr>().is_ok())
-            && host.len() <= 253
-            && host
-                .split('.')
-                .all(|part| part.len() <= 63 && !part.starts_with('-') && !part.ends_with('-'))
-            && parts
-                .get(2)
-                .is_none_or(|port| port.as_str().parse::<u16>().is_ok())
-            && !value.chars().any(char::is_control),
-        "invalid HTTP(S) host or port"
     );
     Ok(())
 }

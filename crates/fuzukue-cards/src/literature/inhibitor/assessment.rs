@@ -2,14 +2,15 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use super::super::evidence::{present, ComparisonRows, MissingStatus, Reading, Relation};
 use super::model::*;
 use super::selection::Selection;
 
 #[derive(Serialize)]
-pub(super) struct Gap {
+pub(super) struct Gap<'a> {
     pub scope: String,
     pub code: &'static str,
-    pub field: &'static str,
+    pub field: &'a str,
 }
 
 pub(super) struct CheckedLink<'a> {
@@ -19,24 +20,26 @@ pub(super) struct CheckedLink<'a> {
 }
 
 pub(super) struct Assessment<'a> {
+    pub current: ComparisonRows<'a>,
+    comparisons: BTreeMap<&'a str, BTreeMap<&'a str, ExperimentComparison<'a>>>,
     pub selection: Selection<'a>,
-    pub gaps: Vec<Gap>,
+    pub gaps: Vec<Gap<'a>>,
     pub links: BTreeMap<Step, CheckedLink<'a>>,
     pub mrna_ready: bool,
     pub phenotype_ready: bool,
 }
 
-pub(super) fn differing_rows<'a>(
-    current: &'a [Row],
-    reported: &'a [Row],
-) -> impl Iterator<Item = (&'a Row, &'a Row)> {
-    current
-        .iter()
-        .zip(reported)
-        .filter(|(a, b)| a.comparable && b.comparable && a.display != b.display)
+pub(super) struct ExperimentComparison<'a> {
+    pub rows: ComparisonRows<'a>,
+    pub fit: Fit,
 }
 
-pub(super) fn fit(current: &Conditions, experiment: &Experiment) -> Fit {
+fn fit(
+    current: &Conditions,
+    experiment: &Experiment,
+    current_rows: &ComparisonRows<'_>,
+    paper_rows: &ComparisonRows<'_>,
+) -> Fit {
     if let (Some(drug), Some(paper_drug)) = (
         current.drug.observed(),
         experiment.conditions.drug.observed(),
@@ -45,21 +48,23 @@ pub(super) fn fit(current: &Conditions, experiment: &Experiment) -> Fit {
             return Fit::Mismatched;
         }
     }
-    let current = current.rows();
-    let reported = experiment.conditions.rows();
-    if experiment.fit == Fit::Matched {
-        if !transfer_basis(&experiment.conditions) {
-            return Fit::NotChecked;
-        }
-        if differing_rows(&current, &reported).next().is_some() {
-            return Fit::Mismatched;
-        }
-        if reported.iter().chain(&current).any(|row| !row.comparable) {
-            return Fit::NotChecked;
-        }
-    }
-    if experiment.fit == Fit::Partial && !transfer_basis(&experiment.conditions) {
+    if matches!(experiment.fit, Fit::Matched | Fit::Partial)
+        && !transfer_basis(&experiment.conditions)
+    {
         return Fit::NotChecked;
+    }
+    if experiment.fit == Fit::Matched {
+        let mut held = false;
+        for row in current_rows.compare(paper_rows) {
+            match row.relation() {
+                Relation::Different => return Fit::Mismatched,
+                Relation::Held => held = true,
+                Relation::Same => {}
+            }
+        }
+        if held {
+            return Fit::NotChecked;
+        }
     }
     experiment.fit
 }
@@ -91,8 +96,30 @@ pub(super) fn experiment<'a>(source: &'a Source, evidence: &Evidence) -> Option<
 
 impl<'a> Assessment<'a> {
     pub fn new(case: &'a Case, index: &EvidenceIndex<'a>) -> Self {
+        let current = case.current.rows();
+        let comparisons: BTreeMap<_, BTreeMap<_, _>> = case
+            .sources
+            .iter()
+            .map(|source| {
+                let experiments = source
+                    .experiments
+                    .iter()
+                    .map(|exp| {
+                        let rows = exp.conditions.rows();
+                        let fit = fit(&case.current, exp, &current, &rows);
+                        (exp.id.as_str(), ExperimentComparison { rows, fit })
+                    })
+                    .collect();
+                (source.id.as_str(), experiments)
+            })
+            .collect();
+        let selection = Selection::new(case, |source, exp| {
+            comparisons[source.id.as_str()][exp.id.as_str()].fit
+        });
         let mut result = Self {
-            selection: Selection::new(case),
+            current,
+            comparisons,
+            selection,
             gaps: Vec::new(),
             links: BTreeMap::new(),
             mrna_ready: false,
@@ -133,7 +160,7 @@ impl<'a> Assessment<'a> {
         if !verified_label {
             result.gap("product", "verified_label_missing", "claims");
         }
-        result.conditions("current", &case.current);
+        condition_gaps(&mut result.gaps, "current", &result.current);
         match result.selection.primary.as_ref() {
             None => result.gap("report", "primary_evidence_missing", "sources"),
             Some(primary) => {
@@ -182,16 +209,21 @@ impl<'a> Assessment<'a> {
             }
             for exp in &source.experiments {
                 let scope = format!("{}/{}", source.id, exp.id);
-                let code = match fit(&case.current, exp) {
+                let comparison = &result.comparisons[source.id.as_str()][exp.id.as_str()];
+                let code = match comparison.fit {
                     Fit::Matched => None,
                     Fit::Partial => Some("experiment_partial"),
                     Fit::Mismatched => Some("experiment_mismatched"),
                     Fit::NotChecked => Some("experiment_fit_unchecked"),
                 };
                 if let Some(code) = code {
-                    result.gap(&scope, code, "fit");
+                    result.gaps.push(Gap {
+                        scope: scope.clone(),
+                        code,
+                        field: "fit",
+                    });
                 }
-                result.conditions(&scope, &exp.conditions);
+                condition_gaps(&mut result.gaps, &scope, &comparison.rows);
             }
             for evidence in &source.evidence {
                 if !evidence.verified {
@@ -209,18 +241,18 @@ impl<'a> Assessment<'a> {
                     }
                 }
                 if let Some(panel) = &evidence.panel {
-                    for (field, _, reading) in panel.fields() {
-                        match reading {
-                            Reading::NotChecked => {
-                                result.gap(&evidence.id, "panel_unchecked", field)
+                    for field in panel.fields() {
+                        match field.reading.missing() {
+                            Some(MissingStatus::NotChecked) => {
+                                result.gap(&evidence.id, "panel_unchecked", field.key)
                             }
-                            Reading::Unreported => {
-                                result.gap(&evidence.id, "panel_unreported", field)
+                            Some(MissingStatus::Unreported) => {
+                                result.gap(&evidence.id, "panel_unreported", field.key)
                             }
-                            Reading::NotApplicable
-                                if matches!(field, "legend" | "groups" | "observation") =>
+                            None if matches!(field.reading, Reading::NotApplicable)
+                                && matches!(field.key, "legend" | "groups" | "observation") =>
                             {
-                                result.gap(&evidence.id, "panel_required", field)
+                                result.gap(&evidence.id, "panel_required", field.key)
                             }
                             _ => {}
                         }
@@ -335,23 +367,16 @@ impl<'a> Assessment<'a> {
         checked.primary_match = cited
             .iter()
             .any(|(_, e)| e.measure == step.measure() && e.strength == Strength::Direct);
-        checked.trace_ready =
-            checked.primary_match && fit(&case.current, primary.exp) == Fit::Matched;
+        checked.trace_ready = checked.primary_match
+            && self.comparison(primary.source, primary.exp).fit == Fit::Matched;
         if !checked.trace_ready {
             self.gap("report", "link_lacks_applicable_trace", step.key());
         }
         checked
     }
 
-    fn conditions(&mut self, scope: &str, conditions: &Conditions) {
-        for row in conditions.rows().into_iter().filter(|row| !row.comparable) {
-            let code = if row.display == "記載なし" {
-                "condition_unreported"
-            } else {
-                "condition_unchecked"
-            };
-            self.gap(scope, code, row.key);
-        }
+    pub fn comparison(&self, source: &Source, exp: &Experiment) -> &ExperimentComparison<'a> {
+        &self.comparisons[source.id.as_str()][exp.id.as_str()]
     }
 
     fn gap(&mut self, scope: &str, code: &'static str, field: &'static str) {
@@ -359,6 +384,21 @@ impl<'a> Assessment<'a> {
             scope: scope.into(),
             code,
             field,
+        });
+    }
+}
+
+fn condition_gaps<'a>(gaps: &mut Vec<Gap<'a>>, scope: &str, rows: &ComparisonRows<'a>) {
+    for row in rows.iter() {
+        let code = match row.reading.missing() {
+            Some(MissingStatus::Unreported) => "condition_unreported",
+            Some(MissingStatus::NotChecked) => "condition_unchecked",
+            None => continue,
+        };
+        gaps.push(Gap {
+            scope: scope.into(),
+            code,
+            field: row.key,
         });
     }
 }
