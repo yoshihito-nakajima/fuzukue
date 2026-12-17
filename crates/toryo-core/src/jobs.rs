@@ -550,8 +550,13 @@ fn find_slot<'a>(entry: &'a WorkspaceEntry, reference: &SlotRef) -> Option<&'a S
     entry.slots.iter().find(|slot| &slot.reference == reference)
 }
 
+enum SlotChoice {
+    Idle(SlotRef),
+    New,
+}
+
 enum Next {
-    Run(JobId, SlotRef, ExecutionPolicy),
+    Run(JobId, SlotChoice, ExecutionPolicy),
     Changed(JobId),
 }
 
@@ -749,34 +754,29 @@ impl Inner {
             }
             let slot = match &job.placement {
                 Placement::Slot(reference) => match find_slot(workspace, reference) {
-                    Some(slot) if slot.state == SlotState::Idle => Some(slot),
-                    Some(_) => None,
+                    Some(slot) if slot.state == SlotState::Idle => SlotChoice::Idle(reference.clone()),
+                    Some(_) => continue,
                     None => return Some(Next::Changed(job.id.clone())),
                 },
                 placement if placement.is_shared_build() && shared_claimed >= build_capacity => {
                     self.build_copies.record_dispatch_wait(&self.store.job(entry));
                     continue;
                 }
-                _ => workspace
-                    .slots
-                    .iter()
-                    .find(|slot| slot.state == SlotState::Idle),
+                _ => match workspace.slots.iter().find(|slot| slot.state == SlotState::Idle) {
+                    Some(slot) => SlotChoice::Idle(slot.reference.clone()),
+                    None if workspace.slot_limit().is_none_or(|limit| {
+                        workspace.slots.len() < limit.get() as usize
+                    }) => SlotChoice::New,
+                    None => continue,
+                },
             };
-            if let Some(slot) = slot {
-                if entry.input_policy != git::INPUT_POLICY {
-                    let input = self.store.job(entry).join("input");
-                    if git::verify_pinned_inputs(&input, &input, &workspace.workspace.settings)
-                        .is_err()
-                    {
-                        return Some(Next::Changed(job.id.clone()));
-                    }
+            if entry.input_policy != git::INPUT_POLICY {
+                let input = self.store.job(entry).join("input");
+                if git::verify_pinned_inputs(&input, &input, &workspace.workspace.settings).is_err() {
+                    return Some(Next::Changed(job.id.clone()));
                 }
-                return Some(Next::Run(
-                    job.id.clone(),
-                    slot.reference.clone(),
-                    policy,
-                ));
             }
+            return Some(Next::Run(job.id.clone(), slot, policy));
         }
         None
     }
@@ -804,6 +804,12 @@ impl Inner {
                     }
                 }
                 Next::Run(id, slot, policy) => {
+                    // Allocate only after all eligibility checks. The slot, lease
+                    // and running job become durable in the same commit.
+                    let slot = match slot {
+                        SlotChoice::Idle(reference) => reference,
+                        SlotChoice::New => state.add_slot(&runtime.state.jobs[&id].job.ws).reference.clone(),
+                    };
                     let entry = state.jobs.get_mut(&id).expect("queued job");
                     entry.job.state = JobState::Running;
                     entry.job.slot = Some(slot);

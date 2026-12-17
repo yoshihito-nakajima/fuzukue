@@ -54,6 +54,7 @@ pub struct Workspace {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RunSettings {
+    /// The fixed job limit. An owner enabling on-demand scheduling retains this value.
     pub slots: NonZeroU32,
     #[serde(with = "crate::paths::many")]
     pub allowed_ignored_inputs: Vec<PathBuf>,

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, BufWriter, Write};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 mod native;
@@ -194,6 +195,21 @@ impl State {
         format!("{prefix}-{:016x}", self.next_sequence())
     }
 
+    pub(crate) fn add_slot(&mut self, workspace: &WorkspaceId) -> &mut Slot {
+        let reference = SlotRef { id: SlotId(self.allocate("slot")), generation: 0 };
+        let slots = &mut self.workspaces.get_mut(workspace).expect("workspace exists").slots;
+        slots.push(Slot { reference, ws: workspace.clone(), state: SlotState::Idle });
+        slots.last_mut().expect("just added a slot")
+    }
+
+    pub(crate) fn resize_slots(&mut self, workspace: &WorkspaceId) {
+        let entry = self.workspaces.get_mut(workspace).expect("workspace exists");
+        entry.retire_idle_slots();
+        for _ in entry.slots.len()..entry.resident_slots() {
+            self.add_slot(workspace);
+        }
+    }
+
     pub(crate) fn workspace(
         &self,
         actor: &ActorId,
@@ -336,12 +352,26 @@ pub(crate) struct WorkspaceEntry {
     pub(crate) review_required: bool,
     #[serde(default)]
     pub(crate) pending_interruptions: Vec<JobId>,
+    /// Older stores are fixed. Keep the last positive setting for the fixed API.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unlimited_slots: bool,
     pub(crate) slots: Vec<Slot>,
 }
 
 impl WorkspaceEntry {
+    pub(crate) fn slot_limit(&self) -> Option<NonZeroU32> {
+        (!self.unlimited_slots).then_some(self.workspace.settings.slots)
+    }
+
+    fn resident_slots(&self) -> usize {
+        // Keep one addressable slot in on-demand mode. Bound eager allocation
+        // even for a huge fixed count. Dispatch can grow up to the full limit.
+        const MAX_EAGER_SLOTS: u32 = 1024;
+        self.slot_limit().unwrap_or(NonZeroU32::MIN).get().min(MAX_EAGER_SLOTS) as usize
+    }
+
     pub(crate) fn retire_idle_slots(&mut self) {
-        let mut excess = self.slots.len().saturating_sub(self.workspace.settings.slots.get() as usize);
+        let mut excess = self.slots.len().saturating_sub(self.resident_slots());
         self.slots.retain(|slot| {
             if excess > 0 && slot.state == SlotState::Idle {
                 excess -= 1;
