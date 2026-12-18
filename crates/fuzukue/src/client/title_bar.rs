@@ -22,6 +22,7 @@ use super::{
     connections::ConnectionForm,
     document_browser::{document_roots, DocumentBrowser, FolderAction},
     fonts,
+    navigation::Controls,
     unexpected, wire, Client, RightArea,
 };
 
@@ -66,6 +67,22 @@ impl Client {
         // controls. The sidebar and settings are also available under View.
         let limits = self.rate_limit_indicator(window, cx);
         let available = window.viewport_size().width - px(if limits.is_some() { 100. } else { 0. });
+        // Keep the window controls, account and add menu reachable at 420 px.
+        // Only split off a row when three more touch targets won't fit.
+        let below = available < px(770.);
+        let layout = if below {
+            if window.viewport_size().width >= px(420.) { Controls::Full } else { Controls::Icons }
+        } else if available >= px(980.) {
+            Controls::Full
+        } else if available >= px(880.) {
+            Controls::Text
+        } else {
+            Controls::Icons
+        };
+        #[cfg(all(target_os = "linux", feature = "headless-shot"))]
+        let navigation = !self.shot_before_navigation;
+        #[cfg(not(all(target_os = "linux", feature = "headless-shot")))]
+        let navigation = true;
         let content = h_flex()
             .id("client-title-bar")
             .h_full()
@@ -109,6 +126,7 @@ impl Client {
                         .capture_any_mouse_down(|_, window, _| window.prevent_default())
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))))
                         .child(self.title_add(cx))
+                        .when(navigation && !below, |controls| controls.child(self.workspace_controls(layout, cx)))
                 }))
             .child(title_drag_region(window, cx))
             .child(h_flex().id("title-tools").h_full().gap(title_gap(window)).occlude()
@@ -127,11 +145,15 @@ impl Client {
                     Icon::new(IconName::Menu).data(include_bytes!("../../assets/icons/settings.svg")),
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.global_settings(window, cx))))));
-        touch_title_bar(content, window, cx, move |window, cx| {
+        let title = touch_title_bar(content, window, cx, move |window, cx| {
             if view.update(cx, |this, cx| this.window_can_close(cx)).unwrap_or(false) {
                 window.remove_window();
             }
-        })
+        });
+        v_flex().w_full().flex_none().child(title)
+            .when(navigation && below, |stack| stack.child(h_flex().w_full().h(CONTROL_HEIGHT)
+                .bg(cx.theme().sidebar).justify_center().occlude()
+                .child(self.workspace_controls(layout, cx))))
     }
 
     fn main_menu_bar(
@@ -301,6 +323,9 @@ impl Client {
         &self, popup: &WeakEntity<PopoverState>, anchor: FolderAnchor, cx: &Context<Self>,
     ) -> impl IntoElement {
         let (mut actions, create) = self.file_actions(Some(popup), anchor, cx);
+        actions.insert(1, touch_button("open-research").ghost()
+            .label(self.locale.text("research-open"))
+            .on_click(self.menu_action(Some(popup), cx, |this, window, cx| this.open_research(true, window, cx))));
         actions.push(self.files_pane_action(Some(popup), "menu-files-tab", cx));
         let bounds = FolderAnchor::default();
         let record = bounds.clone();

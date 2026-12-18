@@ -438,6 +438,7 @@ impl Runner {
         let restarted = Runner {
             handle: handle.into(),
             view,
+            actions: Default::default(),
             output: self.output.clone(),
         };
         self.update(cx, |_, window, _| window.remove_window())?;
@@ -588,7 +589,7 @@ impl Runner {
                 cx.new(|cx| Client::new(address, None, window, cx))
             })
         })?;
-        Ok(Self { handle: handle.into(), view, output: self.output.clone() })
+        Ok(Self { handle: handle.into(), view, actions: Default::default(), output: self.output.clone() })
     }
 
     async fn select_memo(&self, opening: &EditorTab, cx: &mut AsyncApp) -> Result<()> {
@@ -879,15 +880,11 @@ impl Runner {
         })?, "Escape did not dismiss the menu");
 
         self.click(cx, &menu)?;
-        ensure!(cx.update_window(self.handle, |_, window, cx| {
-            use gpui_kit::{point, px};
-
-            window.draw(cx).clear(cx);
-            let list = window.shot_element_bounds("open-tabs").expect("Tab list");
-            super::click_at(window, cx, list.bottom_left() + point(px(12.), px(-12.)));
-            window.draw(cx).clear(cx);
-            window.shot_element_bounds("tab-menu-pin").is_none()
-        })?, "Clicking outside did not dismiss the menu");
+        self.assert_visible(cx, "tab-menu-pin", true)?;
+        // With Add to desk, the menu can cover the bottom left of the list.
+        // The title drag area is outside the menu and has no click action.
+        self.click(cx, "title-drag")?;
+        self.assert_visible(cx, "tab-menu-pin", false)?;
         self.click(cx, &menu)?;
         self.tap_tab_action(cx, "tab-menu-pin")?;
         self.wait(cx, "memo pinned by the sidebar menu", |view| {
@@ -942,7 +939,7 @@ impl Runner {
                 cx.new(|cx| Client::new(address, None, window, cx))
             })
         })?;
-        let restarted = Runner { handle: handle.into(), view, output: self.output.clone() };
+        let restarted = Runner { handle: handle.into(), view, actions: Default::default(), output: self.output.clone() };
         restarted.wait(cx, "pinned memo loaded by a new client", |view| {
             !view.fetching && !view.tab_busy && view.tabs.len() == count
                 && view.tabs.get(index).is_some_and(|tab| tab.opening == opening && tab.pinned)
@@ -1102,6 +1099,7 @@ impl Runner {
         let restarted = Runner {
             handle: handle.into(),
             view,
+            actions: Default::default(),
             output: self.output.clone(),
         };
         self.update(cx, |_, window, _| window.remove_window())?;

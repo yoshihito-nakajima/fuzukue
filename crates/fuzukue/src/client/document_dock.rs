@@ -25,6 +25,7 @@ pub(crate) mod native;
 
 const GRIP: Pixels = px(16.);
 const MIN_DOCUMENT: Pixels = px(368.);
+const MIN_DOCUMENT_NARROW: Pixels = px(420.);
 const MIN_CHAT: Pixels = px(184.);
 const INPUT: Pixels = px(76.);
 pub(super) const MAX_ROWS: usize = 7;
@@ -82,10 +83,10 @@ impl Preferences {
 
 // Height is the actual space below the layout controls, including the grip.
 // Very short windows can scroll the upper pane. Keep room for the send row.
-fn chat_height(height: Pixels, wanted: Pixels) -> Pixels {
+fn chat_height(height: Pixels, wanted: Pixels, min_document: Pixels) -> Pixels {
     let usable = (height - GRIP).max(px(0.));
     let min = MIN_CHAT.min((usable * 0.5).max(px(116.))).min(usable);
-    wanted.clamp(min, (usable - MIN_DOCUMENT).max(min))
+    wanted.clamp(min, (usable - min_document).max(min))
 }
 
 struct Drag {
@@ -107,6 +108,7 @@ pub(super) struct Dock {
     return_focus: Option<FocusHandle>,
     stacked: Option<gpui_kit::WeakEntity<Viewer>>,
     height: Pixels,
+    min_document: Pixels,
 }
 
 impl Dock {
@@ -124,6 +126,7 @@ impl Dock {
             return_focus: None,
             stacked: None,
             height: px(0.),
+            min_document: MIN_DOCUMENT,
         }
     }
 
@@ -139,7 +142,7 @@ impl Dock {
 
     fn resize(&mut self, y: Pixels) {
         if let Some(drag) = &self.drag {
-            let next = chat_height(self.height, drag.height + drag.start.y - y);
+            let next = chat_height(self.height, drag.height + drag.start.y - y, self.min_document);
             if next == drag.height {
                 self.prefs.height = drag.preferred;
             } else if next >= MIN_CHAT {
@@ -178,7 +181,7 @@ impl Client {
     /// The displayed reader or slide host, never a second viewer of its source.
     /// Re-resolve on use: a temporary preview may cover a still-live Files deck.
     pub(super) fn displayed_document(&self, cx: &App) -> Option<Surface> {
-        if self.sidebar_search.visible
+        if self.research.active || self.sidebar_search.visible
             || self.right_area == Some(RightArea::History)
             || (self.reading_active && self.files_panes.active.is_none())
         {
@@ -476,8 +479,11 @@ impl Client {
         let measured = self.dock.height;
         let height =
             if measured > px(0.) { measured } else { window.viewport_size().height - CONTROL_HEIGHT * 2. };
-        let chat = chat_height(height, px(self.dock.prefs.height));
-        let input_height = (height - MIN_DOCUMENT).max(INPUT);
+        // The narrow slide editor needs room for its horizontal thumbnail rail.
+        let min_document = if width < px(560.) { MIN_DOCUMENT_NARROW } else { MIN_DOCUMENT };
+        self.dock.min_document = min_document;
+        let chat = chat_height(height, px(self.dock.prefs.height), min_document);
+        let input_height = (height - min_document).max(INPUT);
         // Keep part of the transcript visible for a long draft. The same input
         // scrolls internally at the cap, preserving its undo stack and marked text.
         if let Some(draft) = self.selected.as_ref().and_then(|id| self.drafts.get_mut(id)) {
@@ -536,7 +542,7 @@ impl Client {
             .min_w_0()
             .w_full()
             .overflow_y_scroll()
-            .child(div().size_full().min_h(MIN_DOCUMENT).child(work));
+            .child(div().size_full().min_h(min_document).child(work));
         let content = match layout {
             Layout::Only => v_flex().size_full().child(document).into_any_element(),
             Layout::Side => h_flex()
@@ -625,8 +631,8 @@ mod tests {
         assert_eq!(restored.layout, Layout::Below);
         assert!(restored.input_only);
         restored.input_only = false;
-        assert_eq!(chat_height(px(500.), px(restored.height)), MIN_CHAT);
-        assert_eq!(chat_height(px(800.), px(restored.height)), px(331.));
+        assert_eq!(chat_height(px(500.), px(restored.height), MIN_DOCUMENT), MIN_CHAT);
+        assert_eq!(chat_height(px(800.), px(restored.height), MIN_DOCUMENT), px(331.));
         Ok(())
     }
 
@@ -647,11 +653,11 @@ mod tests {
 
     #[test]
     fn drag_extremes_keep_document_and_input_reachable() {
-        assert_eq!(chat_height(px(700.), px(-100.)), MIN_CHAT);
-        assert_eq!(chat_height(px(700.), px(2000.)), px(700.) - GRIP - MIN_DOCUMENT);
+        assert_eq!(chat_height(px(700.), px(-100.), MIN_DOCUMENT), MIN_CHAT);
+        assert_eq!(chat_height(px(700.), px(2000.), MIN_DOCUMENT), px(700.) - GRIP - MIN_DOCUMENT);
         for h in 0..900 {
             let height = px(h as f32);
-            let lower = chat_height(height, px(244.));
+            let lower = chat_height(height, px(244.), MIN_DOCUMENT);
             assert!(lower >= px(0.) && lower <= height);
             if height >= INPUT + GRIP {
                 assert!(lower >= INPUT);

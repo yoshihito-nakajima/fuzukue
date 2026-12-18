@@ -99,7 +99,7 @@ impl Store {
         ids: &[String],
         target: &FrozenSelection,
     ) -> Result<Admission> {
-        self.write(|tx| admit_message(tx, thread, request, text, ids, false, None, Some(target)))
+        self.write(|tx| admit_message(tx, thread, request, text, ids, false, None, Some(target), None))
     }
 
     pub(crate) fn turn_selection(&self, turn: &Turn) -> Result<Option<FrozenSelection>> {

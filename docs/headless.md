@@ -25,6 +25,14 @@ scripts/shot.sh --all /tmp/lab-shots
 
 撮影ごとに専用のホーム、設定、状態、文書ディレクトリと動的なポートを使います。通常はサーバーに一時 JSON のパスを渡してフィクスチャを起動します。画像添付ではテスト用の応答役を備えた通常のサービス、フォルダー操作では一時的な Toryo も起動します。実際のプロバイダー、GitHub、常用の Dev 環境は使いません。ビルドには `scripts/worker-cargo.sh` を使い、`FUZUKUE_WORKER_TARGET_DIR` または `CARGO_TARGET_DIR` で保存先を指定できます。容量の小さい一時ファイルシステムは避けてください。
 
+## ひと息の会話と送信確認
+
+通常の会話では下記の `--development-chat` で、作業中の小さな発見、カップからの引用、完了通知、同じ会話での次の依頼を再現します。`chat-break-{light,dark,narrow-light,narrow-dark}.png` は引用を含む下書き、`chat-result*.png` は報告後、`chat-resumed*.png` は依頼後の画面です。
+
+`bash scripts/test-take-a-break.sh <出力先>` は研究机、会話、翻訳の回帰テストに続けて日本語と英語で撮影します。撮影だけなら `FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --take-a-break <出力先>/ja` と、言語と出力先を en にしたコマンドを使います。
+
+架空の Yulang で検証途中の報告を開き、抜粋を編集し、受付直前の切断と受付直後の応答消失を再現します。mm-CLT には気づきだけを送ります。会話を切り替えて下書きと続きの送信を確認します。返信は撮影用の固定文です。各言語で `break-{yulang,insight}-{light,dark,narrow-light,narrow-dark}.png` の進捗、抜粋、返信、送信先を見比べます。
+
 ## 個別の検証を直接実行する
 
 `CARGO_NET_OFFLINE=true FUZUKUE_SHOT_LITERATURE=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client /tmp/fuzukue-literature-shots` は、架空の図書館の索引を Files から開き、日本語検索、分類・査読状態の絞り込み、証拠比較、原本の閲覧と索引の再読み込みを検証します。`literature-compare.png`、`literature-original.png`、`literature-gaps.png` を保存します。主張から選んだ範囲で調査と独立査読の下書きを編集し、別々の会話に送る操作も検証します。置換案を貼り付けて差分を開き、却下と明示的な保存を試します。対応する画像は `literature-research-draft.png`、`literature-review-draft.png`、`literature-proposal-diff.png` です。[文献索引の仕様と運用](literature-index.md)も参照してください。
@@ -38,6 +46,37 @@ scripts/shot.sh --all /tmp/lab-shots
 - 方法カードに親会話がなく、直前の会話タブも開いていない場合は実行を拒否します（`method-unbound.png`）。実行前に会話、コマンド、作業場所を表示します。準備後に会話を Plan に変えると実行を拒否します。確認モードに戻して再度準備し、明示的に承認した一回だけ実行します。リーダーの生成後に `code.html` の結果、保存した実行記録の同一性、実行回数を検査します。画像は `method-approval.png`、`method-plan-denied.png`、`method-saved-run.png`、`method-reader.png` です。
 - 方法のカードから参照元の原稿を開き、原稿から元の方法に戻ります。タブのパスを照合してから、文献の根拠をたどって索引を開きます（`method-to-writing.png`、`writing-to-method.png`、`method-to-literature.png`）。
 - 文献の根拠記録に不正な変更を加えても旧版を保つこと、修正して新版を生成すると旧版の選択からは TODO を登録できないことを検査します。再読込後に未査読の候補を選択解除し、選んだ要再査読の一件だけが会話の TODO に残ることをサーバーで確かめます。画像は `literature-review-preserved.png`、`literature-review-outdated.png`、`literature-review-selected.png`、`literature-review-created.png` です。
+`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --development-chat <出力先>` は通常の開発チャットだけを使います。英語版は `en` を指定し、別の出力先を使います。架空の名前解決の例で、修正前に失敗し修正後に成功するテストを実行してから、窓口と作業役の応答を再現します。出力した `resolver-before.log`、`resolver.log`、`resolve.rs` と、各幅の `chat-ready`、`chat-discussion`、`chat-result`、`chat-continued` を照合できます。意図の判断と委任の選択は台本です。[検査の範囲](thread-todos-acceptance.md)も参照してください。
+
+`bash scripts/test-workspace-navigation.sh <出力先>` でタブ、机、ファイル一覧、翻訳の回帰テストと英日両方の撮影を実行します。撮影だけなら `FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --workspace-navigation <出力先>` を使います。英語版は `en` を指定します。別々の出力先を使ってください。
+
+撮影後、同じ一時ディレクトリの架空の Yulang プロジェクトで `cargo test --offline` を実行します。名前解決のテスト 1 本で深さ 0〜17 の 18 通りを確かめます。画面上の作業報告には固定データを使い、テストはそれとは別に実行します。
+
+架空の Yulang と mm-CLT で確認作業を二つ進めながら、仕様書・ソース・テスト、TeX と PDF、同名の章原稿を切り替えます。`nav-before`、`nav-persistent`、`nav-hidden`、`nav-switcher`、`nav-home`、再起動後の `nav-cold` は 1280 px と 420 px（`-narrow`）で撮影します。`nav-persistent` では 1080 px、980 px、870 px で検索ボタンとウィンドウの移動領域も確認します。`nav-left.png` と `nav-right.png` は同時に開いた二つのウィンドウです。
+
+同じ `--workspace-navigation` で、依存関係のある教科書の 2 節を書きます。第 2 節を編集中に Ctrl+Tab で未保存の章へ移り、2 件の報告を受けてから入力に戻ります。`nav-writing`、`nav-evidence-{0,1}`、`nav-source-{0,1}` で下書き、根拠、保存版の選択範囲を照合します。章を保存してクライアントを終了し、同じ一時サーバーとプロファイルで新しいプロセスを起動します。`nav-revise` で差し戻し理由、`nav-corrected` で修正文と 2 件の引用、`nav-finished` で 2 節の合格を確認します。各画面に通常幅と `-narrow` があります。寸法は `navigation.tsv`、操作数と復帰を検査した件数は `routes.tsv`、完了時のフォーカスとダイアログの検査結果は `interruptions.tsv` に出力します。[比較条件と結果](workspace-navigation.md)も参照してください。
+
+`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --research-desk-home <出力先>` は、会話のない研究机で、撮影用に作った Yulang のリポジトリ、mm-CLT の資料、書籍の原稿を使います。4 回の起動で、Rust と TeX の未保存の編集、ピンの順序と解除、参照先の消失、メモとスライドへの復帰を検査します。Rust、Markdown の仕様書、Lean の証明、別フォルダーにある同名のテスト記録と研究ノートを行き来し、各ファイルの行位置、ノートの閲覧位置、TeX のカーソル、PDF のページとスクロール位置を照合します。Rust を開いている間に PDF を 2 回差し替え、履歴が変わらず、再度開いた PDF に旧版の位置が適用されないことも検査します。書籍では、別々のフォルダーにある同名の章を編集し、参考 PDF を開いても未保存の原稿が残ること、両方を保存して閉じた後、再起動して各章の 5 行目と 9 行目、PDF の 2 ページ目に戻れることを検査します。`desk-empty`、`desk-home`、`desk-projects`、`desk-book` のライト・ダーク各 2 枚（1280 px、420 px）と `desk-rebuilt-pdf.png`、`desk-missing.png` を確認してください。英語版は `FUZUKUE_HARNESS_LANG=en` で撮影します。
+
+`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --research-desk-groups <出力先>` は、架空の資料だけを使い、空の机で Yulang と mm-CLT を作ります。ファイル一覧からの配置、2 会話の進捗と成果、グループ切り替え、タッチとキーボードでの移動を検査します。新着前後の `desk-active` と `desk-updated`、再起動前後の `desk-day` と `desk-return` を比較します。各組にライトとダークがあり、1280 px は両方、420 px は `-narrow` が Yulang、`-narrow-research` が mm-CLT です。ソース、Lean、仕様書、テスト、原稿、別のノート、PDF の再開位置と、問い、成果、グループ解散後のメモを検査します。英語版は `FUZUKUE_HARNESS_LANG=en` を指定します。
+
+`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --research-desk-book <出力先>` は、他のシナリオとは別の空の机で、架空の本の目次案、同名の章原稿 2 件、共通の参考 PDF と観測記録、未送信の問いを一つのグループに並べます。全ファイルを閉じて再起動し、グループの順序、第 2 章の 9 行目、PDF の 2 ページ目（130%）、第 1 章の 5 行目、目次案と記録の位置、問いの本文を照合します。会話は作りません。`book-day` と `book-return` のライト・ダーク（1280 px と 420 px）、および `-outline`、`-first`、`-second`、`-reference`、`-readings` の各画像を比較します。英語版は `FUZUKUE_HARNESS_LANG=en` を指定します。
+
+`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --research-desk-plan <出力先>` は同じ架空の本で、会話なしでの計画作成、テキストと PDF の版、工程の編集と依存、レビュー待ちでの再起動と合格後の再開を検査します。英語版は `FUZUKUE_HARNESS_LANG=en` を指定します。`plan-day.png` と `plan-return.png`（1280 px）、`plan-day-narrow.png` と `plan-return-narrow.png`（420 px）を比較します。`plan-edit.png` と `plan-review.png` は工程と判定の入力欄です。
+
+同じシナリオの終盤で［教科書］を開き、計画を重い作業、執筆を一括作業に設定します。朝夕の測定記録から第 3 行を引用し、仮説を加えて保存します。依頼のプレビューで担当、読者、版、引用記号と編集した下書きを照合し、送信せずにレビューに回します。`textbook-brief.png`、`textbook-draft.png`、`textbook-review.png`（1280 px）と各 `-narrow.png`（420 px）で、前提の不足、仮説、引用先を確認します。言語別に出力先を分けます。
+
+再開の検査後にだけ、専用サーバーの架空の会話で計画案を依頼します。`plan-request.png` と `plan-send.png` で宛先と本文を確認します。送信前は投稿 0 件、応答消失から復帰した後は 1 件です。固定の返信を編集し、`plan-reply.png` で取り込み前の案を確認します。実際の AI には接続しません。続けて［会話の TODO から］で既存の項目を選び、題名と仕様を引き継いだ工程を追加します。元の TODO と投稿数が変わらないことも検査します。選択画面は `plan-todo.png`（1280 px）と `plan-todo-narrow.png`（420 px）、編集画面は `plan-todo-edit.png` と `plan-todo-edit-narrow.png` です。最後に架空の観測記録を変更し、`plan-changed.png` で承認と合格が取り消されたことを確認します。
+
+同じ検証で Poppler の `pdftotext` を使います。同名の 2 件を検索し、画像だけのページと 18 ページ目の文字を区別する画面が `textbook-pdf-sources.png` です。架空の PDF の 2 ページ目を手動で選んだ下書きが `textbook-pdf-draft.png`、レビューが `textbook-pdf-review.png` です。3 回目の起動後、引用から 2 ページ目に戻る画面を `textbook-pdf-page.png`、元の PDF の版を変えて再表示を拒否する画面を `textbook-pdf-changed.png` に保存します。各画像の `-narrow.png` も確認します。
+
+同じ `--research-desk-plan` で、承認後の［工程を依頼］からメモへの採用まで検証します。`plan-dispatch.png`、`plan-dispatch-narrow.png` で会話、作業先、引用行と実際の依頼文を比較します。最初の受付応答を失っても2件だけが並行して進み、3件目は一時停止後に中止されます。`plan-progress.png`、`plan-workers.png`、`plan-result.png`、`plan-result-narrow.png`、`plan-adopted.png` で進捗、照合した成果、差分、採用を確認します。架空の会話と資料、実際の受付トランザクション、固定の作業報告を使い、外部 AI には接続しません。
+
+`plan-progress.png` と `plan-idle.png` は、進捗が変わらないときの自動照合の前後です。照合中にも操作できること、計画の版と［工程を中止］［送信を再開］の位置が変わらないことを検査します。
+
+`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --research-desk-proof <出力先>` で証明中の式 (10) から、`--research-desk-explore` で原稿のない調査から研究机を検証します。送信確認、切断と復帰、別の仕事の完了、参照先、翌朝の再起動、執筆の再開、版の変更を比較できます。[研究机の試用手順](research-desk.md#phase-6) に英日両方の撮影方法と検証範囲をまとめました。
+
+`bash scripts/test-manuscript-handoff.sh <出力先>` は関連するテストに続いて、原稿コメントと上の 2 経路を日本語と英語で撮影します。各言語の `editor/comment-unsaved-light.png` は未保存の引用を許可する前、`editor/comment-consent-narrow-dark.png` は許可した後、`editor/comment-send-light.png` は保存版からの送信確認です。`proof/proof-preview-light.png`、`proof/proof-offline-light.png`、`proof/proof-return-light.png` で、原稿からの送信、受け付け直後の切断、翌朝の同じ式と結果を比較できます。各段階に通常幅と 420 px、ライトとダークがあります。
 
 リッチ文書の試作は `bash scripts/shot.sh --rich-document <出力先>` で確認できます。専用 Xvfb で `fuzukue-client` を起動し、コピーした架空の文書を使って資料への移動、固定図、左右入替、狭幅表示、ノード位置の保存を検証します。
 
@@ -512,3 +551,7 @@ done
 各言語のディレクトリに `document-missing.png`、`document-compare-narrow.png`、`document-edit.png`、`document-material.png`、`document-compare.png` を追加します。PDF の引用とページ、編集で挿入した図形、狭幅での上下配置とボタンの折り返しを目視で確認します。
 
 Windows 実機では 100%、150%、200% で同じ操作を行います。Files と OS の選択画面でのキャンセル、未指定・欠落時の案内、別端末での原稿と保存先の分離、ペンとタッチでのページ選択、ズーム後の引用・注釈と SyncTeX、IME 変換中の移動抑止と入力復帰を確認します。複数モニターと最大化・全画面で、発表中にノートと操作列が出ないこと、Esc 後の比較・選択・下書き、別名保存後の再読込、競合時の保護と終了確認も確認します。
+
+## 補足資料の読解
+
+`bash scripts/shot.sh tests/shots/supplements.json` は架空の論文の図 2B と補足表 S1 を使います。通信せずに候補を見つけ、取得直前でキャンセルし、手元から取り込んだ PDF を開きます。再起動後に位置・関連・解説対象と教科書の出典を照合します。日英の `supplements-{ja,en}.png` と `-narrow.png`、取得前の `supplement-confirm-{ja,en}.png` と表示中の `supplement-preview-{ja,en}.png` を確認します。出版元の応答はメモリ上で模擬し、外部サイトには接続しません。

@@ -53,9 +53,11 @@ mod fonts;
 mod github;
 mod manuscript_comments;
 mod memo;
+mod navigation;
 mod preferences;
 mod reading;
 mod replay;
+mod research;
 mod rich_document;
 #[allow(dead_code)] // The reader integration is still being developed.
 mod study_reader;
@@ -71,6 +73,7 @@ mod remote_enrollment;
 #[cfg(windows)]
 mod enrollment_commands;
 mod work_pane;
+mod inline_progress;
 mod working_status;
 mod followups;
 mod right_area;
@@ -131,6 +134,8 @@ async fn read_thread(
 }
 
 struct Draft {
+    // Local view preference only. Never consulted by send, queue or retry.
+    progress: Option<inline_progress::Peek>,
     input: Entity<TextareaState>,
     input_rows: usize,
     post: Option<Post>,
@@ -233,6 +238,12 @@ struct Client {
     method_conversation: Option<EditorTab>,
     files_panes: files_tab::FilesPanes,
     dock: document_dock::Dock,
+    work_history: navigation::WorkHistory,
+    #[cfg(all(target_os = "linux", feature = "headless-shot"))]
+    shot_before_navigation: bool,
+    research: research::Desk,
+    // A late server tab response must respect newer local tab selections.
+    local_selection_version: u64,
     selected_opening: Option<EditorTab>,
     tab_busy: bool,
     tab_session: Option<tabs::Session>,
@@ -309,6 +320,17 @@ impl Client {
         cx: &mut Context<Self>,
     ) -> Self {
         Self::install_tab_handlers(window, cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                if this.research.active {
+                    this.refresh_research(cx);
+                } else if let Some(thread) = this.selected.clone() {
+                    this.refresh_linked_questions(thread, cx);
+                }
+            } else {
+                this.desk_window_blur(cx);
+            }
+        }).detach();
         let mut client = Self::disconnected(address, client_locale(), &client_state_dir(), window, cx);
         client._alert_watch = alerts::watch(address, window, cx);
         client._update_watch = client_push::watch(address, window, cx);
@@ -370,6 +392,11 @@ impl Client {
             method_conversation: None,
             files_panes: files_tab::FilesPanes::default(),
             dock: document_dock::Dock::new(profile, cx),
+            work_history: Default::default(),
+            #[cfg(all(target_os = "linux", feature = "headless-shot"))]
+            shot_before_navigation: false,
+            research: Default::default(),
+            local_selection_version: 0,
             selected_opening: None,
             tab_busy: false,
             tab_session: None,
@@ -431,10 +458,17 @@ impl Client {
     }
 
     fn load_threads(&mut self, title: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_threads_for(title, false, window, cx);
+    }
+
+    fn load_threads_for(&mut self, title: Option<String>, for_research: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let selection = self.local_selection_version;
         if self.fetching {
             return;
         }
         let creating = title.is_some();
+        let choosing_question = !creating && (self.research.choosing_plan_chat()
+            || self.manuscript_comments.values().any(|s| s.editing()));
         if creating {
             self.tab_busy = true;
         }
@@ -444,6 +478,7 @@ impl Client {
         let address = self.address;
         cx.spawn_in(window, async move |view, cx| {
             let mut created = None;
+            let mut desk_supported = None;
             let result = async {
                 let response = if let Some(title) = &title {
                     let request = Request::CreateThread {
@@ -456,6 +491,10 @@ impl Client {
                         response => return Err(unexpected(response)),
                     }
                     stream.bounded_receive().await?
+                } else if choosing_question {
+                    let mut stream = wire::Connection::open(address, &Request::ListThreads).await?;
+                    desk_supported = Some(stream.supports(fuzukue_server_protocol::negotiation::RESEARCH_DESK) == Some(true));
+                    stream.bounded_receive().await?
                 } else {
                     wire::command(address, &Request::ListThreads).await?
                 };
@@ -467,6 +506,9 @@ impl Client {
             .await;
             let _ = view.update_in(cx, |this, window, cx| {
                 this.fetching = false;
+                if let Some(supported) = desk_supported {
+                    this.research.supported = Some(supported);
+                }
                 if creating {
                     this.tab_busy = false;
                 }
@@ -482,7 +524,13 @@ impl Client {
                     Err(err) => this.list_error = Some(err.to_string()),
                 }
                 if let Some(thread) = created {
-                    this.open_conversation(thread.id, window, cx);
+                    if for_research {
+                        if this.research.active && selection == this.local_selection_version {
+                            this.created_research_thread(thread.id, window, cx);
+                        }
+                    } else if selection == this.local_selection_version {
+                        this.open_conversation(thread.id, window, cx);
+                    }
                 }
                 this.open_queued_documents(window, cx);
                 cx.notify();
@@ -505,6 +553,7 @@ impl Client {
         self.work_selection = None;
         self.work_items_page = 0;
         self.work_overview.reset(0);
+        self.research.jump = None;
         self.selected = None;
         self.chat_role_models = None;
         self.chat_image_limit_task = None;
@@ -524,6 +573,7 @@ impl Client {
             });
             cx.observe(&input, |_, _, cx| cx.notify()).detach();
             Draft {
+                progress: None,
                 input,
                 input_rows: document_dock::MAX_ROWS,
                 post: None,
@@ -550,7 +600,9 @@ impl Client {
         self.method_conversation = Some(opening.clone());
         self.selected_opening = Some(opening.clone());
         self.chat_link_task = None;
+        self.research.jump = self.research.jump.take().filter(|(thread, _, _)| thread == &id);
         self.selected = Some(id.clone());
+        self.refresh_linked_questions(id.clone(), cx);
         self.transcript = None;
         self.stream_error = None;
         self.scroll.reset(0);
@@ -565,6 +617,9 @@ impl Client {
         self.work_selection = None;
         self.work_items_page = 0;
         self.work_overview.reset(0);
+        if let Some((_, _, Some(result))) = &self.research.jump {
+            self.get_result(id.clone(), result.clone(), window, cx);
+        }
         self.chat_image_limit = None;
         self.chat_role_models = None;
         self.work_watch = None;
@@ -743,6 +798,7 @@ impl Client {
                                     } = &event.body
                                     {
                                         this.confirm_post(&id, client_request_id, window, cx);
+                                        this.refresh_after_pin(id.clone(), cx);
                                     }
                                     this.queue_created_document(&opening, &id, &event);
                                     this.apply_transcript_event(event.clone());
@@ -921,6 +977,7 @@ impl Client {
         self.open_queued_documents(window, cx);
         self.scroll.reset_with_uniform_height(self.transcript.as_ref().unwrap().lines.len(), px(72.));
         self.scroll.set_follow_mode(FollowMode::Tail);
+        self.locate_research_post();
         self.stream_error = None;
         cx.notify();
     }
@@ -1280,7 +1337,8 @@ impl Client {
     ) {
         self.show_work(Some(work_pane::WorkSelection::Result(result_id.clone())), cx);
         let key = (thread_id.clone(), result_id.clone());
-        self.results.insert(key.clone(), "Loading result…".into());
+        let locale = self.locale;
+        self.results.insert(key.clone(), locale.text("fuzukue-client-folder-loading").into());
         cx.notify();
         let address = self.address;
         cx.spawn_in(window, async move |view, cx| {
@@ -1296,6 +1354,7 @@ impl Client {
                 Ok(Response::Result { result }) => {
                     serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string())
                 }
+                Ok(Response::Error { code, .. }) if code=="not_found" => locale.text("research-unavailable").into(),
                 Ok(Response::Error { code, message }) => format!("{code}: {message}"),
                 Ok(response) => unexpected(response).to_string(),
                 Err(error) => error.to_string(),
@@ -1377,7 +1436,8 @@ impl Client {
                 )))
                 .when(!line.attachments.is_empty(), |bubble| {
                     bubble.child(self.message_files(&line.attachments, cx))
-                }),
+                })
+                .children(self.chat_source_links(line.cursor, cx)),
             ),
             Role::Reply => {
                 let copy_code = self.locale.text("chat-copy-code");
@@ -1428,6 +1488,35 @@ impl Client {
                     let color = if line.role == Role::Error { danger } else { muted };
                     let mut row = div().text_sm().text_color(color).child(text)
                         .children(self.worker_controls(index, cx));
+                    if let Some(report) = transcript.report_evidence.get(&index) {
+                        let visible = if report.expanded { report.labels.len() } else { 2 };
+                        let mut references = v_flex().id(format!("chat-evidence-{index}"))
+                            .w_full().min_w_0().mt_1().pl_2().border_l_2().border_color(theme.border)
+                            .children(report.labels.iter().take(visible).map(|label| {
+                                div().whitespace_normal().child(label.clone())
+                            }));
+                        if report.labels.len() > 2 {
+                            references = references.child(
+                                touch_button(format!("chat-evidence-toggle-{index}"))
+                                    .ghost()
+                                    .label(self.locale.text(if report.expanded {
+                                        "chat-report-less"
+                                    } else {
+                                        "chat-report-more"
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(report) = this.transcript.as_mut()
+                                            .and_then(|t| t.report_evidence.get_mut(&index))
+                                        {
+                                            report.expanded = !report.expanded;
+                                            this.scroll.remeasure_items(index..index + 1);
+                                            cx.notify();
+                                        }
+                                    })),
+                            );
+                        }
+                        row = row.child(references);
+                    }
                     if let (Some(thread_id), Some(result_id)) =
                         (self.selected.clone(), line.result_id.clone())
                     {
@@ -1687,7 +1776,8 @@ impl Client {
                     .when(!files.is_empty(), |composer| composer.child(self.pending_files(id, cx)))
                     .when(!self.dock.input_only, |composer| composer
                         .children(turn_tasks::render(current_tasks, self.locale, muted))
-                        .child(self.chat_status_row(id, status, cx)))
+                        .children(draft.progress.as_ref().map(|peek| self.inline_progress(id, peek, cx)))
+                        .child(self.chat_status_row(id, status, window.viewport_size().width < px(540.), cx)))
                     .children(self.selection_row(id, sending, cx))
                     .child(
                         h_flex()
@@ -1846,6 +1936,8 @@ impl Client {
             (search, true)
         } else if self.right_area == Some(RightArea::History) {
             (self.history_panel(cx), true)
+        } else if self.research.active {
+            (self.research_panel(window.viewport_size().width - inset, cx), true)
         } else if let Some(files) = self.files_panes.main() {
             (files.clone().into_any_element(), true)
         } else if let Some(reading) = self.reading_tab.as_ref().filter(|_| self.reading_active) {
@@ -1927,7 +2019,11 @@ impl Render for Client {
                                 .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
                                     this.record_active_tab_use(cx);
                                 }))
-                                .on_scroll(cx.listener(|this, _, _, cx| this.record_active_tab_use(cx)))
+                                .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.desk_interaction(cx)))
+                                .on_scroll(cx.listener(|this, _, _, cx| {
+                                    this.desk_interaction(cx);
+                                    this.record_active_tab_use(cx);
+                                }))
                                 .child(content),
                         ),
                     )

@@ -7,6 +7,10 @@ usage() {
     echo "       scripts/shot.sh --all [out-dir]" >&2
     echo "       scripts/shot.sh --check-deps" >&2
     echo "       scripts/shot.sh --fuzukue-client [out-dir]" >&2
+    echo "       scripts/shot.sh --research-desk-{home,groups,book,plan,proof,explore} [out-dir]" >&2
+    echo "       scripts/shot.sh --workspace-navigation [out-dir]" >&2
+    echo "       scripts/shot.sh --take-a-break [out-dir]" >&2
+    echo "       scripts/shot.sh --development-chat [out-dir]" >&2
     echo "       scripts/shot.sh --fuzukue-client-latency [out-dir]" >&2
     echo "       scripts/shot.sh --fuzukue-client-tabs [out-dir]" >&2
     echo "       scripts/shot.sh --fuzukue-client-editor [out-dir]" >&2
@@ -30,8 +34,9 @@ tabs_fixture=false
 editor_fixture=false
 rename_fixture=false
 research_fixture=false
-unset FUZUKUE_SHOT_RESEARCH
+unset FUZUKUE_SHOT_RESEARCH FUZUKUE_SHOT_METHOD_RESEARCH
 restart_fixture=false
+desk_path=
 reader_corpus=
 mode=fuzukue-client
 scenario_args=()
@@ -43,6 +48,30 @@ case $1 in
         ;;
     --check-deps) [[ $# == 1 ]] || usage; check_deps=true ;;
     --fuzukue-client) ;;
+    --take-a-break)
+        stem=fuzukue-client
+        export FUZUKUE_SHOT_RESEARCH=parallel FUZUKUE_SHOT_BREAK=1
+        export FUZUKUE_HARNESS_LANG=${FUZUKUE_HARNESS_LANG:-en}
+        ;;
+    --development-chat)
+        stem=fuzukue-client
+        export FUZUKUE_HARNESS_LANG=${FUZUKUE_HARNESS_LANG:-en}
+        export FUZUKUE_SHOT_DEVELOPMENT="$FUZUKUE_HARNESS_LANG"
+        ;;
+    --research-desk-groups|--workspace-navigation)
+        stem=fuzukue-client
+        if [[ $1 == --workspace-navigation ]]; then export FUZUKUE_SHOT_NAVIGATION=1; fi
+        export FUZUKUE_SHOT_RESEARCH=parallel FUZUKUE_SHOT_GROUPS=day
+        export FUZUKUE_HARNESS_LANG=${FUZUKUE_HARNESS_LANG:-en}
+        ;;
+    --research-desk-home|--research-desk-book|--research-desk-plan|--research-desk-proof|--research-desk-explore)
+        desk_path=${1#--research-desk-}
+        if [[ $desk_path == plan ]]; then
+            desk_path=book
+            export FUZUKUE_SHOT_PLAN=1
+        fi
+        stem=fuzukue-client
+        ;;
     --fuzukue-client-attachments)
         [[ $# -ge 2 ]] || usage
         attachment_address=$2
@@ -148,6 +177,14 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir -p "$run"/{bin,cache,config,data,fonts,home,link,runtime,state,tmp}
+if [[ ${FUZUKUE_SHOT_NAVIGATION:-} == 1 ]]; then
+    export FUZUKUE_SHOT_NAVIGATION_CONTROL="$run"
+fi
+if [[ -n $desk_path ]]; then
+    export FUZUKUE_SHOT_RESEARCH=1 FUZUKUE_SHOT_DESK_PATH="$desk_path"
+    export FUZUKUE_SHOT_DESK_CONTROL="$run"
+    export FUZUKUE_HARNESS_LANG=${FUZUKUE_HARNESS_LANG:-en}
+fi
 # The configured Toryo test discards /tmp at exit. Keep the synthetic client
 # captures in the shared target so the worker can inspect the printed paths.
 if [[ $restart_fixture == true && $# == 0 && ${CARGO_TARGET_DIR:-} == /build/target ]]; then
@@ -160,6 +197,30 @@ elif [[ ( $stem == fuzukue-client || $research_fixture == true ) && $# == 0 && $
     out=$(mktemp -d "$CARGO_TARGET_DIR/client-shots.XXXXXXXX")
 fi
 if [[ $check_deps == false ]]; then mkdir -p "$out"; fi
+if [[ -n ${FUZUKUE_SHOT_DEVELOPMENT:-} ]]; then
+    # Prepare a checked, offline worker result for deterministic delivery
+    # while the user is typing. Never execute anything from a chat message.
+    sample="$run/Yulang"
+    mkdir -p "$sample/src"
+    cp "$root/tests/shots/fixtures/inner_wins.rs" "$sample/"
+    cat > "$sample/before.rs" <<'RUST'
+pub fn lookup(names: &[&str], key: &str) -> Option<usize> {
+    names.iter().position(|name| *name == key)
+}
+RUST
+    cp "$sample/before.rs" "$sample/src/resolve.rs"
+    rustc --edition 2021 --test "$sample/inner_wins.rs" -o "$sample/test"
+    if "$sample/test" > "$out/resolver-before.log" 2>&1; then
+        echo 'Expected the synthetic shadowing regression to fail before the fix' >&2
+        exit 1
+    fi
+    grep -F 'test inner_wins ... FAILED' "$out/resolver-before.log" >&2
+    sed 's/\.position(/.rposition(/' "$sample/before.rs" > "$sample/src/resolve.rs"
+    rustc --edition 2021 --test "$sample/inner_wins.rs" -o "$sample/test"
+    "$sample/test" > "$out/resolver.log" 2>&1
+    grep -F 'test inner_wins ... ok' "$out/resolver.log" >&2
+    cp "$sample/src/resolve.rs" "$out/resolve.rs"
+fi
 chmod 700 "$run/runtime"
 copy_fixture() {
     local source=$1 destination_root=$2 destination link
@@ -277,7 +338,7 @@ elif [[ $restart_fixture == true ]]; then
 elif [[ $research_fixture == true ]]; then
     bash "$root/scripts/worker-cargo.sh" build --locked --manifest-path "$root/Cargo.toml" \
         -p fuzukue-server -p toryo-core --bins >&2
-    export FUZUKUE_SHOT_RESEARCH="$run/research"
+    export FUZUKUE_SHOT_METHOD_RESEARCH="$run/research"
     setsid python3 -I -B "$root/tests/shots/research-fixture.py" "$client_target/debug" "$run" >"$run/server.log" 2>&1 &
     server=$!
     server_group=-$server
@@ -302,6 +363,9 @@ elif [[ $mode == fuzukue-client ]]; then
         else
             mkdir -p "$run/document"
         fi
+        fixture_documents=$run/document
+    elif [[ -n $desk_path || ${FUZUKUE_SHOT_GROUPS:-} == day ]]; then
+        mkdir "$run/document"
         fixture_documents=$run/document
     elif [[ -z $attachment_address ]]; then
         mkdir -p "$run/document/notes/chapter2" "$run/document/notes/chapter10"
@@ -333,6 +397,9 @@ BROWSER
         notes="$fixture_documents/$FUZUKUE_SHOT_FILES_DIR"
         mkdir -p "$notes/Archive"
         fixture="$root/tests/fixtures/reading-companion/synthetic/note"
+        if [[ ${FUZUKUE_SHOT_SUPPLEMENTS:-} == 1 ]]; then
+            cp "$root/tests/fixtures/paper/glasswing.pdf" "$notes/glasswing.pdf"
+        fi
         cp "$fixture/main.pdf" "$notes/main.pdf"
         cp "$fixture/main.study.json" "$notes/main.study.json"
         cp "$fixture/averages.txt" "$notes/text-averages.txt"
@@ -352,6 +419,10 @@ The north ridge survey is complete.
     fi
     if [[ -n $fixture_documents ]]; then
         git -C "$fixture_documents" init --quiet --template=
+        if [[ $desk_path == home || ${FUZUKUE_SHOT_GROUPS:-} == day ]]; then
+            # A disposable nested repository. The client never probes for .git.
+            git -C "$fixture_documents" init --quiet --template= Yulang
+        fi
     fi
     if [[ $tabs_fixture == false && $editor_fixture == false ]]; then
         python3 - "$run/state/fuzukue-server.json" <<'PYTHON'
@@ -373,7 +444,11 @@ with open(sys.argv[1], "w") as file:
     ]), file)
 PYTHON
     fi
-    env FUZUKUE_SERVER_FIXTURE_ADDRESS=127.0.0.1:0 FUZUKUE_SERVER_FIXTURE_EVENT_INTERVAL_MS=400 \
+    fixture_options=()
+    if [[ $editor_fixture == true && ${FUZUKUE_SHOT_MANUSCRIPT_COMMENTS:-} == 1 ]]; then
+        fixture_options+=(FUZUKUE_SHOT_RESEARCH=1)
+    fi
+    env "${fixture_options[@]}" FUZUKUE_SERVER_FIXTURE_ADDRESS=127.0.0.1:0 FUZUKUE_SERVER_FIXTURE_EVENT_INTERVAL_MS=400 \
         FUZUKUE_SERVER_FIXTURE_DOCUMENTS="$fixture_documents" \
         FUZUKUE_SERVER_FIXTURE_LEGACY_ROOTS="$legacy_fixture_roots" \
         FUZUKUE_SHOT_SAVE_OUTCOME="$run/save-outcome.json" \
@@ -482,13 +557,129 @@ PY
     else
         "${capture[@]}"
     fi
+    if [[ ${FUZUKUE_SHOT_SUPPLEMENTS:-} == 1 ]]; then
+        FUZUKUE_SHOT_SUPPLEMENTS=restart "${capture[@]}"
+    elif [[ ${FUZUKUE_SHOT_GROUPS:-} == day ]]; then
+        FUZUKUE_SHOT_GROUPS=return "${capture[@]}"
+    elif [[ $desk_path == book ]]; then
+        FUZUKUE_SHOT_DESK_MORNING=1 "${capture[@]}"
+        if [[ ${FUZUKUE_SHOT_PLAN:-} == 1 ]]; then
+            FUZUKUE_SHOT_PLAN_REOPEN=1 "${capture[@]}"
+        fi
+    elif [[ $desk_path == home ]]; then
+        FUZUKUE_SHOT_HOME_RESTART=1 "${capture[@]}"
+        FUZUKUE_SHOT_HOME_RESTART=2 "${capture[@]}"
+        FUZUKUE_SHOT_HOME_RESTART=3 "${capture[@]}"
+    elif [[ -n $desk_path ]]; then
+        if [[ $desk_path == proof ]]; then
+            # Restart with the editor post still unacknowledged and list
+            # reads interrupted. The next process must only reconcile it.
+            FUZUKUE_SHOT_DESK_RECONNECT=1 "${capture[@]}"
+        fi
+        # Only the isolated visit time changes. Keep the opaque IDs, cursors,
+        # source and server intact between the two real client processes.
+        python3 - "$run" <<'PY'
+import datetime
+import json
+import pathlib
+import sys
+
+index, = pathlib.Path(sys.argv[1]).glob("**/research-desk/resume-*.json")
+visits = json.loads(index.read_text())
+evening = datetime.datetime.now().replace(hour=18, minute=40, second=0) - datetime.timedelta(days=1)
+for visit in visits:
+    visit["time"] = int(evening.timestamp())
+index.write_text(json.dumps(visits))
+PY
+        touch "$run/morning"
+        FUZUKUE_SHOT_DESK_MORNING=1 "${capture[@]}"
+    elif [[ ${FUZUKUE_SHOT_RESUME:-} == 1 && ${FUZUKUE_SHOT_RESEARCH:-} == 1 && $stem == fuzukue-client && -z $attachment_address ]]; then
+        FUZUKUE_SHOT_RESUME_RESTART=1 "${capture[@]}"
+    fi
+    if [[ $editor_fixture == true && ${FUZUKUE_SHOT_MANUSCRIPT_COMMENTS:-} == 1 ]]; then
+        FUZUKUE_SHOT_QUESTION_RESTART=1 "${capture[@]}"
+    fi
 )
-if [[ $editor_fixture == true && -n ${FUZUKUE_SHOT_TEX_PROFILE:-} ]]; then
+if [[ ${FUZUKUE_SHOT_BREAK:-} == 1 ]]; then
+    for stage in yulang insight; do
+        for variant in light dark narrow-light narrow-dark; do
+            file="$out/break-$stage-$variant.png"
+            [[ -s $file ]] || { echo "Missing $file" >&2; exit 1; }
+        done
+    done
+elif [[ -n ${FUZUKUE_SHOT_DEVELOPMENT:-} ]]; then
+    for stage in ready discussion result continued resumed; do
+        for suffix in '' -narrow; do
+            file="$out/chat-$stage$suffix.png"
+            [[ -s $file ]] || { echo "Missing $file" >&2; exit 1; }
+        done
+    done
+    for variant in light dark narrow-light narrow-dark; do
+        file="$out/chat-break-$variant.png"
+        [[ -s $file ]] || { echo "Missing $file" >&2; exit 1; }
+    done
+elif [[ ${FUZUKUE_SHOT_NAVIGATION:-} == 1 ]]; then
+    # The worker report is scripted. Independently exercise the 18 cases
+    # against the exact disposable files the two client processes opened.
+    CARGO_BUILD_BUILD_DIR="$run/scope-target" cargo test --offline \
+        --manifest-path "$run/document/Yulang/Cargo.toml" --target-dir "$run/scope-target" \
+        --test resolver_tests >&2
+    for stage in before persistent hidden switcher home cold writing evidence-0 evidence-1 source-0 source-1 revise corrected finished; do
+        for suffix in '' -narrow; do
+            file="$out/nav-$stage$suffix.png"
+            [[ -s $file ]] || { echo "Missing $file" >&2; exit 1; }
+        done
+    done
+elif [[ ${FUZUKUE_SHOT_GROUPS:-} == day ]]; then
+    for stage in active updated day return; do
+        for variant in light dark narrow-light narrow-dark narrow-research-light narrow-research-dark; do
+            file="$out/desk-$stage-$variant.png"
+            [[ -s $file ]] || { echo "Missing $file" >&2; exit 1; }
+        done
+    done
+elif [[ $desk_path == book ]]; then
+    if [[ ${FUZUKUE_SHOT_PLAN:-} == 1 ]]; then
+        for variant in brief brief-narrow draft draft-narrow review review-narrow; do
+            file="$out/textbook-$variant.png"
+            [[ -s $file ]] || { echo "Missing $file" >&2; exit 1; }
+        done
+        for variant in day day-narrow return return-narrow preview edit review request send reply todo todo-narrow todo-edit todo-edit-narrow changed; do
+            file="$out/plan-$variant.png"
+            [[ -s $file ]] || { echo "Missing $file" >&2; exit 1; }
+        done
+    fi
+    for stage in day return; do
+        for variant in light dark narrow-light narrow-dark outline first second reference readings; do
+            file="$out/book-$stage-$variant.png"
+            [[ -s $file ]] || { echo "Missing $file" >&2; exit 1; }
+        done
+    done
+elif [[ $desk_path == home ]]; then
+    for stage in empty home projects book; do
+        for variant in light dark narrow-light narrow-dark; do
+            file="$out/desk-$stage-$variant.png"
+            [[ -s $file ]] || { echo "Missing $file" >&2; exit 1; }
+        done
+    done
+elif [[ -n $desk_path ]]; then
+    for stage in entry preview offline working index source morning changed return; do
+        for variant in light dark narrow-light narrow-dark; do
+            file="$out/$desk_path-$stage-$variant.png"
+            [[ -s $file ]] || { echo "Missing $file" >&2; exit 1; }
+        done
+    done
+elif [[ $editor_fixture == true && -n ${FUZUKUE_SHOT_TEX_PROFILE:-} ]]; then
     [[ -s $out/profile.tsv && -s $out/memory.tsv ]] || { echo "Missing TeX profile" >&2; exit 1; }
 elif [[ $editor_fixture == true && -n ${FUZUKUE_SHOT_MATH_AUDIT:-} ]]; then
     [[ -s $out/math.json && -s $out/math.png ]] || { echo "Missing math audit" >&2; exit 1; }
 elif [[ $editor_fixture == true && ${FUZUKUE_SHOT_MANUSCRIPT_COMMENTS:-} == 1 ]]; then
-    for stage in selection draft review narrow stale missing; do
+    for stage in unsaved consent send; do
+        for variant in light dark narrow-light narrow-dark; do
+            file="$out/comment-$stage-$variant.png"
+            [[ -s $file ]] || { echo "Missing $file" >&2; exit 1; }
+        done
+    done
+    for stage in selection draft review narrow stale missing pin-light pin-dark pin-narrow-light pin-narrow-dark linked-light linked-dark linked-narrow-light linked-narrow-dark restart; do
         [[ -s $out/comment-$stage.png ]] || { echo "Missing comment capture $stage" >&2; exit 1; }
     done
 elif [[ $editor_fixture == true && ${FUZUKUE_SHOT_EDITOR_WRAP:-} == 1 ]]; then

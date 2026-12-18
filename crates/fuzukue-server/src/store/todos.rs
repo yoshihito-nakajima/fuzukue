@@ -2,7 +2,7 @@
 use super::Store;
 use anyhow::{Context, Result, ensure};
 use fuzukue_server_protocol::{LiteratureReviewTodo, MAX_LITERATURE_REVIEW_TODOS};
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -19,6 +19,13 @@ pub(crate) struct Todo {
     pub waiting: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub draft_job_ids: Vec<String>,
+}
+
+pub(crate) struct ChatWork {
+    pub items: Vec<TodoWithReports>,
+    pub jobs: Vec<Value>,
+    pub compact_todos: Option<Value>,
+    pub unstarted: Vec<i64>,
 }
 
 pub(crate) struct TodoWithReports {
@@ -244,13 +251,19 @@ impl Store {
     fn work_snapshot(&self, conn: &rusqlite::Connection, thread: &str) -> Result<serde_json::Value> {
         let mut todos = conn.prepare_cached(&format!("{VISIBLE_TODOS}
             SELECT todo.id,todo.text,
-                CASE WHEN {ACTIVE_JOB} THEN 'doing' ELSE todo.state END AS display_state, todo.spec
+                CASE WHEN {ACTIVE_JOB} THEN 'doing' ELSE todo.state END AS display_state, todo.spec, todo.waiting
             FROM visible_todos visible JOIN thread_todos todo ON todo.id = visible.id
             ORDER BY (display_state = 'doing') DESC, todo.id"))?;
-        let todo_rows = todos.query_map([thread], |r| Ok(serde_json::json!({
-            "id":r.get::<_,i64>(0)?, "text":r.get::<_,String>(1)?, "state":r.get::<_,String>(2)?,
-            "spec":r.get::<_,String>(3)?
-        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let todo_rows = todos.query_map([thread], |r| {
+            let mut todo = serde_json::json!({
+                "id":r.get::<_,i64>(0)?, "text":r.get::<_,String>(1)?, "state":r.get::<_,String>(2)?,
+                "spec":r.get::<_,String>(3)?
+            });
+            if r.get::<_,bool>(4)? {
+                todo["waiting"] = true.into();
+            }
+            Ok(todo)
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
         let mut jobs = conn.prepare_cached(&format!(
             "{VISIBLE_TODOS}, visible_jobs AS (
                 SELECT id FROM worker_jobs WHERE thread_id = ?1 AND outcome IS NULL
@@ -408,34 +421,53 @@ impl Store {
     // Avoid reading accumulated evidence and repeating draft queries per row.
     // Link only to an actual handoff, ordered by completion, not submission.
     pub(crate) fn prompt_todos(&self, thread: &str) -> Result<Value> {
-        self.read(|conn| {
-            let mut stmt = conn.prepare_cached(&format!("{VISIBLE_TODOS}
-                SELECT todo.id, todo.text,
-                    CASE WHEN {ACTIVE_JOB} THEN 'doing' ELSE todo.state END,
-                    todo.spec, todo.waiting, todo.evidence IS NOT NULL,
-                    (SELECT link.job_id FROM todo_worker_jobs link JOIN external_events event
-                       ON event.thread_id = todo.thread_id AND event.worker
-                       AND event.event_key = char(0) || 'worker:' || link.job_id
-                     WHERE link.todo_id = todo.id AND link.eligible
-                     ORDER BY event.id DESC LIMIT 1)
-                FROM visible_todos visible JOIN thread_todos todo ON todo.id = visible.id
-                WHERE todo.thread_id = ?1 ORDER BY todo.id"))?;
-            let rows = stmt.query_map([thread], |row| {
-                let mut item = serde_json::json!({
-                    "id":row.get::<_,i64>(0)?, "text":row.get::<_,String>(1)?,
-                    "state":row.get::<_,String>(2)?, "spec":row.get::<_,String>(3)?,
-                    "waiting":row.get::<_,bool>(4)?,
-                });
-                if row.get::<_, bool>(5)? {
-                    item["has_evidence"] = true.into();
-                }
-                if let Some(job) = row.get::<_, Option<String>>(6)? {
-                    item["last_job_id"] = job.into();
-                }
-                Ok(item)
-            })?;
-            Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
-        })
+        self.read(|conn| Self::prompt_todos_in(conn, thread, false).map(|(todos, _)| todos))
+    }
+
+    fn prompt_todos_in(conn: &Connection, thread: &str, can_pick: bool) -> Result<(Value, Vec<i64>)> {
+        let mut stmt = conn.prepare_cached(&format!("{VISIBLE_TODOS}
+            SELECT todo.id, todo.text,
+                CASE WHEN {ACTIVE_JOB} THEN 'doing' ELSE todo.state END,
+                todo.spec, todo.waiting, todo.evidence IS NOT NULL,
+                (SELECT link.job_id FROM todo_worker_jobs link JOIN external_events event
+                   ON event.thread_id = todo.thread_id AND event.worker
+                   AND event.event_key = char(0) || 'worker:' || link.job_id
+                 WHERE link.todo_id = todo.id AND link.eligible
+                 ORDER BY event.id DESC LIMIT 1),
+                CASE WHEN ?2 AND todo.state = 'todo' AND NOT todo.waiting AND todo.evidence IS NULL
+                    AND NOT {ACTIVE_JOB} THEN NOT EXISTS (
+                        SELECT 1 FROM worker_job_drafts draft JOIN worker_jobs job ON job.id = draft.job_id
+                        WHERE job.thread_id = todo.thread_id AND job.outcome IS NULL
+                            AND NOT job.cancelled AND draft.start_origin IS NULL
+                            AND (EXISTS (SELECT 1 FROM json_each(job.spec, '$.closes') WHERE value = todo.id)
+                              OR EXISTS (SELECT 1 FROM json_each(job.spec, '$.refs') WHERE value = todo.id))
+                    ) ELSE 0 END
+            FROM visible_todos visible JOIN thread_todos todo ON todo.id = visible.id
+            WHERE todo.thread_id = ?1 ORDER BY todo.id"))?;
+        let rows = stmt.query_map(params![thread, can_pick], |row| {
+            let mut item = serde_json::json!({
+                "id":row.get::<_,i64>(0)?, "text":row.get::<_,String>(1)?,
+                "state":row.get::<_,String>(2)?, "spec":row.get::<_,String>(3)?,
+                "waiting":row.get::<_,bool>(4)?,
+            });
+            if row.get::<_, bool>(5)? {
+                item["has_evidence"] = true.into();
+            }
+            if let Some(job) = row.get::<_, Option<String>>(6)? {
+                item["last_job_id"] = job.into();
+            }
+            Ok((item, row.get::<_, bool>(7)?))
+        })?;
+        let mut todos = Vec::new();
+        let mut unstarted = Vec::new();
+        for row in rows {
+            let (item, ready) = row?;
+            if ready {
+                unstarted.push(item["id"].as_i64().expect("integer TODO ID"));
+            }
+            todos.push(item);
+        }
+        Ok((Value::Array(todos), unstarted))
     }
 
     pub(crate) fn first_todo_title(&self, thread: &str, ids: &[i64]) -> Result<Option<String>> {
@@ -462,34 +494,71 @@ impl Store {
 
     // Read the links and the displayed evidence together. Use the same order and
     // closing rule as refresh_worker_evidence, including done items still active.
-    pub(crate) fn open_todos_with_reports(&self, thread: &str) -> Result<Option<Vec<TodoWithReports>>> {
+    pub(crate) fn chat_work(&self, thread: &str, can_pick: bool) -> Result<ChatWork> {
         self.read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let conn = &*tx;
             // Small shared reports fit inline. Avoid loading long histories or
             // looking up each draft when the prompt only needs an index.
             let inline = conn.prepare_cached(&format!("{VISIBLE_TODOS}
                 SELECT coalesce(sum(length(CAST(todo.evidence AS BLOB))), 0) BETWEEN 1 AND 8192
                 FROM visible_todos visible JOIN thread_todos todo ON todo.id = visible.id"))?
                 .query_row([thread], |row| row.get::<_, bool>(0))?;
-            if !inline {
-                return Ok(None);
-            }
-            let mut links = conn.prepare(
-                "SELECT link.job_id, link.evidence FROM todo_worker_jobs link
-                 JOIN thread_todos todo ON todo.id = link.todo_id
-                 WHERE link.todo_id = ?1 AND link.eligible AND (link.closes OR todo.state != 'done')
-                 ORDER BY link.rowid",
-            )?;
             let mut items = Vec::new();
-            for todo in Self::list_todos(conn, thread, false, None)? {
-                let reports = if todo.evidence.is_some() {
-                    links.query_map([todo.id], |row| Ok((row.get(0)?, row.get(1)?)))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                } else {
-                    Vec::new()
-                };
-                items.push(TodoWithReports { todo, reports });
-            }
-            Ok(Some(items))
+            let (compact_todos, unstarted) = if inline {
+                let mut links = conn.prepare(
+                    "SELECT link.job_id, link.evidence FROM todo_worker_jobs link
+                     JOIN thread_todos todo ON todo.id = link.todo_id
+                     WHERE link.todo_id = ?1 AND link.eligible AND (link.closes OR todo.state != 'done')
+                     ORDER BY link.rowid",
+                )?;
+                for todo in Self::list_todos(conn, thread, false, None)? {
+                    let reports = if todo.evidence.is_some() {
+                        links.query_map([todo.id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?
+                    } else {
+                        Vec::new()
+                    };
+                    items.push(TodoWithReports { todo, reports });
+                }
+                (None, Vec::new())
+            } else {
+                let (todos, unstarted) = Self::prompt_todos_in(conn, thread, can_pick)?;
+                (Some(todos), unstarted)
+            };
+            // Include jobs without an open TODO (standalone or recently closed).
+            // Use the same state projection as OpenWork. No instructions, file
+            // contents, log text or memory bodies enter this compact snapshot.
+            let mut jobs = conn.prepare_cached(&format!(
+                "SELECT job.id, {state}, json_extract(job.remote, '$.reported_outcome'),
+                    json_extract(job.remote, '$.integration.status'),
+                    json_extract(job.remote, '$.integration.worker_tests'),
+                    (SELECT json_group_array(todo_id) FROM (
+                        SELECT todo_id FROM todo_worker_jobs
+                        WHERE job_id = job.id AND eligible ORDER BY todo_id LIMIT 8
+                    ))
+                 FROM worker_jobs job LEFT JOIN worker_job_drafts draft ON draft.job_id = job.id
+                 WHERE job.thread_id = ?1
+                 ORDER BY (job.outcome IS NULL) DESC, job.rowid DESC LIMIT 8",
+                state = super::jobs::JOB_STATE,
+            ))?;
+            let jobs = jobs.query_map([thread], |row| {
+                let mut item = serde_json::json!({
+                    "job_id":row.get::<_, String>(0)?, "state":row.get::<_, String>(1)?,
+                });
+                for (column, name) in [(2, "reported_outcome"), (3, "integration"), (4, "worker_tests")] {
+                    if let Ok(value) = row.get::<_, String>(column) {
+                        item[name] = value.into();
+                    }
+                }
+                let ids: Vec<i64> = serde_json::from_str(&row.get::<_, String>(5)?)
+                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e)))?;
+                if !ids.is_empty() {
+                    item["todo_ids"] = serde_json::json!(ids);
+                }
+                Ok(item)
+            })?.collect::<rusqlite::Result<_>>()?;
+            Ok(ChatWork { items, jobs, compact_todos, unstarted })
         })
     }
 
@@ -673,16 +742,18 @@ fn invalidate_drafts(tx: &Transaction<'_>, thread: &str, id: i64) -> Result<()> 
     Ok(())
 }
 
-pub(super) fn validate_draft(tx: &Transaction<'_>, thread: &str, spec: &str) -> Result<()> {
+// A direct request can cite related history via refs. Drafts also depend
+// on their referenced TODOs remaining open until the explicit start.
+pub(super) fn validate_targets(tx: &Transaction<'_>, thread: &str, spec: &str, include_refs: bool) -> Result<()> {
     let mut stmt = tx.prepare(
         "WITH targets(id) AS (
              SELECT value FROM json_each(?2, '$.closes')
-             UNION SELECT value FROM json_each(?2, '$.refs')
+             UNION SELECT value FROM json_each(?2, '$.refs') WHERE ?3
          )
          SELECT targets.id, todo.state, todo.waiting FROM targets
          LEFT JOIN thread_todos todo ON todo.id = targets.id AND todo.thread_id = ?1",
     )?;
-    let mut rows = stmt.query(params![thread, spec])?;
+    let mut rows = stmt.query(params![thread, spec, include_refs])?;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
         let state = row.get::<_, Option<String>>(1)?.with_context(|| format!("Unknown TODO {id} in this thread"))?;

@@ -21,6 +21,7 @@ use fuzukue_server_protocol::{
 #[serde(tag = "op", rename_all = "snake_case")]
 enum CaptureRequest {
     FixtureExpireEditorTab { tab: fuzukue_server_protocol::EditorTab },
+    FixtureFinishDevelopment { thread_id: String },
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -173,9 +174,44 @@ fn handle(s: &mut State, q: Q) -> R {
             let linked = s.threads.iter().find(|t| t.id == thread_id).is_some_and(|t|
                 t.events.iter().any(|e| matches!(&e.body, E::ResultLinked { result_id: id, .. } if id == &result_id))
             );
-            if linked && result_id == "fixture-result" {
+            if linked && (result_id == "fixture-result" || std::env::var_os("FUZUKUE_SHOT_RESEARCH").is_some()) {
+                if let Some(t) = s.threads.iter().find(|t| t.id == thread_id) {
+                    for event in &t.events {
+                        if let E::Progress { worker_report: Some(fuzukue_server_protocol::WorkerReport::Outcome {
+                            job_id, summary, evidence, outcome, ..
+                        }), .. } = &event.body {
+                            if job_id != &result_id || !evidence.iter().any(|e| e.kind == "brief_sha256") {
+                                continue;
+                            }
+                            let digest = &evidence[0].id;
+                            let instruction = t.events.iter().find_map(|e| match &e.body {
+                                E::UserMessage { text, .. } if text.ends_with(digest) => Some(text),
+                                _ => None,
+                            });
+                            return R::Result { result: serde_json::json!({
+                                "requested":{"workspace":"guide", "permissions":{"mode":"ReadOnly","allow_network":false},
+                                    "instruction":serde_json::json!({"command":instruction}).to_string()},
+                                "outcome":"no_change", "job":{"job":digest, "end":{"Exit":0},
+                                    "worker_reports":{"outcome":{"outcome":outcome,"summary":summary,"evidence":evidence}}}
+                            }) };
+                        }
+                    }
+                }
+                let content = if std::env::var_os("FUZUKUE_SHOT_DESK_PATH").is_some()
+                    || std::env::var("FUZUKUE_SHOT_RESEARCH").as_deref() == Ok("parallel") {
+                    s.threads.iter().find(|t| t.id == thread_id).and_then(|t|
+                        t.events.iter().find_map(|e| match &e.body {
+                            E::Progress { worker_report: Some(fuzukue_server_protocol::WorkerReport::Outcome {
+                                job_id, summary, ..
+                            }), .. } if job_id == &result_id => Some(summary.as_str()),
+                            _ => None,
+                        })
+                    )
+                } else {
+                    Some("Fixture result content")
+                };
                 R::Result {
-                    result: serde_json::json!({"content": "Fixture result content"}),
+                    result: serde_json::json!({"content": content}),
                 }
             } else {
                 error("not_found", "Result not found")
@@ -270,12 +306,18 @@ fn handle(s: &mut State, q: Q) -> R {
         },
         Q::Hello { offer } => {
             let mut local = Hello::local(&[
-                negotiation::CONVERSATION_MODEL_CHOICES, negotiation::ROLE_MODEL_SETTINGS,
+                negotiation::PDF_BATCH, negotiation::CONVERSATION_MODEL_CHOICES, negotiation::ROLE_MODEL_SETTINGS,
                 negotiation::CHAT_DEFAULTS, negotiation::TORYO_WORKSPACE_SLOTS,
                 negotiation::UNLIMITED_JOB_CONCURRENCY, negotiation::LARGE_DOCUMENTS,
             ]);
             if std::env::var_os("FUZUKUE_SHOT_CITATIONS").is_some() {
                 local.capabilities.extend([negotiation::CITATIONS.to_owned(), negotiation::CITATION_LOCATIONS.to_owned(), negotiation::CITATION_LITERATURE.to_owned()]);
+            }
+            if std::env::var_os("FUZUKUE_SHOT_RESEARCH").is_some() {
+                local.capabilities.push(negotiation::RESEARCH_DESK.to_owned());
+                local.capabilities.push(negotiation::BREAK_CHAT.to_owned());
+                local.capabilities.push(negotiation::PLAN_DISPATCH.to_owned());
+                local.capabilities.push(negotiation::RESEARCH_OVERVIEW.to_owned());
             }
             match local.negotiate(&offer) {
                 Some(ack) => R::HelloAck { ack },
@@ -578,6 +620,16 @@ fn client(
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     while reader.read_line(&mut line)? != 0 {
+        if let Ok(CaptureRequest::FixtureFinishDevelopment { thread_id }) = serde_json::from_str(&line) {
+            let language = std::env::var("FUZUKUE_SHOT_DEVELOPMENT").map_err(io::Error::other)?;
+            let mut s = state.lock().unwrap();
+            let thread = tabs.development_finish(&language, &thread_id).map_err(io::Error::other)?;
+            let current = s.threads.iter_mut().find(|t| t.id == thread_id)
+                .ok_or_else(|| io::Error::other("Missing development thread"))?;
+            *current = thread.clone();
+            persist(&path, &s)?;
+            return send(&mut stream, &R::Thread { thread });
+        }
         if let Ok(CaptureRequest::FixtureExpireEditorTab { tab }) = serde_json::from_str(&line) {
             send(&mut stream, &tabs.expire_for_capture(tab).map_err(io::Error::other)?)?;
             line.clear();
@@ -609,6 +661,12 @@ fn client(
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => return Err(err),
                 }
+            }
+        }
+        if let Q::WatchOpenWork { thread_id } = &q {
+            if std::env::var_os("FUZUKUE_SHOT_PLAN").is_some() {
+                let work = tabs.open_work_fixture(thread_id.clone()).map_err(io::Error::other)?;
+                return send(&mut stream, &work);
             }
         }
         if let Some(response) = tabs.dispatch(&q).map_err(io::Error::other)? {
@@ -648,6 +706,19 @@ fn client(
         if let Q::WatchEditorTabOpenWork { tab, thread_id } = &q {
             if !tabs.has_thread(tab, thread_id).map_err(io::Error::other)? {
                 return send(&mut stream, &error("tab_closed", "The editor view is no longer available"));
+            }
+            if std::env::var_os("FUZUKUE_SHOT_DEVELOPMENT").is_some() {
+                let mut previous = None;
+                while tabs.has_thread(tab, thread_id).map_err(io::Error::other)? {
+                    let work = tabs.open_work_fixture(thread_id.clone()).map_err(io::Error::other)?;
+                    let encoded = serde_json::to_string(&work)?;
+                    if previous.as_ref() != Some(&encoded) {
+                        send(&mut stream, &work)?;
+                        previous = Some(encoded);
+                    }
+                    if subscriber_closed(&mut stream, Duration::from_millis(100))? { break; }
+                }
+                return Ok(());
             }
             let mut previous = None;
             while tabs.has_thread(tab, thread_id).map_err(io::Error::other)?
@@ -728,7 +799,72 @@ fn client(
         let mut s = state.lock().unwrap();
         let mut next = s.clone();
         let creating = matches!(q, Q::CreateThread { .. });
-        let response = if chat_shot && matches!(q, Q::PostMessage { .. } | Q::Cancel { .. }) {
+        // Stop the editor's first handoff before admission. A read can
+        // confirm the question exists, but only another click may post it.
+        static INTERRUPTED_POST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if std::env::var_os("FUZUKUE_SHOT_MANUSCRIPT_COMMENTS").is_some()
+            && matches!(&q, Q::ResearchDesk {
+                action: fuzukue_server_protocol::research_desk::ResearchAction::Post { .. }, ..
+            })
+            && !INTERRUPTED_POST.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        // Drop the first handoff receipt after committing its worker. The
+        // capture must recover it by reading the linked user message alone.
+        static LOST_PLAN_RECEIPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        // Exercise both sides of the admission boundary with the real outbox.
+        static BREAK_ATTEMPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let drop_break_receipt = if std::env::var_os("FUZUKUE_SHOT_BREAK").is_some() && matches!(&q,
+            Q::ResearchDesk { action: fuzukue_server_protocol::research_desk::ResearchAction::TakeBreak { .. }, .. })
+        {
+            match BREAK_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                0 => return Ok(()),
+                1 => true,
+                _ => false,
+            }
+        } else { false };
+        let drop_plan_receipt = matches!(&q, Q::ResearchDesk {
+            action: fuzukue_server_protocol::research_desk::ResearchAction::DispatchStep { .. }, ..
+        }) && !LOST_PLAN_RECEIPT.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let drop_receipt = matches!(&q, Q::ResearchDesk {
+            action: fuzukue_server_protocol::research_desk::ResearchAction::Post { .. }, ..
+        }) && next.threads.iter().all(|t| t.events.is_empty());
+        let response = if let (Ok(language), Q::PostMessage { thread_id, client_request_id, text, .. }) =
+            (std::env::var("FUZUKUE_SHOT_DEVELOPMENT"), &q)
+        {
+            let (response, thread) = tabs.development_post(&language, thread_id, client_request_id, text)
+                .map_err(io::Error::other)?;
+            if let Some(current) = next.threads.iter_mut().find(|t| &t.id == thread_id) {
+                *current = thread;
+            }
+            response
+        } else if let Q::ResearchOverview { after, through } = q {
+            if std::env::var_os("FUZUKUE_SHOT_RESEARCH").is_none() {
+                error("unsupported_capability", "Research fixture disabled")
+            } else {
+                tabs.overview_fixture(after, through).map_err(io::Error::other)?
+            }
+        } else if let Q::ResearchDesk { thread_id, action } = q {
+            if std::env::var_os("FUZUKUE_SHOT_RESEARCH").is_none() {
+                error("unsupported_capability", "Research fixture disabled")
+            } else if matches!(action, fuzukue_server_protocol::research_desk::ResearchAction::List { .. })
+                && std::env::var_os("FUZUKUE_SHOT_DESK_CONTROL")
+                    .is_some_and(|root| std::path::Path::new(&root).join("offline").exists())
+            {
+                // Keep dropping refreshes after the lost post receipt until
+                // the headless client has observed the disconnected state.
+                return Ok(());
+            } else {
+                let (response, thread) = tabs.research_fixture(thread_id, action).map_err(io::Error::other)?;
+                if let Some(thread) = thread {
+                    if let Some(existing) = next.threads.iter_mut().find(|t| t.id == thread.id) {
+                        *existing = thread;
+                    }
+                }
+                response
+            }
+        } else if chat_shot && matches!(q, Q::PostMessage { .. } | Q::Cancel { .. }) {
             let (response, thread) = tabs.chat_followup(q).map_err(io::Error::other)?;
             if let Some(thread) = thread {
                 let current = next.threads.iter_mut().find(|t| t.id == thread.id)
@@ -761,6 +897,9 @@ fn client(
         if creating {
             if let R::Thread { thread } = &response {
                 tabs.sync_thread(thread).map_err(io::Error::other)?;
+                if std::env::var_os("FUZUKUE_SHOT_PLAN").is_some() {
+                    tabs.seed_chat_todo(&thread.id).map_err(io::Error::other)?;
+                }
             }
         }
         if let R::ExternalEventAccepted { thread_id } = &response {
@@ -775,6 +914,24 @@ fn client(
                 continue;
             }
             *s = next;
+        }
+        // The manuscript fixture also loses the first save receipt. A
+        // retry must use the original ID, even across a client restart.
+        static LOST_SAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if std::env::var_os("FUZUKUE_SHOT_MANUSCRIPT_COMMENTS").is_some()
+            && matches!(response, R::ResearchQuestionSaved { .. })
+            && !LOST_SAVE.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        if (drop_plan_receipt || drop_break_receipt) && matches!(response, R::Accepted { .. }) {
+            return Ok(());
+        }
+        if drop_receipt && matches!(response, R::Accepted { .. }) {
+            if let Some(root) = std::env::var_os("FUZUKUE_SHOT_DESK_CONTROL") {
+                std::fs::write(std::path::Path::new(&root).join("offline"), "")?;
+            }
+            return Ok(());
         }
         send(&mut stream, &response)?;
         line.clear();

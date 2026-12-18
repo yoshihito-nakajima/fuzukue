@@ -69,7 +69,7 @@ struct Literals {
     strings: BTreeSet<String>,
     translation_keys: BTreeSet<String>,
     skip_tests: bool,
-    skip_inline_fixtures: bool,
+    skip_fixture_functions: bool,
 }
 
 impl Literals {
@@ -106,10 +106,10 @@ impl<'ast> Visit<'ast> for Literals {
 
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
 
+    // Standalone test functions also occur outside inline #[cfg(test)]
+    // modules, including in files loaded through a test-only mod declaration.
     fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
-        // Localized examples in inline tests exercise real catalog entries.
-        // Only the UI source scan should exclude their Japanese fixture text.
-        if !self.skip_inline_fixtures || !function.attrs.iter().any(|a| a.path().is_ident("test")) {
+        if !self.skip_fixture_functions || !function.attrs.iter().any(|a| a.path().is_ident("test")) {
             syn::visit::visit_item_fn(self, function);
         }
     }
@@ -412,12 +412,18 @@ fn ui_source_has_no_new_japanese_literals() {
                 | "shot.rs" // Japanese fixture text for headless scenarios.
                 | "client/shot.rs" // Japanese IME fixture for fuzukue-client.
                 | "client/shot/editor.rs" // Japanese document fixture and edits.
+                | "client/shot/editor/comments.rs" // Manuscript selections and IME input.
+                | "client/shot/editor/wrapped.rs" // Wrapped Japanese paragraphs.
+                | "client/shot/editor/math_audit.rs" // Synthetic edits.
+                | "client/shot/research.rs" // Synthetic questions, notes, Method and Writing fixtures.
+                | "client/shot/sources.rs" // Repeated multibyte TeX passage.
+                | "client/shot/chat_links.rs" // Japanese link and file samples.
+                | "client/shot/scenarios.rs" // Multilingual message bodies.
                 | "client/shot/chat_markdown.rs" // Japanese Markdown composer fixture.
                 | "client/shot/chat_diagrams.rs" // Japanese chat and inline diagram fixture.
                 | "client/shot/compaction.rs" // Japanese conversation, TODO and draft fixture.
                 | "client/shot/chat_followup.rs" // Synthetic Japanese steering and follow-up messages.
                 | "client/shot/literature.rs" // Synthetic corpus titles and paths.
-                | "client/shot/research.rs" // Synthetic Method and Writing fixtures.
                 | "client/literature/transport_tests.rs" // Unicode file path fixtures.
                 | "client/shot/followups.rs" // Japanese desk follow-up and activity fixture.
                 | "client/rich_document/shot.rs" // Japanese document fixture expectations.
@@ -431,7 +437,9 @@ fn ui_source_has_no_new_japanese_literals() {
         }
         let mut literals = Literals {
             skip_tests: true,
-            skip_inline_fixtures: true,
+            // Only exclude fixture data from the Japanese UI copy check.
+            // Standalone tests still exercise keys in the catalog audit.
+            skip_fixture_functions: true,
             ..Default::default()
         };
         literals.visit_file(&syn::parse_file(&fs::read_to_string(&path).unwrap()).unwrap());
@@ -447,6 +455,10 @@ fn ui_source_has_no_new_japanese_literals() {
                 | ("client/shot/arrows.rs", "あ") // IME preedit fixture.
                 | ("client/shot/chat_links.rs", "[図 1.png](file://{path}/%E5%9B%B3%201.png)") // Multibyte filename fixture.
                 | ("client/shot/files.rs", "架空の観測記録  ·  Field notes") // Synthetic multilingual deck title.
+                | ("client/document_dock/native.rs", "庭園の朝を比べたい。" | "夜明けには霧が出て、昼には屋根が乾いていたよ。" | "昼の記録も見比べたい") // Synthetic chat.
+                | ("client/rich_document/study/document_modes/selection_context.rs", "a庭と霧") // UTF-8 selection fixture.
+                | ("client/files_tab/slide_editor/tests.rs", "教材/潮位 1.slides.json") // Multibyte path fixture.
+                | ("client/files_tab/slide_editor/evidence.rs", "実習問題 · Practice" | "書誌のみ。本文・図版は収録不可。" | "観測地点 {n} の水位は？ · What was the water level at station {n}?") // Synthetic lesson.
                 | ("client/shot/tabs.rs", "# Generated draft\n\n猫のメモ\n") // Multibyte edit fixture.
                 | ("thread_info.rs", "情報欄からの見直し依頼") // Planner input.
                 | ("math/glyphs.rs", "KaTeX フォントを登録できない: {error:#}") // Diagnostic log.

@@ -8,14 +8,82 @@ const INLINE_SPEC_BYTES: usize = 1024;
 const BACKLOG_SPEC_BYTES: usize = 3 * INLINE_SPEC_BYTES;
 const SHORT_SPEC_BYTES: usize = 96;
 
-pub(super) fn add_open_todos(input: &mut Value, store: &Store, thread: &str) -> Result<()> {
+/// A pasted report can name other workspaces. Only unquoted user prose
+/// opts into their additional memory scopes.
+pub(super) fn workspace_mentions(message: &str) -> String {
+    message
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('>'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase()
+}
+
+/// The scope list is resolved from the user's request before any progress
+/// labels are read. A TODO that names another workspace cannot expand access.
+pub(crate) fn add_chat_context(
+    input: &mut Value,
+    store: &Store,
+    thread: &str,
+    scopes: &[String],
+    message: &str,
+) -> Result<()> {
+    add_open_todos(input, store, thread)?;
+    let mut query = message.to_owned();
+    if input["request_source"] == "user" {
+        // Short remarks ("I finally got it!") often omit the project name.
+        // Rank the usual scoped index with existing labels, never raw job output.
+        if let Some(title) = input["thread_title"].as_str() {
+            query.push(' ');
+            query.push_str(title);
+        }
+        for label in input["open_todos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|todo| todo["state"] == "doing")
+            .filter_map(|todo| todo["text"].as_str())
+            .take(3)
+        {
+            query.push(' ');
+            query.extend(label.chars().take(100));
+        }
+    }
+    input["memory_index"] = serde_json::to_value(store.memory_index(scopes, &query)?)?;
+    compact(input);
+    Ok(())
+}
+
+pub(crate) fn add_open_todos(input: &mut Value, store: &Store, thread: &str) -> Result<()> {
+    if let Some(title) = store.manual_thread_title(thread)? {
+        input["thread_title"] = Value::String(title);
+    }
+    // The server can filter mechanical blockers. Only the desk can judge
+    // intent and scope from the conversation. This never starts a job.
+    let completion = &input["worker_event"];
+    let can_pick = input["request_source"] == "user"
+        || (input["request_source"] == "worker_event"
+            && completion["status"] == "completed"
+            && matches!(
+                completion["worker_outcome"].as_str(),
+                Some("succeeded" | "no_change")
+            ));
     let mut todos = Vec::new();
     let mut job_reports = Map::new();
-    let Some(items) = store.open_todos_with_reports(thread)? else {
-        input["open_todos"] = store.prompt_todos(thread)?;
-        return Ok(());
-    };
-    for item in items {
+    let work = store.chat_work(thread, can_pick)?;
+    let mut unstarted = work.unstarted;
+    if !work.jobs.is_empty() {
+        input["recent_jobs"] = Value::Array(work.jobs);
+    }
+    for item in work.items {
+        if can_pick
+            && item.todo.state == "todo"
+            && !item.todo.waiting
+            && item.todo.draft_job_ids.is_empty()
+            && item.todo.evidence.is_none()
+        {
+            unstarted.push(item.todo.id);
+        }
         let mut row = serde_json::to_value(&item.todo)?;
         // Manual notes, imported history and frozen completions may differ from
         // the current links. Never infer job IDs from free-form report text.
@@ -36,7 +104,10 @@ pub(super) fn add_open_todos(input: &mut Value, store: &Store, thread: &str) -> 
         }
         todos.push(row);
     }
-    input["open_todos"] = Value::Array(todos);
+    if !unstarted.is_empty() {
+        input["unstarted_todo_ids"] = json!(unstarted);
+    }
+    input["open_todos"] = work.compact_todos.unwrap_or(Value::Array(todos));
     if !job_reports.is_empty() {
         let notice = &input["worker_event"];
         for event in std::iter::once(notice).chain(notice["also_completed"].as_array().into_iter().flatten()) {
@@ -910,6 +981,178 @@ mod tests {
         compact(&mut new);
         assert_eq!(expand(new.clone()), old);
         assert_eq!(new, old);
+    }
+
+    #[test]
+    fn ordinary_chat_ranks_scoped_plans_but_reports_current_work() -> Result<()> {
+        use fuzukue_server_protocol::EventBody;
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("db"))?;
+        let a = store.create("Yulang")?.id;
+        let b = store.create("mm-CLT")?.id;
+        let remember = |scope: &str, title: &str| -> Result<()> {
+            store.memory_save(serde_json::from_value(json!({
+                "scope":scope,"title":title,"body":"old private plan body"
+            }))?)?;
+            Ok(())
+        };
+        remember(
+            "workspace:dev",
+            "Yulang lookup plan · previously thought verified",
+        )?;
+        remember("workspace:dev", "Other project")?;
+        remember("workspace:paper", "mm-CLT private plan")?;
+        let mentions = workspace_mentions("I did it!\n\n> Fix in paper · Running\n  > dev");
+        assert!(!mentions.contains("paper") && !mentions.contains("dev"));
+        assert!(workspace_mentions("Now fix it in PAPER").contains("paper"));
+        store.admit(&a, "one", "Check lookup")?;
+        let task = store.todo_add(&a, "Test Yulang lookup before paper")?;
+        let (job, _) = store.delegate(
+            &a,
+            "dev",
+            &json!({
+                "instruction":"Do not copy raw instructions","closes":[task]
+            }),
+            2,
+        )?;
+        let worker = store.active_workers()?.pop().unwrap();
+        store.checkpoint_worker(&worker, Some(r#"{"started":true}"#), &[])?;
+        let view = |thread: &str, scope: &str| -> Result<Value> {
+            let mut input = json!({"request_source":"user"});
+            add_chat_context(
+                &mut input,
+                &store,
+                thread,
+                &["global".into(), scope.into()],
+                "I did it!",
+            )?;
+            Ok(input)
+        };
+        let current = view(&a, "workspace:dev")?;
+        assert_eq!(
+            current["memory_index"]["items"][0]["title"],
+            "Yulang lookup plan · previously thought verified"
+        );
+        assert_eq!(current["open_todos"][0]["state"], "doing");
+        assert_eq!(
+            current["recent_jobs"][0],
+            json!({"job_id":job,"state":"running","todo_ids":[task]})
+        );
+        for private in ["mm-CLT", "private plan body", "raw instructions"] {
+            assert!(!current.to_string().contains(private));
+        }
+        let paper = view(&b, "workspace:paper")?;
+        assert!(!paper.to_string().contains("Yulang") && paper.get("recent_jobs").is_none());
+        assert_eq!(paper["open_todos"], json!([]));
+        let turn = store.active_turn(&a)?.unwrap();
+        store.checkpoint(
+            &turn,
+            None,
+            None,
+            &[EventBody::TurnFinished {
+                outcome: "completed".into(),
+            }],
+        )?;
+        assert_eq!(store.active_workers()?.len(), 1);
+        store.checkpoint_worker(&worker, Some(r#"{"reported_outcome":"succeeded","integration":{"status":"pending","worker_tests":"passed"}}"#), &[])?;
+        let pending = view(&a, "workspace:dev")?;
+        assert_eq!(pending["recent_jobs"][0]["integration"], "pending");
+        assert_eq!(pending["recent_jobs"][0]["worker_tests"], "passed");
+        store.checkpoint_worker(&worker, Some(r#"{"reported_outcome":"succeeded","integration":{"status":"stopped","worker_tests":"passed"}}"#), &[])?;
+        store.finish_worker(&worker, "completed", "Regression passed", None, None, None)?;
+        let after = view(&a, "workspace:dev")?;
+        assert_eq!(after["recent_jobs"][0]["state"], "completed");
+        assert_eq!(after["recent_jobs"][0]["integration"], "stopped");
+        assert_eq!(after["recent_jobs"][0]["worker_tests"], "passed");
+        Ok(())
+    }
+
+    #[test]
+    fn development_chat_reuses_thread_work_and_rechecks_before_start() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let store = Store::open(&path)?;
+        let thread = store.create("Yulang development")?.id;
+        let other = store.create("Coffee break")?.id;
+        store.admit(&thread, "request", "Add a regression and check the docs")?;
+        let waiting = store.todo_add(&thread, "Choose binding rules")?;
+        store.todo_spec(&thread, waiting, "Pending decision", true)?;
+        let ready = store.todo_add(&thread, "Add a regression")?;
+        store.todo_spec(&thread, ready, "Use the synthetic example", false)?;
+        let docs = store.todo_add(&thread, "Check docs")?;
+        let draft = store.todo_add(&thread, "Compare backends")?;
+        store.delegate_with_start(&thread, "p", &json!({"closes":[draft]}), 5, false, None)?;
+        let cancelled = store.todo_add(&thread, "Do not retry")?;
+        store.delegate(&thread, "p", &json!({"closes":[cancelled]}), 5)?;
+        let job = store.active_workers()?.pop().unwrap();
+        store.finish_worker(&job, "cancelled", "Paused by user", None, None, None)?;
+        let busy = store.todo_add(&thread, "Verify scope")?;
+        store.delegate(&thread, "p", &json!({"refs":[busy]}), 5)?;
+        let done = store.todo_add(&thread, "Already checked")?;
+        store.todo_state(&thread, done, "done", Some("Verified"))?;
+        drop(store);
+
+        let store = Store::open(&path)?;
+        let mut input = json!({"request_source":"user"});
+        add_open_todos(&mut input, &store, &thread)?;
+        assert_eq!(input["unstarted_todo_ids"], json!([ready, docs]));
+        assert_eq!(input["open_todos"][1]["spec"], "Use the synthetic example");
+        let mut separate = json!({"request_source":"user"});
+        add_open_todos(&mut separate, &store, &other)?;
+        assert_eq!(separate["thread_title"], "Coffee break");
+        assert_eq!(separate["open_todos"], json!([]));
+        assert!(separate.get("unstarted_todo_ids").is_none());
+
+        // A decision or manual completion can race the desk's snapshot.
+        let spec = json!({"instruction":"Verify", "closes":[ready], "allow_duplicate":true});
+        store.todo_spec(&thread, ready, "Use the synthetic example", true)?;
+        assert!(store
+            .delegate(&thread, "p", &spec, 5)
+            .unwrap_err()
+            .to_string()
+            .contains("waiting"));
+        store.todo_state(&thread, ready, "done", Some("Checked offline"))?;
+        assert!(store
+            .delegate(&thread, "p", &spec, 5)
+            .unwrap_err()
+            .to_string()
+            .contains("done"));
+        let another = json!({"closes":[docs],"refs":[ready]});
+        assert!(store.delegate(&thread, "p", &another, 5).unwrap_err().to_string().contains("waiting"));
+        store.todo_spec(&thread, ready, "Checked offline", false)?;
+        store.delegate(&thread, "p", &another, 5)?;
+        let items = store.todo_list(&thread, false)?;
+        assert_eq!(items.iter().find(|t| t.id == docs).unwrap().state, "doing");
+        assert_eq!(store.active_workers()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn only_confirmed_completions_surface_more_work_on_automatic_turns() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(&dir.path().join("db"))?;
+        let thread = store.create("Dev")?.id;
+        let todo = store.todo_add(&thread, "Check test output")?;
+        for (source, status, outcome, suggest) in [
+            ("external_event", "completed", "succeeded", false),
+            ("scheduled", "completed", "succeeded", false),
+            ("worker_event", "cancelled", "succeeded", false),
+            ("worker_event", "completed", "unreported", false),
+            ("worker_event", "completed", "failed", false),
+            ("worker_event", "prompt_overdue", "succeeded", false),
+            ("worker_event", "completed", "succeeded", true),
+            ("worker_event", "completed", "no_change", true),
+        ] {
+            let mut input = json!({"request_source":source,
+                "worker_event":{"status":status,"worker_outcome":outcome}});
+            add_open_todos(&mut input, &store, &thread)?;
+            assert_eq!(
+                input["unstarted_todo_ids"],
+                if suggest { json!([todo]) } else { Value::Null }
+            );
+        }
+        assert!(store.active_workers()?.is_empty());
+        Ok(())
     }
 
     #[test]

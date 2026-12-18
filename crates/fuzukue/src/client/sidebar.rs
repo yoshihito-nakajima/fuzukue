@@ -16,7 +16,7 @@ use gpui_kit::{
     },
     canvas, div, fill,
     prelude::*,
-    px, relative, Anchor, AnyElement, Context, CursorStyle, ElementId, Entity, Focusable as _, HitboxBehavior,
+    px, Anchor, AnyElement, Context, CursorStyle, ElementId, Entity, Focusable as _, HitboxBehavior,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, StyleRefinement,
     TouchDragEvent, TouchPhase, Window,
 };
@@ -324,7 +324,7 @@ struct SearchResult {
     path: Option<String>,
 }
 
-fn icon_for(target: &EditorTabTarget) -> &'static [u8] {
+pub(super) fn icon_for(target: &EditorTabTarget) -> &'static [u8] {
     match target {
         EditorTabTarget::Conversation { .. } => CHAT,
         EditorTabTarget::Memo { .. } => PAPER,
@@ -367,7 +367,8 @@ fn tab_menu_item(id: &'static str, label: &'static str, name: &str) -> Button {
 }
 
 fn tab_content(
-    index: impl std::fmt::Display, label: String, data: &'static [u8], foreground: gpui_kit::Hsla,
+    index: impl std::fmt::Display, label: String, detail: Option<String>,
+    data: &'static [u8], foreground: gpui_kit::Hsla,
 ) -> impl IntoElement {
     h_flex()
         .id(format!("tab-content-{index}"))
@@ -382,13 +383,15 @@ fn tab_content(
                     .text_color(foreground.opacity(0.7))),
         )
         .child(
-            div().id(format!("tab-title-{index}"))
+            v_flex()
                 .flex_1()
                 .min_w_0()
-                .line_height(relative(1.5))
-                .truncate()
+                .line_height(px(19.))
                 .text_left()
-                .child(label),
+                .child(div().id(format!("tab-title-{index}")).truncate().child(label))
+                .when_some(detail, |col, hint| col.child(
+                    div().truncate().text_xs().text_color(foreground.opacity(0.8)).child(hint)
+                )),
         )
 }
 
@@ -604,6 +607,17 @@ impl Client {
     }
 
     pub(super) fn sidebar(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep the desk's distinguishing numbers on clipped chat tabs. Rename
+        // still starts with the original title, and activation uses the target.
+        let chats = (self.research.open && self.tabs.iter().any(|tab| {
+            matches!(tab.opening.target, EditorTabTarget::Conversation { .. })
+        })).then(|| self.desk_chats());
+        // Resolve ambiguous filenames once without changing row heights or order.
+        let mut names = std::collections::HashSet::new();
+        let duplicates: std::collections::HashSet<_> = self.tabs.iter()
+            .filter_map(|t| t.document.as_ref().map(|d| d.display_name.as_str()))
+            .filter(|&name| !names.insert(name))
+            .collect();
         v_flex()
             .id("open-tabs")
             .w(width)
@@ -615,7 +629,19 @@ impl Client {
             .children(
                 [true, false].into_iter().flat_map(|pinned| {
                     self.tabs.iter().enumerate().filter(move |(_, tab)| tab.pinned == pinned)
-                }).map(|(index, tab)| self.sidebar_tab(index, tab, cx)),
+                }).map(|(index, tab)| {
+                    let label = match &tab.opening.target {
+                        EditorTabTarget::Conversation { thread_id } => {
+                            chats.as_ref().and_then(|labels| labels.get(thread_id)).cloned()
+                        }
+                        EditorTabTarget::Document { .. } if tab.document.as_ref()
+                            .is_some_and(|d| duplicates.contains(d.display_name.as_str())) => {
+                            Some(self.contextual_tab_label(tab, cx))
+                        }
+                        _ => None,
+                    };
+                    self.sidebar_tab(index, tab, label, cx)
+                }),
             )
             .children(self.reading_tab.as_ref().map(|_| {
                 let active = self.reading_active && self.files_panes.active.is_none() && !self.sidebar_search.visible;
@@ -638,6 +664,30 @@ impl Client {
                             cx.notify();
                         })))
             }))
+            .when(self.research.open, |tabs| {
+                let theme = cx.theme();
+                let selected = self.research.active && !self.sidebar_search.visible;
+                let fg = if selected { theme.sidebar_accent_foreground } else { theme.sidebar_foreground };
+                let label = self.locale.text("research-title");
+                let mut args = fuzukue_i18n::FluentArgs::new();
+                args.set("title", label);
+                let close = self.locale.format("fuzukue-client-close-tab", &args);
+                tabs.child(h_flex().w_full().flex_none().gap(crate::sizes::TARGET_GAP).pr(TOUCH_TARGET / 2.)
+                    .drag_over::<crate::research::DeskDrag>(|s, _, _, cx| s.bg(cx.theme().sidebar_accent).border_b_2().border_color(cx.theme().ring))
+                    .on_drop(cx.listener(|this, drag: &crate::research::DeskDrag, w, cx| this.drop_on_desk(drag, w, cx)))
+                    .when(selected, |row| row.bg(theme.sidebar_accent))
+                    .when(!selected, |row| row.hover(move |style| style.bg(fg.opacity(0.06))))
+                    .child(sidebar_tab_button("research-tab".to_owned(), fg, cx)
+                        .accessibility_label(label)
+                        .child(h_flex().w_full().gap_2()
+                            .child(icon(include_bytes!("../../assets/icons/book-open.svg"))
+                                .with_size(crate::sizes::ICON_SIZE).text_color(fg.opacity(0.7)))
+                            .child(div().truncate().child(label)))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_research(false, window, cx))))
+                    .child(icon_button("research-close".to_owned(), &close, CLOSE, fg, theme.ring)
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .on_click(cx.listener(|this, _, window, cx| this.close_research(window, cx)))))
+            })
             .children(self.files_panes.tabs.iter().zip(self.files_panes.labels(cx))
                 .map(|(tab, label)| self.files_sidebar_tab(tab.entity_id(), label, cx)))
     }
@@ -675,15 +725,26 @@ impl Client {
                 .on_click(cx.listener(move |this, _, window, cx| this.close_files(id, window, cx))))
     }
 
-    fn sidebar_tab(&self, index: usize, tab: &Tab, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar_tab(&self, index: usize, tab: &Tab, title: Option<String>, cx: &mut Context<Self>) -> impl IntoElement {
         let opening = tab.opening.clone();
         let target = opening.target.clone();
-        let label = self.tab_label(tab, cx);
+        let label = title.unwrap_or_else(|| self.tab_label(tab, cx));
+        // At the default width even "Means.tex" and "Means.pdf" clip
+        // to the same prefix. Keep the extension visible on a second line.
+        let detail = tab.document.as_ref().and_then(|doc| {
+            let (_, ext) = doc.display_name.rsplit_once('.')?;
+            let parent = doc.locator.relative_path.rsplit(['/', '\\']).nth(1);
+            Some(match parent.filter(|p| !p.is_empty() && label == doc.display_name) {
+                Some(folder) => format!("{ext} · {folder}"),
+                None if label != doc.display_name => doc.display_name.clone(),
+                _ => ext.to_owned(),
+            })
+        });
         let tooltip = tab.document.as_ref().map_or_else(
             || label.clone(),
             |document| document.locator.relative_path.clone(),
         );
-        let active = !self.reading_active && !self.sidebar_search.visible && self.files_panes.active.is_none() && self.active_tab == Some(index);
+        let active = !self.sidebar_search.visible && !self.local_tab_active() && self.active_tab == Some(index);
         let theme = cx.theme();
         let foreground = if active { theme.sidebar_accent_foreground } else { theme.sidebar_foreground };
         let selected = theme.sidebar_accent;
@@ -717,6 +778,7 @@ impl Client {
         };
         let view = cx.weak_entity();
         let rename_name = locale.format("fuzukue-client-rename-tab", &args);
+        let resource = crate::research::Resource::from_tab(tab);
         let menu = Popover::new(format!("tab-actions-{opening:?}"))
             .anchor(Anchor::TopRight)
             .trigger_style(StyleRefinement::default().size(TOUCH_TARGET).flex_none())
@@ -734,6 +796,7 @@ impl Client {
                 let rename_view = view.clone();
                 let pin_view = view.clone();
                 let close_view = view.clone();
+                let desk = view.clone();
                 v_flex()
                     .min_w(px(168.))
                     .gap(crate::sizes::TARGET_GAP)
@@ -761,6 +824,16 @@ impl Client {
                             });
                         })),
                     )
+                    .children(resource.clone().map(|resource| {
+                        let add = locale.text("desk-add");
+                        tab_menu_item("tab-menu-desk", add, add)
+                            .on_click(cx.listener(move |menu, _, window, cx| {
+                                menu.dismiss(window, cx);
+                                let _ = desk.update(cx, |this, cx| {
+                                    this.set_desk_pin(resource.clone(), true, window, cx);
+                                });
+                            }))
+                    }))
                     .child(
                         tab_menu_item("tab-menu-close", locale.text("fuzukue-client-close"), &close_name)
                             .disabled(!can_close)
@@ -784,7 +857,7 @@ impl Client {
                 sidebar_tab_button(format!("tab-{index}"), foreground, cx)
                     .accessibility_label(label.clone())
                     .tooltip(tooltip)
-                    .child(tab_content(index, label, icon_for(&target), foreground))
+                    .child(tab_content(index, label, detail, icon_for(&target), foreground))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(index) = this.tab_index(&target) {
                             this.activate_tab(index, window, cx);

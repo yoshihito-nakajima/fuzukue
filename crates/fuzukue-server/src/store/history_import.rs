@@ -91,10 +91,20 @@ fn source_schema(
     let actual = columns(src).context("source schema")?;
     // The additive per-desk state is absent from older snapshots and is
     // never imported. Still validate its columns when present.
-    for optional in ["desk_compactions", "automatic_roles", "last_auto_models", "fast_roles", "auto_fast_roles", "fast_desk_sessions"] {
+    for optional in ["desk_compactions", "automatic_roles", "last_auto_models", "fast_roles", "auto_fast_roles", "fast_desk_sessions", "worker_inputs", "research_plan_stops"] {
         if !actual.iter().any(|(table, _)| table == optional) {
             expected.retain(|(table, _)| table != optional);
         }
+    }
+    // A transcript import excludes live turns, private questions and their
+    // links. Accept the complete additive schema or a pre-desk snapshot.
+    let research = ["research_questions", "research_handoffs", "research_events"];
+    if !actual.iter().any(|(table, _)| research.contains(&table.as_str())) {
+        expected.retain(|(table, _)| !research.contains(&table.as_str()));
+    }
+    let overview = ["research_overview", "research_generation"];
+    if !actual.iter().any(|(table, _)| overview.contains(&table.as_str())) {
+        expected.retain(|(table, _)| !overview.contains(&table.as_str()));
     }
     if actual != expected {
         fn tables(rows: &[(String, String)]) -> HashSet<&str> {
@@ -492,6 +502,10 @@ fn verify(store: &Store) -> Result<()> {
         )?);
         for table in [
             "turns",
+            "research_questions",
+            "research_overview",
+            "research_handoffs",
+            "research_events",
             "worker_jobs",
             "worker_prompts",
             "worker_messages",

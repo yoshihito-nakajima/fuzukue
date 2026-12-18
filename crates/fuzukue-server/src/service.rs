@@ -17,6 +17,7 @@ use fuzukue_server_protocol::{
     validate_active_job_limit, validate_toryo_workspace_slots,
 };
 use fuzukue_server_protocol::negotiation::{self, Hello};
+use fuzukue_server_protocol::research_desk::{ResearchAction, MAX_SAVE_BYTES};
 use serde_json::Value;
 use std::{
     collections::HashSet,
@@ -40,6 +41,9 @@ mod document_edits;
 #[cfg(unix)]
 mod selection_context;
 mod operator;
+mod research;
+mod fixture_research;
+mod fixture_development;
 pub(crate) mod paper;
 #[cfg(windows)]
 mod native;
@@ -771,9 +775,14 @@ impl Server {
         let mut negotiated_documents = None;
         let mut writing = negotiation::WritingCapabilities::default();
         let mut thread_history_pages = false;
+        let mut research_desk = false;
+        let mut break_chat = false;
+        let mut plan_dispatch = false;
+        let mut overview = false;
         let mut file_stream = false;
         #[cfg(unix)]
         let mut selection_context = false;
+        let mut pdf_batch = false;
         let mut create_file = false;
         let mut tab_work_events = false;
         let mut desk_papers = false;
@@ -820,6 +829,22 @@ impl Server {
                 permit.take();
             }
             match request {
+                Ok(Request::ResearchOverview { .. }) if !overview || !research_desk => {
+                    send(&mut output, error("unsupported_capability", "Negotiate the research overview first")).await?;
+                }
+                Ok(Request::ResearchDesk { .. }) if !research_desk => {
+                    send(&mut output, error("unsupported_capability", "Negotiate research_desk_v1 first")).await?;
+                }
+                Ok(Request::ResearchDesk { ref action, .. }) if action.needs_break_chat() && !break_chat => {
+                    send(&mut output, error("unsupported_capability", "Negotiate break_chat_v1 first")).await?;
+                }
+                Ok(Request::ResearchDesk { ref action, .. }) if action.needs_plan_dispatch() && !plan_dispatch => {
+                    send(&mut output, error("unsupported_capability", "Negotiate plan_dispatch_v1 first")).await?;
+                }
+                Ok(Request::ResearchDesk { action: ResearchAction::Save { .. }, .. })
+                    if frame.len() > MAX_SAVE_BYTES => {
+                    send(&mut output, error("invalid_request", "Question save exceeds 16 KiB")).await?;
+                }
                 Ok(ref request) if !writing.large_documents
                     && request.writing_capability() == Some(negotiation::LARGE_DOCUMENTS) =>
                 {
@@ -861,7 +886,9 @@ impl Server {
                         negotiation::CONVERSATION_ALERTS,
                         negotiation::CHAT_TITLE_UPDATES,
                         negotiation::THREAD_HISTORY_PAGES,
-                        negotiation::FILE_STREAM,
+                        negotiation::RESEARCH_DESK, negotiation::PLAN_DISPATCH, negotiation::BREAK_CHAT,
+                        negotiation::RESEARCH_OVERVIEW,
+                        negotiation::FILE_STREAM, negotiation::PDF_BATCH,
                         negotiation::CREATE_FILE_PROTOCOL,
                         negotiation::TAB_WORK_EVENTS, negotiation::DESK_PAPERS,
                         negotiation::DESK_REPLY_PREVIEW,
@@ -891,7 +918,12 @@ impl Server {
                     thread_history_pages = ack.supports(negotiation::THREAD_HISTORY_PAGES);
                     #[cfg(unix)]
                     { selection_context = ack.supports(negotiation::SELECTION_CONTEXT); }
+                    overview = ack.supports(negotiation::RESEARCH_OVERVIEW);
+                    research_desk = ack.supports(negotiation::RESEARCH_DESK);
+                    break_chat = ack.supports(negotiation::BREAK_CHAT);
+                    plan_dispatch = ack.supports(negotiation::PLAN_DISPATCH);
                     file_stream = ack.supports(negotiation::FILE_STREAM);
+                    pdf_batch = ack.supports(negotiation::PDF_BATCH);
                     create_file = ack.supports(negotiation::CREATE_FILE_PROTOCOL);
                     desk_papers = ack.supports(negotiation::DESK_PAPERS);
                     tab_work_events = ack.supports(negotiation::TAB_WORK_EVENTS);
@@ -1199,13 +1231,16 @@ impl Server {
                     });
                     send(&mut output, response).await?;
                 }
+                Ok(Request::ReadPdfBatch { .. }) if !pdf_batch => {
+                    send(&mut output, error("unsupported_capability", "Negotiate PDF batches first")).await?;
+                }
                 Ok(request @ Request::CreateFile { .. }) => {
                     if !create_file {
                         return send(&mut output, error("unsupported_capability", "Negotiate file creation first")).await;
                     }
                     send(&mut output, self.document_request(request).await).await?;
                 }
-                Ok(request @ (Request::ListDocumentRoots | Request::ListEnvironments | Request::ListEnvironmentFiles { .. } | Request::ResolveEnvironmentPath { .. } | Request::ListFiles { .. } | Request::MigrateDocument { .. } | Request::ReadFileChunk { .. } | Request::ReadDocument { .. } | Request::ReadDocumentRange { .. } | Request::PreviewDocumentEdit { .. }
+                Ok(request @ (Request::ListDocumentRoots | Request::ListEnvironments | Request::ListEnvironmentFiles { .. } | Request::ResolveEnvironmentPath { .. } | Request::ListFiles { .. } | Request::MigrateDocument { .. } | Request::ReadFileChunk { .. } | Request::ReadDocument { .. } | Request::ReadPdfBatch { .. } | Request::ReadDocumentRange { .. } | Request::PreviewDocumentEdit { .. }
                     | Request::WriteDocument { .. } | Request::WriteDocumentAtLocation { .. } | Request::RenameDocument { .. })) => {
                     let response = match self.document_request(request).await {
                         Response::DocumentRead { ref snapshot, .. } if snapshot.text.len() > writing.document_limit() =>
@@ -1271,6 +1306,12 @@ impl Server {
                         Ok(Response::DocumentEditProposal { ref edit, ref proposal, .. })
                             if edit.base.text.len().max(proposal.text.len()) > writing.document_limit() =>
                             document_edits::file_too_large(),
+                        Ok(Response::ResearchQuestion { thread_id, question, mut events, has_more }) => {
+                            for link in &mut events {
+                                compatible_event(&mut link.event, negotiated_documents == Some(true), false);
+                            }
+                            Response::ResearchQuestion { thread_id, question, events, has_more }
+                        }
                         Ok(Response::Thread { mut thread }) => {
                             for event in &mut thread.events {
                                 compatible_event(event, true, desk_reply_preview);
@@ -1294,6 +1335,33 @@ impl Server {
                 }
             }
         }
+    }
+
+    fn admit_post(
+        &self, thread_id: String, request: &str, text: &str, attachments: &[String],
+        question: Option<(&str, u64)>,
+    ) -> Result<(Response, bool)> {
+        if !valid_request_id(request) {
+            return Ok((error("invalid_request", "A client-generated request ID is required"), false));
+        }
+        if attachments.len() > fuzukue_server_protocol::MAX_MESSAGE_ATTACHMENTS
+            || attachments.iter().collect::<HashSet<_>>().len() != attachments.len()
+        {
+            return Ok((error("invalid_request", "Specify at most eight distinct attachments"), false));
+        }
+        let admission = self.store.admit_post(&thread_id, request, text, attachments, question)?;
+        let new = matches!(admission, Admission::New(_));
+        let response = match admission {
+            Admission::New(cursor) | Admission::Replay(cursor) => Response::Accepted { thread_id, cursor },
+            Admission::Queued => unreachable!("Research posts are never queued"),
+            Admission::Busy => error("busy", "The thread already has an active turn"),
+            Admission::Conflict if question.is_some() => error("conflict", "The question changed, is archived, or the request ID is in use"),
+            Admission::Missing if question.is_some() => error("not_found", "Unknown research question or thread"),
+            Admission::Conflict => error("conflict", "The request ID was already used for a different message"),
+            Admission::Missing => missing(),
+            Admission::AttachmentMissing => error("not_found", "Unknown inbox attachment"),
+        };
+        Ok((response, new))
     }
 
     fn post_document_instruction(
@@ -1608,6 +1676,8 @@ impl Server {
                     action => action_response(thread_id, action),
                 }
             }
+            Request::ResearchOverview { after, through } => self.store.research_overview(after, through)?,
+            Request::ResearchDesk { thread_id, action } => self.research_desk(thread_id, action)?,
             Request::PostMessage {
                 thread_id,
                 client_request_id,
@@ -1734,7 +1804,7 @@ impl Server {
             | Request::ListGitHistory { .. } | Request::Hello { .. } | Request::UpdateStatus | Request::WatchOpenWork { .. } | Request::Subscribe { .. } | Request::GetResult { .. }
             | Request::CreateFile { .. } | Request::ListDocumentRoots | Request::ListEnvironments | Request::ListEnvironmentFiles { .. } | Request::ResolveEnvironmentPath { .. } | Request::ListFiles { .. } | Request::MigrateDocument { .. }
             | Request::ReadFileChunk { .. } | Request::ReadFileStream { .. } | Request::WatchFile { .. }
-            | Request::ReadDocumentRange { .. }
+            | Request::ReadPdfBatch { .. } | Request::ReadDocumentRange { .. }
             | Request::ReadDocument { .. } | Request::PreviewDocumentEdit { .. } | Request::WriteDocument { .. } | Request::WriteDocumentAtLocation { .. }
             | Request::LocatePdf { .. } | Request::LocateSourceInPdf { .. }
             | Request::SearchCitations { .. } | Request::CheckCitations { .. }
@@ -2387,6 +2457,24 @@ impl FixtureEditorTabs {
                 },
                 None => missing_document(),
             },
+            Request::ReadPdfBatch { document_id, revision, first, last } => match self.document_file(document_id)? {
+                Some((files, path)) => {
+                    let session = toryo_core::CommandSession::new(files.core.clone(), files.actor.clone());
+                    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                    match runtime.block_on(session.read_pdf_batch(
+                        files.workspace.clone(), path, revision.clone(), *first, *last,
+                    )) {
+                        Ok(pages) => Response::PdfBatch {
+                            document_id: document_id.clone(), revision: revision.clone(), first: *first, pages,
+                        },
+                        Err(toryo_core::Error::DocumentRevisionChanged) => error("revision_changed", "PDF changed"),
+                        Err(toryo_core::Error::InvalidInput) => error("invalid_request", "Invalid PDF or page"),
+                        Err(toryo_core::Error::DocumentTooLarge) => document_edits::file_too_large(),
+                        Err(_) => unavailable(),
+                    }
+                }
+                None => missing_document(),
+            },
             Request::ReadFileChunk { document_id, offset } => match self.document_file(document_id)? {
                 Some((files, path)) => match files.core.read_file_chunk(&files.actor, &files.workspace, &path, *offset) {
                     Ok(chunk) => Response::FileChunk { document_id: document_id.clone(), chunk },
@@ -2515,7 +2603,7 @@ fn admission_response(thread_id: String, client_request_id: String, admission: A
 }
 
 fn valid_request_id(id: &str) -> bool {
-    !id.is_empty() && !["worker:", "external:", "scheduled:", "regenerate:", "followups:"].iter().any(|prefix| id.starts_with(prefix))
+    !id.is_empty() && ![fuzukue_server_protocol::research_desk::BREAK_PREFIX, "worker:", "external:", "scheduled:", "regenerate:", "followups:"].iter().any(|prefix| id.starts_with(prefix))
 }
 
 fn valid_locator(locator: &DocumentLocator) -> bool {

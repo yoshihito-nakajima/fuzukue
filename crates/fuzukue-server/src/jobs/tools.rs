@@ -316,6 +316,7 @@ fn queue_delegate(server: &Server, turn: &Turn, args: Value, batch_len: Option<u
         .map(serde_json::from_value).transpose()?;
     ensure!(new_todo.is_none() || (args.get("closes").is_none() && args.get("refs").is_none()),
         "Choose new_todo or existing TODO links");
+    ensure!(args.get("proposal").is_none(), "Reserved plan field");
     let mut spec: Delegate = serde_json::from_value(args)?;
     ensure!(batch_len.is_none() || new_todo.is_some() || !spec.closes.is_empty(), "Each batch job must fulfill at least one TODO");
     spec.role = Some(spec.role.unwrap_or_default());

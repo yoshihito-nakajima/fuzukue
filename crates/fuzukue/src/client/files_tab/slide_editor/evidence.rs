@@ -177,18 +177,13 @@ impl Tab {
 }
 
 fn lesson_label(locale: Locale, key: &str) -> &'static str {
-    let (ja, en) = match key {
-        "lesson" => ("学習", "Lesson"),
-        "questions" => ("設問一覧", "Questions"),
-        "answer" => ("スライドの回答", "Slide answer"),
-        "terms" => ("関連用語", "Related terms"),
+    locale.text(match key {
+        "lesson" => "slides-evidence-lesson",
+        "questions" => "slides-evidence-questions",
+        "answer" => "slides-evidence-answer",
+        "terms" => "slides-evidence-terms",
         _ => unreachable!(),
-    };
-    if locale == Locale::JAPANESE {
-        ja
-    } else {
-        en
-    }
+    })
 }
 
 struct Lesson {

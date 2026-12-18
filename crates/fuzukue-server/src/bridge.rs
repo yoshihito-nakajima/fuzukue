@@ -110,7 +110,7 @@ impl Session {
         if let Some(peer) = greeting.hello {
             let offer = Hello::local(&[
                 DURABLE_REPLAY, JOB_ORCHESTRATION, INTEGRATION_QUEUE, INTEGRATION_PREFLIGHT, INTEGRATION_RETRY, CONFLICT_RESOLUTION,
-                FILE_STREAM, SELECTION_STREAM, DIRECTORY_MODE, DIRECTORY_JOB,
+                FILE_STREAM, SELECTION_STREAM, DIRECTORY_MODE, DIRECTORY_JOB, fuzukue_server_protocol::negotiation::PDF_BATCH,
             ]).with_writing();
             let hello = toryo_core::local::Request::Hello {
                 offer: offer.clone(),
@@ -344,6 +344,7 @@ impl Toryo {
             Some("retry_integration") => Some(INTEGRATION_RETRY),
             Some("prepare_conflict_resolution" | "reconcile_conflict_resolution") => Some(CONFLICT_RESOLUTION),
             Some("read_selection_stream") => Some(SELECTION_STREAM),
+            Some("read_pdf_batch") => Some(fuzukue_server_protocol::negotiation::PDF_BATCH),
             Some("read_file_stream" | "watch_file_revision") => Some(FILE_STREAM),
             Some("locate_pdf" | "locate_source_in_pdf") => Some(SYNCTEX_NAVIGATION),
             Some("search_citations" | "check_citations") => Some(CITATIONS),

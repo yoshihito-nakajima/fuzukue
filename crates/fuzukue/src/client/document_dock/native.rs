@@ -17,6 +17,7 @@ fn tab(target: EditorTabTarget) -> Tab {
         pinned: false,
         viewer: None,
         literature: None,
+        activity: Default::default(),
         last_activity: None,
         document: None,
         memo: None,

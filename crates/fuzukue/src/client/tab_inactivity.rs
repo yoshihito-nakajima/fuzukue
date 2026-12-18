@@ -99,7 +99,7 @@ impl Client {
                 self.record_tab_use(index, cx);
             }
         }
-        if self.files_panes.active.is_some() { return; }
+        if self.local_tab_active() { return; }
         let Some(index) = self.active_tab else { return };
         self.record_tab_use(index, cx);
     }

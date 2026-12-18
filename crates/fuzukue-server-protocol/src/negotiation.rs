@@ -42,6 +42,10 @@ pub const BATCH_WORK_ACTIONS: &str = "batch_work_actions";
 pub const SELECTION_CONTEXT: &str = "selection_context_v1";
 pub const SELECTION_STREAM: &str = "selection_stream_v1";
 pub const CHAT_FOLLOWUPS: &str = "chat_followups";
+pub const RESEARCH_OVERVIEW: &str = "research_overview_v1";
+pub const BREAK_CHAT: &str = "break_chat_v1";
+pub const PLAN_DISPATCH: &str = "plan_dispatch_v1";
+pub const RESEARCH_DESK: &str = "research_desk_v1";
 pub const DESK_REPLY_PREVIEW: &str = "desk_reply_preview";
 /// SubscribeEditorTabWithDocumentEvents also carries OpenWork snapshots.
 /// Snapshots have no event cursor and are never replayed as history.
@@ -51,6 +55,7 @@ pub const DESK_PAPERS: &str = "desk_papers";
 pub const DIRECTORY_MODE: &str = "directory_mode";
 /// A local owner can submit one offline agent job without a workspace grant.
 pub const DIRECTORY_JOB: &str = "directory_job";
+pub const PDF_BATCH: &str = "pdf_batch_v1";
 pub const FILE_STREAM: &str = "file_stream";
 /// Additive on the Dev relay, independent of the Workbench protocol number.
 pub const CREATE_FILE_PROTOCOL: &str = "create_file_v1";

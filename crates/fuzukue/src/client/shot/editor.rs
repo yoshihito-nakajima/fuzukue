@@ -144,6 +144,9 @@ impl Runner {
             .parent()
             .context("Missing editor fixture directory")?
             .canonicalize()?;
+        if std::env::var_os("FUZUKUE_SHOT_QUESTION_RESTART").is_some() {
+            return self.verify_question_restart(cx).await;
+        }
         self.wait(cx, "editor fixture document", |view| {
             !view.fetching && view.active_tab == Some(0) && view.tabs.len() == 1
         })
@@ -1783,7 +1786,7 @@ The sensors record angles at regular intervals. We start with a single path.
         self.click(cx, &id)
     }
 
-    async fn wait_editor(
+    pub(super) async fn wait_editor(
         &self,
         cx: &mut AsyncApp,
         description: &str,

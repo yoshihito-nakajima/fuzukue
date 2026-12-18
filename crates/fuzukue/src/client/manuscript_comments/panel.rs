@@ -1,14 +1,14 @@
 use super::*;
 use crate::sizes::{touch_button, touch_textarea};
 use gpui_kit::{
-    AnyElement,
     base::{Disableable as _, StyledExt as _},
     component::{
-        ActiveTheme as _, Icon,
         button::{Button, ButtonVariants as _},
-        h_flex, v_flex,
+        h_flex,
+        menu::{DropdownMenu as _, PopupMenuItem},
+        v_flex, ActiveTheme as _, Icon,
     },
-    div, px,
+    div, px, AnyElement,
 };
 use std::collections::BTreeMap;
 
@@ -37,7 +37,11 @@ impl Client {
                 .accessibility_label(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(state) = this.manuscript_comments.get_mut(&id) {
+                        if state.review.is_some() || state.sending {
+                            return;
+                        }
                         state.open = true;
+                        state.inspecting = None;
                         state.notice = None;
                         this.load_threads(None, window, cx);
                         cx.notify();
@@ -50,16 +54,7 @@ impl Client {
         let Some(thread) = thread else {
             return self.locale.text("editor-comment-unbound").into();
         };
-        let title = self
-            .threads
-            .iter()
-            .find(|t| t.id == thread)
-            .map(|t| t.title.as_str())
-            .unwrap_or(self.locale.text("editor-comment-unavailable"));
-        format!(
-            "{} · {title} ({thread})",
-            self.locale.text("editor-comment-destination")
-        )
+        format!("{} · {}", self.locale.text("editor-comment-destination"), self.research_destination(thread))
     }
 
     pub(crate) fn comment_panel(
@@ -93,6 +88,13 @@ impl Client {
             .pb_2()
             .gap_1()
             .text_sm();
+        if let Some(review) = &state.review {
+            return Some(
+                panel
+                    .child(self.handoff_preview(review, state, cx))
+                    .into_any_element(),
+            );
+        }
         let count = state.book.as_ref().map_or(0, |b| b.entries.len());
         let mut heading =
             h_flex()
@@ -102,17 +104,53 @@ impl Client {
                 .min_h(px(42.))
                 .child(div().font_semibold().child(if state.editing() {
                     locale.text("editor-comment-draft").to_owned()
+                } else if state.inspecting.is_some() {
+                    locale.text("research-manuscript-links").to_owned()
                 } else {
                     format!("{} · {count}", locale.text("editor-reader-comments"))
                 }));
         if state.editing.is_none() {
-            heading = heading.child(div().flex_1()).child(
+            heading = heading.child(div().flex_1());
+            if state.inspecting.is_some() {
+                let back = id.clone();
+                heading = heading.child(
+                    touch_button("question-back")
+                        .ghost()
+                        .label(locale.text("editor-reader-comments"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let state = this.manuscript_comments.get_mut(&back).unwrap();
+                            state.inspecting = None;
+                            state.notice = None;
+                            cx.notify();
+                        })),
+                );
+            } else if let Some(link) = state.links().last() {
+                let key = link.draft.id.clone();
+                let target = id.clone();
+                heading = heading.child(
+                    touch_button("question-list")
+                        .ghost()
+                        .label(format!(
+                            "{} · {}",
+                            locale.text("research-manuscript-links"),
+                            state.links().len()
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.inspect_question(&target, &key, window, cx)
+                        })),
+                );
+            }
+            heading = heading.child(
                 touch_button("comment-close")
                     .ghost()
                     .label(locale.text("editor-reader-close-comments"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let state = this.manuscript_comments.get_mut(&id).unwrap();
+                        if window.has_marked_text(cx) {
+                            return;
+                        }
                         state.open = false;
+                        state.inspecting = None;
                         state.choosing = false;
                         if let Some(Ok(viewer)) = this.active_document() {
                             if let Some(focus) = viewer.read(cx).tab_focus(cx) {
@@ -124,7 +162,10 @@ impl Client {
             );
         }
         panel = panel.child(heading);
-        if let Some(notice) = state.notice {
+        if let Some(notice) = state
+            .notice
+            .filter(|key| *key != "research-save-unknown" || state.inspecting.is_none())
+        {
             panel = panel.child(div().child(locale.text(notice)));
         }
         let Some(book) = &state.book else {
@@ -134,16 +175,114 @@ impl Client {
                     .into_any_element(),
             );
         };
+        if let Some(link) = state
+            .links()
+            .iter()
+            .find(|l| Some(&l.draft.id) == state.inspecting.as_ref())
+        {
+            return Some(
+                panel
+                    .child(self.question_inspector(document, viewer, state, link, cx))
+                    .into_any_element(),
+            );
+        }
         if let Some(edit) = &state.editing {
             let disabled = edit.input.read(cx).value().trim().is_empty();
             let draft = &edit.draft;
-            let position = state.position(viewer.read(cx), draft, cx);
+            let position = state.pinned_position(viewer.read(cx), &draft.id, &draft.anchor, cx);
+            let target = document.id.clone();
+            let key = draft.id.clone();
+            let available = self
+                .threads
+                .iter()
+                .any(|t| Some(&t.id) == draft.thread.as_ref());
+            let dirty = viewer.read(cx).has_unsaved_changes(cx);
+            let choose = if draft.thread.is_none() {
+                let choices = self.research_choices();
+                let client = cx.weak_entity();
+                let id = document.id.clone();
+                let draft_id = draft.id.clone();
+                Some(
+                    touch_button("question-choose")
+                        .outline()
+                        .label(locale.text("editor-comment-choose"))
+                        .dropdown_menu_with_anchor(
+                            gpui_kit::Anchor::TopLeft,
+                            move |mut menu, _, _| {
+                                for (thread, name) in &choices {
+                                    let name = name.clone();
+                                    let thread = thread.clone();
+                                    let client = client.clone();
+                                    let id = id.clone();
+                                    let key = draft_id.clone();
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::element(move |_, _| {
+                                                h_flex()
+                                                    .min_h(px(44.))
+                                                    .child(div().truncate().child(name.clone()))
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                let _ = client.update(cx, |this, cx| {
+                                                    if let Some(edit) = this
+                                                        .manuscript_comments
+                                                        .get_mut(&id)
+                                                        .and_then(|s| s.editing.as_mut())
+                                                        .filter(|e| e.draft.id == key)
+                                                    {
+                                                        edit.draft.thread = Some(thread.clone());
+                                                        edit.input
+                                                            .read(cx)
+                                                            .focus_handle(cx)
+                                                            .focus(window, cx);
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }),
+                                        );
+                                }
+                                menu
+                            },
+                        ),
+                )
+            } else {
+                None
+            };
             return Some(
                 panel
                     .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(div().min_w_0().text_color(muted).whitespace_normal().child(
+                                draft.thread.as_deref().map_or_else(
+                                    || locale.text("editor-comment-unbound").to_owned(),
+                                    |thread| {
+                                        format!(
+                                            "{} · {}",
+                                            locale.text("research-chat"),
+                                            self.research_destination(thread)
+                                        )
+                                    },
+                                ),
+                            ))
+                            .children(draft.thread.as_deref().map(|id|self.identity_button("comment",id,cx)))
+                            .children(draft.thread.as_deref().and_then(|id|self.identity_label("comment",id,cx)))
+                            .children(choose),
+                    )
+                    .child(
                         div()
                             .text_color(muted)
-                            .child(self.destination(draft.thread.as_deref())),
+                            .whitespace_normal()
+                            .child(locale.text(if self.research.supported == Some(false) {
+                                "research-unsupported"
+                            } else if draft.thread.is_some() && !available {
+                                "editor-comment-unavailable"
+                            } else if dirty {
+                                "research-manuscript-dirty"
+                            } else {
+                                "research-manuscript-scope"
+                            })),
                     )
                     .children(position.label(locale))
                     .child(
@@ -173,7 +312,24 @@ impl Client {
                     .child(
                         h_flex()
                             .justify_end()
+                            .flex_wrap()
                             .gap_2()
+                            .when(position != Position::Current, |row| {
+                                let id = document.id.clone();
+                                let key = draft.id.clone();
+                                let range = manuscript.selection().range();
+                                row.child(
+                                    touch_button("question-attach")
+                                        .outline()
+                                        .label(locale.text("editor-comment-reattach"))
+                                        .disabled(
+                                            range.start == range.end || manuscript.is_composing(),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.attach_question(&id, &key, window, cx)
+                                        })),
+                                )
+                            })
                             .child(
                                 touch_button("comment-cancel")
                                     .ghost()
@@ -182,6 +338,38 @@ impl Client {
                                         this.finish_comment(false, window, cx)
                                     })),
                             )
+                            .child(
+                                touch_button("question-pin")
+                                    .outline()
+                                    .disabled(
+                                        disabled
+                                            || !available
+                                            || self.research.supported == Some(false)
+                                            || position != Position::Current
+                                            || state.sending
+                                            || self.tab_busy
+                                            || self.close_request.is_some()
+                                            || manuscript.is_composing()
+                                            || viewer.read(cx).rename_pending(),
+                                    )
+                                    .label(locale.text("research-manuscript-pin"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.pin_question(&target, &key, false, None, window, cx)
+                                    })),
+                            )
+                            .child(self.ask_button(
+                                document,
+                                &draft.id,
+                                false,
+                                disabled
+                                    || !available
+                                    || position != Position::Current
+                                    || state.sending
+                                    || manuscript.is_composing()
+                                    || viewer.read(cx).saving()
+                                    || viewer.read(cx).rename_pending(),
+                                cx,
+                            ))
                             .child(
                                 touch_button("comment-save")
                                     .primary()
@@ -213,7 +401,7 @@ impl Client {
                         .child(
                             div()
                                 .truncate()
-                                .child(format!("{} ({target})", thread.title)),
+                                .child(self.research_destination(&target)),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let state = this.manuscript_comments.get_mut(&id).unwrap();
@@ -299,7 +487,9 @@ impl Client {
                             .min_w_0()
                             .whitespace_normal()
                             .text_color(muted)
-                            .child(self.destination(thread)),
+                            .child(self.destination(thread))
+                            .children(thread.map(|id|self.identity_button(&format!("batch-{group}"),id,cx)))
+                            .children(thread.and_then(|id|self.identity_label(&format!("batch-{group}"),id,cx))),
                     )
                     .child(action),
             );

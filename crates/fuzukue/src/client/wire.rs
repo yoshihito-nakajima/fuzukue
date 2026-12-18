@@ -116,13 +116,17 @@ impl Connection {
             negotiation::CONVERSATION_ALERTS,
             negotiation::CHAT_TITLE_UPDATES,
             negotiation::THREAD_HISTORY_PAGES,
-            negotiation::FILE_STREAM,
+            negotiation::FILE_STREAM, negotiation::PDF_BATCH,
             negotiation::CREATE_FILE_PROTOCOL,
             negotiation::TAB_WORK_EVENTS, negotiation::DESK_PAPERS,
             negotiation::DESK_REPLY_PREVIEW,
             negotiation::BATCH_WORK_ACTIONS,
             negotiation::CHAT_FOLLOWUPS,
             negotiation::SELECTION_CONTEXT,
+            negotiation::RESEARCH_DESK,
+            negotiation::BREAK_CHAT,
+            negotiation::PLAN_DISPATCH,
+            negotiation::RESEARCH_OVERVIEW,
             negotiation::DESK_ACTIVITY, negotiation::JOB_ORCHESTRATION,
             negotiation::CLIENT_PUSH_UPDATE,
             negotiation::MANAGED_UPDATE,
@@ -202,6 +206,26 @@ impl Connection {
         {
             anyhow::bail!("selection_context_unsupported");
         }
+        if matches!(request, Request::ResearchOverview { .. })
+            && self.supports(negotiation::RESEARCH_OVERVIEW) != Some(true)
+        {
+            anyhow::bail!("Server update required for the research overview");
+        }
+        if matches!(request, Request::ResearchDesk { action, .. } if action.needs_break_chat())
+            && self.supports(negotiation::BREAK_CHAT) != Some(true)
+        {
+            anyhow::bail!("Server update required for break chat");
+        }
+        if matches!(request, Request::ResearchDesk { action, .. } if action.needs_plan_dispatch())
+            && self.supports(negotiation::PLAN_DISPATCH) != Some(true)
+        {
+            anyhow::bail!("Server update required for plan dispatch");
+        }
+        if matches!(request, Request::ResearchDesk { .. })
+            && self.supports(negotiation::RESEARCH_DESK) != Some(true)
+        {
+            anyhow::bail!("Server update required for research questions");
+        }
         if matches!(request, Request::ChangeFollowup { .. })
             && self.supports(negotiation::CHAT_FOLLOWUPS) != Some(true)
         {
@@ -246,6 +270,12 @@ impl Connection {
         let offset = buffer.len();
         serde_json::to_writer(&mut *buffer, legacy.as_ref().unwrap_or(request))?;
         buffer.push(b'\n');
+        if matches!(request, Request::ResearchDesk {
+            action: fuzukue_server_protocol::research_desk::ResearchAction::Save { .. }, ..
+        }) && buffer.len() - offset > fuzukue_server_protocol::research_desk::MAX_SAVE_BYTES {
+            buffer.truncate(offset);
+            bail!("Question save exceeds 16 KiB");
+        }
         if buffer.len() - offset > fuzukue_server_protocol::DOCUMENT_FRAME_BYTES {
             buffer.truncate(offset);
             bail!("Request exceeds the server's 1 MiB frame limit");

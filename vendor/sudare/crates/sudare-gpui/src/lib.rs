@@ -80,6 +80,11 @@ struct Press {
 #[derive(Clone, Copy, PartialEq)]
 pub struct SelectionBounds(pub Option<gpui_kit::Bounds<Pixels>>);
 
+/// Visible source offsets and the centers of their painted rows, relative
+/// to the scroll viewport. Hosts can decorate the margin without editing TeX.
+#[derive(Default, Clone, PartialEq)]
+pub struct MarginRows(pub Vec<(usize, Pixels)>);
+
 /// A GPUI view that owns its source and reports each effective replacement as a [SourceEdit].
 pub struct SudaRe {
     chapters: bool,
@@ -100,6 +105,8 @@ pub struct SudaRe {
     scroll: gpui_kit::ScrollHandle,
     reveal_caret: bool,
     selection_bounds: SelectionBounds,
+    margin_offsets: Vec<usize>,
+    margin_rows: MarginRows,
     blur: Option<Subscription>,
     geometry: Option<Geometry>,
     layouts: RefCell<layout::LayoutCache>,
@@ -138,6 +145,8 @@ impl SudaRe {
             scroll: gpui_kit::ScrollHandle::new(),
             reveal_caret: false,
             selection_bounds: SelectionBounds(None),
+            margin_offsets: Vec::new(),
+            margin_rows: MarginRows::default(),
             blur: None,
             geometry: None,
             layouts: RefCell::default(),
@@ -287,6 +296,17 @@ impl SudaRe {
         }
     }
 
+    pub fn set_margin_offsets(&mut self, offsets: Vec<usize>, cx: &mut Context<Self>) {
+        if self.margin_offsets != offsets {
+            self.margin_offsets = offsets;
+            cx.notify();
+        }
+    }
+
+    pub fn margin_rows(&self) -> &MarginRows {
+        &self.margin_rows
+    }
+
     pub fn is_composing(&self) -> bool {
         self.composition.is_some()
     }
@@ -366,6 +386,21 @@ impl SudaRe {
     /// The same viewport used by wheel input and manuscript navigation.
     pub fn scroll_handle(&self) -> &gpui_kit::ScrollHandle {
         &self.scroll
+    }
+
+    /// Restore a collapsed caret and viewport in a newly opened, verified
+    /// projection. This does not request focus or create an undo entry.
+    pub fn restore_position(&mut self, byte: usize, offset: gpui_kit::Point<Pixels>, cx: &mut Context<Self>) {
+        let visible = self.visible();
+        if self.is_composing() || self.press.is_some() || self.formula_preview().is_some()
+            || !(visible.start..=visible.end).contains(&byte) || !self.source().is_char_boundary(byte)
+        {
+            return;
+        }
+        self.set_head(SourcePoint::new(byte, Affinity::After), false, cx);
+        self.reveal_caret = false;
+        self.scroll.set_offset(offset);
+        cx.notify();
     }
 
     /// Restore a manuscript position after the host rebuilt the projection.
@@ -1003,6 +1038,7 @@ impl Focusable for SudaRe {
 
 impl EventEmitter<SourceEdit> for SudaRe {}
 impl EventEmitter<SelectionBounds> for SudaRe {}
+impl EventEmitter<MarginRows> for SudaRe {}
 
 impl SudaRe {
     fn painted_layout(&self) -> Option<&DocumentLayout> {
@@ -1097,6 +1133,20 @@ impl SudaRe {
     }
 }
 
+impl SudaRe {
+    fn formula_preview(&self) -> Option<String> {
+        if self.visible_range.is_none() && self.mode == ViewMode::Mixed && self.options.math_preview {
+            projection::open_formula_body(
+                self.projection_snapshot(),
+                self.selection,
+                self.composition.as_ref().map(|mark| (mark, self.input_text())),
+            )
+        } else {
+            None
+        }
+    }
+}
+
 impl Render for SudaRe {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.blur.is_none() {
@@ -1107,16 +1157,7 @@ impl Render for SudaRe {
                 view.close_formula(cx);
             }));
         }
-        let preview =
-            if self.visible_range.is_none() && self.mode == ViewMode::Mixed && self.options.math_preview {
-                projection::open_formula_body(
-                    self.projection_snapshot(),
-                    self.selection,
-                    self.composition.as_ref().map(|mark| (mark, self.input_text())),
-                )
-            } else {
-                None
-            };
+        let preview = self.formula_preview();
         let controls = self.beamer.as_ref().filter(|_| self.deck.is_some() && !self.read_only);
         let toolbar = controls.map(|cfg| {
             let enabled = self

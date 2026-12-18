@@ -40,6 +40,7 @@ pub(super) struct Tab {
     pub(super) pinned: bool,
     pub(super) viewer: Option<Entity<Viewer>>,
     pub(super) literature: Option<Entity<super::literature::Literature>>,
+    pub(super) activity: crate::research::recent::Activity,
     pub(super) last_activity: Option<std::time::Instant>,
     pub(super) document: Option<Document>,
     pub(super) memo: Option<MemoEditor>,
@@ -74,6 +75,7 @@ enum TabAction {
     Startup(Option<PathBuf>),
     Refresh,
     OpenDocument { document_id: String, pin: bool },
+    OpenQuestion { document_id: String, thread: String, question: String },
     Open(EditorTabTarget),
     CreateMemo,
     OpenCreated(Vec<(EditorTab, String, u64)>),
@@ -132,6 +134,10 @@ impl Client {
                     return false;
                 }
                 if available {
+                    if !this.main_menu_open && this.close_request.is_none()
+                        && this.navigation_shortcut(key, window, cx) {
+                        return true;
+                    }
                     if mods.number_of_modifiers() == 0 && key.key == "escape" && this.main_menu_open {
                         this.close_main_menu(cx);
                         // The focused popover may also need to handle Escape.
@@ -146,7 +152,7 @@ impl Client {
                         && (mods.control || mods.platform)
                         && mods.number_of_modifiers() == 1
                         && this.close_request.is_none()
-                        && this.files_panes.active.is_none()
+                        && !this.local_tab_active()
                         && !this.files_panes.slide_focused(window, cx)
                     {
                         if let Some(Ok(viewer)) = this.active_document() {
@@ -176,6 +182,9 @@ impl Client {
                     {
                         return true;
                     }
+                }
+                if available && !this.main_menu_open && !this.sidebar_search.visible {
+                    this.desk_interaction(cx);
                 }
                 this.record_active_tab_use(cx);
                 false
@@ -207,6 +216,13 @@ impl Client {
         cx: &mut Context<Self>,
     ) {
         self.change_tabs(TabAction::OpenDocument { document_id, pin: false }, window, cx);
+    }
+
+    pub(super) fn open_question_manuscript(
+        &mut self, document_id: String, thread: String, question: String,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.change_tabs(TabAction::OpenQuestion { document_id, thread, question }, window, cx);
     }
 
     pub(super) fn document_is_pinned(&self, document_id: &str) -> bool {
@@ -281,6 +297,7 @@ impl Client {
                             if let Some(index) = this.tabs.iter().position(|tab| tab.opening == opening) {
                                 this.tabs[index].last_activity = Some(Instant::now());
                                 this.focus_tab_with_page(index, page, window, cx);
+                                this.desk_visit(index, cx);
                             }
                         }
                         Ok((Response::Error { code, .. }, _)) if code == "tab_closed" || code == "invalid_request" => {
@@ -356,8 +373,9 @@ impl Client {
         self.tab_busy = true;
         self.document_error = None;
         if let TabAction::Close(tab) = &action {
+            self.flush_desk_position(cx);
             self.closing_tab = Some(tab.clone());
-            if self.files_panes.active.is_none() && self
+            if !self.local_tab_active() && self
                 .active_tab
                 .is_some_and(|index| self.tabs[index].opening == *tab)
             {
@@ -369,7 +387,7 @@ impl Client {
         let address = self.address;
         let mut session = self.take_tab_session();
         let paths = self.document_paths.clone();
-        let files_version = self.files_panes.selection_version;
+        let local_version = self.local_selection_version;
         let mut loaded = self
             .tabs
             .iter()
@@ -403,6 +421,7 @@ impl Client {
                         }
                     }
                     TabAction::OpenChatDocument { document_id, .. }
+                    | TabAction::OpenQuestion { document_id, .. }
                     | TabAction::OpenDocument { document_id, .. } => Request::OpenEditorTab {
                         target: EditorTabTarget::Document { document_id: document_id.clone() },
                         client_request_id,
@@ -547,22 +566,31 @@ impl Client {
                 this.tab_busy = false;
                 this.closing_tab = None;
                 this.document_error = error.or_else(|| migrations.as_ref().err().map(ToString::to_string));
-                // Apply the metadata even when a newer folder selection owns focus.
-                let focus = focus.filter(|_| files_version == this.files_panes.selection_version
-                    && !(this.files_panes.active.is_some() && matches!(action,
+                // Apply the metadata even when a newer local selection owns focus.
+                let focus = focus.filter(|_| local_version == this.local_selection_version
+                    && !(this.local_tab_active() && matches!(action,
                         TabAction::Close(_) | TabAction::Startup(_) | TabAction::OpenCreated(_))));
                 let focus = focus.filter(|_| focus_source.as_ref().is_none_or(|source| {
                     this.active_tab.is_some_and(|index| {
                         let active = &this.tabs[index];
                         active.opening == *source && (!matches!(action, TabAction::OpenPaper { .. })
-                            || !this.tab_has_draft(active, cx) && this.files_panes.active.is_none()
-                                && !this.reading_active && !window.has_marked_text(cx)
-                                && !this.files_panes.slide_draft(cx)
+                            || !this.tab_has_draft(active, cx) && !this.local_tab_active()
+                                && !window.has_marked_text(cx) && !this.files_panes.slide_draft(cx)
                                 && !this.sidebar_search.visible && this.activating.is_none()
                                 && this.folder_picker.is_none() && !this.main_menu_open
                                 && !window.has_active_dialog(cx) && this.close_request.is_none())
                     })
                 }));
+                let passage = match (&action, &focus) {
+                    (TabAction::OpenQuestion { document_id, thread, question },
+                        Some(EditorTabTarget::Document { document_id: opened })) if opened == document_id =>
+                        Some((document_id, thread, question)),
+                    _ => None,
+                };
+                let visit = focus.clone().filter(|_| matches!(action,
+                    TabAction::Open(_) | TabAction::OpenDocument { pin: false, .. }
+                    | TabAction::OpenChatDocument { .. } | TabAction::OpenQuestion { .. }
+                    | TabAction::Startup(Some(_)) | TabAction::CreateMemo | TabAction::Restore));
                 match snapshot {
                     Ok(snapshot) => this.apply_tab_snapshot(
                         snapshot, migrations.unwrap_or_default(), focus, first_page, window, cx,
@@ -570,6 +598,12 @@ impl Client {
                     Err(err) => this.document_error = Some(err.to_string()),
                 }
                 if this.document_error.is_none() {
+                    if let Some(index) = visit.as_ref().and_then(|target| this.tab_index(target)) {
+                        this.desk_visit(index, cx);
+                    }
+                    if let Some((document, thread, question)) = passage {
+                        this.reveal_question_when_ready(document, thread, question, window, cx);
+                    }
                     if let TabAction::OpenPaper { source, document_id }
                         | TabAction::OpenChatDocument { source, document_id } = &action {
                         origins.push((document_id.clone(), source.target.clone()));
@@ -598,6 +632,9 @@ impl Client {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if focus.is_some() {
+            self.flush_desk_position(cx);
+        }
         let previous = self
             .active_tab
             .map(|index| self.tabs[index].opening.clone());
@@ -618,6 +655,7 @@ impl Client {
                     pinned,
                     viewer: None,
                     literature: None,
+                    activity: Default::default(),
                     last_activity: None,
                     document: None,
                     memo: None,
@@ -668,10 +706,14 @@ impl Client {
                                         waiting_for_editor = false;
                                         let active = this.active_tab
                                             .and_then(|index| this.tabs[index].viewer.as_ref());
-                                        if active == Some(&viewer) && this.tab_focus.is_focused(window) {
+                                        if active == Some(&viewer) && !this.local_tab_active()
+                                            && !this.sidebar_search.visible && this.tab_focus.is_focused(window) {
                                             focus.focus(window, cx);
                                         }
                                     }
+                                }
+                                if let Some(index) = this.tabs.iter().position(|t| t.viewer.as_ref() == Some(&viewer)) {
+                                    this.desk_editor_changed(index, cx);
                                 }
                                 this.report_tab_drafts();
                                 cx.notify();
@@ -686,7 +728,7 @@ impl Client {
                     Ok(TabContent::Document(document)) => tab.document = Some(document),
                     Ok(TabContent::Memo(memo)) => {
                         if !tab.memo.as_ref().is_some_and(|editor| editor.saving || editor.dirty(cx)) {
-                            tab.memo = Some(MemoEditor::new(tab.opening.clone(), memo, self.locale, window, cx));
+                            tab.memo = Some(MemoEditor::new(self.address, tab.opening.clone(), memo, self.locale, window, cx));
                             tab.error = None;
                         }
                     }
@@ -729,9 +771,10 @@ impl Client {
         }) {
             self.clear_conversation();
         }
+        self.work_history.reconcile(&self.tabs);
         if let Some(index) = focused {
             self.focus_tab_with_page(index, first_page, window, cx);
-        } else if let Some(index) = index.filter(|_| self.files_panes.active.is_none()) {
+        } else if let Some(index) = index.filter(|_| !self.local_tab_active()) {
             // A concurrent reopen may require new subscriptions for the current
             // conversation. A background refresh leaves focus where it is.
             let opening = &self.tabs[index].opening;
@@ -761,6 +804,7 @@ impl Client {
         let tab = &self.tabs[index];
         if self.active_tab == Some(index) || self.tab_has_draft(tab, cx) {
             self.focus_tab(index, window, cx);
+            self.desk_visit(index, cx);
             self.record_active_tab_use(cx);
         } else if tab.viewer.is_some() || tab.literature.is_some() || tab.memo.is_some()
             || matches!(tab.opening.target, EditorTabTarget::Conversation { .. })
@@ -780,6 +824,11 @@ impl Client {
         &mut self, index: usize, page: Option<fuzukue_server_protocol::ThreadPage>,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
+        if self.active_tab != Some(index) {
+            self.flush_desk_position(cx);
+        }
+        self.research.reveal = None;
+        self.leave_research(window, cx);
         self.reading_active = false;
         self.files_panes.active = None;
         self.sidebar_search.visible = false;
@@ -792,6 +841,7 @@ impl Client {
         self.active_tab = Some(index);
         let opening = self.tabs[index].opening.clone();
         self.dock.prefer_right = false;
+        self.work_history.visit(crate::navigation::Place::Editor(opening.clone()));
         match &opening.target {
             EditorTabTarget::Conversation { thread_id } => {
                 if self.dock.document_only() && self.right_area == Some(RightArea::Files)
@@ -863,10 +913,11 @@ impl Client {
         if self.selected_opening.as_ref() == Some(opening) {
             self.clear_conversation();
         }
+        self.work_history.forget(&crate::navigation::Place::Editor(opening.clone()));
         cx.notify();
         let active = self.active_tab?;
         if active == index {
-            if self.files_panes.active.is_some() {
+            if self.local_tab_active() {
                 self.active_tab = self.tabs.len().checked_sub(1).map(|last| index.min(last));
                 return None;
             }
@@ -895,10 +946,11 @@ impl Client {
     }
 
     pub(super) fn window_can_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.files_panes.slide_busy(cx) || self.tabs.iter().any(|tab| tab.is_saving(cx) || self.comments_sending(tab)) {
+        self.flush_desk_position(cx);
+        if self.files_panes.slide_busy(cx) || self.research.writing() || self.tabs.iter().any(|tab| tab.is_saving(cx) || self.comments_sending(tab)) {
             return false;
         }
-        if self.files_panes.slide_draft(cx) || self.tabs.iter().any(|tab| tab.has_unsaved_changes(cx) || self.comments_editing(tab)) {
+        if self.files_panes.slide_draft(cx) || self.research.unsaved() || self.tabs.iter().any(|tab| tab.has_unsaved_changes(cx) || self.comments_editing(tab)) {
             self.close_request = Some(CloseRequest::Window);
             cx.notify();
             return false;
@@ -918,7 +970,10 @@ impl Client {
     }
 
     pub(super) fn show_reading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(reading) = &self.reading_tab {
+        if let Some(reading) = self.reading_tab.clone() {
+            self.flush_desk_position(cx);
+            self.leave_research(window, cx);
+            self.local_selection_version += 1;
             self.reading_active = true;
             self.sidebar_search.visible = false;
             self.files_panes.active = None;

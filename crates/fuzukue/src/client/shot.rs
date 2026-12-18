@@ -6,6 +6,13 @@ mod chat_links;
 mod chat_markdown;
 mod compaction;
 mod followups;
+mod development;
+mod research;
+mod take_break;
+mod research_day;
+mod desk_home;
+mod resume;
+mod sources;
 mod document_rename;
 mod editor;
 mod files;
@@ -90,10 +97,11 @@ pub(super) fn run(
                 let runner = Runner {
                     handle: handle.into(),
                     view,
+                    actions: Default::default(),
                     output,
                 };
-                let result = if std::env::var_os("FUZUKUE_SHOT_RESEARCH").is_some() {
-                    runner.verify_research(cx).await
+                let result = if std::env::var_os("FUZUKUE_SHOT_METHOD_RESEARCH").is_some() {
+                    runner.verify_method_research(cx).await
                 } else if let Ok(suite) = std::env::var("FUZUKUE_SHOT_SCENARIO") {
                     runner.verify_scenario(&suite, address, cx).await
                 } else if std::env::var_os("FUZUKUE_SHOT_JOB_LIMITS").is_some() {
@@ -106,6 +114,18 @@ pub(super) fn run(
                     runner.verify_dev_update(cx).await
                 } else if std::env::var_os("FUZUKUE_SHOT_CLIENT_UPDATE").is_some() {
                     runner.verify_client_update(cx).await
+                } else if let Ok(lang) = std::env::var("FUZUKUE_SHOT_DEVELOPMENT") {
+                    runner.verify_development_chat(address, &lang, cx).await
+                } else if let Ok(path) = std::env::var("FUZUKUE_SHOT_DESK_PATH") {
+                    if path == "home" {
+                        runner.verify_desk_home(address, cx).await
+                    } else if path == "book" {
+                        runner.verify_book_group(address, cx).await
+                    } else {
+                        runner.verify_research_day(address, &path, cx).await
+                    }
+                } else if std::env::var_os("FUZUKUE_SHOT_RESEARCH").is_some() {
+                    runner.verify_research(address, cx).await
                 } else if std::env::var_os("FUZUKUE_SHOT_FOLLOWUPS").is_some() {
                     runner.verify_followups(cx).await
                 } else if std::env::var_os("FUZUKUE_SHOT_CONTEXT").is_some() {
@@ -165,6 +185,8 @@ pub(super) fn run(
 }
 
 struct Runner {
+    // Count user input only. Waits, scroll positioning, captures and resizes are excluded.
+    actions: std::cell::Cell<usize>,
     handle: AnyWindowHandle,
     view: Entity<Client>,
     output: PathBuf,
@@ -1408,7 +1430,7 @@ impl Runner {
         self.wait(cx, "result not found", |view| {
             view.results
                 .get(&(missing.clone(), "missing-result".into()))
-                .is_some_and(|text| text.contains("not_found") && text.contains("Result not found"))
+                .is_some_and(|text| text == view.locale.text("research-unavailable"))
         })
         .await?;
         self.capture(cx, "fuzukue-client-result-not-found.png")?;
@@ -2354,10 +2376,12 @@ impl Runner {
     }
 
     fn click(&self, cx: &mut AsyncApp, id: &str) -> Result<()> {
+        self.actions.set(self.actions.get() + 1);
         click(cx, self.handle, id)
     }
 
     fn tap(&self, cx: &mut AsyncApp, id: &str) -> Result<()> {
+        self.actions.set(self.actions.get() + 1);
         use gpui_kit::{TouchEvent, TouchId, TouchPhase};
 
         cx.update_window(self.handle, |_, window, cx| {
@@ -2390,6 +2414,7 @@ impl Runner {
     }
 
     fn key(&self, cx: &mut AsyncApp, key: &str) -> Result<()> {
+        self.actions.set(self.actions.get() + 1);
         let stroke = Keystroke::parse_with_os(key, OperatingSystem::Linux)
             .map_err(|err| anyhow::anyhow!("{err}"))?;
         cx.update_window(self.handle, |_, window, cx| {

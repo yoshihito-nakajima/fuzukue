@@ -219,6 +219,15 @@ impl Client {
                             progress,
                             cx,
                         ))
+                        .when(progress.is_some_and(|p| p.milestone.is_some()), |card| {
+                            let job = id.clone();
+                            card.child(touch_button(format!("job-break-{id}"))
+                                .outline()
+                                .label(self.locale.text("break-title"))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.peek_at_job(job.clone(), w, cx)
+                                })))
+                        })
                         .children(job.and_then(|job| self.work_status(
                             job, format!("work-detail-status-{id}"), false, window, cx,
                         )))
@@ -227,12 +236,28 @@ impl Client {
             Some(WorkSelection::Desk) => {
                 body.children(transcript.map(|t| self.job_detail(&t.desk_progress)))
             }
-            Some(WorkSelection::Result(id)) => body.children(
-                self.selected
-                    .as_ref()
-                    .and_then(|thread| self.results.get(&(thread.clone(), id.clone())))
-                    .map(|result| div().id("work-result").text_sm().child(result.clone())),
-            ),
+            Some(WorkSelection::Result(id)) => body.children(self.selected.as_ref().and_then(|thread| {
+                // Read the heading and content from the same conversation, even
+                // when a delayed response arrives for an equally named result.
+                let result = self.results.get(&(thread.clone(), id.clone()))?;
+                Some(v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(h_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(div()
+                            .id("work-result-chat")
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(self.research_destination(thread)))
+                        .child(self.identity_button("result", thread, cx)))
+                    .children(self.identity_label("result", thread, cx))
+                    .child(div().id("work-result").text_sm().child(result.clone())))
+            })),
             None => return v_flex().id("work-pane").size_full().min_h_0().bg(background)
                 .child(header).child(self.render_work_overview(cx)),
         };
@@ -309,7 +334,7 @@ impl Client {
         })
     }
 
-    fn work_todos(&self) -> &[serde_json::Value] {
+    pub(super) fn work_todos(&self) -> &[serde_json::Value] {
         self.open_work["todos"].as_array().map(Vec::as_slice).unwrap_or(&[])
     }
 

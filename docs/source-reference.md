@@ -104,8 +104,9 @@ Use `fuzukue_server_protocol::source_reference::versioned` for the selection for
 
 [`SourceReference`](../crates/fuzukue-server-protocol/src/source_reference/versioned.rs)
 pins one explicit selection to one saved edition. Moving the viewer leaves the
-selection unchanged. **A reference never grants access.** This standalone value
-has no chat request, negotiated capability, viewer, or storage integration.
+selection unchanged. **A reference never grants access.** The
+[research desk](research-desk.md) can store thread-scoped references as
+question metadata. An explicit chat handoff does not transmit them.
 
 ### Wire format
 

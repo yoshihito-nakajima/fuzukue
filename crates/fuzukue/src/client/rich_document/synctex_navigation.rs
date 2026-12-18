@@ -20,6 +20,7 @@ pub(super) struct Navigation {
     pending: Option<Task<()>>,
     source: Option<(String, Entity<EditorState>)>,
     marker: Option<Highlight>,
+    pub(super) review_target: Option<crate::research::sources::Candidate>,
 }
 
 #[derive(Clone, Copy)]
@@ -196,6 +197,7 @@ impl remote::Remote {
     pub(super) fn clear_navigation(&mut self, cx: &mut Context<Viewer>) {
         self.navigation.pending = None;
         self.navigation.source = None;
+        self.navigation.review_target = None;
         self.navigation.marker = None;
         self.render_pdf_highlights(cx);
     }
@@ -513,6 +515,7 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.remote.as_mut().unwrap().navigation.review_target = None;
         let owner = self.remote.as_ref().unwrap().navigation.owner.borrow().clone();
         let owner = owner.and_then(|w| w.upgrade());
         let composing = window.has_marked_text(cx);
@@ -589,7 +592,9 @@ impl Viewer {
                                     self.locale().text("citations-back")
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.remote.as_mut().unwrap().navigation.source = None;
+                                    let nav = &mut this.remote.as_mut().unwrap().navigation;
+                                    nav.source = None;
+                                    nav.review_target = None;
                                     if let Some(focus) = this.edit_focus(cx) {
                                         focus.focus(window, cx);
                                     }

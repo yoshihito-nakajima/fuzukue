@@ -227,7 +227,7 @@ impl DocumentFile {
             Media::Text => match self.read_text(address).await {
                 Err(error) if error.downcast_ref::<ReadResponseError>()
                     .is_some_and(|error| error.code == "file_too_large") => {
-                    self.read_view_text(address, locale).await.map(|s| Content::Text(s, TextAccess::View))
+                    self.read_view_text(address, locale.text("fuzukue-client-document-invalid-chunk")).await.map(|s| Content::Text(s, TextAccess::View))
                 }
                 result => result.map(|s| Content::Text(s, TextAccess::Edit)),
             },
@@ -253,9 +253,9 @@ impl DocumentFile {
         }
     }
 
-    // Keep read_text strict for editable TeX inputs. Only the viewer assembles ranges.
-    async fn read_view_text(&self, address: SocketAddr, locale: Locale) -> Result<DocumentSnapshot> {
-        self.read_ranges(address, MAX_DOCUMENT_VIEW_BYTES, locale.text("fuzukue-client-document-invalid-chunk"), None).await
+    // Keep read_text strict for editable inputs. Only read-only consumers assemble ranges.
+    pub(super) async fn read_view_text(&self, address: SocketAddr, invalid: &str) -> Result<DocumentSnapshot> {
+        self.read_ranges(address, MAX_DOCUMENT_VIEW_BYTES, invalid, None).await
     }
 
     pub(super) async fn read_bounded_text(&self, address: SocketAddr, limit: usize) -> Result<DocumentSnapshot> {
@@ -313,7 +313,7 @@ impl DocumentFile {
         }
     }
 
-    async fn read_binary(
+    pub(super) async fn read_binary(
         &self,
         address: SocketAddr,
         locale: Locale,

@@ -16,6 +16,7 @@ pub use document_creation::{DocumentCreation, DocumentGeneration, PublishedDocum
 mod document_merge;
 pub mod citations;
 pub mod source_reference;
+pub mod research_desk;
 pub mod synctex_navigation;
 pub use citations::{
     CitationDiagnostics, CitationLiterature, CitationLocation, CitationLocations, CitationMatch, CitationUsage,
@@ -283,7 +284,7 @@ impl ModelRole {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkRole {
     #[default]
@@ -403,6 +404,10 @@ pub enum FollowupChange {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    /// Read-only. Requires both research_desk_v1 and research_overview_v1.
+    ResearchOverview { after: u64, through: Option<u64> },
+    /// Only after negotiating research_desk_v1 on this connection.
+    ResearchDesk { thread_id: String, action: research_desk::ResearchAction },
     GetRateLimits,
     /// Reopen the desk transport without submitting or regenerating a message.
     ReconnectBackend { thread_id: String, backend: ConversationBackend },
@@ -599,7 +604,7 @@ pub enum Request {
         /// Opt in to MessageQueued when another turn is running. Eligible text
         /// may be delivered to that turn before it finishes. Older
         /// clients still receive busy and never discard a pending draft.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         queue_if_busy: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachment_ids: Vec<String>,
@@ -608,7 +613,7 @@ pub enum Request {
     /// single live PaperRequested frame after Accepted, never a replay.
     PostFromEditorTab {
         source: EditorTab,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         queue_if_busy: bool,
         client_request_id: String,
         text: String,
@@ -664,6 +669,9 @@ pub enum Request {
         destination: String,
         expected_revision: String,
     },
+    /// One-based, inclusive. Up to 16 pages of an approved PDF revision.
+    /// A short response means the last requested page was past EOF.
+    ReadPdfBatch { document_id: DocumentId, revision: String, first: u32, last: u32 },
     ReadFileChunk { document_id: DocumentId, offset: u64 },
     /// One immutable snapshot on a dedicated connection. FileChunk responses
     /// start at offset zero and end when size bytes have been received.
@@ -1198,6 +1206,20 @@ pub struct LiteratureReviewTodo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
+    PlanDestination { thread_id: String, destination: research_desk::PlanDestination },
+    ResearchOverview { page: research_desk::OverviewPage },
+    ResearchQuestions {
+        thread_id: String,
+        questions: Vec<research_desk::ResearchQuestion>,
+        has_more: bool,
+    },
+    ResearchQuestion {
+        thread_id: String,
+        question: research_desk::ResearchQuestion,
+        events: Vec<research_desk::ResearchEvent>,
+        has_more: bool,
+    },
+    ResearchQuestionSaved { thread_id: String, question_id: String, revision: u64 },
     RateLimits { providers: Vec<rate_limits::RateLimits> },
     GitHubStatus { account: Option<GitHubAccount>, report_repo: String },
     GitHubReportCreated { issue: GitHubIssueLink },
@@ -1306,6 +1328,7 @@ pub enum Response {
     LegacyTabDocuments { documents: Vec<Document> },
     FileEntries { toryo_id: String, relative_path: String, entries: Vec<FileEntry> },
     EnvironmentPath { local_path: Option<String> },
+    PdfBatch { document_id: DocumentId, revision: String, first: u32, pages: Vec<String> },
     FileChunk { document_id: DocumentId, chunk: FileChunk },
     FileChanged { document_id: DocumentId, revision: Option<String> },
     DocumentRangeRead { document_id: DocumentId, chunk: DocumentChunk },

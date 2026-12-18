@@ -12,6 +12,7 @@ use fuzukue_server_protocol::{
 mod attachments;
 pub(crate) use attachments::AttachmentRemoval;
 mod followups;
+mod research;
 pub(crate) mod compaction;
 use compaction::desk_busy;
 mod history_pages;
@@ -414,6 +415,7 @@ impl Store {
         )?;
         compaction::init(&tx)?;
         jobs::inputs::init(&tx)?;
+        research::init(&tx)?;
         tx.commit()?;
         Ok(Self(Mutex::new(conn), tokio::sync::broadcast::channel(64).0, Mutex::default(),
             tokio::sync::broadcast::channel(64).0))
@@ -797,6 +799,13 @@ impl Store {
         })
     }
 
+    pub(crate) fn manual_thread_title(&self, id: &str) -> Result<Option<String>> {
+        self.read(|conn| Ok(conn.query_row(
+            "SELECT title FROM threads WHERE id = ?1 AND title_origin = 'manual'",
+            [id], |row| row.get(0),
+        ).optional()?))
+    }
+
     pub(crate) fn thread_titles(&self) -> Result<std::collections::BTreeMap<String, String>> {
         self.read(|conn| {
             let mut stmt = conn.prepare("SELECT id, title FROM threads")?;
@@ -931,7 +940,7 @@ impl Store {
     ) -> Result<Admission> {
         let mut stopped = Vec::new();
         let admission = self.write(|tx| {
-            admit_message(tx, id, request, text, attachment_ids, queue_if_busy, Some(&mut stopped), None)
+            admit_message(tx, id, request, text, attachment_ids, queue_if_busy, Some(&mut stopped), None, None)
         })?;
         for job in stopped {
             let _ = self.3.send(job);
@@ -940,6 +949,13 @@ impl Store {
             let _ = self.1.send(id.to_owned());
         }
         Ok(admission)
+    }
+
+    pub(crate) fn admit_post(
+        &self, id: &str, request: &str, text: &str, attachment_ids: &[String],
+        question: Option<(&str, u64)>,
+    ) -> Result<Admission> {
+        self.write(|tx| admit_message(tx, id, request, text, attachment_ids, false, None, None, question))
     }
 
     pub(crate) fn regenerate_reply(&self, id: &str, expected_cursor: u64) -> Result<Action> {
@@ -963,7 +979,7 @@ impl Store {
             ).optional()? else {
                 return Ok(Action::Conflict);
             };
-            if ["worker:", "external:", "scheduled:"].iter().any(|prefix| previous_request.starts_with(prefix)) {
+            if [fuzukue_server_protocol::research_desk::BREAK_PREFIX, "worker:", "external:", "scheduled:"].iter().any(|prefix| previous_request.starts_with(prefix)) {
                 return Ok(Action::Conflict);
             }
             let events = events_after(tx, id, previous - 1, i64::MAX)?;
@@ -991,6 +1007,7 @@ impl Store {
                 steering: None,
             })?;
             record_turn(tx, id, cursor, &request_id, text)?;
+            research::link_turn(tx, id, previous, cursor, cursor)?;
             // The previous model session includes the answer being replaced.
             tx.execute("UPDATE desk_conversations SET resumable = 0 WHERE thread_id = ?1", [id])?;
             Ok(Action::Accepted(cursor as u64))
@@ -1187,7 +1204,10 @@ impl Store {
                 steering::finish(tx, turn)?;
             }
             for event in events {
-                append(tx, &turn.thread_id, event)?;
+                let cursor = append(tx, &turn.thread_id, event)?;
+                if !matches!(event, EventBody::ReplyPreview { .. }) {
+                    research::link_turn(tx, &turn.thread_id, turn.cursor, turn.cursor, cursor)?;
+                }
             }
             // The terminal event and the next turn commit together, so no
             // competing post, compaction, or restart can overtake this queue.
@@ -1292,6 +1312,7 @@ impl Store {
             return Ok(Action::Conflict);
         }
         let cursor = append(tx, id, event)?;
+        research::link_turn(tx, id, turn, turn, cursor)?;
         tx.execute(
             "UPDATE turns SET pending = NULL WHERE thread_id = ?1 AND cursor = ?2",
             params![id, turn],
@@ -1354,6 +1375,7 @@ impl Store {
                     worker_report: None,
                 },
             )?;
+            research::link_turn(tx, id, turn, turn, cursor)?;
             tx.execute(
                 "UPDATE turns SET cancel_cursor = ?3 WHERE thread_id = ?1 AND cursor = ?2",
                 params![id, turn, cursor],
@@ -1426,7 +1448,7 @@ fn active(conn: &Connection, id: &str) -> Result<Option<Active>> {
 }
 
 fn admit(tx: &Transaction<'_>, id: &str, request: &str, text: &str) -> Result<Admission> {
-    admit_message(tx, id, request, text, &[], false, None, None)
+    admit_message(tx, id, request, text, &[], false, None, None, None)
 }
 
 fn enqueue_external_event(tx: &Transaction<'_>, thread: &str, key: &str, text: &str) -> Result<ExternalEventAdmission> {
@@ -1446,6 +1468,7 @@ fn admit_message(
     tx: &Transaction<'_>, id: &str, request: &str, text: &str, attachment_ids: &[String],
     queue_if_busy: bool, direct_post: Option<&mut Vec<String>>,
     selection: Option<&FrozenSelection>,
+    question: Option<(&str, u64)>,
 ) -> Result<Admission> {
     if title(tx, id)?.is_none() {
         return Ok(Admission::Missing);
@@ -1470,12 +1493,26 @@ fn admit_message(
     if let Some((cursor, previous, attachments)) = previous {
         let attachments: Vec<Attachment> = serde_json::from_str(&attachments)?;
         let same_attachments = attachments.iter().map(|file| &file.id).eq(attachment_ids);
+        // The original binding is immutable, even if the question has since
+        // been edited or archived. A plain chat retry cannot steal a handoff.
+        let binding = match cursor {
+            Some(cursor) => research::previous(tx, id, cursor)?,
+            None => None,
+        };
+        if binding.as_ref().map(|(key, rev)| (key.as_str(), *rev)) != question {
+            return Ok(Admission::Conflict);
+        }
         let same_target = selection_context::matches_target(tx, id, cursor, selection)?;
         return Ok(if previous == text && same_attachments && same_target {
             cursor.map_or(Admission::Queued, |cursor| Admission::Replay(cursor as u64))
         } else {
             Admission::Conflict
         });
+    }
+    if let Some((key, revision)) = question {
+        if let Some(rejected) = research::check_post(tx, id, key, revision)? {
+            return Ok(rejected);
+        }
     }
     let queued = match active(tx, id)? {
         // A pending question or approval must go through its own decision path.
@@ -1517,6 +1554,9 @@ fn admit_message(
     let cursor = create_turn(tx, id, request, request, text, attachments, selection)?;
     if let Some(target) = selection {
         target.save(tx, id, cursor)?;
+    }
+    if let Some((key, revision)) = question {
+        research::admit(tx, id, cursor, key, revision)?;
     }
     Ok(Admission::New(cursor as u64))
 }
@@ -2448,5 +2488,5 @@ mod dogfood_model_tests {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "dev-history-import"))]
+#[cfg(all(target_os = "linux", any(test, feature = "dev-history-import")))]
 pub(crate) mod history_import;

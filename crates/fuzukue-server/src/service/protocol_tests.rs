@@ -2,6 +2,8 @@ use super::{document_tests::fixture, *};
 use serde_json::json;
 use tokio::{net::TcpStream, time::timeout};
 
+mod research;
+
 const CHAT_DEFAULTS_TEST_CONFIG: &str = r#"# Keep the owner settings.
 [models]
 front = "fixture"

@@ -210,7 +210,8 @@ impl Client {
     }
 
     pub(super) fn pending_client_edits(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.files_panes.slide_draft(cx) || self.tab_busy || self.close_request.is_some() || self.list_error.is_some()
+        self.files_panes.slide_draft(cx) || self.research.writing() || self.research.unsaved()
+            || self.tab_busy || self.close_request.is_some() || self.list_error.is_some()
             || self.activating.is_some() || !self.pending_created_tabs.is_empty() || !self.pending_papers.is_empty()
             || self.edit_reviews.values().any(|review| review.busy)
             || self.stream_error.is_some() || self.fetching || self.closing_tab.is_some()
