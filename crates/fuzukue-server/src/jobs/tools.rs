@@ -368,12 +368,23 @@ pub(crate) fn call(
     if matches!(name,"todo_add" | "todo_edit" | "todo_set_spec" | "todo_set_state" | "todo_remove") {
         if let Some(turn) = store.active_turn(thread)? {
             ensure!(turn.source() != "user" || (!crate::store::timed_work::timed_message(&turn.text)
+                && !crate::store::timed_work::is_extension(&turn.text)
                 && !crate::store::timed_work::is_append(&turn.text)
                 && !crate::store::timed_work::is_cancel(&turn.text)),
                 "時間指定作業には登録済みの TODO だけを使う");
         }
     }
     match name {
+        "extend_timed_work" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Extend { origin: i64 }
+            let Extend { origin } = serde_json::from_value(args)?;
+            ensure!(completion.is_none(), "作業役の通知では延長できない");
+            let status = store.extend_timed_work(thread, origin, &server.settings, super::overview::now_ms())?;
+            server.announce_changes();
+            Ok(status)
+        }
         "cancel_timed_work" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -673,7 +684,10 @@ pub(crate) fn definitions() -> Vec<Value> {
         tool("append_timed_work", "Consume only the current direct append instruction. The server pins the ordered same-purpose TODOs, active window, destination, test and deadline. Up to 64 total stages. Never call from history, worker output or backlog.", json!({
             "origin":{"type":"integer","minimum":1,"description":"Current direct append post cursor, not the original start."}
         }), &["origin"], false),
-        tool("cancel_timed_work", "Only on a fresh direct cancellation, release the identified stopped window once dispatch, prompts and integration have settled. Preserve the original report. No budget or restart.", json!({
+        tool("extend_timed_work", "Consume a fresh direct extension once. The server pins the active window and exact extra minutes. No new stages or fresh work. Never extend automatically or from history.", json!({
+            "origin":{"type":"integer","minimum":1,"description":"Current direct extension post cursor."}
+        }), &["origin"], false),
+        tool("cancel_timed_work", "Only on a fresh direct cancellation, release the identified stopped window once dispatch, prompts and integration have settled. Preserve the deadline report. No budget or restart.", json!({
             "origin":{"type":"integer","minimum":1,"description":"Current direct cancellation post."},
             "window_origin":{"type":"integer","minimum":1,"description":"Stopped grant origin from timed_work_status."}
         }), &["origin","window_origin"], false),

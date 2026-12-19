@@ -918,22 +918,34 @@ impl Store {
         events: &[EventBody],
         generation: Option<i64>,
     ) -> Result<bool> {
-        self.checkpoint_worker_inner(job, remote, events, generation, None)
+        self.checkpoint_worker_inner(job, remote, events, generation, None, None)
     }
 
-    pub(crate) fn checkpoint_preflight(&self, job: &WorkerJob, remote: &str, warning: Option<&str>) -> Result<()> {
+    pub(crate) fn checkpoint_preflight(
+        &self, job: &WorkerJob, remote: &str, warning: Option<&str>, deadline: Option<i64>,
+    ) -> Result<bool> {
         let event = warning.map(|text| EventBody::Progress { text: text.into(), worker_report: None });
-        self.checkpoint_worker_inner(job, Some(remote), event.as_slice(), None, warning)?;
-        Ok(())
+        self.checkpoint_worker_inner(job, Some(remote), event.as_slice(), None, warning, deadline)
     }
 
     fn checkpoint_worker_inner(
         &self, job: &WorkerJob, remote: Option<&str>, events: &[EventBody],
-        generation: Option<i64>, warning: Option<&str>,
+        generation: Option<i64>, warning: Option<&str>, deadline: Option<i64>,
     ) -> Result<bool> {
         self.write(|tx| {
             if let Some(expected) = generation {
                 if permission_generation(tx, &job.thread_id)? != expected {
+                    return Ok(false);
+                }
+            }
+            // Preparation can span an extension. Reload instead of writing an
+            // outdated input over the checkpoint updated by the extension.
+            if let Some(deadline) = deadline {
+                if !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM timed_stages s JOIN timed_work w USING(thread_id,origin)
+                     WHERE s.job_id=?1 AND NOT s.attempted AND w.deadline_ms=?2)",
+                    params![job.id, deadline], |r| r.get::<_, bool>(0),
+                )? {
                     return Ok(false);
                 }
             }

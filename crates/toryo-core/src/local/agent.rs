@@ -44,6 +44,12 @@ pub enum AgentCall {
         job: JobId,
         directory: crate::DirectoryJobPolicy,
     },
+    ExtendAgentDeadline {
+        request: RequestId,
+        job: JobId,
+        original_ms: u64,
+        deadline_ms: u64,
+    },
     Capabilities {
         runtime: crate::AgentRuntime,
         provider: crate::ModelProvider,
@@ -275,6 +281,9 @@ pub(super) async fn serve(
         AgentCall::StartDirectoryJob { job, directory } => session
             .call(move |core, actor| core.start_directory_job(actor, &job, &directory))
             .await.map(|()| Response::DirectoryJobStarted),
+        AgentCall::ExtendAgentDeadline { request, job, original_ms, deadline_ms } => session
+            .call(move |core, actor| core.extend_agent_deadline(actor, &request, &job, original_ms, deadline_ms))
+            .await.map(|()| Response::AgentDeadlineExtended),
         AgentCall::Capabilities { runtime, provider } => Ok(Response::AgentCapabilities(
             crate::agent_capabilities(runtime, provider),
         )),

@@ -256,25 +256,7 @@ impl Store {
                         && w.added == serde_json::from_str::<Value>(&targets)?,
                     "追加先または TODO が変更された"
                 );
-                let (original, _) = direct(tx, thread, origin)?;
-                let directory = original_directory(tx, thread, origin, &original, &w.scope)?;
-                let route = settings.workspace(Some(w.scope["workspace"].as_str().context(CLOSED)?))?;
-                let expected = match directory.as_ref() {
-                    Some(grant) => directory_route_scope(&route, grant),
-                    None => route_scope(&route),
-                };
-                ensure!(
-                    matches_scope(&w.scope, expected),
-                    "元の環境・作業先・テストが変更された"
-                );
-                if directory.is_none() && w.scope.get("project_policy").is_none() {
-                    // Also fence subsequent changes on a still-active v29 project.
-                    tx.execute(
-                        "UPDATE timed_work SET route=json_set(route,'$.project_policy',json(?3))
-                         WHERE thread_id=?1 AND origin=?2",
-                        params![thread, origin, route_scope(&route)["project_policy"].to_string()],
-                    )?;
-                }
+                check_route(tx, thread, origin, &w.scope, settings)?;
                 enqueue_stages(
                     tx,
                     thread,

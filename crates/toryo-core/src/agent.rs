@@ -368,6 +368,9 @@ pub(crate) struct AgentEntry {
     #[serde(default)]
     configured_test: Option<Box<BuildReport>>,
     pub(crate) request: AgentRequest,
+    // Keep request identical to the submission journal for lost-reply recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extended_start_before_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) selection: Option<AgentModel>,
     model: String,
@@ -392,6 +395,12 @@ pub(crate) struct AgentEntry {
 }
 
 impl AgentEntry {
+    pub(crate) fn start_expired_at(&self, time: Time) -> bool {
+        self.extended_start_before_ms.map_or_else(
+            || self.request.start_expired_at(time), |deadline| time.0 >= deadline,
+        )
+    }
+
     pub(crate) fn current_test_attempt(&self) -> Option<(AgentInputId, AgentPermissionRevision)> {
         self.active.filter(|(_, grant)| *grant == self.permissions)
     }
@@ -402,6 +411,7 @@ impl AgentEntry {
 
     pub(crate) fn new(request: AgentRequest, model: String) -> Self {
         let mut entry = Self {
+            extended_start_before_ms: None,
             permissions: AgentPermissionRevision {
                 revision: 1,
                 permissions: request.permissions,
@@ -946,6 +956,42 @@ impl ToryoCore {
         Ok(())
     }
 
+    // Only the authenticated owner can advance a live, already timed start.
+    // The absolute value makes delivery idempotent across disconnects. Never
+    // requeue a job or change its input, test, permissions or captured scope.
+    pub(crate) fn extend_agent_deadline(
+        &self, actor: &ActorId, request: &RequestId, job: &JobId, original_ms: u64, deadline_ms: u64,
+    ) -> Result<(), Error> {
+        let mut runtime = self.inner.lock()?;
+        let entry = runtime.state.job(actor, job)?;
+        let saved = agent(entry)?;
+        let receipt = &runtime.state.request(actor, request, now())?.record.receipt;
+        if !matches!(&receipt.accepted, Accepted::Submit(accepted) if &accepted.id == job)
+            || saved.request.start_before_ms != Some(original_ms)
+        {
+            return Err(Error::RequestConflict);
+        }
+        let delta = deadline_ms.checked_sub(original_ms).ok_or(Error::InvalidInput)?;
+        if delta == 0 || delta % 60_000 != 0 || delta > 1439 * 60_000 {
+            return Err(Error::InvalidInput);
+        }
+        if !matches!(entry.job.state, JobState::Queued | JobState::Running) {
+            return Err(Error::AgentInputClosed);
+        }
+        if saved.active.is_some() || !saved.commands.is_empty() || saved.extended_start_before_ms == Some(deadline_ms) {
+            return Ok(());
+        }
+        if saved.extended_start_before_ms.is_some_and(|previous| previous > deadline_ms) {
+            return Err(Error::RequestConflict);
+        }
+        if saved.start_expired_at(now()) {
+            return Err(Error::RequestExpired);
+        }
+        let mut state = runtime.state.clone();
+        agent_mut(&mut state, job).extended_start_before_ms = Some(deadline_ms);
+        self.inner.commit(&mut runtime, state)
+    }
+
     /// Look up the original scoped submission without its transient MCP credentials.
     /// When cancelling, fence a missing submission against any in-flight retry.
     pub fn reconcile_agent_submission(
@@ -1281,7 +1327,7 @@ impl AgentRun<'_> {
         let saved = entry.agent.as_mut().expect("agent job");
         let mut continue_job = self.stop.reason().is_none();
         if previous.is_none() {
-            if saved.request.start_expired_at(now()) {
+            if saved.start_expired_at(now()) {
                 return Err(Error::RequestExpired);
             }
             if let Some(directory) = &saved.timed_directory {
@@ -1290,7 +1336,7 @@ impl AgentRun<'_> {
                 }
                 directory.verify(&runtime.state, &entry.job.actor, &workspace, &entry.job.input,
                     saved.shared_test.as_ref().ok_or(Error::InvalidInput)?)?;
-                if saved.request.start_expired_at(now()) {
+                if saved.start_expired_at(now()) {
                     return Err(Error::RequestExpired);
                 }
             }

@@ -32,7 +32,7 @@ mod steering;
 mod turn_tasks;
 mod worker_control;
 
-const SCHEMA_VERSION: u32 = 30;
+const SCHEMA_VERSION: u32 = 31;
 
 mod selection_context;
 pub(crate) use selection_context::FrozenSelection;
@@ -407,7 +407,7 @@ impl Store {
         if version < 27 {
             selection_context::migrate(&tx)?;
         }
-        if version < 30 {
+        if version < 31 {
             timed_work::migrate(&tx)?;
         }
         // The legacy, idempotent tab/rename initializers also write version 14.
@@ -1538,7 +1538,7 @@ fn admit_message(
     };
     // Never convert an activation into steering or a delayed grant.
     if queued.is_some() && direct_post.is_some()
-        && (timed_work::is_start(text) || timed_work::is_append(text)
+        && (timed_work::is_start(text) || timed_work::is_append(text) || timed_work::is_extension(text)
             || timed_work::is_cancel(text) || timed_work::timed_message(text)) {
         return Ok(Admission::Busy);
     }
@@ -1574,7 +1574,9 @@ fn admit_message(
         return Ok(Admission::Queued);
     }
     let cursor = create_turn(tx, id, request, request, text, attachments, selection)?;
-    if direct && selection.is_none() && timed_work::is_cancel(text) {
+    if direct && selection.is_none() && timed_work::is_extension(text) {
+        timed_work::capture_extension(tx, id, cursor, text)?;
+    } else if direct && selection.is_none() && timed_work::is_cancel(text) {
         timed_work::capture_cancel(tx, id, cursor, text)?;
     } else if direct && selection.is_none() && timed_work::is_append(text) {
         timed_work::capture_append(tx, id, cursor, text)?;

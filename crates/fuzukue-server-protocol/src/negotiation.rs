@@ -14,6 +14,8 @@ pub const INTEGRATION_RETRY: &str = "integration_retry";
 pub const JOB_ORCHESTRATION: &str = "job_orchestration";
 /// Refuse an expired agent request even after it has waited for a host slot.
 pub const AGENT_START_DEADLINE: &str = "agent_start_deadline_v1";
+/// Update a pending start fence while retaining the original submission receipt.
+pub const AGENT_DEADLINE_EXTENSION: &str = "agent_deadline_extension_v1";
 pub const INTEGRATION_QUEUE: &str = "integration_queue";
 pub const CONFLICT_RESOLUTION: &str = "conflict_resolution";
 pub const SYNCTEX_NAVIGATION: &str = "synctex_navigation";

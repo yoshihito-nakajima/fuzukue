@@ -7,6 +7,7 @@ const END: i64 = START + 60_000;
 
 mod continuation;
 mod cancellation;
+mod extension;
 
 fn route() -> Result<Toryo> {
     Ok(toml::from_str(

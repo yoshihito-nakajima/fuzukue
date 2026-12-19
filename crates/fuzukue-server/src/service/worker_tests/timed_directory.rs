@@ -10,6 +10,7 @@ const CAPS: &[&str] = &[
     DIRECTORY_JOB,
     DIRECTORY_MODE,
     AGENT_START_DEADLINE,
+    fuzukue_server_protocol::negotiation::AGENT_DEADLINE_EXTENSION,
     toryo_core::local::TIMED_DIRECTORY_DEVELOPMENT,
     INTEGRATION_PREFLIGHT,
     INTEGRATION_QUEUE,
@@ -135,6 +136,7 @@ case "$request" in
         printf '{"type":"accepted","value":{"accepted":{"id":"remote-%s"}}}\n' "$id" ;;
     *'"op":"reconcile_development"'*)
         echo '{"type":"agent_submission","value":{"accepted":{"id":"remote-1"}}}' ;;
+    *'"op":"extend_agent_deadline"'*) echo '{"type":"agent_deadline_extended"}' ;;
     *'"op":"submit_directory_job"'*) echo '{"type":"accepted","value":{}}' ;;
     *'"op":"events"'*) echo '{"type":"end"}' ;;
     *'"op":"status"'*) echo '{"type":"agent_status","value":{}}' ;;
@@ -638,6 +640,11 @@ async fn timed_work_directory_requires_both_capabilities_before_sending() -> Res
             .await
             .unwrap_err();
         assert!(error.is::<crate::bridge::MissingCapability>());
+        let error = route.agent(json!({
+            "op":"extend_agent_deadline","request":"fixture","job":"remote-1",
+            "original_ms":1,"deadline_ms":300001,
+        }), "agent_deadline_extended").await.unwrap_err();
+        assert!(error.is::<crate::bridge::MissingCapability>());
         assert!(!fixture.file("frames").exists());
     }
     let fixture = Fixture::new()?;
@@ -826,6 +833,93 @@ fn allocation(fixture: &Fixture, cursor: i64, minutes: i64, todo: i64) -> Value 
     request["minutes"] = json!(minutes);
     request["stages"] = json!([{"todo_id":todo}]);
     request
+}
+
+#[tokio::test]
+async fn timed_work_extend_japanese_desk_and_mcp_preserve_directory_grant_and_recover_receipt() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.flag("lose-receipt", "")?;
+    let mut server = fixture.server(CAPS, "")?;
+    Arc::get_mut(&mut server).unwrap().memory_mcp.bearer = "fixture".into();
+    let db = &server.store;
+    let thread = db.create_with_permission("Synthetic book", PermissionMode::AcceptEdits)?.id;
+    db.todo_add(&thread, "Book Harness の編集")?;
+    db.todo_add(&thread, "Book Harness の検証")?;
+    let start = user_turn(&server, &thread, "book", "Book Harnessを5分進めて")?;
+    let mut request = allocation(&fixture, start.cursor, 5, 1);
+    request["stages"] = json!([{"todo_id":1,"partial":true},{"todo_id":2}]);
+    jobs::tools::call(&server, &thread, "start_timed_work", request, None)?;
+    close_desk(&server, &start)?;
+    let old = deadline(&server, &thread)?;
+    let initial = next(&server)?;
+    for (i, text) in ["「今の時間枠を5分延長して」", "別件をあと30分延長して",
+        "今の時間枠を5分延長して？", "/timed-work extend 0"].into_iter().enumerate() {
+        let turn = user_turn(&server, &thread, &format!("invalid{i}"), text)?;
+        jobs::run_desk(&server, turn).await?;
+        assert!(replies(&server, &thread)?.last().unwrap().contains("延長しなかった"));
+        assert_eq!(deadline(&server, &thread)?, old);
+    }
+    let direct = user_turn(&server, &thread, "more", "今の時間枠を5分延長して")?;
+    jobs::run_desk(&server, direct).await?;
+    assert!(replies(&server, &thread)?.last().unwrap().contains("計 5 分延長"));
+    assert_eq!(deadline(&server, &thread)?, old + 300_000);
+    assert_eq!(next(&server)?.spec, initial.spec);
+    assert!(jobs::run_worker(&server, &initial, watch::channel(false).1).await.is_err());
+    let sent = fixture.calls("develop_directory")?.pop().unwrap();
+    assert_eq!(sent["input"]["start_before_ms"], old + 300_000);
+    assert_eq!(sent["test"], test_spec());
+    let grant = user_turn(&server, &thread, "extra", "Book Harnessをあと30分延長して")?;
+    assert!(db.timed_authorization(&grant)?.is_none());
+    let mcp = |method, params| memory::test_request(&server, &thread, method, params);
+    let list = mcp("tools/list", json!({})).await?;
+    let tool = list["result"]["tools"].as_array().unwrap().iter()
+        .find(|tool| tool["name"] == "extend_timed_work").unwrap();
+    assert_eq!(tool["inputSchema"]["required"], json!(["origin"]));
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    let call = |args| mcp("tools/call", json!({"name":"extend_timed_work","arguments":args}));
+    for args in [json!({"origin":start.cursor}), json!({"origin":grant.cursor,"minutes":31}),
+        json!({"origin":grant.cursor,"window_origin":start.cursor}), json!({"origin":grant.cursor,"test":test_spec()}),
+        json!({"origin":grant.cursor,"workspace":"other"}), json!({"origin":grant.cursor,"stages":[3]})] {
+        assert_eq!(call(args).await?["result"]["isError"], true);
+    }
+    let args = json!({"origin":grant.cursor});
+    let reply = call(args.clone()).await?;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let status: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())?;
+    let end = old + 35 * 60_000;
+    assert_eq!(status["origin"], start.cursor);
+    assert_eq!(status["deadline_ms"], end);
+    assert_eq!(status["stages"][0]["host_extension_pending"], true);
+    assert_eq!(status["pending_todo_ids"], json!([1,2]));
+    assert_eq!(call(args).await?["result"]["isError"], true);
+    drop(server);
+    fs::remove_file(fixture.file("lose-receipt"))?;
+    let server = fixture.server(CAPS, "")?;
+    jobs::run_desk(&server, server.store.active_turn(&thread)?.unwrap()).await?;
+    assert!(replies(&server, &thread)?.last().unwrap().contains("30 分延長済み"));
+    assert!(!server.store.tick_timed_work(old + 300_000)?);
+    dispatch(&server).await?;
+    assert_eq!(fixture.calls("develop_directory")?.len(), 1);
+    assert_eq!(fixture.calls("reconcile_development")?[0]["input"], sent["input"]);
+    assert_eq!(fixture.calls("extend_agent_deadline")?, vec![json!({
+        "op":"extend_agent_deadline","job":"remote-1","request":initial.id,
+        "original_ms":old + 300_000,"deadline_ms":end
+    })]);
+    dispatch(&server).await?;
+    let calls = fixture.calls("develop_directory")?;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1]["input"]["start_before_ms"], end);
+    for field in ["path", "test"] {
+        assert_eq!(calls[1][field], sent[field]);
+    }
+    for field in ["permissions", "workspace"] {
+        assert_eq!(calls[1]["input"][field], sent["input"][field]);
+    }
+    let released = server.store.timed_work_status(&thread)?.unwrap();
+    assert_eq!(released["released"], true);
+    assert_eq!(released["queued_reports"][0]["deadline_ms"], end);
+    assert!(report_once(&server, &thread, end)?.contains("計 35 分延長"));
+    Ok(())
 }
 
 #[tokio::test]

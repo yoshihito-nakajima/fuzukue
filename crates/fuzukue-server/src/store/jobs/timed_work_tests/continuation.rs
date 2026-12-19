@@ -1,7 +1,7 @@
 use super::*;
 use crate::settings::Settings;
 
-fn settings() -> Result<Settings> {
+pub(super) fn settings() -> Result<Settings> {
     Ok(toml::from_str(
         r#"
         [models]

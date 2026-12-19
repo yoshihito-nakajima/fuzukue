@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 static DURATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)([0-9]+)\s*(時間|分|hours?\b|minutes?\b)").unwrap());
 
-fn normalize(text: &str) -> String {
+pub(super) fn normalize(text: &str) -> String {
     text.chars()
         .map(|c| match c {
             '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap(),
@@ -23,7 +23,7 @@ pub(crate) fn timed_message(text: &str) -> bool {
 
 // Only the initial offer needs positive evidence of a new time budget.
 // A saved, scoped reservation does not need a second duration or command.
-fn ambiguous(text: &str) -> bool {
+pub(super) fn ambiguous(text: &str) -> bool {
     static VETO: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"例えば|たとえば|例文|例[:：]|引用|見積|かかる|くらい|ぐらい|程度|予定|計画|相談|検討だけ|説明|",
@@ -218,7 +218,7 @@ fn candidates(tx: &Transaction<'_>, thread: &str, topic: &str) -> Result<Value> 
 }
 
 pub(crate) fn capture_budget(tx: &Transaction<'_>, thread: &str, cursor: i64, text: &str) -> Result<()> {
-    if text.trim_start().starts_with('/') {
+    if text.trim_start().starts_with('/') || is_extension(text) {
         return Ok(());
     }
     if let Some((minutes, topic)) = ceiling(text) {
