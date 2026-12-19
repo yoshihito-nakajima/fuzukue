@@ -28,6 +28,7 @@ pub(super) fn expanded(root: &Root, study: &Study<'_>) -> Option<Root> {
         cards,
         index: root.index.clone(),
         routes: root.routes.clone(),
+        layout_issues: root.layout_issues.clone(),
         errors: root.errors.clone(),
     })
 }
