@@ -1,6 +1,7 @@
 """Offline Mac Dev launch, policy and redaction fixtures. No real CLI or profile."""
 import errno
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ import subprocess as sp
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 # macOS can put the Command Line Tools Python ahead of a supported interpreter.
 # Keep the whole suite (including the doctor subprocess) on Dev's Python 3.11+.
@@ -34,6 +35,176 @@ dev = runpy.run_path(str(scripts / "dev-self-build.py"))
 desktop = runpy.run_path(str(scripts / "dev-launcher.py"))
 workspace = "workspace-0000000000000001"
 secret = "PRIVATE_FIXTURE_DO_NOT_PRINT"
+bundle = desktop["mac_bundle"]
+icon = (scripts.parent / "crates/fuzukue/assets/app-icon/macos/fuzukue.icns").read_bytes()
+
+
+class MacBundle(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        env = patch.dict(os.environ, HOME=str(self.home))
+        env.start()
+        self.addCleanup(env.stop)
+        self.launcher = self.home / "Dev & テスト" / "fuzukue-dev"
+        self.app = self.home / "Applications/fuzukue Dev.app"
+        self.plist = self.app / "Contents/Info.plist"
+        self.executable = self.app / "Contents/MacOS/fuzukue-dev"
+        self.resource = self.app / "Contents/Resources/fuzukue.icns"
+        self.entry = f"#!/bin/sh\nexec {shlex.quote(str(self.launcher))}"
+        self.metadata = dict(CFBundleIdentifier="com.fuzukue.developer", CFBundleName="fuzukue Dev",
+                             CFBundleDisplayName="fuzukue Dev", CFBundlePackageType="APPL",
+                             CFBundleExecutable="fuzukue-dev", CFBundleVersion="1")
+
+    def legacy(self, finder=False):
+        self.executable.parent.mkdir(parents=True)
+        self.plist.write_bytes(plistlib.dumps(self.metadata))
+        self.executable.write_text(self.entry + (" --finder\n" if finder else "\n"))
+        self.executable.chmod(0o700)
+
+    def check_install(self):
+        self.assertEqual(bundle(self.launcher, icon), self.app)
+        self.assertEqual(plistlib.loads(self.plist.read_bytes()),
+                         dict(self.metadata, CFBundleVersion="2", LSUIElement=True,
+                              CFBundleIconFile="fuzukue.icns"))
+        self.assertEqual(self.resource.read_bytes(), icon)
+        self.assertEqual(self.executable.read_text(), self.entry + " --open\n")
+        self.assertTrue(os.access(self.executable, os.X_OK))
+
+    def test_fresh_repeat_and_missing_resource(self):
+        self.assertEqual(icon[:4], b"icns")
+        self.check_install()
+        files = [self.plist, self.executable, self.resource]
+        before = [p.stat().st_ino for p in files]
+        self.check_install()
+        self.assertEqual(before, [p.stat().st_ino for p in files])
+        self.resource.unlink()
+        self.check_install()
+
+    def test_installer_requires_the_committed_icon_even_when_reusing_a_build(self):
+        root = self.launcher.parent
+        installer = dev["Developer"](scripts.parent, root, root)
+        self.addCleanup(installer.lock.close)
+        installer.platform = "darwin"
+        sha = "a" * 40
+        installer.inspect = Mock(return_value=("main", sha, None))
+        installer.git = Mock()
+        installer.verify = Mock()
+        installer.build = Mock(side_effect=AssertionError("should reuse the current build"))
+        installer.publish(current=dict(commit=sha, method_cli="fuzukue-server",
+                                       hashes=dict.fromkeys(installer.names)))
+        self.legacy(finder=True)
+
+        # Exercise the actual handoff to register(), including preflight
+        # before any launcher is published.
+        with (patch.dict(installer.install.__globals__, prerequisites=Mock(), mac_tools=lambda: {}),
+              patch.object(sp, "check_output") as git, patch("shutil.which", return_value=sys.executable),
+              patch.object(sys, "stdin", io.StringIO()), patch.object(sys, "stdout", io.StringIO())):
+            git.side_effect = sp.CalledProcessError(128, "git")
+            with self.assertRaises(sp.CalledProcessError):
+                installer.install(rollback=False, dry_run=True)
+            git.assert_called_once_with(["git", "-C", scripts.parent, "cat-file", "blob",
+                                         f"{sha}:crates/fuzukue/assets/app-icon/macos/fuzukue.icns"])
+            git.side_effect = [icon[:-1]]
+            with self.assertRaisesRegex(RuntimeError, "Invalid icon"):
+                installer.install(rollback=False, dry_run=False)
+            self.assertFalse(self.launcher.exists())
+            self.assertFalse(self.resource.parent.exists())
+            git.side_effect = [icon, b"import json, sys\nprint(json.dumps(sys.argv[1:]))\n"]
+            self.assertIsNone(installer.install(rollback=False, dry_run=False))
+        self.assertEqual(self.resource.read_bytes(), icon)
+        self.assertEqual(plistlib.loads(self.plist.read_bytes())["CFBundleIconFile"], self.resource.name)
+        self.assertTrue(installer.state["desktop_installed"])
+        # Run the bundle opener and profile wrapper with a supervisor that reports argv.
+        self.assertEqual(json.loads(sp.check_output([self.executable])),
+                         ["--trusted-checkout", str(scripts.parent), "--open"])
+
+    def test_upgrade_finder_entry(self):
+        self.legacy(finder=True)
+        self.check_install()
+        self.check_install()
+
+    def test_upgrade_icon_only_bundle(self):
+        self.legacy(finder=True)
+        self.plist.write_bytes(plistlib.dumps(dict(self.metadata, CFBundleIconFile=self.resource.name)))
+        self.resource.parent.mkdir()
+        self.resource.write_bytes(icon)
+        self.check_install()
+
+    def test_upgrade_pre_finder_entry_can_resume_after_interruption(self):
+        self.legacy()
+        with patch.object(Path, "replace", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                bundle(self.launcher, icon)
+        self.assertEqual(self.plist.read_bytes(), plistlib.dumps(self.metadata))
+        self.assertEqual(self.executable.read_text(), self.entry + "\n")
+        self.assertEqual(self.resource.read_bytes(), icon)
+        self.check_install()
+
+    def test_foreign_or_non_executable_launcher_is_untouched(self):
+        self.legacy()
+        for path, data in [(self.plist, plistlib.dumps(dict(self.metadata, Extra=True))),
+                           (self.executable, b"custom")]:
+            original = path.read_bytes()
+            path.write_bytes(data)
+            with self.subTest(path=path), self.assertRaises(RuntimeError):
+                bundle(self.launcher, icon)
+            self.assertEqual(path.read_bytes(), data)
+            path.write_bytes(original)
+        with self.assertRaises(RuntimeError):
+            bundle(self.home / "other-profile/fuzukue-dev", icon)
+        self.executable.chmod(0o600)
+        with self.assertRaises(RuntimeError):
+            bundle(self.launcher, icon)
+        self.assertFalse(self.resource.parent.exists())
+        self.assertEqual(self.plist.read_bytes(), plistlib.dumps(self.metadata))
+        self.assertEqual(self.executable.read_text(), self.entry + "\n")
+
+    def test_foreign_resource_blocks_both_migrations(self):
+        self.legacy()
+        self.resource.parent.mkdir()
+        custom = b"x" * len(icon)
+        self.resource.write_bytes(custom)
+        with self.assertRaises(RuntimeError):
+            bundle(self.launcher, icon)
+        self.assertEqual(self.resource.read_bytes(), custom)
+        self.assertEqual(self.plist.read_bytes(), plistlib.dumps(self.metadata))
+        self.assertEqual(self.executable.read_text(), self.entry + "\n")
+
+    def test_other_owner_cannot_be_migrated(self):
+        self.legacy()
+        with patch.object(os, "getuid", return_value=os.getuid() + 1):
+            with self.assertRaises(RuntimeError):
+                bundle(self.launcher, icon)
+        self.assertFalse(self.resource.parent.exists())
+        self.assertEqual(self.plist.read_bytes(), plistlib.dumps(self.metadata))
+        self.assertEqual(self.executable.read_text(), self.entry + "\n")
+
+    def test_links_are_refused_even_with_matching_contents(self):
+        self.legacy()
+        self.resource.parent.mkdir()
+        self.resource.write_bytes(icon)
+        other = self.home / "other"
+        for path in (self.app.parent, self.app, self.plist.parent, self.plist, self.executable.parent,
+                     self.executable, self.resource.parent, self.resource):
+            path.rename(other)
+            path.symlink_to(other)
+            with self.subTest(path=path), self.assertRaises(RuntimeError):
+                bundle(self.launcher, icon)
+            self.assertTrue(path.is_symlink())
+            path.unlink()
+            other.rename(path)
+        os.link(self.resource, other)
+        with self.assertRaises(RuntimeError):
+            bundle(self.launcher, icon)
+        self.resource.unlink()
+        self.resource.symlink_to(self.home / "missing")
+        with self.assertRaises(RuntimeError):
+            bundle(self.launcher, icon)
+        self.assertTrue(self.resource.is_symlink())
+        self.assertEqual(self.plist.read_bytes(), plistlib.dumps(self.metadata))
+        self.assertEqual(self.executable.read_text(), self.entry + "\n")
 
 
 class MacDev(unittest.TestCase):
@@ -69,7 +240,7 @@ class MacDev(unittest.TestCase):
         self.enterContext(patch.object(supervisor, "status"))
         return supervisor
 
-    def legacy(self, supervisor, label="b"):
+    def legacy(self, supervisor, label="b", *, commit=None):
         folder = supervisor.root / (label * 32)
         folder.mkdir()
         hashes = {}
@@ -78,7 +249,7 @@ class MacDev(unittest.TestCase):
             path.write_text(name)
             path.chmod(0o700)
             hashes[name] = dev["digest"](path)
-        return dict(id=folder.name, commit=supervisor.head, hashes=hashes)
+        return dict(id=folder.name, commit=commit or supervisor.head, hashes=hashes)
 
     def package(self, supervisor, *, help_text="--preview | --approved-plan SHA256", omit_cli=False):
         # Simulate both Cargo invocations and the bytes changed by ad hoc signing.
@@ -168,8 +339,9 @@ class MacDev(unittest.TestCase):
         script = supervisor.repo / "scripts/dev-self-build.py"
         with (patch.dict(supervisor.install.__globals__, __file__=str(script), prerequisites=lambda _: None,
                          mac_tools=lambda: {}),
-              patch.object(supervisor, "git"), patch.object(sp, "check_output", return_value=b"# fixture"),
-              patch.object(runpy, "run_path", return_value={"register": lambda *_: None}),
+              patch.object(supervisor, "git"), patch.object(sp, "check_output",
+                  side_effect=lambda args: icon if args[3] == "cat-file" else b"# fixture"),
+              patch.object(runpy, "run_path", return_value={"register": lambda *_, **__: None}),
               patch.object(sys, "stdin") as stdin, patch("builtins.print"),
               patch.object(supervisor, "build", side_effect=lambda: supervisor.publish(pending=pending)) as build):
             stdin.isatty.return_value = False
@@ -187,7 +359,8 @@ class MacDev(unittest.TestCase):
     def test_mac_legacy_recovery_same_commit_upgrade_and_rollback(self):
         supervisor = self.developer()
         old = self.legacy(supervisor)
-        supervisor.publish(current=old, mac_project=workspace)
+        previous = self.legacy(supervisor, "c", commit="c" * 40)
+        supervisor.publish(current=old, previous=previous, mac_project=workspace)
         launcher = supervisor.root / "fuzukue-dev"
         launcher.touch()
         self.assertIsNone(supervisor.reusable(supervisor.head))
@@ -209,12 +382,13 @@ class MacDev(unittest.TestCase):
         supervisor.promote(candidate)
         supervisor.install(rollback=True, dry_run=False)
         self.assertEqual(supervisor.state["next"], "previous")
-        self.assertEqual(supervisor.verify(supervisor.state["previous"]), folder)
+        self.assertEqual(supervisor.state["previous"], previous)
+        self.assertEqual(supervisor.verify(previous), supervisor.root / previous["id"])
         self.assertEqual(supervisor.state["mac_project"], workspace)
 
     def test_mac_rollback_verifies_standalone_cli_without_reusing_it(self):
         supervisor = self.developer()
-        legacy = self.legacy(supervisor)
+        legacy = self.legacy(supervisor, commit="b" * 40)
         cli = supervisor.root / legacy["id"] / "secretaire"
         cli.write_text("standalone")
         cli.chmod(0o700)
@@ -323,29 +497,32 @@ class MacDev(unittest.TestCase):
     def test_bundle_migrates_only_the_previous_exact_entry(self):
         launcher = self.home / "user's dev" / "fuzukue-dev"
         bundle = desktop["mac_bundle"]
-        app = bundle(launcher)
+        app = bundle(launcher, icon)
         entry = app / "Contents/MacOS/fuzukue-dev"
         plist = app / "Contents/Info.plist"
         current = plist.read_bytes()
         previous = plistlib.loads(current)
-        self.assertIs(previous.pop("LSUIElement"), True)
-        previous["CFBundleVersion"] = "1"
+        self.assertIs(previous["LSUIElement"], True)
+        previous.pop("CFBundleIconFile")
+        resource = app / "Contents/Resources/fuzukue.icns"
+        resource.unlink()
         plist.write_bytes(plistlib.dumps(previous))
-        self.assertEqual(bundle(launcher), app)
+        self.assertEqual(bundle(launcher, icon), app)
         self.assertEqual(plist.read_bytes(), current)
+        self.assertEqual(resource.read_bytes(), icon)
         old = f"#!/bin/sh\nexec {shlex.quote(str(launcher))}"
         entry.write_text(old + "\n")
-        self.assertEqual(bundle(launcher), app)
+        self.assertEqual(bundle(launcher, icon), app)
         self.assertEqual(entry.read_text(), old + " --open\n")
         self.assertTrue(os.access(entry, os.X_OK))
         plist.write_bytes(b"unrelated")
         with self.assertRaises(RuntimeError):
-            bundle(launcher)
+            bundle(launcher, icon)
         self.assertEqual(plist.read_bytes(), b"unrelated")
         plist.write_bytes(plistlib.dumps(previous))
         entry.write_text("other")
         with self.assertRaises(RuntimeError):
-            bundle(launcher)
+            bundle(launcher, icon)
         self.assertEqual(entry.read_text(), "other")
         self.assertEqual(plist.read_bytes(), plistlib.dumps(previous))
 
@@ -445,16 +622,16 @@ class MacDev(unittest.TestCase):
     def test_bundle_only_upgrades_the_previous_exact_finder_entry(self):
         bundle = runpy.run_path(str(scripts / "dev-launcher.py"))["mac_bundle"]
         launcher = self.home / "Dev & テスト" / "fuzukue-dev"
-        app = bundle(launcher)
+        app = bundle(launcher, icon)
         executable = app / "Contents/MacOS/fuzukue-dev"
         old = f"#!/bin/sh\nexec {shlex.quote(str(launcher))}"
         executable.write_text(old + " --finder\n")
-        bundle(launcher)
+        bundle(launcher, icon)
         self.assertEqual(executable.read_text(), old + " --open\n")
         self.assertTrue(os.access(executable, os.X_OK))
         executable.write_text("custom")
         with self.assertRaises(RuntimeError):
-            bundle(launcher)
+            bundle(launcher, icon)
         self.assertEqual(executable.read_text(), "custom")
 
     def test_legacy_login_moves_only_the_expected_profile_registration(self):

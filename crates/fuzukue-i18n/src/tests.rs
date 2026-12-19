@@ -415,6 +415,8 @@ fn ui_source_has_no_new_japanese_literals() {
                 | "client/shot/editor/comments.rs" // Manuscript selections and IME input.
                 | "client/shot/editor/wrapped.rs" // Wrapped Japanese paragraphs.
                 | "client/shot/editor/math_audit.rs" // Synthetic edits.
+                | "client/shot/editor/split_tex.rs" // Japanese chapter names and manuscript edits.
+                | "client/shot/editor/yumark.rs" // Japanese manuscript and bibliography fixtures.
                 | "client/shot/research.rs" // Synthetic questions, notes, Method and Writing fixtures.
                 | "client/shot/sources.rs" // Repeated multibyte TeX passage.
                 | "client/shot/chat_links.rs" // Japanese link and file samples.

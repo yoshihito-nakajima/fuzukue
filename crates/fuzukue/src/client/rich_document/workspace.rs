@@ -1,5 +1,7 @@
 use crate::sizes::touch_button;
 
+mod pdf;
+
 use std::{
     ffi::OsString,
     fs,
@@ -79,10 +81,10 @@ enum Tool {
     Reference,
 }
 
-fn writing_tools(writing: WritingCapabilities) -> impl Iterator<Item = Tool> {
+fn writing_tools(format: Format, writing: WritingCapabilities) -> impl Iterator<Item = Tool> {
     [
         writing.citations.then_some(Tool::Cite),
-        writing.synctex_navigation.then_some(Tool::Pdf),
+        (format == Format::Tex || writing.synctex_navigation).then_some(Tool::Pdf),
         (writing.citations && writing.citation_locations).then_some(Tool::Locations),
         Some(Tool::Reference),
     ]
@@ -153,7 +155,7 @@ impl Tool {
     fn run(self, viewer: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) {
         match self {
             Self::Cite => viewer.insert_citation(window, cx),
-            Self::Pdf => viewer.show_in_pdf(window, cx),
+            Self::Pdf => viewer.open_manuscript_pdf(window, cx),
             Self::Locations => viewer.show_citing_locations(window, cx),
             Self::Reference => viewer.toggle_reference(window, cx),
         }
@@ -181,6 +183,8 @@ pub(super) struct Workspace {
     settings: Preferences,
     settings_error: Option<String>,
     source: Option<Entity<EditorState>>,
+    pub(super) yumark: Option<yumark::Preview>,
+    pub(super) yumark_drafts: Entity<YumarkDrafts>,
     // Inactive inputs must not participate in saving, shortcuts or citation insertion.
     paused_source: Option<Entity<EditorState>>,
     pub(super) previous_manuscript: Option<Entity<sudare_gpui::SudaRe>>,
@@ -189,11 +193,13 @@ pub(super) struct Workspace {
     pub(super) reference: Option<Entity<Viewer>>,
     reference_error: Option<String>,
     reference_task: Option<Task<()>>,
+    jump: Option<synctex_navigation::Source>,
+    reference_observer: Option<gpui_kit::Subscription>,
     paths: Option<DocumentPaths>,
 }
 
 impl Workspace {
-    fn open(file: &DocumentFile, locale: Locale, paths: Option<DocumentPaths>) -> Self {
+    fn open(file: &DocumentFile, locale: Locale, paths: Option<DocumentPaths>, yumark_drafts: Entity<YumarkDrafts>) -> Self {
         let directory = crate::client_state_dir().join("document-views");
         let key = Sha256::digest(file.id.as_bytes());
         let settings_path = directory.join(format!("{key:x}.json"));
@@ -230,12 +236,16 @@ impl Workspace {
             settings: settings.unwrap_or_default(),
             settings_error,
             source: None,
+            yumark: None,
+            yumark_drafts,
             paused_source: None,
             previous_manuscript: None,
             draft_base: None,
             reference: None,
             reference_error: None,
             reference_task: None,
+            jump: None,
+            reference_observer: None,
             paths,
         }
     }
@@ -296,6 +306,7 @@ impl Viewer {
             remote.file.locator = locator.clone();
             self.path = locator.relative_path.clone().into();
             self.refresh_study();
+            self.close_yumark(window, cx);
             self.rename_pending = false;
             let is_tex = self.is_tex();
             if let Some(workspace) = &mut self.workspace {
@@ -307,6 +318,13 @@ impl Viewer {
                 }
                 self.watch(window, cx);
                 self.restore_source_editor(window, cx);
+                self.publish_yumark_draft(cx);
+                if is_tex || self.is_tex() {
+                    // Keep the explicit reference, but rebind navigation to
+                    // the renamed owner. Automatic matches must be rediscovered.
+                    self.release_reference(window, cx);
+                    self.load_reference(window, cx);
+                }
             }
             cx.notify();
         }
@@ -314,6 +332,12 @@ impl Viewer {
             return;
         };
         let Some(SavedReference::File(file)) = &mut workspace.settings.reference else {
+            if workspace.reference.as_ref().is_some_and(|v| {
+                v.read(cx).remote.as_ref().is_some_and(|r| r.file.id == document_id)
+            }) {
+                self.release_reference(window, cx);
+                self.load_reference(window, cx);
+            }
             return;
         };
         if file.id == document_id && file.locator != *locator {
@@ -328,16 +352,18 @@ impl Viewer {
     pub(crate) fn start_workspace(
         &mut self,
         paths: Option<DocumentPaths>,
+        yumark_drafts: Entity<YumarkDrafts>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let remote = self.remote.as_ref().unwrap();
-        self.workspace = Some(Workspace::open(&remote.file, remote.locale, paths));
+        self.workspace = Some(Workspace::open(&remote.file, remote.locale, paths, yumark_drafts));
         self.watch(window, cx);
         self.load_reference(window, cx);
     }
 
-    pub(super) fn close_source_editor(&mut self) {
+    pub(super) fn close_source_editor(&mut self, window: &mut Window, cx: &mut App) {
+        self.close_yumark(window, cx);
         if let Some(workspace) = &mut self.workspace {
             workspace.source = None;
             workspace.paused_source = None;
@@ -389,6 +415,7 @@ impl Viewer {
         cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::Change) {
                 this.apply_latest_if_clean(window, cx);
+                this.yumark_changed(cx);
                 cx.notify();
             }
         })
@@ -448,7 +475,7 @@ impl Viewer {
             }
         }
         if self.reading_only() {
-            self.close_source_editor();
+            self.close_source_editor(window, cx);
         }
         let workspace = self.workspace.as_mut().unwrap();
         workspace.settings.source = workspace.source.is_some();
@@ -481,7 +508,7 @@ impl Viewer {
             self.apply_source(input.read(cx).value().to_string());
         }
         if self.reading_only() {
-            self.close_source_editor();
+            self.close_source_editor(window, cx);
         }
         if self.tex_files.values().any(|file| file.dirty()) || self.is_tex() {
             self.save_manuscript(window, cx);
@@ -493,6 +520,26 @@ impl Viewer {
                 cx,
             );
         }
+    }
+
+    pub(crate) fn open_manuscript_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        if workspace.format != Format::Tex || workspace.reference.is_some() {
+            return self.show_in_pdf(window, cx);
+        }
+        let jump = self.source_caret(cx);
+        let workspace = self.workspace.as_mut().unwrap();
+        workspace.jump = jump;
+        if !workspace.settings.reference_open {
+            workspace.settings.reference_open = true;
+            workspace.persist();
+        }
+        if workspace.reference_task.is_none() {
+            self.load_reference(window, cx);
+        }
+        cx.notify();
     }
 
     fn toggle_reference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -510,6 +557,8 @@ impl Viewer {
     pub(crate) fn release_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release_document_modes(window, cx);
         self.release_study_pdf(window, cx);
+        self.forget_yumark_draft(cx);
+        self.close_yumark(window, cx);
         self.release_reference(window, cx);
         self.release_remote(window, cx);
         self.close_origin(window, cx);
@@ -521,6 +570,8 @@ impl Viewer {
     fn release_reference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(workspace) = &mut self.workspace {
             workspace.reference_task = None;
+            workspace.jump = None;
+            workspace.reference_observer = None;
             workspace.reference_error = None;
             if let Some(view) = workspace.reference.take() {
                 view.update(cx, |view, cx| view.release_tab(window, cx));
@@ -571,6 +622,43 @@ impl Viewer {
         cx.notify();
     }
 
+    fn display_reference(
+        &mut self,
+        file: DocumentFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace.as_mut().unwrap();
+        let address = self.remote.as_ref().unwrap().address;
+        let pane = Self::read_only_file(address, file, workspace.locale, None, window, cx);
+        let owner = &self.remote.as_ref().unwrap().file;
+        pane.update(cx, |pane, _| pane.associate_manuscript(owner));
+        if let Some(source) = workspace.jump.take() {
+            // The file read and WatchFile capability handshake complete separately.
+            // Only follow the original click if the editor still points there.
+            workspace.reference_observer =
+                Some(cx.observe_in(&pane, window, move |this, pane, window, cx| {
+                    let Some(remote) = &pane.read(cx).remote else {
+                        return;
+                    };
+                    if remote.pdf.is_none() || !remote.writing.synctex_navigation {
+                        return;
+                    }
+                    let Some(workspace) = &mut this.workspace else {
+                        return;
+                    };
+                    workspace.reference_observer = None;
+                    if remote.pdf_revision.is_some()
+                        && this.source_caret(cx).as_ref() == Some(&source)
+                    {
+                        this.show_in_pdf(window, cx);
+                    }
+                }));
+        }
+        workspace.reference = Some(pane);
+        cx.notify();
+    }
+
     fn load_reference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.as_mut().unwrap();
         if !workspace.settings.reference_open {
@@ -579,16 +667,11 @@ impl Viewer {
         let remote = self.remote.as_ref().unwrap();
         let address = remote.address;
         let locale = workspace.locale;
+        workspace.reference_error = None;
         match &workspace.settings.reference {
             Some(SavedReference::File(file)) => {
-                workspace.reference = Some(Self::read_only_file(
-                    address,
-                    file.clone(),
-                    locale,
-                    None,
-                    window,
-                    cx,
-                ));
+                let file = file.clone();
+                self.display_reference(file, window, cx);
             }
             Some(SavedReference::Legacy(path)) => {
                 let path = PathBuf::from(path);
@@ -612,6 +695,35 @@ impl Viewer {
                             ));
                             cx.notify();
                         }
+                    });
+                }));
+            }
+            None if workspace.format == Format::Tex => {
+                let manuscript = remote.file.clone();
+                workspace.reference_task = Some(cx.spawn_in(window, async move |view, cx| {
+                    let result = pdf::discover(address, &manuscript).await;
+                    let _ = view.update_in(cx, |this, window, cx| {
+                        let Some(workspace) = &mut this.workspace else {
+                            return;
+                        };
+                        if !workspace.settings.reference_open
+                            || workspace.settings.reference.is_some()
+                            || this.remote.as_ref().is_none_or(|r| r.file != manuscript)
+                        {
+                            return;
+                        }
+                        workspace.reference_task = None;
+                        let key = match result {
+                            Ok(pdf::Match::Found(file)) => {
+                                return this.display_reference(file, window, cx)
+                            }
+                            Ok(pdf::Match::Ambiguous) => "fuzukue-client-pdf-ambiguous",
+                            Ok(pdf::Match::Missing) => "fuzukue-client-pdf-missing",
+                            Err(_) => "fuzukue-client-reference-missing",
+                        };
+                        workspace.jump = None;
+                        workspace.reference_error = Some(locale.text(key).into());
+                        cx.notify();
                     });
                 }));
             }
@@ -706,10 +818,21 @@ impl Viewer {
                 };
             }
         }
+        if editable && source && self.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("yu")) {
+            let open = workspace.yumark.is_some();
+            let label = locale.text(if open { "editor-yumark-hide" } else { "editor-yumark-show" });
+            row = row.child(
+                touch_button("toggle-yumark-preview")
+                    .ghost().flex_none().selected(open).toggled(open)
+                    .tooltip(label).accessibility_label(label)
+                    .child(caption(if width < px(360.) { "Yumark" } else { locale.text("editor-yumark") }))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_yumark(window, cx))),
+            );
+        }
         row = row.child(div().flex_1().min_w_0());
 
         let mut overflow = Vec::new();
-        for tool in writing_tools(writing) {
+        for tool in writing_tools(workspace.format, writing) {
             if width >= tool.minimum_width() {
                 row = row.child(
                     tool.button(locale, reference, busy, false)
@@ -825,7 +948,7 @@ impl Viewer {
         let workspace = self.workspace.as_ref()?;
         let input = workspace.source_input()?;
         let manuscript = workspace.format != Format::Source;
-        let compact = manuscript && width < px(540.);
+        let compact = (manuscript && width < px(540.)) || (workspace.yumark.is_some() && width < px(640.));
         input.update(cx, |state, cx| state.set_line_number(!compact, window, cx));
         let font = crate::fonts::editing(cx);
         let size = font.size().unwrap_or(px(if manuscript { 16. } else { 14. }));
@@ -872,6 +995,10 @@ impl Viewer {
                     SavedReference::Legacy(path) => Path::new(path),
                 };
                 crate::tabs::file_name(path)
+            })
+            .or_else(|| {
+                let file = &workspace.reference.as_ref()?.read(cx).remote.as_ref()?.file;
+                Some(crate::tabs::file_name(Path::new(&file.locator.relative_path)))
             })
             .unwrap_or_else(|| workspace.locale.text("fuzukue-client-reference").into());
         let content = if let Some(view) = &workspace.reference {
@@ -989,10 +1116,13 @@ impl Viewer {
     }
 
     pub(crate) fn shot_reference_is(&self, relative_path: &str, cx: &App) -> bool {
-        self.shot_document_reference_ready(cx) && self.workspace.as_ref().is_some_and(|workspace| {
-            matches!(&workspace.settings.reference,
-                Some(SavedReference::File(file)) if file.locator.relative_path == relative_path)
-        })
+        self.shot_document_reference_ready(cx)
+            && self
+                .workspace
+                .as_ref()
+                .and_then(|w| w.reference.as_ref())
+                .and_then(|v| v.read(cx).remote.as_ref())
+                .is_some_and(|r| r.file.locator.relative_path == relative_path)
     }
 
     pub(crate) fn shot_reference_missing(&self, cx: &App) -> bool {
@@ -1001,6 +1131,13 @@ impl Viewer {
                 || w.reference
                     .as_ref()
                     .is_some_and(|v| v.read(cx).remote_read_failed())
+        })
+    }
+
+    pub(crate) fn shot_pdf_message(&self, key: &str) -> bool {
+        self.workspace.as_ref().is_some_and(|w| {
+            let expected = w.locale.text(key);
+            expected != "�" && w.reference_error.as_deref() == Some(expected)
         })
     }
 
@@ -1018,6 +1155,13 @@ impl Viewer {
 #[cfg(test)]
 mod writing_tests {
     use super::*;
+
+    #[test]
+    fn tex_can_open_pdf_without_a_navigation_capability() {
+        let none = WritingCapabilities::default();
+        assert_eq!(writing_tools(Format::Tex, none).collect::<Vec<_>>(), [Tool::Pdf, Tool::Reference]);
+        assert_eq!(writing_tools(Format::Markdown, none).collect::<Vec<_>>(), [Tool::Reference]);
+    }
 
     #[test]
     fn writing_commands_follow_the_active_editor_and_negotiation() {

@@ -668,6 +668,10 @@ elif [[ -n $desk_path ]]; then
             [[ -s $file ]] || { echo "Missing $file" >&2; exit 1; }
         done
     done
+elif [[ $editor_fixture == true && -n ${FUZUKUE_SHOT_YUMARK_ARTICLE:-} ]]; then
+    for stage in split actual second draft error recovered compact companions chapter bibliography discard external sibling-error sibling-recovered; do
+        [[ -s $out/yumark-$stage.png ]] || { echo "Missing Yumark capture $stage" >&2; exit 1; }
+    done
 elif [[ $editor_fixture == true && -n ${FUZUKUE_SHOT_TEX_PROFILE:-} ]]; then
     [[ -s $out/profile.tsv && -s $out/memory.tsv ]] || { echo "Missing TeX profile" >&2; exit 1; }
 elif [[ $editor_fixture == true && -n ${FUZUKUE_SHOT_MATH_AUDIT:-} ]]; then
@@ -682,11 +686,19 @@ elif [[ $editor_fixture == true && ${FUZUKUE_SHOT_MANUSCRIPT_COMMENTS:-} == 1 ]]
     for stage in selection draft review narrow stale missing pin-light pin-dark pin-narrow-light pin-narrow-dark linked-light linked-dark linked-narrow-light linked-narrow-dark restart; do
         [[ -s $out/comment-$stage.png ]] || { echo "Missing comment capture $stage" >&2; exit 1; }
     done
+elif [[ $editor_fixture == true && ${FUZUKUE_SHOT_TEX_PDF:-} == 1 ]]; then
+    for stage in files output narrow ambiguous missing selected configured; do
+        [[ -s $out/tex-pdf-$stage.png ]] || { echo "Missing TeX PDF capture $stage" >&2; exit 1; }
+    done
 elif [[ $editor_fixture == true && ${FUZUKUE_SHOT_EDITOR_WRAP:-} == 1 ]]; then
     for editor in markdown manuscript tex; do
         for width in 420 1280; do
             [[ -s $out/$editor-wrap-$width.png ]] || { echo "Missing $editor wrap capture at $width" >&2; exit 1; }
         done
+    done
+elif [[ $editor_fixture == true && ${FUZUKUE_SHOT_TEX_INPUTS:-} == 1 ]]; then
+    for stage in files preview math saved; do
+        [[ -s $out/paper-input-$stage.png ]] || { echo "Missing split manuscript capture $stage" >&2; exit 1; }
     done
 elif [[ $editor_fixture == true && ${FUZUKUE_SHOT_CITATIONS:-} == 1 ]]; then
     for stage in counts locations jump; do

@@ -11,6 +11,7 @@ scripts/shot.sh --check-deps
 scripts/shot.sh tests/shots/chat.json
 scripts/shot.sh tests/shots/file-browser-tree.json
 scripts/shot.sh tests/shots/files-reading.json
+scripts/shot.sh tests/shots/tex-pdf.json
 scripts/shot.sh tests/shots/open-document.json
 scripts/shot.sh tests/shots/citations.json
 scripts/shot.sh tests/shots/sidebar.json
@@ -253,6 +254,8 @@ HTTP と HTTPS は隔離した PATH の `xdg-open` に渡った引数を検査�
 
 数式の置換に日本語を含む分数を使う場合は `scripts/shot.sh tests/shots/sudare-japanese-editor.json`、行列なら `scripts/shot.sh tests/shots/sudare-structural-edit.json` を実行します。置換直後の画面は `paper-editor-replacement.png` です。
 
+`FUZUKUE_HARNESS_LANG=ja FUZUKUE_SHOT_TEX_INPUTS=1 bash scripts/shot.sh --fuzukue-client-editor` では、環境のファイル一覧で日本語の分割原稿をプレビューし（`paper-input-files.png`）、デスクにピン留めして原稿タブで開きます。`paper-input-preview.png` で、主原稿のフォルダーを優先し、そこにないファイルは読み込み元のフォルダーから探すことを確認します。読み込めない命令と循環参照には表示上だけ `% (!)` が付きます。その後の数式をクリックし、対象の式だけが TeX に戻ることを `paper-input-math.png` で確認します。式の編集、取り消し、やり直しを経て Ctrl+S で保存します。`paper-input-saved.png` では Ctrl+Home で加えた「朝の」と数式の変更を確認します。変更先が `章/測定.tex` だけであることをディスク上で照合します。
+
 `--fuzukue-client-editor` シナリオの最後で [Beamer 編集](beamer.md) も検証します。使い捨ての slides.tex で段落の移動と交換、項目の移動、既存の自由配置と変換した段落のドラッグ、取り消しとやり直し、ページ順変更、保存と再オープンを行います。出力は `beamer-slides.png`、`beamer-move.png`、`beamer-swap.png`、`beamer-positioned.png`、`beamer-reopened.png` です。Windows 実機ではスワイプと長押しドラッグの区別、ペン操作、IME の確定位置も確認します。
 
 `FUZUKUE_SHOT_CITATIONS=1 FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --fuzukue-client-editor <出力先>` は引用検索と挿入、診断、引用箇所への移動を検証します。複数キーのうちカーソル位置のキーから主原稿へ移動した後、検索結果の件数（`citation-counts.png`）をクリックしてファイル別の一覧（`citation-locations.png`）を開きます。「文献の主張と対応群」を開き、架空の文献と校合ストアから読み込んだ主張、版の候補、査読者不明の来歴と対応群を `citation-literature.png` に保存します。引用箇所へ戻り、読み込み先の章で該当キーを選択した画面を `citation-jump.png` に保存します。
@@ -342,6 +345,30 @@ Mac と Windows 実機で [根拠を読む操作](slide-editor.md#回答の根�
 - 日本語 IME の変換中は候補と入力を保ち、確定後に開きます。ポップアップ内の矢印・削除・取り消し・保存で原稿が変化しないこと、閉じるボタンと Esc で元の選択、入力位置、スクロール、履歴に戻ることを確認します。別名保存後も 2 枚で、再度同じ出典を開けることを確認します。
 - PDF 未指定時と、合成 PDF を「PDF」で明示的に選んだ後を比較します。2 件目の出典から 2 ページ目をプレビューし、元の PDF の位置が動かないことを確認します。発表中に番号・原文・注記・発表者ノートが出ないこと、Esc 後の復帰を確認します。
 
+## Yumark の原稿と組版結果を並べる
+
+[Yumark の実行環境](yumark.md)を準備し、`YULANG` に Yulang のチェックアウトの絶対パスを指定します。原稿の標準ライブラリと同じ版の Linux 用エンジンが必要です。例えば `std::mark` と `std::yumark` の名前が異なる版では、エンジンの配布時点に合わせたサンプルを使います。次の検証は明示的に実行したときだけ、公開サンプルの直下にある通常の `.yu` ファイルを一時フォルダーにコピーして使います。
+
+```sh
+bash scripts/shot.sh --check-deps
+FUZUKUE_HARNESS_LANG=ja \
+FUZUKUE_SHOT_YUMARK_ARTICLE="$YULANG/examples/yumark_article" \
+  bash scripts/shot.sh --fuzukue-client-editor
+```
+
+`yumark-split.png` で左右の配置と見出し、`yumark-actual.png` で 100% 表示、`yumark-second.png` で次のページを確認します。`yumark-compact.png` は幅 980 px に縮めた状態です。題名を連続で書き換えた `yumark-draft.png`、`write_article` を未定義の名前に変えた `yumark-error.png`、修正後の `yumark-recovered.png` を比べます。エラー中は直前の画像を保持し、修正後は連続入力の最後の題名と同じ画素に戻ること、プレビューを閉じても下書きが残り、ファイルには書き込まれないことを検査します。
+
+同じプレビューを開いたまま、一時フォルダーに追加した `chapter.yu` と `refs.bib` を読み込む短い原稿でも検証します。主原稿のタブを選び直す前に、組版結果の画素が変わったことを検査します。最後に章を削除しても直前の紙面が残り、ファイルを再作成すると自動で組版が再開されることも検査します。
+
+| 画像 | 比較する箇所 |
+| --- | --- |
+| `yumark-companions.png` → `yumark-chapter.png` | 未保存の章見出し |
+| `yumark-bibliography.png` | 章の下書きと未保存の文献名。別の端末からの保存を再現した後も両方が残る |
+| `yumark-discard.png` → `yumark-external.png` | 文献の破棄後は最新の保存版。タブを閉じたまま再度書き換えると文献名だけが戻る |
+| `yumark-sibling-error.png` → `yumark-sibling-recovered.png` | 章を保存して閉じ、ファイル上で壊したときの診断と直前の紙面。修正後は最初の紙面に戻る |
+
+Windows 実機では日本語の IME 確定後の反映、WSL 側での保存、拡大時のスクロールも確認します。
+
 ## TeX 原稿の表示時間を比較する
 
 Linux で明示的に実行する計測です。通常の撮影や `--all` では起動しません。リポジトリの外に専用の入力ディレクトリを用意し、`small`、`large`、`split` の各サブディレクトリに原稿のコピーを `audit.tex` として置きます。`split` では子ファイルも相対位置を保ってコピーします。各ケースでフォルダーの先頭付近にルートファイルが表示され、冒頭で左右移動と英字入力ができ、5 回分スクロールできる原稿を使います。`introduction.md` は撮影用に予約しています。出力先は入力ともリポジトリとも別の未作成のディレクトリにします。原稿名や本文が含まれる可能性のあるログや画像は非公開で管理してください。
@@ -358,6 +385,10 @@ python3 -I -B scripts/profile-tex.py --cases "$CASES" --out "$OUT"
 - `summary.tsv` に中央値と nearest-rank p95、全文組版の合計・最大・中央値を出力します。各回の `profile.tsv` では `builds` は編集用の全文組版、`preview_builds` は読み込み中の全文組版です。表のセルは別の全文組版として数えません。`cache_bytes` は数式のキー文字列、描画命令と字形メッシュ等の概算で、マップの管理領域や文書の行は含みません。`memory.tsv` の RSS はプロセス全体の KiB 値で、閉じた後もアロケーターや描画系が確保済みのメモリを保持することがあります。
 - 段落の差分組版を実行した回数は `incremental`、組み直した段落数は `rebuilt`、先頭・末尾から再利用した段落数は `retained_prefix` と `retained_suffix` です。各操作の値は `profile.tsv`、中央値は `summary.tsv` で比較します。全文組版のときも段落に分けられる場合は `rebuilt` に全段落数が入ります。変更なしの再描画ではこれらの値は 0 です。
 - ここでの段落は、折り返しの計算が独立する表示単位です。本文の改行（CR、LF、CRLF）で区切り、空行も数えます。インデントや列幅を共有するリストや表は一緒に組み直します。構文解析と投影は原稿全体に行い、参照番号やマクロ展開結果を含む差分の先頭から末尾までを組み直します。行の高さの累積、数式の整列、ソース順の索引も毎回更新します。
+
+## TeX と別のディレクトリにある PDF を開く
+
+`bash scripts/shot.sh tests/shots/tex-pdf.json` は、架空の分割原稿 `paper/main.tex` と `paper/output/main.pdf` を使います。SyncTeX は生成しません。ファイル一覧のプレビューから PDF を開き、`tex-pdf-files.png`、`tex-pdf-output.png` と `tex-pdf-narrow.png` で原稿と資料ペインを確認します。候補が複数の場合と見つからない場合は `tex-pdf-ambiguous.png`、`tex-pdf-missing.png`、手動選択した資料が自動検出より優先されることは `tex-pdf-selected.png` で確認します。作業環境では、同名の PDF よりも `deck.toml` の出力先が優先されることを `tex-pdf-configured.png` で確認します。
 
 ## 編集中の TeX 数式を同じ原稿で比較する
 

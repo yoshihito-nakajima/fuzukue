@@ -319,7 +319,8 @@ esac
     def test_bundle_entry_exits_and_stop_preserves_the_open_client(self):
         self.command("--resident", "on")
         with patch.dict(os.environ, HOME=str(self.home)):
-            app = runpy.run_path(str(scripts / "dev-launcher.py"))["mac_bundle"](self.launcher)
+            icon = (scripts.parent / "crates/fuzukue/assets/app-icon/macos/fuzukue.icns").read_bytes()
+            app = runpy.run_path(str(scripts / "dev-launcher.py"))["mac_bundle"](self.launcher, icon)
         entry = app / "Contents/MacOS/fuzukue-dev"
         sp.run([entry], env=self.env, check=True, timeout=5)
         first = self.opened(1)

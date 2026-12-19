@@ -233,6 +233,7 @@ struct Client {
     threads: Vec<ThreadSummary>,
     selected: Option<String>,
     tabs: Vec<Tab>,
+    yumark_drafts: Entity<rich_document::YumarkDrafts>,
     active_tab: Option<usize>,
     reading_tab: Option<Entity<literature::Reading>>,
     reading_active: bool,
@@ -387,6 +388,7 @@ impl Client {
             threads: Vec::new(),
             selected: None,
             tabs: Vec::new(),
+            yumark_drafts: cx.new(|_| Default::default()),
             active_tab: None,
             reading_tab: None,
             reading_active: false,
@@ -2285,6 +2287,8 @@ fn main() -> Result<()> {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            #[cfg(target_os = "macos")]
+            developer::set_dock_icon();
             cx.set_quit_mode(gpui_kit::QuitMode::LastWindowClosed);
             #[cfg(windows)]
             if let Some(local) = local {
