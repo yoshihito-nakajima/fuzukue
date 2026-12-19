@@ -15,6 +15,7 @@ use serde_yaml::{Mapping, Value as Yaml};
 
 use super::{create, display_path, files, hash, normalize_space, read, reachable, resolve, Args, Spec};
 
+mod authoring;
 mod check;
 mod edit;
 mod html;
@@ -161,6 +162,7 @@ struct Root {
     cards: Vec<(String, Card)>,
     index: HashMap<String, usize>,
     routes: BTreeMap<String, Yaml>,
+    layout_issues: BTreeMap<String, String>,
     errors: Vec<String>,
 }
 
@@ -177,7 +179,8 @@ impl Root {
             bail!("{}: {}({})", LOCALE.missing_root, path.display(), LOCALE.init_hint);
         }
         let mut root = Self {
-            path, cards: Vec::new(), index: HashMap::new(), routes: BTreeMap::new(), errors: Vec::new(),
+            path, cards: Vec::new(), index: HashMap::new(), routes: BTreeMap::new(),
+            layout_issues: BTreeMap::new(), errors: Vec::new(),
         };
         let mut paths = Vec::new();
         for pattern in ["pool/**/*.md", "src/*.md", "route/*/card/*.md", "route/*/map/*.md", "route/*/finding/*.md"] {
@@ -205,7 +208,14 @@ impl Root {
         for path in files(&root.path, "route/*/route.yaml")? {
             let name = path.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
             match read(&path).and_then(|text| legacy_harness_yaml(&text)) {
-                Ok(route) => { root.routes.insert(name.into_owned(), route); }
+                Ok(mut route) => {
+                    if ID.is_match(&name) {
+                        if let Some(issue) = authoring::apply_layout(&root.path, &name, &mut route) {
+                            root.layout_issues.insert(name.to_string(), issue);
+                        }
+                    }
+                    root.routes.insert(name.into_owned(), route);
+                }
                 Err(error) => root.errors.push(format!("PARSE {name}: route.yaml: {error:#}")),
             }
         }
@@ -289,6 +299,9 @@ impl Root {
         if record["command"] != command || record["cwd"] != card.text("cwd", ".") || expected != seen {
             return Ok("stale");
         }
+        if !run::current_approval(self, card, &record["approval"])? {
+            return Ok("stale");
+        }
         if let Some(recorded) = recorded {
             let root = self.code_root(card.get("src").as_str());
             for (file, fingerprint) in recorded {
@@ -316,7 +329,13 @@ impl Root {
 
     fn fingerprint_with_figures(&self, id: &str, card: &Card, figures: Option<&reader::figures::Figures>) -> Result<String> {
         let extra = match card.kind() {
-            "step" => self.code_hash(card)?.unwrap_or_default(),
+            "step" => {
+                let mut code = self.code_hash(card)?.unwrap_or_default();
+                if !card.get("ranges").is_null() {
+                    code.push_str(&authoring::range_fingerprints(self, card)?);
+                }
+                code
+            }
             "figure" => {
                 let image = card.get("image");
                 let asset = if let Some(figures) = figures {
@@ -430,6 +449,9 @@ fn tokens(text: &str) -> HashSet<String> {
 }
 
 pub(super) fn spec(command: &str) -> Option<Spec> {
+    if let Some(spec) = authoring::spec(command) {
+        return Some(spec);
+    }
     Some(match command {
         "init" | "fingerprints" => Spec::new("", 0, 0, &[], &[]),
         "check" => Spec::new("[--route NAME] [--info]", 0, 0, &["--route"], &["--info"]),
@@ -486,6 +508,14 @@ pub(super) fn run(command: &str, root: Option<&Path>, args: &Args<'_>) -> Result
     if command == "reader" {
         return reader::command(path, args);
     }
+    if authoring::spec(command).is_some() {
+        return authoring::command(command, path, args);
+    }
+    let _lock = if matches!(command, "anchor" | "set-status" | "new") {
+        Some(authoring::lock(path)?)
+    } else {
+        None
+    };
     let root = Root::load(path)?;
     let route = args.get("--route").filter(|value| !value.is_empty());
     let kind = args.get("--kind").filter(|value| !value.is_empty());

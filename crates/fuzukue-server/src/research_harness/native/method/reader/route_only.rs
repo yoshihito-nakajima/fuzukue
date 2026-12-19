@@ -14,6 +14,11 @@ pub(super) fn build(
     paths::preflight(root, config, Some(figure_roots))?;
 
     let routes = ordered_routes(root,route)?;
+    let verification = if study.is_none() && super::super::authoring::enabled(&root.routes[route]) {
+        Some(super::super::authoring::Graph::load(root, route)?)
+    } else {
+        None
+    };
     let selected = |id: &str| study.is_none_or(|study| study.cards.contains(id));
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
@@ -90,6 +95,9 @@ pub(super) fn build(
         .map(|issue| issue.id.as_str())
         .collect();
     let mut warnings = BTreeSet::new();
+    if let Some(verification) = &verification {
+        warnings.extend(verification.warnings());
+    }
     for issue in &issues {
         if issue.level != Level::Info
             && (seen.contains(issue.id.as_str())
@@ -105,6 +113,7 @@ pub(super) fn build(
     }
 
     let mut renderer = Renderer {
+        verification: verification.as_ref(),
         root,
         config,
         preview: Preview::route_reader(root, route, &ids, &figures),
@@ -130,6 +139,9 @@ pub(super) fn build(
     }
     let mut placed = HashSet::new();
     let mut toc = String::new();
+    if verification.is_some() {
+        toc.push_str("<li><a href=\"code.html#method-verification\">検証と再確認</a></li>");
+    }
     for (index, (name, data)) in routes.into_iter().enumerate() {
         let included = |section: &Yaml| sequence(&section["items"]).any(|item| item_id(item).is_ok_and(selected));
         if study.is_some() && !sequence(&data["sections"]).any(included) {
@@ -217,7 +229,7 @@ pub(super) fn build(
             || message.starts_with("PASSAGE-ORDER") || message.starts_with("STALE-PASSAGE")),
             "stale or incomplete lecture walkthrough");
     }
-    let code = renderer.preview.evidence_page(&title, &ids)?;
+    let code = renderer.preview.evidence_page(&title, &ids, verification.as_ref())?;
     if renderer.preview.used_tex_fallback() {
         renderer
             .warnings
@@ -305,14 +317,14 @@ pub(super) fn collect_routes<'a>(
     Ok(())
 }
 
-fn item_id(item: &Yaml) -> Result<&str> {
+pub(in crate::research_harness::native::method) fn item_id(item: &Yaml) -> Result<&str> {
     item.as_str()
         .or_else(|| item["card"].as_str())
         .filter(|id| ID.is_match(id))
         .context("READER-ORDER: expected a route item with a valid card ID")
 }
 
-fn ledgers<'a>(root: &'a Root, route: &'a str) -> impl Iterator<Item = (&'a str, &'a Card)> {
+pub(in crate::research_harness::native::method) fn ledgers<'a>(root: &'a Root, route: &'a str) -> impl Iterator<Item = (&'a str, &'a Card)> {
     let dir = root.path.join("route").join(route);
     let maps = dir.join("map");
     let findings = dir.join("finding");
@@ -331,7 +343,7 @@ fn add<'a>(ids: &mut Vec<&'a str>, seen: &mut HashSet<&'a str>, id: &'a str) {
     }
 }
 
-fn references(card: &Card) -> impl Iterator<Item = (&str, &str)> {
+pub(in crate::research_harness::native::method) fn references(card: &Card) -> impl Iterator<Item = (&str, &str)> {
     REFERENCES
         .iter()
         .copied()
@@ -360,6 +372,11 @@ fn references(card: &Card) -> impl Iterator<Item = (&str, &str)> {
                 .map(|id| ("anchors", id)),
         )
         .chain(card.get("code")["src"].as_str().map(|id| ("code.src", id)))
+        .chain(
+            sequence(card.get("ranges"))
+                .filter_map(|row| row["src"].as_str())
+                .map(|id| ("ranges.src", id)),
+        )
         .chain(
             card.get("lineage")["proposal"]["src"]
                 .as_str()
@@ -392,6 +409,12 @@ fn render_card<'a>(
     )?;
     if let Some(origin) = card.get("origin").as_str() {
         write!(output, " · origin: {}", escape(origin))?;
+    }
+    if let Some(role) = super::super::authoring::role(card) {
+        write!(output, " · {}", escape(role))?;
+    }
+    if renderer.verification.is_some_and(|graph| graph.has_card(id)) {
+        write!(output, " · <a href=\"code.html#card:{}\">検証と参照</a>", escape(id))?;
     }
     if card.kind() == "finding" && !card.get("target").is_null() {
         write!(

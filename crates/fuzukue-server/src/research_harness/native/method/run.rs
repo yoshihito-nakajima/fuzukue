@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::check::message;
-use super::{hash, read, resolve, Args, Root, Yaml};
+use super::{authoring, hash, read, resolve, Args, Root, Yaml};
 
 #[derive(Serialize)]
 struct Record<'a> {
@@ -27,6 +27,17 @@ struct Record<'a> {
     date: String,
     platform: &'static str,
     files: BTreeMap<&'a str, Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval: Option<Approval<'a>>,
+}
+
+#[derive(Serialize)]
+struct Approval<'a> {
+    token: &'a str,
+    argv: &'a [String],
+    src: &'a str,
+    code_root: &'a str,
+    inputs: BTreeMap<&'a str, String>,
 }
 
 #[derive(Serialize)]
@@ -76,7 +87,7 @@ fn effective_access(path: &Path, mode: i32) -> Result<()> {
     Ok(())
 }
 
-fn arguments(invocation: &Yaml) -> Result<Vec<String>> {
+pub(super) fn arguments(invocation: &Yaml) -> Result<Vec<String>> {
     let argv = match invocation {
         Yaml::String(command) => shlex::split(command),
         Yaml::Sequence(args) => args.iter().map(|arg| arg.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>(),
@@ -159,6 +170,8 @@ pub(super) fn run(root: &Root, args: &Args<'_>) -> Result<i32> {
     } else { None };
     let card = root.card(id).filter(|card| card.kind() == "run")
         .with_context(|| message("not_run", &[id]))?;
+    ensure!(!authoring::requires_run_approval(root, card) || approved.is_some(),
+        "METHOD-RUN: preview this run and supply --approved-plan");
     let directory = root.code_root(card.get("src").as_str()).with_context(|| message("run_missing_source", &[]))?;
     let directory = resolve(&directory)?;
     let invocation = card.get("command");
@@ -180,9 +193,14 @@ pub(super) fn run(root: &Root, args: &Args<'_>) -> Result<i32> {
     });
     let (exit, stdout, stderr) = result.unwrap_or_else(|error| (127, String::new(), format!("{error:#}")));
 
+    let _lock = authoring::lock(&root.path)?;
     let mut files = BTreeMap::new();
+    let mut inputs = BTreeMap::new();
     for path in card.refs("files") {
-        let input = directory.join(path);
+        let input = if approved.is_some() { safe_child(&directory, path)? } else { directory.join(path) };
+        if approved.is_some() {
+            inputs.insert(path, hash(fs::read(&input)?));
+        }
         let fingerprint = if input.is_file() { Some(hash(read(&input)?)[..8].to_owned()) } else { None };
         files.insert(path, fingerprint);
     }
@@ -190,20 +208,52 @@ pub(super) fn run(root: &Root, args: &Args<'_>) -> Result<i32> {
         "macos" => "darwin",
         other => other,
     };
+    let approval = if let Some(plan) = &approved {
+        ensure!(record_revision(&root.path, id)? == plan.previous,
+            "Method record changed during execution. Preserved the existing record.");
+        let latest = Root::load(&root.path)?;
+        ensure!(preview(&latest, id)?.token == plan.token,
+            "Method inputs changed during execution. Preserved the existing record.");
+        let src = card.get("src").as_str().expect("approved source");
+        let code_root = root.card(src).and_then(|source| source.get("code_root").as_str()).expect("approved code root");
+        Some(Approval { token: &plan.token, argv: &plan.argv, src, code_root, inputs })
+    } else {
+        None
+    };
     let record = Record {
         id, command: invocation, cwd, exit, stdout_fp: hash(&stdout)[..8].to_owned(),
         stdout: stdout.chars().take(4000).collect(), stderr: stderr.chars().take(1000).collect(),
-        date: start, platform, files,
+        date: start, platform, files, approval,
     };
-    if let Some(plan) = approved {
-        ensure!(record_revision(&root.path, id)? == plan.previous,
-            "Method record changed during execution. Preserved the existing record.");
-    }
     write_record(&root.path.join("runs"), &record)?;
     println!("{}", message("run_exit", &[&exit.to_string()]));
     println!("{}", stdout.chars().take(600).collect::<String>());
     println!("{}", message("run_recorded", &[id]));
     Ok(i32::from(exit != 0))
+}
+
+pub(super) fn current_approval(root: &Root, card: &super::Card, approval: &super::Json) -> Result<bool> {
+    if !approval.is_object() {
+        return Ok(!authoring::requires_run_approval(root, card));
+    }
+    let src = card.get("src").as_str().unwrap_or_default();
+    let code_root = root.card(src).and_then(|source| source.get("code_root").as_str()).unwrap_or_default();
+    if approval["src"] != src || approval["code_root"] != code_root || code_root.is_empty() {
+        return Ok(false);
+    }
+    let Some(inputs) = approval["inputs"].as_object() else { return Ok(false) };
+    let expected = card.refs("files");
+    if inputs.len() != expected.len() {
+        return Ok(false);
+    }
+    let Ok(directory) = safe_child(&root.path, code_root) else { return Ok(false) };
+    for file in expected {
+        let Ok(input) = safe_child(&directory, file) else { return Ok(false) };
+        if !input.is_file() || approval["inputs"][file] != hash(fs::read(input)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn write_record(directory: &Path, record: &Record<'_>) -> Result<()> {
