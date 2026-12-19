@@ -17,6 +17,7 @@ pub(super) fn stop_target(text: &str) -> Option<i64> {
 }
 
 pub(super) fn stop_todo(tx: &Transaction<'_>, thread: &str, todo: i64) -> Result<Vec<String>> {
+    super::timed_work::stop(tx, thread, Some(todo), &format!("#{todo} の停止指示"), false)?;
     let mut stmt = tx.prepare_cached(
         "SELECT j.id, EXISTS(SELECT 1 FROM todo_worker_jobs other
              WHERE other.job_id = j.id AND other.todo_id != ?2)

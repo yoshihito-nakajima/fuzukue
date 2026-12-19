@@ -78,6 +78,7 @@ impl Store {
     pub(crate) fn message_worker(&self, thread: &str, job: &str, text: &str) -> Result<Input> {
         let input = self.write(|tx| {
             let origin = live_origin(tx, thread)?;
+            timed_work::check_action(tx, thread, job)?;
             let existing: Option<i64> = tx.query_row(
                 "SELECT m.id FROM worker_messages m JOIN worker_jobs j ON j.id = m.job_id
                  WHERE j.thread_id = ?1 AND m.job_id = ?2 AND m.origin = ?3 AND m.text = ?4",

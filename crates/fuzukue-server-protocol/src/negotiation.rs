@@ -12,6 +12,8 @@ pub const INTEGRATION_PREFLIGHT: &str = "integration_preflight";
 pub const INTEGRATION_RETRY: &str = "integration_retry";
 /// Ordered promotion, conflict paths and dependency-aware work snapshots.
 pub const JOB_ORCHESTRATION: &str = "job_orchestration";
+/// Refuse an expired agent request even after it has waited for a host slot.
+pub const AGENT_START_DEADLINE: &str = "agent_start_deadline_v1";
 pub const INTEGRATION_QUEUE: &str = "integration_queue";
 pub const CONFLICT_RESOLUTION: &str = "conflict_resolution";
 pub const SYNCTEX_NAVIGATION: &str = "synctex_navigation";

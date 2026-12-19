@@ -618,6 +618,9 @@ impl Server {
                     }
                 }
                 _ = clock.tick() => {
+                    if self.store.tick_timed_work(jobs::overview::now_ms())? {
+                        self.announce_changes();
+                    }
                     if let Some(native) = native {
                         if native.root.join("native-force-stop").is_file() {
                             return Ok(());
@@ -2602,7 +2605,7 @@ fn admission_response(thread_id: String, client_request_id: String, admission: A
     }
 }
 
-fn valid_request_id(id: &str) -> bool {
+pub(crate) fn valid_request_id(id: &str) -> bool {
     !id.is_empty() && ![fuzukue_server_protocol::research_desk::BREAK_PREFIX, "worker:", "external:", "scheduled:", "regenerate:", "followups:"].iter().any(|prefix| id.starts_with(prefix))
 }
 

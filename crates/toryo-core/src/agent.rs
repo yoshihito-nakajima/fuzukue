@@ -37,6 +37,9 @@ pub enum AgentAdapter {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AgentRequest {
+    /// Exclusive Unix millisecond deadline for starting this job, including queue time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_before_ms: Option<u64>,
     pub workspace: WorkspaceId,
     pub snapshot: SnapshotId,
     pub adapter: AgentAdapter,
@@ -76,6 +79,13 @@ pub struct AgentRequest {
     #[serde(default)]
     pub fast: bool,
     pub permissions: AgentPermissions,
+}
+
+impl AgentRequest {
+    /// Checked at dispatch and after materializing a queued job's workspace.
+    pub fn start_expired_at(&self, time: Time) -> bool {
+        self.start_before_ms.is_some_and(|deadline| time.0 >= deadline)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -591,6 +601,7 @@ impl ToryoCore {
     /// Check Codex catalog settings without accepting or launching an agent job.
     pub fn check_codex_settings(&self, model: String, effort: Option<String>, fast: bool) -> Result<String, Error> {
         let input = AgentRequest {
+            start_before_ms: None,
             workspace: WorkspaceId(String::new()), snapshot: SnapshotId(String::new()),
             adapter: AgentAdapter::Codex, model, instruction: String::new(),
             commit_message: None, todo_title: None, attachments: Vec::new(),
@@ -1234,6 +1245,9 @@ impl AgentRun<'_> {
         let entry = state.jobs.get_mut(job).expect("running agent job");
         let saved = entry.agent.as_mut().expect("agent job");
         let mut continue_job = self.stop.reason().is_none();
+        if previous.is_none() && saved.request.start_expired_at(now()) {
+            return Err(Error::RequestExpired);
+        }
         if let Some(result) = previous {
             let reason = result.reason.as_deref().unwrap_or("command ended");
             if saved.inputs[&result.command].1 == InputDelivery::Accepted {

@@ -12,6 +12,9 @@ use toryo_core::AgentOutcome;
 mod compact;
 pub(super) mod inputs;
 mod orchestration;
+pub(crate) mod timed_work;
+#[cfg(test)]
+mod timed_work_tests;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -435,6 +438,7 @@ impl Store {
             if start && turn.source() == "worker_event" {
                 todos::check_continuation(tx, turn, spec)?;
             }
+            timed_work::check_dispatch(tx, turn)?;
             let id: String = tx.query_row(
                 "INSERT INTO worker_jobs(id, thread_id, origin, workspace, spec)
                  VALUES ('job-' || lower(hex(randomblob(16))), ?1, ?2, ?3, ?4) RETURNING id",
@@ -643,6 +647,9 @@ impl Store {
         tx: &Transaction<'_>, thread: &str, job: &str, expected: Option<u64>,
         test: Option<&crate::settings::ProjectTest>, batch: Option<i64>,
     ) -> Result<Action> {
+        if expected.is_none() {
+            timed_work::check_action(tx, thread, job)?;
+        }
         let Some((remote, outcome)) = tx.query_row(
             "SELECT remote, outcome FROM worker_jobs WHERE thread_id = ?1 AND id = ?2",
             params![thread, job],
@@ -762,7 +769,8 @@ impl Store {
                 job_id: job.id.clone(), event: event.clone(),
             });
             append_worker(tx, &job.thread_id, &job.id, &EventBody::Progress { text: reason.into(), worker_report })?;
-            let resolving = resolve_conflict && queue_conflict_resolution(tx, job, &[])?;
+            let resolving = resolve_conflict && !timed_work::is_origin(tx, &job.thread_id, job.origin)?
+                && queue_conflict_resolution(tx, job, &[])?;
             if checkpoint["integration_batch"] == true {
                 return notify_integration_batch(tx, &job.thread_id, retry_cursor);
             }
@@ -785,9 +793,12 @@ impl Store {
                  WHERE (job.outcome IS NULL OR json_extract(job.remote, '$.integration_retry') = 1)
                    AND (d.job_id IS NULL OR d.start_origin IS NOT NULL)
                    AND json_extract(job.remote, '$.dependency_state') IS NULL
+                   AND (job.remote IS NOT NULL OR NOT EXISTS (
+                       SELECT 1 FROM timed_stages s JOIN timed_work w USING(thread_id,origin)
+                       WHERE s.job_id=job.id AND (w.deadline_ms<=?1 OR w.stopped IS NOT NULL)))
                  ORDER BY job.remote IS NULL, job.rowid",
             )?;
-            let rows = stmt.query_map([], |row| Ok(WorkerJob {
+            let rows = stmt.query_map([crate::jobs::overview::now_ms()], |row| Ok(WorkerJob {
                 id: row.get(0)?, thread_id: row.get(1)?, origin: row.get(2)?,
                 workspace: row.get(3)?, spec: row.get(4)?, remote: row.get(5)?, resolves_job: row.get(6)?,
             }))?;
@@ -1120,7 +1131,6 @@ impl Store {
             ).optional()? else {
                 return Ok(false);
             };
-            orchestration::refresh(tx, &job.thread_id)?;
             let label = outcome.map_or("unknown outcome", WorkerOutcome::label);
             let mut evidence = format!("{}: {status} ({label})", job.id);
             let snapshot = outcome.and_then(|outcome| outcome.snapshot.as_deref());
@@ -1161,7 +1171,19 @@ impl Store {
             let current = !user_cancelled && cancellation_reason.is_none() && input_issue.is_none()
                 && !matches!(status, "cancelled" | "interrupted" | "stale" | "undelivered" | "unreported")
                 && followups.is_none() && !outcome.is_some_and(|o| o.kind == AgentOutcome::Blocked);
-            let may_close_todos = current && successful_result;
+            let mut may_close_todos = current && successful_result;
+            if timed_work::is_origin(tx, &job.thread_id, job.origin)? {
+                let unresolved: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM worker_prompts WHERE job_id=?1 AND NOT closed)",
+                    [&job.id], |row| row.get(0),
+                )?;
+                may_close_todos &= !unresolved && reported_outcome.is_some();
+                if !may_close_todos || status != "completed" {
+                    timed_work::stop_job(tx, &job.thread_id, &job.id,
+                        if unresolved { "未回答の確認がある" } else { "先行作業が失敗・停止または成功未確認" })?;
+                }
+            }
+            orchestration::refresh(tx, &job.thread_id)?;
             let completed_todos = todos::finish_worker_links(tx, &job.id, may_close_todos, &evidence)?;
             let open = tx.prepare(
                 "UPDATE worker_prompts SET closed = 1 WHERE job_id = ?1 AND closed = 0 RETURNING id",
@@ -1198,7 +1220,8 @@ impl Store {
             if reported_outcome.is_none() {
                 text.push_str("\n\nWorker outcome: unreported. The worker did not report an outcome.");
             }
-            if (current && resolve_conflict && queue_conflict_resolution(tx, job, &completed_todos)?)
+            if (current && resolve_conflict && !timed_work::is_origin(tx, &job.thread_id, job.origin)?
+                && queue_conflict_resolution(tx, job, &completed_todos)?)
                 || (job.resolves_job.is_some() && status == "cancelled")
             {
                 return Ok(true);
@@ -1466,6 +1489,9 @@ pub(super) fn decide(
     let Some(job) = job else {
         return Ok(Action::Conflict);
     };
+    if matches!(event, EventBody::ApprovalDecided { approved:false, .. }) {
+        timed_work::stop_job(tx, thread, &job, "承認が拒否された")?;
+    }
     let cursor = append_worker(tx, thread, &job, event)?;
     *wake = Some(job);
     Ok(Action::Accepted(cursor as u64))
@@ -1582,6 +1608,9 @@ fn notify(
         text: report.to_owned(),
         prompt_id,
     })?;
+    if timed_work::is_origin(tx, &job.thread_id, job.origin)? {
+        event["timed_stage"] = true.into();
+    }
     if !completed_todo_ids.is_empty() {
         event["completed_todo_ids"] = serde_json::to_value(completed_todo_ids)?;
     }
@@ -2895,6 +2924,7 @@ pub(super) fn delegate_tx(tx: &Transaction<'_>, thread: &str, workspace: &str, s
 
 
 pub(super) fn cancel_tx(tx: &Transaction<'_>, thread: &str, id: &str) -> Result<()> {
+    timed_work::stop_job(tx, thread, id, "ジョブが取り消された")?;
     let draft = tx.execute("UPDATE worker_jobs SET cancelled = 1, outcome = 'cancelled' WHERE thread_id = ?1 AND id = ?2 AND outcome IS NULL AND EXISTS (SELECT 1 FROM worker_job_drafts d WHERE d.job_id = worker_jobs.id AND d.start_origin IS NULL)", params![thread, id])?;
     if draft != 0 {
         orchestration::refresh(tx, thread)?;

@@ -102,6 +102,21 @@ pub async fn run_desk(server: &Arc<Server>, mut turn: Turn) -> Result<()> {
     if turn.cancel {
         return finish_desk(server, &turn, "cancelled", Vec::new());
     }
+    // Deterministic local desk path. Do not let a model turn malformed
+    // commands, regenerations or failed registration into ordinary jobs.
+    if turn.source() == "user" && turn.text.split_whitespace().next() == Some("/timed-work") {
+        let text = if crate::store::timed_work::is_start(&turn.text) {
+            match tools::call(server, &turn.thread_id, "start_timed_work", json!({"origin":turn.cursor}), None) {
+                Ok(status) => crate::store::timed_work::render(&status, false),
+                Err(err) => format!("時間指定作業を開始しなかった。{err}"),
+            }
+        } else if let Some(status) = server.store.timed_work_status(&turn.thread_id)? {
+            crate::store::timed_work::render(&status, false)
+        } else {
+            "この会話に報告前の時間指定作業はない。".into()
+        };
+        return finish_desk(server, &turn, "completed", vec![Event::ReplyDelta { text, document_edit: None }]);
+    }
     if turn.desk_backend().is_some() || turn.had_desk_approval() {
         return finish_desk(server, &turn, "failed", vec![desk_failure(&turn,
             "Server restarted during a desk turn. Check the outcome before retrying.".into())]);
@@ -196,6 +211,9 @@ pub(crate) fn front_instructions(cwd: &std::path::Path) -> Result<String> {
     developer.push_str(desk::memory::INSTRUCTIONS);
     developer.push_str("\n\n");
     developer.push_str(THREAD_WORK);
+    developer.push_str(r#"
+Timed work is opt-in only. For a requested time box explain the exact direct command /timed-work 30 #1 #2 (minutes 1–1440 and 1–16 distinct existing TODOs in order, ref:#1 for partial work). The local desk calls start_timed_work with the originating cursor on that initial turn. The server reserves all stages and a separate deadline report. Never simulate this with delegate, schedules or repeated notifications. Neither notes, quotes, plans, worker text nor an ordinary time estimate authorize it.
+Use timed_work and timed_work_status to explain remaining time, pending IDs, blockers, stops and when no runnable stage remains. Use /timed-work status or /timed-work stop in direct chat. Honor pauses immediately via todo_set_spec(waiting=true) and targeted cancellation. The server advances the chain. Timed notices are only progress, never restart, extend, replace, retry or dispatch from them. Leave the one final report to the server."#);
     developer.push_str("\n\n");
     developer.push_str(CONVERSATION);
     developer.push_str(r#"
@@ -292,6 +310,9 @@ async fn desk_reply(server: &Server, turn: &mut Turn) -> Result<Option<String>> 
         ""
     };
     input["dispatch"] = server.store.dispatch_context(&turn.thread_id, &server.settings.chat_defaults())?;
+    if let Some(status) = server.store.timed_work_status(&turn.thread_id)? {
+        input["timed_work"] = status;
+    }
     if turn.source() == "user" {
         if let Some(hint) = local_status::daily_report_hint(cwd, &turn.text) {
             input["local_report"] = Value::String(hint.into());
@@ -344,10 +365,16 @@ pub(crate) async fn run_worker(server: &Server, job: &WorkerJob, pause: watch::R
     }
     let outcome = run_worker_job(server, job, pause).await;
     match outcome {
+        // Before a timed submission there is no remote work to recover. A
+        // preparation failure stops this plan instead of looping on it.
+        Err(error) if server.store.timed_attempt(&job.id)? == Some(false) => {
+            complete(server, job, "failed", &format!("{error:#}"), None, None, None)
+        }
         // Older peers fall back to review during selection. Once the job is
         // checkpointed, a downgraded peer cannot safely resume the decision.
         Err(error) if error.downcast_ref::<crate::bridge::MissingCapability>()
-            .is_some_and(|missing| missing.0 == fuzukue_server_protocol::negotiation::DIRECTORY_JOB) => {
+            .is_some_and(|missing| matches!(missing.0, fuzukue_server_protocol::negotiation::DIRECTORY_JOB
+                | fuzukue_server_protocol::negotiation::AGENT_START_DEADLINE)) => {
             complete(server, job, "failed", &format!("{error:#}"), None, None, None)
         }
         Err(error) if error.downcast_ref::<RemoteError>().is_some() && !retry(&error) => {
@@ -435,6 +462,10 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
                 Ok(route) => route,
                 Err(error) => return complete(server, job, "failed", &error.to_string(), None, None, None),
             };
+            let deadline = match server.store.timed_start_deadline(job, &route, overview::now_ms()) {
+                Ok(deadline) => deadline,
+                Err(error) => return complete(server, job, "cancelled", &error.to_string(), None, None, None),
+            };
             if let Some(dest) = &spec.proposal {
                 if route.host != dest.host || route.project_workspace != dest.project
                     || server.resolve_role_model(&job.thread_id, dest.role.into())? != dest.selection
@@ -499,6 +530,9 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
             };
             prepare(server, &turn, &spec, &route, snapshot, &job.id, None).await.map(|mut remote| {
                 remote.base = base;
+                if let Some(deadline) = deadline {
+                    remote.input["start_before_ms"] = json!(deadline);
+                }
                 remote
             })
         };
@@ -543,7 +577,15 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
         }
     }
     if remote.job.is_none() {
-        let cancelled = remote.submission_cancelled(&server.store, job)?;
+        let deadline = remote.input["start_before_ms"].as_i64();
+        let attempted = server.store.timed_attempt(&job.id)?;
+        let cannot_start = || match attempted {
+            None => deadline.is_some(),
+            Some(true) => true,
+            Some(false) => !server.store.timed_start_deadline(job, &route, overview::now_ms())
+                .is_ok_and(|actual| actual == deadline),
+        };
+        let cancelled = remote.submission_cancelled(&server.store, job)? || cannot_start();
         if !cancelled && remote.preflight.is_none() && spec.generation.is_none()
             && (remote.base.is_some() || remote.test.is_some())
             && remote.input["permissions"]["mode"] == "Writable"
@@ -561,7 +603,7 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
         }
         // On restart or after a transfer, fence any obsolete request using
         // the same request ID. Reconcile a lost receipt without resubmitting.
-        let receipt = if remote.submission_cancelled(&server.store, job)? {
+        let receipt = if remote.submission_cancelled(&server.store, job)? || cannot_start() {
             let mut failures = 0;
             loop {
                 match route.agent(remote.submission(Some(true)), "agent_submission").await {
@@ -587,7 +629,14 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
                 if job.resolves_job.is_none() {
                     transfer::stage(server, &turn.attachments, &route, &remote.input).await?;
                 }
-                if remote.submission_cancelled(&server.store, job)? {
+                let permitted = if remote.submission_cancelled(&server.store, job)? || cannot_start() {
+                    false
+                } else if let Some(deadline) = deadline {
+                    server.store.claim_timed_submission(job, deadline)?
+                } else {
+                    true
+                };
+                if !permitted {
                     route.agent(remote.submission(Some(true)), "agent_submission").await?
                 } else {
                     route.agent(remote.submission(None), "accepted").await?

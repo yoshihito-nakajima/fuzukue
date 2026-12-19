@@ -389,6 +389,9 @@ impl Store {
             |row| Ok(serde_json::json!({"doing": row.get::<_, i64>(0)?, "total": row.get::<_, i64>(1)?})),
         )?;
         let mut work = serde_json::json!({"todos":todo_rows,"jobs":job_rows,"desk":desk,"todo_counts":todo_counts});
+        if let Some(timed) = super::timed_work::snapshot(conn, thread, crate::jobs::overview::now_ms())? {
+            work["timed_work"] = timed;
+        }
         // Transient UI state, independent of the paged event log. Reconnecting
         // clients see the same order without replaying messages as turns.
         let queued = conn.prepare_cached(
@@ -647,9 +650,15 @@ impl Store {
 
     pub(crate) fn todo_edit(&self, thread: &str, id: i64, text: &str) -> Result<()> {
         ensure!(!text.trim().is_empty() && text.len() <= 4096, "Supply 1 to 4096 bytes of text");
-        let conn = self.0.lock().unwrap();
-        ensure!(conn.execute("UPDATE thread_todos SET text=?3 WHERE thread_id=?1 AND id=?2", params![thread,id,text.trim()])? == 1, "Unknown TODO in this thread");
-        Ok(())
+        self.write(|tx| {
+            let old: String = tx.query_row("SELECT text FROM thread_todos WHERE thread_id=?1 AND id=?2",
+                params![thread,id], |row| row.get(0)).optional()?.context("Unknown TODO in this thread")?;
+            if old != text.trim() {
+                super::timed_work::stop(tx, thread, Some(id), &format!("#{id} の内容が変更された"), false)?;
+                tx.execute("UPDATE thread_todos SET text=?3 WHERE thread_id=?1 AND id=?2", params![thread,id,text.trim()])?;
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn todo_state(&self, thread: &str, id: i64, state: &str, evidence: Option<&str>) -> Result<()> {
@@ -682,6 +691,9 @@ impl Store {
                 "SELECT spec, waiting FROM thread_todos WHERE thread_id = ?1 AND id = ?2",
                 params![thread, id], |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional()?.context("Unknown TODO in this thread")?;
+            if previous.trim() != spec || waiting {
+                super::timed_work::stop(tx, thread, Some(id), &format!("#{id} の仕様変更または保留"), false)?;
+            }
             if previous.trim() != spec {
                 // Retain the individual reports, including any that arrive later.
                 // Only the current revision contributes to an open item's evidence.
@@ -708,6 +720,7 @@ impl Store {
 
     pub(crate) fn todo_remove(&self, thread: &str, id: i64) -> Result<()> {
         self.write(|tx| {
+            super::timed_work::stop(tx, thread, Some(id), &format!("#{id} が削除された"), false)?;
             ensure!(
                 tx.execute("DELETE FROM thread_todos WHERE thread_id = ?1 AND id = ?2", params![thread, id])? == 1,
                 "Unknown TODO in this thread"
@@ -764,6 +777,7 @@ pub(super) fn validate_targets(tx: &Transaction<'_>, thread: &str, spec: &str, i
 }
 
 fn set_state(tx: &Transaction<'_>, thread: &str, id: i64, state: &str, evidence: Option<&str>) -> Result<()> {
+    super::timed_work::stop(tx, thread, Some(id), &format!("#{id} の状態が手動で変更された"), false)?;
     let evidence = if state == "done" { evidence } else { None };
     ensure!(
         tx.execute("UPDATE thread_todos SET state=?3,evidence=?4 WHERE thread_id=?1 AND id=?2",
