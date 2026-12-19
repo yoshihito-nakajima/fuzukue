@@ -4,15 +4,7 @@ use tokio::{net::TcpStream, time::timeout};
 
 mod research;
 
-#[tokio::test]
-async fn chat_defaults_survive_regenerated_config_and_apply_to_new_chats() -> Result<()> {
-    use fuzukue_server_protocol::{ChatDefaults, PermissionMode};
-
-    let home = tempfile::tempdir()?;
-    let config_path = home.path().join("config.toml");
-    std::fs::write(
-        &config_path,
-        r#"# Keep the owner settings.
+const CHAT_DEFAULTS_TEST_CONFIG: &str = r#"# Keep the owner settings.
 [models]
 front = "fixture"
 [toryo]
@@ -23,8 +15,15 @@ user = "worker"
 bridge = "/toryo-server"
 socket = "/toryo.sock"
 owner_key_file = "owner-key"
-"#,
-    )?;
+"#;
+
+#[tokio::test]
+async fn chat_defaults_survive_regenerated_config_and_apply_to_new_chats() -> Result<()> {
+    use fuzukue_server_protocol::{ChatDefaults, PermissionMode};
+
+    let home = tempfile::tempdir()?;
+    let config_path = home.path().join("config.toml");
+    std::fs::write(&config_path, CHAT_DEFAULTS_TEST_CONFIG)?;
     let generated_config = std::fs::read_to_string(&config_path)?;
     let server = Arc::new(fixture(home.path())?);
     let (client_stream, server_stream) = tokio::io::duplex(4096);
@@ -80,10 +79,8 @@ owner_key_file = "owner-key"
     )
     .await?;
     assert_eq!(reply(&mut io).await?["code"], "invalid_request");
-    for slots in [0, 9] {
-        request(&mut io, json!({"op":"set_chat_defaults", "toryo_slots_per_workspace":slots})).await?;
-        assert_eq!(reply(&mut io).await?["code"], "invalid_request");
-    }
+    request(&mut io, json!({"op":"set_chat_defaults", "toryo_slots_per_workspace":9})).await?;
+    assert_eq!(reply(&mut io).await?["code"], "invalid_request");
     assert_eq!(std::fs::read_to_string(&preferences)?, saved_defaults);
     assert_eq!(std::fs::read_to_string(&config_path)?, next_config);
     assert_eq!(server.settings.chat_defaults(), updated);
@@ -118,6 +115,172 @@ owner_key_file = "owner-key"
     );
     drop(io);
     task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unlimited_chat_defaults_negotiate_persist_and_preserve_permissions() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let config = home.path().join("config.toml");
+    let preferences = home.path().join("chat-defaults.toml");
+    std::fs::write(&config, format!("max_active_jobs_per_thread = 16\n{CHAT_DEFAULTS_TEST_CONFIG}"))?;
+    // Older saved settings did not contain workspace slots.
+    std::fs::write(&preferences, "default_permission_mode = 'confirm'\n")?;
+    let mut server = fixture(home.path())?;
+    server.settings = Settings::load_with_routes(home.path(), None)?;
+    let server = Arc::new(server);
+    let (client_stream, server_stream) = tokio::io::duplex(4096);
+    let (input, output) = tokio::io::split(server_stream);
+    let serving = server.clone();
+    let task = tokio::spawn(async move { serving.client(input, output).await });
+    let mut io = BufReader::new(client_stream);
+
+    let ack = hello(&mut io, Hello::local(&[negotiation::UNLIMITED_JOB_CONCURRENCY])).await?;
+    assert_eq!(ack["enabled_capabilities"], json!([negotiation::UNLIMITED_JOB_CONCURRENCY]));
+    request(&mut io, json!({"op":"get_chat_defaults"})).await?;
+    assert_eq!(reply(&mut io).await?["settings"], json!({
+        "default_permission_mode":"confirm",
+        "max_active_jobs_per_thread":16,
+        "toryo_slots_per_workspace":3,
+    }));
+    let existing = server.store.create_with_permission("Existing", PermissionMode::Plan)?;
+
+    request(&mut io, json!({"op":"set_chat_defaults", "max_active_jobs_per_thread":0})).await?;
+    assert_eq!(reply(&mut io).await?["settings"], json!({
+        "default_permission_mode":"confirm",
+        "max_active_jobs_per_thread":0,
+        "toryo_slots_per_workspace":3,
+    }));
+    timeout(Duration::from_secs(1), server.wake_jobs.notified()).await?;
+    request(&mut io, json!({"op":"set_chat_defaults", "toryo_slots_per_workspace":0})).await?;
+    let unlimited = reply(&mut io).await?["settings"].clone();
+    assert_eq!(unlimited, json!({
+        "default_permission_mode":"confirm",
+        "max_active_jobs_per_thread":0,
+        "toryo_slots_per_workspace":0,
+    }));
+    timeout(Duration::from_secs(1), server.wake_jobs.notified()).await?;
+    let saved = std::fs::read_to_string(&preferences)?;
+    for (key, excessive) in [("max_active_jobs_per_thread", 17), ("toryo_slots_per_workspace", 9)] {
+        for number in [json!(excessive), json!(-1), json!(0.5), json!("0"), json!(u64::MAX)] {
+            let mut update = json!({"op":"set_chat_defaults", "default_permission_mode":"allow_all"});
+            update[key] = number;
+            request(&mut io, update).await?;
+            assert_eq!(reply(&mut io).await?["code"], "invalid_request");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&preferences)?, saved);
+    request(&mut io, json!({"op":"get_chat_defaults"})).await?;
+    assert_eq!(reply(&mut io).await?["settings"], unlimited);
+    assert_eq!(json!(Settings::load_with_routes(home.path(), None)?.chat_defaults()), unlimited);
+    assert_eq!(server.store.get(&existing.id)?.unwrap().permission_mode, PermissionMode::Plan);
+    request(&mut io, json!({"op":"create_thread", "title":"New"})).await?;
+    assert_eq!(reply(&mut io).await?["thread"]["permission_mode"], "confirm");
+
+    request(&mut io, json!({"op":"set_chat_defaults", "max_active_jobs_per_thread":4, "toryo_slots_per_workspace":8})).await?;
+    let finite = reply(&mut io).await?["settings"].clone();
+    assert_eq!(finite, json!({
+        "default_permission_mode":"confirm",
+        "max_active_jobs_per_thread":4,
+        "toryo_slots_per_workspace":8,
+    }));
+    assert_eq!(json!(Settings::load_with_routes(home.path(), None)?.chat_defaults()), finite);
+    drop(io);
+    task.await??;
+    Ok(())
+}
+
+#[test]
+fn unlimited_chat_defaults_load_from_config_and_reject_invalid_saved_values() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let config = home.path().join("config.toml");
+    let preferences = home.path().join("chat-defaults.toml");
+    let valid = "max_active_jobs_per_thread = 0\ntoryo_slots_per_workspace = 0";
+    std::fs::write(&config, format!("{valid}\n{CHAT_DEFAULTS_TEST_CONFIG}"))?;
+    let settings = Settings::load_with_routes(home.path(), None)?.chat_defaults();
+    assert_eq!(settings.max_active_jobs_per_thread, 0);
+    assert_eq!(settings.toryo_slots_per_workspace, 0);
+    for (field, value) in [("max_active_jobs_per_thread", "17"), ("toryo_slots_per_workspace", "9"),
+        ("max_active_jobs_per_thread", "-1"), ("toryo_slots_per_workspace", "1.5")] {
+        std::fs::write(&preferences, format!("{field} = {value}\n"))?;
+        assert!(Settings::load_with_routes(home.path(), None).is_err());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unlimited_workspace_slots_sync_sends_zero_and_requires_the_toryo_ack() -> Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let home = tempfile::tempdir()?;
+    let bridge = home.path().join("bridge");
+    let calls = home.path().join("calls");
+    fs::write(&calls, "")?;
+    fs::write(&bridge, r#"#!/bin/sh
+printf '%s\n' '{"type":"authenticated"}'
+IFS= read -r request || exit 1
+printf '%s\n' "$request" >> "$2"
+case "$request" in
+    *'"include_directories":false'*) printf '%s\n' '{"type":"error","value":"InvalidRequest"}' ;;
+    *) printf '%s\n' '{"type":"workspace_slots_set"}' ;;
+esac
+"#)?;
+    fs::set_permissions(&bridge, fs::Permissions::from_mode(0o700))?;
+    fs::write(home.path().join("owner-key"), "fixture-key")?;
+    fs::write(home.path().join("config.toml"), format!(r#"
+        [models]
+        front = "fixture"
+        [toryo]
+        host = "fixture-toryo"
+        project_workspace = "project"
+        project_model = "fixture"
+        owner_key_file = "owner-key"
+        distro = "fixture"
+        user = "fixture"
+        bridge = {bridge:?}
+        socket = {calls:?}
+    "#))?;
+    let mut server = fixture(home.path())?;
+    server.settings = Settings::load_with_routes(home.path(), None)?;
+    let server = Arc::new(server);
+    let syncing = server.clone();
+    let sync = tokio::spawn(async move { syncing.sync_workspace_slots().await });
+    let expected = |slots, workspace, include_directories| json!({
+        "op":"agent", "owner_key":"fixture-key", "call":{
+            "op":"set_workspace_slots", "workspace":workspace,
+            "include_directories":include_directories, "slots":slots,
+        }
+    });
+    for (index, slots) in [3, 0, 2].into_iter().enumerate() {
+        if index != 0 {
+            let response = server.dispatch(Request::SetChatDefaults {
+                default_permission_mode: None,
+                max_active_jobs_per_thread: None,
+                toryo_slots_per_workspace: Some(slots),
+            })?;
+            assert!(matches!(response, Response::ChatDefaults { settings } if settings.toryo_slots_per_workspace == slots));
+        }
+        let frame = timeout(Duration::from_secs(3), async {
+            loop {
+                let log = fs::read_to_string(&calls)?;
+                if let Some(line) = log.split_terminator('\n').nth(index).filter(|_| log.ends_with('\n')) {
+                    return Ok::<Value, anyhow::Error>(serde_json::from_str(line)?);
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await??;
+        assert_eq!(frame, expected(slots, "project", true));
+    }
+    sync.abort();
+    let route = server.settings.workspace(Some("fixture-toryo"))?;
+    let rejection = route.set_workspace_slots(Some("directory"), false, 0).await.unwrap_err();
+    assert!(rejection.to_string().contains("did not confirm unlimited slots"));
+    assert!(rejection.downcast_ref::<crate::bridge::RemoteError>().is_some());
+    let log = fs::read_to_string(&calls)?;
+    let frames: Vec<Value> = log.lines().map(serde_json::from_str).collect::<serde_json::Result<_>>()?;
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[3], expected(0, "directory", false));
     Ok(())
 }
 
@@ -231,6 +394,51 @@ async fn hello(
     let request_frame = Request::Hello { offer };
     request(io, serde_json::to_value(request_frame)?).await?;
     reply(io).await
+}
+
+#[tokio::test]
+async fn literature_review_todos_are_atomic_idempotent_and_thread_scoped() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let server = fixture(home.path())?;
+    let target = server.store.create("Review target")?.id;
+    let other = server.store.create("Other conversation")?.id;
+    let (client, transport) = tokio::io::duplex(4096);
+    let (input, output) = tokio::io::split(transport);
+    let mut client = BufReader::new(client);
+    let exercise = async {
+        let item = json!({"key": "a".repeat(64), "text": "Review lit:reader"});
+        let request_frame = json!({
+            "op": "add_literature_review_todos", "thread_id": target, "items": [item],
+        });
+        let mut invalid = request_frame.clone();
+        invalid["items"].as_array_mut().unwrap().push(json!({"key": "invalid", "text": "Other"}));
+        request(&mut client, invalid).await?;
+        assert_eq!(reply(&mut client).await?["type"], "error");
+        assert!(server.store.todo_list(&target, true)?.is_empty());
+
+        let mut missing = request_frame.clone();
+        missing["thread_id"] = json!("unknown");
+        request(&mut client, missing).await?;
+        assert_eq!(reply(&mut client).await?["type"], "error");
+
+        for count in [1, 0] {
+            request(&mut client, request_frame.clone()).await?;
+            let result = reply(&mut client).await?;
+            assert_eq!(result["type"], "literature_review_todos_added");
+            assert_eq!(result["thread_id"], target);
+            assert_eq!(result["created"], count);
+        }
+        let todos = server.store.todo_list(&target, true)?;
+        assert_eq!(todos.len(), 1);
+        assert_eq!(todos[0].text, "Review lit:reader");
+        assert!(server.store.todo_list(&other, true)?.is_empty());
+        assert!(server.store.active_turn(&target)?.is_none());
+        assert!(server.store.get(&target)?.unwrap().events.is_empty());
+        drop(client);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(server.client(input, output), exercise)?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -363,6 +571,47 @@ async fn desk_text_reaches_the_subscriber_before_turn_completion() -> Result<()>
 }
 
 #[tokio::test]
+async fn chat_followup_delivery_and_stop_are_bound_to_the_original_turn() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let server = Arc::new(fixture(home.path())?);
+    let id = server.store.create("Follow-ups")?.id;
+    server.store.admit(&id, "first", "Start")?;
+    let first = server.store.active_turn(&id)?.unwrap();
+    let (client, transport) = tokio::io::duplex(4096);
+    let (input, output) = tokio::io::split(transport);
+    let serving = Arc::clone(&server);
+    let task = tokio::spawn(async move { serving.client(input, output).await });
+    let mut io = BufReader::new(client);
+    let mut post = json!({"op":"post_message", "thread_id":id, "client_request_id":"next", "text":"Follow up"});
+    request(&mut io, post.clone()).await?;
+    assert_eq!(reply(&mut io).await?["code"], "busy");
+    post["queue_if_busy"] = true.into();
+    request(&mut io, post.clone()).await?;
+    assert_eq!(reply(&mut io).await?, json!({
+        "type":"message_queued", "thread_id":id, "client_request_id":"next"
+    }));
+    assert!(!server.store.cancel_requested(&first)?);
+    let stop = json!({"op":"cancel", "thread_id":id, "expected_cursor":1});
+    request(&mut io, stop.clone()).await?;
+    assert_eq!(reply(&mut io).await?["type"], "accepted");
+    assert!(server.store.cancel_requested(&first)?);
+    server.checkpoint(&first, None, None, &[EventBody::TurnFinished { outcome: "cancelled".into() }])?;
+    request(&mut io, stop).await?;
+    assert_eq!(reply(&mut io).await?["code"], "conflict");
+    let next = server.store.active_turn(&id)?.unwrap();
+    assert_eq!(next.request_id, "next");
+    assert!(!next.cancel);
+    request(&mut io, post).await?;
+    assert_eq!(reply(&mut io).await?["cursor"], next.cursor);
+    request(&mut io, json!({"op":"subscribe", "thread_id":id, "after":2})).await?;
+    assert_eq!(reply(&mut io).await?["event"]["type"], "turn_finished");
+    assert_eq!(reply(&mut io).await?["event"]["client_request_id"], "next");
+    drop(io);
+    task.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn protocol_replay_and_request_dedup_survive_reopening_the_server_database() -> Result<()> {
     let home = tempfile::tempdir()?;
     let server = Arc::new(fixture(home.path())?);
@@ -468,9 +717,9 @@ async fn conversation_model_choices_and_selection() -> Result<()> {
     let first = server.store.create("first")?;
     let second = server.store.create("second")?;
     server.store.set_conversation(&first.id, &crate::store::Conversation {
+        fast: false,
         id: "old-session".into(),
         runtime: crate::desk::Desk::runtime(server.settings.desk.adapter).into(),
-        fast: false,
         model_provider: None,
         model: Some("previous-default".into()),
         effort: None,
@@ -526,8 +775,9 @@ async fn role_model_settings_inherit_and_persist_per_conversation() -> Result<()
 
     let legacy_front = server.resolve_role_model(&first, ModelRole::Front)?;
     let changed_front = ConversationModelSelection {
+        auto_fast: false,
+        fast: false,
         automatic: false,
-        fast: Default::default(),
         backend: Some(fuzukue_server_protocol::ConversationBackend::Claude),
         model: "fixture-sonnet".into(),
         effort: Some("high".into()),
@@ -601,6 +851,11 @@ async fn conversation_alerts_follow_live_completion_and_approvals_across_threads
     }])?;
     assert_eq!(reply(&mut io).await?["type"], "conversation_alert");
 
+    server.checkpoint(&first_turn, None, None, &[EventBody::WorkerStatus {
+        job_id: "other".into(), workspace: "workspace".into(), status: "completed".into(),
+        title: None, model: None,
+    }])?;
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(100), reply(&mut io)).await.is_err());
     let before_progress = server.store.conversation_event_tail()?;
     server.checkpoint(&first_turn, None, None, &[
         EventBody::Progress { text: "Still waiting".into(), worker_report: None },
@@ -1030,109 +1285,144 @@ async fn dependency_states_require_job_orchestration_negotiation() -> Result<()>
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn fast_migrates_old_rows_and_preserves_inheritance_and_legacy_effort_edits() -> Result<()> {
-    let home = tempfile::tempdir()?;
-    let server = fixture(home.path())?;
-    let thread = server.store.create("Legacy")?.id;
-    drop(server);
-    {
-        let db = rusqlite::Connection::open(home.path().join("conversations.sqlite3"))?;
-        db.execute_batch(
-            "ALTER TABLE role_models DROP COLUMN fast;
-             ALTER TABLE role_models DROP COLUMN automatic;
-             ALTER TABLE desk_conversations DROP COLUMN fast;
-             ALTER TABLE conversation_models DROP COLUMN fast;
-             ALTER TABLE conversation_models DROP COLUMN automatic;
-             INSERT INTO role_models(scope, role, backend, model) VALUES ('', 'heavy', 'codex', 'old');"
-        )?;
-        db.execute("INSERT INTO conversation_models(thread_id, model) VALUES (?1, 'legacy')", [&thread])?;
-    }
-    let server = fixture(home.path())?;
-    let old = server.default_role_model(ModelRole::Heavy)?;
-    assert_eq!(json!(old), json!({"backend":"codex","model":"old"}));
-    assert_eq!(server.resolve_role_model(&thread, ModelRole::Front)?.model, "legacy");
-    let mut choice = old.clone();
-    choice.automatic = true;
-    choice.fast = FastMode::Auto;
-    for role in ModelRole::ALL {
-        server.store.set_role_model(None, role, Some(&choice))?;
-        server.store.set_role_model(Some(&thread), role, Some(&old))?;
-    }
-    let reopened = fixture(home.path())?;
-    for role in ModelRole::ALL {
-        assert_eq!(reopened.resolve_role_model(&thread, role)?, old);
-        reopened.store.set_role_model(Some(&thread), role, None)?;
-        assert_eq!(reopened.resolve_role_model(&thread, role)?, choice);
-        let explicit = ConversationModelSelection { fast: FastMode::On, ..old.clone() };
-        reopened.store.set_role_model(Some(&thread), role, Some(&explicit))?;
-        assert_eq!(reopened.resolve_role_model(&thread, role)?, explicit);
-    }
-    let server = fixture(home.path())?;
-    for role in ModelRole::ALL {
-        assert_eq!(server.resolve_role_model(&thread, role)?.fast, FastMode::On);
-    }
-    server.desk.seed_codex_catalog(serde_json::from_value(json!([
-        {"backend":"codex", "model":"old", "label":"Old", "efforts":["low"], "supports_fast":true},
-        {"backend":"codex", "model":"normal", "label":"Normal", "efforts":[]}
-    ]))?).await?;
-    let server = Arc::new(server);
-    let mut legacy = connect(server.clone()).await?;
-    hello(&mut legacy, Hello::local(&[negotiation::ROLE_MODEL_SETTINGS])).await?;
-    request(&mut legacy, json!({"op":"set_role_model","role":"front","thread_id":thread,
-        "selection":{"backend":"codex","model":"old","effort":"low"}})).await?;
-    assert_eq!(reply(&mut legacy).await?["overrides"]["front"]["fast"], "on");
+async fn selection_context_real_wire_host_admission_replay_and_regeneration() -> Result<()> {
+    use crate::bridge::TEST_SELECTION_HOST;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use fuzukue_server_protocol::source_reference::*;
 
-    let mut io = connect(server.clone()).await?;
-    let ack = hello(&mut io, Hello::local(&[negotiation::ROLE_MODEL_FAST])).await?;
-    assert_eq!(ack["enabled_capabilities"], json!([negotiation::ROLE_MODEL_FAST]));
-    for invalid in [
-        json!({"backend":"codex","model":"old","fast":"auto"}),
-        json!({"backend":"claude","model":"old","fast":"on"}),
-        json!({"backend":"claude","model":"old","automatic":true}),
-    ] {
-        request(&mut io, json!({"op":"set_role_model","role":"front","selection":invalid})).await?;
-        assert_eq!(reply(&mut io).await?["code"], "conversation_model");
-    }
-    request(&mut io, json!({"op":"set_role_model","role":"front",
-        "selection":{"backend":"codex","model":"normal","fast":"on"}})).await?;
-    assert_eq!(reply(&mut io).await?["code"], "fast_unavailable");
-    request(&mut io, json!({"op":"set_role_model","role":"front","thread_id":thread,"selection":old})).await?;
-    assert_eq!(reply(&mut io).await?["overrides"]["front"], json!(old));
-    Ok(())
-}
-
-#[tokio::test]
-async fn fast_auto_uses_only_user_requests_and_observes_quota() -> Result<()> {
-    use fuzukue_server_protocol::{ConversationBackend, rate_limits::{now, RateLimits, RateLimitWindow}};
     let home = tempfile::tempdir()?;
-    let server = fixture(home.path())?;
-    server.desk.seed_codex_catalog(serde_json::from_value(json!([
-        {"backend":"codex","model":"fixture","label":"Fixture","efforts":[],"supports_fast":true}
-    ]))?).await?;
-    let mut choice = server.default_role_model(ModelRole::Front)?;
-    choice.automatic = true;
-    choice.fast = FastMode::Auto;
-    let thread = server.store.create("Fast")?.id;
-    server.store.admit(&thread, "test", "急いで")?;
-    let mut turn = server.store.active_turn(&thread)?.unwrap();
-    let usage = |provider, remaining_percent| RateLimits {
-        provider,
-        windows: vec![RateLimitWindow {
-            name: "weekly".into(), minutes: None, scope: None, remaining_percent,
-            resets_at: now() + 600, observed_at: now(),
-        }],
+    let (connection, peer) = tokio::io::duplex(4096);
+    let key = home.path().join("fixture-key");
+    std::fs::write(&key, "synthetic")?;
+    let mut server = fixture(home.path())?;
+    server.settings = serde_json::from_value(json!({
+        "models":{"front":"desk"},
+        "toryo":[{"host":"desk","project_workspace":"project","project_model":"fixture",
+            "owner_key_file":key,"connection":{"kind":"this_pc","endpoint":"unused"}}]
+    }))?;
+    let locator = DocumentLocator {
+        toryo_id: "desk".into(),
+        root_id: "project".into(),
+        relative_path: "a.txt".into(),
     };
-    for provider in [ConversationBackend::Claude, ConversationBackend::Codex] {
-        server.desk.rate_limits.record(None, usage(provider, 60));
-    }
-    for source in ["worker:status", "scheduled:1", "external:content", "user"] {
-        turn.request_id = source.to_owned();
-        assert_eq!(server.request_model(choice.clone(), Some(&turn), None).await?.1, source == "user");
-    }
-    server.desk.rate_limits.record(None, usage(ConversationBackend::Codex, 5));
-    assert!(!server.request_model(choice.clone(), Some(&turn), None).await?.1);
-    choice.fast = FastMode::On;
-    assert!(server.request_model(choice, Some(&turn), None).await?.1);
+    let DocumentOutcome::Accepted(document) = server.store.register_document(&locator, "a.txt", None)? else {
+        anyhow::bail!("registration")
+    };
+    let id = server.store.create("Sample")?.id;
+    let bytes = b"not selected | mist";
+    let target = SourceReference::new(
+        project_scope(&locator),
+        document.id,
+        SourceKind::Text,
+        SourceRevision::from_bytes(bytes),
+        SourceLocator::Utf8Span { start: 15, end: 19 },
+        None,
+    )
+    .unwrap();
+    let frame = json!({"op":"post_selection","client_request_id":"ask","thread_id":id,
+        "text":"this?","selection":target});
+    let (client, transport) = tokio::io::duplex(4096);
+    let (input, output) = tokio::io::split(transport);
+    let mut client = BufReader::new(client);
+    let old = async {
+        request(&mut client, frame.clone()).await?;
+        assert_eq!(reply(&mut client).await?["code"], "unsupported_capability");
+        drop(client);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(server.client(input, output), old)?;
+    let host = async {
+        let mut stream = BufReader::new(peer);
+        let offer = Hello::local(&[negotiation::SELECTION_STREAM]);
+        request(&mut stream, json!({"type":"authenticated","hello":offer})).await?;
+        let hello = reply(&mut stream).await?;
+        let peer = serde_json::from_value(hello["offer"].clone())?;
+        request(
+            &mut stream,
+            json!({"type":"hello_ack","value":offer.negotiate(&peer).unwrap()}),
+        )
+        .await?;
+        let req = reply(&mut stream).await?;
+        let call = &req["call"];
+        assert_eq!(call["op"], "read_selection_stream");
+        assert_eq!(call["relative_path"], "a.txt");
+        assert_eq!(call["workspace"], "project");
+        request(
+            &mut stream,
+            json!({"type":"file_chunk","value":{
+                "revision":target.revision(),"offset":0,"size":bytes.len(),"data":STANDARD.encode(bytes),
+                "media_type":"application/octet-stream"
+            }}),
+        )
+        .await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (client, transport) = tokio::io::duplex(4096);
+    let (input, output) = tokio::io::split(transport);
+    let mut client = BufReader::new(client);
+    let exercise = async {
+        hello(&mut client, Hello::local(&[negotiation::SELECTION_CONTEXT])).await?;
+        let mut invalid = frame.clone();
+        invalid["selection"]["scope"] = json!("wrong");
+        request(&mut client, invalid).await?;
+        assert_eq!(reply(&mut client).await?["code"], "selection_invalid");
+        for _ in 0..2 {
+            request(&mut client, frame.clone()).await?;
+            assert_eq!(reply(&mut client).await?["type"], "accepted");
+        }
+        let mut conflict = frame.clone();
+        conflict["selection"]["locator"]["start"] = json!(16);
+        request(&mut client, conflict).await?;
+        assert_eq!(reply(&mut client).await?["code"], "conflict");
+        drop(client);
+        Ok::<_, anyhow::Error>(())
+    };
+    let serve = TEST_SELECTION_HOST.scope(Some(connection).into(), server.client(input, output));
+    tokio::try_join!(serve, host, exercise)?;
+    let turn = server.store.active_turn(&id)?.unwrap();
+    assert_eq!(turn.text, "this?");
+    assert_eq!(server.store.admit(&id, "ask", "this?")?, Admission::Conflict);
+    let frozen = server.store.turn_selection(&turn)?.unwrap();
+    assert_eq!(frozen.data, json!({"text":"mist"}));
+    let history = serde_json::to_value(server.store.get(&id)?.unwrap())?;
+    assert_eq!(history["events"][0]["selection"], json!(target));
+    assert!(!history.to_string().contains("mist"));
+    server.store.checkpoint(
+        &turn,
+        None,
+        None,
+        &[
+            EventBody::ReplyDelta {
+                text: "sample".into(),
+                document_edit: None,
+            },
+            EventBody::TurnFinished {
+                outcome: "completed".into(),
+            },
+        ],
+    )?;
+    assert!(matches!(
+        server.store.regenerate_reply(&id, 3)?,
+        Action::Accepted(_)
+    ));
+    let retry = server.store.active_turn(&id)?.unwrap();
+    assert_eq!(server.store.turn_selection(&retry)?.unwrap().reference, target);
+    assert_eq!(
+        server.store.admit_message(&id, "next", "more", &[], true)?,
+        Admission::Queued
+    );
+    server.store.checkpoint(
+        &retry,
+        None,
+        None,
+        &[EventBody::TurnFinished {
+            outcome: "completed".into(),
+        }],
+    )?;
+    let next = server.store.active_turn(&id)?.unwrap();
+    assert_eq!(next.text, "more");
+    assert!(server.store.turn_selection(&next)?.is_none());
     Ok(())
 }

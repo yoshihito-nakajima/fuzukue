@@ -157,10 +157,11 @@ impl Runner {
             Ok::<_, anyhow::Error>(())
         })??;
         ensure!(!self.update(cx, |v, _, _| v.drafts[&id].action_pending)?);
-        self.click(cx, "send")?;
+        self.assert_visible(cx, "send", false)?;
+        self.click(cx, "stop")?;
         self.wait(cx, "cancelled turn", |v| {
             v.transcript.as_ref().is_some_and(|t| {
-                !t.active && t.lines.iter().any(|line| line.text == "Cancelled")
+                !t.active && t.lines.iter().any(|line| line.text == v.locale.text("fuzukue-client-delegation-cancelled"))
             })
         }).await
     }

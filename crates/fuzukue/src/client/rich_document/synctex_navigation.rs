@@ -20,6 +20,7 @@ pub(super) struct Navigation {
     manuscript: Option<DocumentFile>,
     pending: Option<Task<()>>,
     source: Option<(String, Entity<EditorState>)>,
+    marker: Option<Highlight>,
     pub(super) review_target: Option<crate::research::sources::Candidate>,
 }
 
@@ -218,8 +219,20 @@ impl remote::Remote {
         self.navigation.pending = None;
         self.navigation.source = None;
         self.navigation.review_target = None;
+        self.navigation.marker = None;
+        self.render_pdf_highlights(cx);
+    }
+
+    pub(super) fn render_pdf_highlights(&self, cx: &mut Context<Viewer>) {
         if let Some(pdf) = &self.pdf {
-            pdf.update(cx, |pdf, cx| pdf.set_highlights(Vec::new(), cx));
+            let mut highlights = pdf_highlights(self.navigation.marker.as_ref(), self.annotations.as_ref());
+            if let Some((page, region)) = self.chat_area {
+                highlights.push(gpui_pdf::Highlight {
+                    id: u64::MAX, page, region: Some(region), occurrence: 0, quote: String::new(),
+                    color: gpui_kit::rgb(0x44aaff).into(),
+                });
+            }
+            pdf.update(cx, |pdf, cx| pdf.set_highlights(highlights, cx));
         }
     }
 
@@ -259,6 +272,10 @@ impl remote::Remote {
             && self.file == *file
             && self.pdf_revision.as_ref() == Some(revision)
     }
+}
+
+pub(super) fn pdf_highlights(marker: Option<&Highlight>, annotations: Option<&pdf_annotation::Annotations>) -> Vec<Highlight> {
+    marker.into_iter().cloned().chain(annotations.into_iter().flat_map(pdf_annotation::Annotations::highlights)).collect()
 }
 
 impl Viewer {
@@ -481,8 +498,11 @@ impl Viewer {
         cx.notify();
     }
 
-    fn highlight(&self, hit: SourcePdfLocation, cx: &mut Context<Self>) {
-        let Some(pdf) = self.remote.as_ref().and_then(|r| r.pdf.as_ref()) else {
+    fn highlight(&mut self, hit: SourcePdfLocation, cx: &mut Context<Self>) {
+        let Some(remote) = &mut self.remote else {
+            return;
+        };
+        let Some(pdf) = &remote.pdf else {
             return;
         };
         let (x, y) = (f32::from(hit.x), f32::from(hit.y));
@@ -498,18 +518,16 @@ impl Viewer {
         };
         pdf.update(cx, |pdf, cx| {
             pdf.center_on_position(hit.page, rect.y + rect.h / 2., cx);
-            pdf.set_highlights(
-                vec![Highlight {
-                    id: 0,
-                    page: hit.page,
-                    quote: String::new(),
-                    occurrence: 0,
-                    color: rgb(0xffb300).into(),
-                    region: Some(rect),
-                }],
-                cx,
-            );
         });
+        remote.navigation.marker = Some(Highlight {
+            id: 0,
+            page: hit.page,
+            quote: String::new(),
+            occurrence: 0,
+            color: rgb(0xffb300).into(),
+            region: Some(rect),
+        });
+        remote.render_pdf_highlights(cx);
         cx.notify();
     }
 

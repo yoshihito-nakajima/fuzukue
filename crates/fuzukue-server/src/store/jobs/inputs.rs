@@ -76,8 +76,9 @@ pub(super) fn unresolved(conn: &Connection, job: &str) -> Result<Option<&'static
 
 impl Store {
     pub(crate) fn message_worker(&self, thread: &str, job: &str, text: &str) -> Result<Input> {
-        self.write(|tx| {
+        let input = self.write(|tx| {
             let origin = live_origin(tx, thread)?;
+            timed_work::check_action(tx, thread, job)?;
             let existing: Option<i64> = tx.query_row(
                 "SELECT m.id FROM worker_messages m JOIN worker_jobs j ON j.id = m.job_id
                  WHERE j.thread_id = ?1 AND m.job_id = ?2 AND m.origin = ?3 AND m.text = ?4",
@@ -89,6 +90,7 @@ impl Store {
                     "INSERT INTO worker_messages(job_id, origin, text)
                      SELECT id, ?3, ?4 FROM worker_jobs j WHERE thread_id = ?1 AND id = ?2
                        AND outcome IS NULL AND NOT cancelled
+                       AND NOT coalesce(json_extract(remote, '$.input_closed'), 0)
                        AND json_extract(remote, '$.reported_outcome') IS NULL
                        AND json_extract(remote, '$.integration') IS NULL
                        AND json_extract(remote, '$.publication_report') IS NULL
@@ -100,7 +102,13 @@ impl Store {
                 ).optional()?.context("Input undelivered. This job is no longer accepting instructions in this thread. Check job_status before taking further action.")?,
             };
             list(tx, job)?.into_iter().find(|i| i.message_id == Some(id)).context("Missing worker input")
-        })
+        })?;
+        // Wake only the recipient after committing the message. Never let an
+        // idempotent retry trigger another send of a reserved instruction.
+        if input.state == "queued" {
+            let _ = self.3.send(job.to_owned());
+        }
+        Ok(input)
     }
 
     pub(crate) fn next_worker_message(&self, id: &str) -> Result<Option<(i64, String)>> {
@@ -495,11 +503,17 @@ mod tests {
             None,
             std::slice::from_ref(&done),
         )?;
-        for job in db.active_workers()? {
-            db.checkpoint_worker(&job, Some(r#"{"reported_outcome":"no_change"}"#), &[])?;
-            db.finish_worker(&job, "completed", "report", None, None, None)?;
-        }
+        // A second completion arrives during the first report. Two adjacent
+        // successes already waiting at admission can share a single turn.
+        let jobs = db.active_workers()?;
+        let finish = |job: &WorkerJob| -> Result<()> {
+            db.checkpoint_worker(job, Some(r#"{"reported_outcome":"no_change"}"#), &[])?;
+            db.finish_worker(job, "completed", "report", None, None, None)?;
+            Ok(())
+        };
+        finish(&jobs[0])?;
         assert!(db.admit_external_events()?);
+        finish(&jobs[1])?;
         let report = db.active_turn(&thread)?.unwrap();
         assert_eq!(report.source(), "worker_event");
         for _ in 0..2 {

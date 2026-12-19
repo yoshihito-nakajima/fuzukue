@@ -1,6 +1,6 @@
 use super::*;
 use crate::document_content::DocumentFile;
-use fuzukue_server_protocol::{source_reference::SourceReference, DocumentLocator};
+use fuzukue_server_protocol::{source_reference::versioned::SourceReference, DocumentLocator};
 
 pub(super) fn unit_plan() -> Plan {
     let mut plan = Plan {

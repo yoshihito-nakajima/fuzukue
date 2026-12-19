@@ -39,6 +39,7 @@ pub(super) struct Tab {
     pub(super) opening: EditorTab,
     pub(super) pinned: bool,
     pub(super) viewer: Option<Entity<Viewer>>,
+    pub(super) literature: Option<Entity<super::literature::Literature>>,
     pub(super) activity: crate::research::recent::Activity,
     pub(super) last_activity: Option<std::time::Instant>,
     pub(super) document: Option<Document>,
@@ -47,14 +48,21 @@ pub(super) struct Tab {
 }
 
 impl Tab {
+    pub(super) fn dockable(&self) -> bool {
+        self.viewer.is_some() && self.document.as_ref()
+            .is_some_and(|doc| DocumentFile::from(doc).opens_in_reader() || crate::selection_context::supports_text(&doc.locator.relative_path))
+    }
+
     pub(super) fn has_unsaved_changes(&self, cx: &Context<Client>) -> bool {
         self.memo.as_ref().is_some_and(|memo| memo.dirty(cx))
-            || self.viewer.as_ref().is_some_and(|viewer| viewer.read(cx).has_unsaved_changes(cx))
+            || self.viewer.as_ref().is_some_and(|viewer| viewer.read(cx).has_unsaved_changes(cx) || viewer.read(cx).deck_protected(cx))
+            || self.literature.as_ref().is_some_and(|view| view.read(cx).passage_draft_pending(cx))
     }
 
     pub(super) fn is_saving(&self, cx: &Context<Client>) -> bool {
         self.memo.as_ref().is_some_and(|memo| memo.saving)
-            || self.viewer.as_ref().is_some_and(|viewer| viewer.read(cx).saving())
+            || self.viewer.as_ref().is_some_and(|viewer| viewer.read(cx).saving() || viewer.read(cx).deck_busy(cx))
+            || self.literature.as_ref().is_some_and(|view| view.read(cx).passage_busy())
     }
 }
 
@@ -153,6 +161,7 @@ impl Client {
                         && mods.number_of_modifiers() == 1
                         && this.close_request.is_none()
                         && !this.local_tab_active()
+                        && !this.files_panes.slide_focused(window, cx)
                     {
                         if let Some(Ok(viewer)) = this.active_document() {
                             if viewer.update(cx, |viewer, cx| viewer.save_focused_manuscript(window, cx)) {
@@ -399,7 +408,7 @@ impl Client {
         let mut loaded = self
             .tabs
             .iter()
-            .filter(|tab| tab.viewer.is_some() || tab.memo.is_some())
+            .filter(|tab| tab.viewer.is_some() || tab.literature.is_some() || tab.memo.is_some())
             .map(|tab| tab.opening.clone())
             .collect::<Vec<_>>();
         cx.spawn_in(window, async move |view, cx| {
@@ -584,6 +593,7 @@ impl Client {
                         let active = &this.tabs[index];
                         active.opening == *source && (!matches!(action, TabAction::OpenPaper { .. })
                             || !this.tab_has_draft(active, cx) && !this.local_tab_active()
+                                && !window.has_marked_text(cx) && !this.files_panes.slide_draft(cx)
                                 && !this.sidebar_search.visible && this.activating.is_none()
                                 && this.folder_picker.is_none() && !this.main_menu_open
                                 && !window.has_active_dialog(cx) && this.close_request.is_none())
@@ -671,6 +681,7 @@ impl Client {
                     opening,
                     pinned,
                     viewer: None,
+                    literature: None,
                     activity: Default::default(),
                     last_activity: None,
                     document: None,
@@ -681,7 +692,7 @@ impl Client {
             tab.pinned = pinned;
             if let Some(content) = content {
                 match content {
-                    Ok(TabContent::Document(document)) if tab.viewer.is_none() => {
+                    Ok(TabContent::Document(document)) if tab.viewer.is_none() && tab.literature.is_none() => {
                         let legacy = document.locator.toryo_id.strip_prefix("local-client-")
                             .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
                         if legacy {
@@ -690,6 +701,19 @@ impl Client {
                                 Some(error) => format!("{message} {error}"),
                                 None => message.into(),
                             });
+                        } else if super::literature::is_index(&document.locator.relative_path) {
+                            let client = cx.weak_entity();
+                            let file = DocumentFile::from(&document);
+                            let (address, locale) = (self.address, self.locale);
+                            let literature = cx.new(|cx| super::literature::Literature::new(
+                                client, address, file, locale, window, cx,
+                            ));
+                            cx.observe(&literature, |client, _, cx| {
+                                client.report_tab_drafts();
+                                cx.notify();
+                            }).detach();
+                            tab.literature = Some(literature);
+                            tab.error = None;
                         } else {
                             let paths = self.document_paths.as_ref().ok().cloned();
                             let locale = self.locale;
@@ -759,7 +783,21 @@ impl Client {
         let index = focused.or_else(|| {
             previous.as_ref().and_then(|tab| self.tab_index(&tab.target))
         });
+        if previous.as_ref() != index.map(|index| &self.tabs[index].opening) {
+            if let Some(view) = previous.as_ref().and_then(|opening| {
+                self.tabs.iter().find(|tab| &tab.opening == opening)?.literature.clone()
+            }) {
+                view.update(cx, |view, cx| view.clear_passage_selection(cx));
+            }
+        }
         self.active_tab = index;
+        // A document can now outlive its companion conversation. Never transfer
+        // the live draft or subscription to a different opening on refresh.
+        if self.selected_opening.as_ref().is_some_and(|opening| {
+            !self.tabs.iter().any(|tab| &tab.opening == opening)
+        }) {
+            self.clear_conversation();
+        }
         self.work_history.reconcile(&self.tabs);
         if let Some(index) = focused {
             self.focus_tab_with_page(index, first_page, window, cx);
@@ -772,7 +810,7 @@ impl Client {
                     self.select(thread_id.clone(), opening.clone(), None, window, cx);
                 }
             }
-        } else {
+        } else if self.files_panes.active.is_none() {
             self.clear_conversation();
         }
     }
@@ -795,7 +833,7 @@ impl Client {
             self.focus_tab(index, window, cx);
             self.desk_visit(index, cx);
             self.record_active_tab_use(cx);
-        } else if tab.viewer.is_some() || tab.memo.is_some()
+        } else if tab.viewer.is_some() || tab.literature.is_some() || tab.memo.is_some()
             || matches!(tab.opening.target, EditorTabTarget::Conversation { .. })
         {
             self.select_open_tab(tab.opening.clone(), window, cx);
@@ -819,25 +857,39 @@ impl Client {
         self.research.reveal = None;
         self.sidebar.dismiss_overlay(window);
         self.leave_research(window, cx);
+        self.reading_active = false;
         self.files_panes.active = None;
         self.sidebar_search.visible = false;
         if self.right_area == Some(RightArea::History) {
             self.select_right_area(None, cx);
         }
+        if self.active_tab != Some(index) {
+            self.clear_literature_passage(cx);
+        }
         self.active_tab = Some(index);
         let opening = self.tabs[index].opening.clone();
+        self.dock.prefer_right = false;
         self.work_history.visit(crate::navigation::Place::Editor(opening.clone()));
         match &opening.target {
             EditorTabTarget::Conversation { thread_id } => {
+                if self.dock.document_only() && self.right_area == Some(RightArea::Files)
+                    && self.files_panes.displayed_slides(super::files_tab::Pane::Right, cx).is_some()
+                {
+                    self.select_right_area(None, cx);
+                }
                 self.select(thread_id.clone(), opening.clone(), page, window, cx);
                 self.drafts[thread_id].input.read(cx).focus_handle(cx).focus(window, cx);
             }
             EditorTabTarget::Document { .. } => {
-                self.clear_conversation();
-                let focus = self.tabs[index]
-                    .viewer
-                    .as_ref()
-                    .and_then(|viewer| viewer.read(cx).tab_focus(cx))
+                if !self.tabs[index].dockable() {
+                    self.clear_conversation();
+                } else {
+                    self.chat_link_task = None;
+                }
+                let tab = &self.tabs[index];
+                let focus = self.active_method(cx).map(|view| view.read(cx).focus())
+                    .or_else(|| tab.literature.as_ref().map(|view| view.read(cx).focus(cx)))
+                    .or_else(|| tab.viewer.as_ref().and_then(|viewer| viewer.read(cx).tab_focus(cx)))
                     .unwrap_or_else(|| self.tab_focus.clone());
                 focus.focus(window, cx);
             }
@@ -886,6 +938,9 @@ impl Client {
         if let Some(viewer) = self.tabs.remove(index).viewer {
             viewer.update(cx, |viewer, cx| viewer.release_tab(window, cx));
         }
+        if self.selected_opening.as_ref() == Some(opening) {
+            self.clear_conversation();
+        }
         self.work_history.forget(&crate::navigation::Place::Editor(opening.clone()));
         cx.notify();
         let active = self.active_tab?;
@@ -895,7 +950,6 @@ impl Client {
                 return None;
             }
             self.active_tab = None;
-            self.clear_conversation();
             return Some(index);
         }
         if active > index {
@@ -921,10 +975,10 @@ impl Client {
 
     pub(super) fn window_can_close(&mut self, cx: &mut Context<Self>) -> bool {
         self.flush_desk_position(cx);
-        if self.research.writing() || self.tabs.iter().any(|tab| tab.is_saving(cx) || self.comments_sending(tab)) {
+        if self.files_panes.slide_busy(cx) || self.research.writing() || self.tabs.iter().any(|tab| tab.is_saving(cx) || self.comments_sending(tab)) {
             return false;
         }
-        if self.research.unsaved() || self.tabs.iter().any(|tab| tab.has_unsaved_changes(cx) || self.comments_editing(tab)) {
+        if self.files_panes.slide_draft(cx) || self.research.unsaved() || self.tabs.iter().any(|tab| tab.has_unsaved_changes(cx) || self.comments_editing(tab)) {
             self.close_request = Some(CloseRequest::Window);
             cx.notify();
             return false;
@@ -943,7 +997,57 @@ impl Client {
         cx.notify();
     }
 
+    pub(super) fn show_reading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reading) = self.reading_tab.clone() {
+            self.sidebar.dismiss_overlay(window);
+            self.flush_desk_position(cx);
+            self.leave_research(window, cx);
+            self.local_selection_version += 1;
+            self.reading_active = true;
+            self.sidebar_search.visible = false;
+            self.files_panes.active = None;
+            self.work_history.visit(crate::navigation::Place::Reading(reading.entity_id()));
+            reading.read(cx).focus(cx).focus(window, cx);
+            self.select_right_area(None, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn append_reading(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if text.len() > fuzukue_server_protocol::MAX_DOCUMENT_VIEW_BYTES {
+            return false;
+        }
+        if let Some(reading) = &self.reading_tab {
+            if !reading.update(cx, |reading, cx| reading.append(&text, window, cx)) {
+                return false;
+            }
+        } else {
+            self.reading_tab = Some(cx.new(|cx| super::literature::Reading::new(text, self.locale, window, cx)));
+        }
+        self.show_reading(window, cx);
+        true
+    }
+
+    pub(super) fn active_literature(&self) -> Option<Entity<super::literature::Literature>> {
+        let tab = self.tabs.get(self.active_tab?)?;
+        (self.closing_tab.as_ref() != Some(&tab.opening)).then(|| tab.literature.clone()).flatten()
+    }
+
+    pub(super) fn clear_literature_passage(&self, cx: &mut Context<Self>) {
+        if let Some(view) = self.active_literature() {
+            view.update(cx, |view, cx| view.clear_passage_selection(cx));
+        }
+    }
+
+    pub(super) fn literature_is_active(&self, id: &str) -> bool {
+        !self.reading_active && self.files_panes.active.is_none() && self.active_tab.and_then(|index| self.tabs.get(index))
+            .is_some_and(|tab| tab.literature.is_some() && tab.document.as_ref().is_some_and(|doc| doc.id == id))
+    }
+
     pub(super) fn active_document(&self) -> Option<Result<Entity<Viewer>, String>> {
+        if self.reading_active {
+            return None;
+        }
         let tab = self.tabs.get(self.active_tab?)?;
         if self.closing_tab.as_ref() == Some(&tab.opening) {
             return Some(Err(self.locale.text("fuzukue-client-updating-tabs").into()));

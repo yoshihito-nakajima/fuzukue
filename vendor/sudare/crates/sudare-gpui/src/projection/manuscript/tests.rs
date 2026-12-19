@@ -432,6 +432,28 @@ g&=\begin{matrix}1&2\\3&4\end{matrix}\label{two}\\
 }
 
 #[test]
+fn aliased_theorems_and_gather_rows_share_manuscript_counters() {
+    let source = r"\newtheorem{thm}{Theorem}[section]
+\newaliascnt{lem}{thm}\newtheorem{lem}[lem]{Lemma}
+\numberwithin{equation}{section}
+\section{One}\cref{b} \cref{second}
+\begin{thm}A\end{thm}
+\begin{lem}\label{b}B\end{lem}
+\begin{gather}x=1\\y=2\label{second}\end{gather}
+\section{Two}\begin{equation}z=3\end{equation}";
+    let parts = preview(source, false);
+    assert_eq!(
+        generated(&parts),
+        ["1", "Lemma 1.2", "Equation (1.2)", "Theorem 1.1.", "Lemma 1.2.", "2"]
+    );
+    assert_eq!(
+        equations(&parts),
+        [("x=1", Some("1.1")), ("y=2", Some("1.2")), ("z=3", Some("2.1"))]
+    );
+    assert!(parts.iter().any(|p| p.span.slice(source) == Some(r"y=2\label{second}\end{gather}")));
+}
+
+#[test]
 fn book_resets_and_shared_declared_theorems() {
     let source = r"\newtheorem{thm}{Theorem}[section]
 \newtheorem{lem}[thm]{補題}

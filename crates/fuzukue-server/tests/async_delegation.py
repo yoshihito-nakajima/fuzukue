@@ -23,7 +23,7 @@ def bridge(root):
     def emit(kind, value=None):
         print(json.dumps({"type": kind, "value": value}), flush=True)
 
-    # Advertise a clean preflight so warnings do not start extra desk turns during the fixture.
+    # Advertise preflight but only warn when the test explicitly requests it.
     hello = dict(protocol_current=3, protocol_min=1, protocol_max=3, capabilities=["integration_preflight"])
     print(json.dumps({"type": "authenticated", "hello": hello}), flush=True)
     assert json.loads(sys.stdin.readline())["op"] == "hello"
@@ -37,7 +37,7 @@ def bridge(root):
     call = frame["call"]
     op = call["op"]
     if op == "integration_preflight":
-        emit("integration_preflight")
+        emit("integration_preflight", "Fixture preflight warning" if (root / "warn-preflight").exists() else None)
         return
     if op == "check_settings":
         assert call["model"] == "fixture-consult" and call["fast"] is True
@@ -58,10 +58,7 @@ def bridge(root):
             expected = root / "expected-role-models.json"
             if expected.exists() and task in (choices := json.loads(expected.read_text())):
                 worker = call["input"]
-                assert [worker["model"], worker["effort"]] == choices[task], worker
-                assert worker["fast"] == (task == "WAIT_ALPHA")
-                if task in {"WAIT_ALPHA", "WAIT_BETA"}:
-                    assert (root / ("checked-fast-" + worker["effort"])).exists()
+                assert [worker["model"], worker["effort"], worker["fast"]] == choices[task], worker
             if task in {"DRAFT_JOB", "LOCAL_EDIT", "NATIVE_APPROVAL", "PLAN_JOB"}:
                 worker = call["input"]
                 plan = task == "PLAN_JOB"
@@ -82,13 +79,18 @@ def bridge(root):
 
         job = call["job"]
         task = db.execute("SELECT task FROM jobs WHERE id = ?", (job,)).fetchone()[0]
-        db.execute("CREATE TABLE IF NOT EXISTS inputs(id INTEGER PRIMARY KEY, job TEXT, request TEXT UNIQUE)")
+        db.execute("CREATE TABLE IF NOT EXISTS inputs(id INTEGER, job TEXT, request TEXT UNIQUE, PRIMARY KEY(job,id))")
         if op == "input":
-            cursor = db.execute("INSERT INTO inputs(job, request) VALUES (?, ?)", (job, call["request"]))
-            input_id = cursor.lastrowid
+            # Input 1 is the original instruction. Follow-ups start at 2 in
+            # each job, regardless of prompts answered for other workers.
+            input_id, = db.execute(
+                "INSERT INTO inputs(id, job, request) SELECT coalesce(max(id), 1)+1, ?1, ?2 "
+                "FROM inputs WHERE job=?1 RETURNING id", (job, call["request"])
+            ).fetchone()
             db.commit()
             value = call["input"]
             if value["type"] == "instruction":
+                assert value.get("steer") is True and input_id == 2
                 (root / f"{task}-follow-up").write_text(value["text"])
             elif value["type"] == "answer":
                 db.execute("UPDATE jobs SET response = ? WHERE id = ?", (value["answers"]["option"][0], job))
@@ -173,6 +175,12 @@ def bridge(root):
                 return
         if response:
             event(type="question_closed", question=1)
+        if (root / f"{task}-follow-up").exists():
+            event(type="input", input=2, delivery={"state": "undelivered" if cancelled else "delivered"})
+        if task == "WAIT_BETA" and cancelled:
+            event(type="native", method="item/completed",
+                  details={"item": {"type": "commandExecution", "aggregatedOutput": "x" * (1024 * 1024)}})
+            event(type="state", state="Cancelled")
         if not cancelled:
             report = f"{task}_COMPLETE" if response is None else f"Selected {response}"
             event(type="native", method="item/completed",
@@ -313,27 +321,44 @@ timeout = 10000
         thread = created["id"]
         assert created["permission_mode"] == snapshot()["permission_mode"] == "accept_edits"
         if mock_desk:
-            heavy = dict(backend="codex", model="fixture-consult", effort="high", fast="on")
-            bulk = dict(backend="codex", model="fixture-front", effort="low", automatic=True, fast="auto")
+            heavy = dict(backend="codex", model="fixture-consult", effort="high", fast=True)
+            bulk = dict(backend="codex", model="fixture-consult", effort="low", automatic=True, auto_fast=True)
+            delegated = dict(backend="codex", model="fixture-light", effort="high", fast=True)
             response = request(address, op="set_role_model", role="heavy", selection=heavy)
             assert response["defaults"]["heavy"] == heavy, response
             response = request(address, op="set_role_model", thread_id=thread, role="bulk", selection=bulk)
             assert response["overrides"]["bulk"] == bulk, response
+            for scope in ("defaults", "overrides"):
+                assert all(choice["model"] != delegated["model"] for choice in response[scope].values())
             (gate / "expected-role-models.json").write_text(json.dumps({
-                "WAIT_ALPHA": [heavy["model"], heavy["effort"]],
-                "WAIT_BETA": [bulk["model"], bulk["effort"]],
-                "NATIVE_FORM": ["fixture", None],
+                "WAIT_ALPHA": [heavy["model"], heavy["effort"], True],
+                "WAIT_BETA": [delegated["model"], delegated["effort"], True],
+                "LOCAL_EDIT": [delegated["model"], delegated["effort"], False],
+                "NATIVE_FORM": ["fixture", None, False],
+                "PLAN_JOB": [delegated["model"], delegated["effort"], True],
+                "TEST_GATE": [delegated["model"], delegated["effort"], False],
             }))
-        ask("delegate", "Fixture delegate WAIT_ALPHA,WAIT_BETA ASAP",
+        (gate / "warn-preflight").touch()
+        ask("delegate", "Fixture delegate WAIT_ALPHA,WAIT_BETA\nASAP",
             "Call the delegate tool twice now. Use exactly WAIT_ALPHA as the first instruction "
             "and exactly WAIT_BETA as the second. These are running-job fixtures. "
             "Give a short acknowledgment and end your turn.")
         wait_for(lambda: all((gate / name).exists() for name in ("WAIT_ALPHA", "WAIT_BETA")), "both Toryo jobs")
+        if mock_desk:
+            settings = request(address, op="get_role_model_settings", thread_id=thread)
+            assert settings["last_auto"] == {
+                "bulk": dict(selection=delegated, reason="delegated", fast_reason="urgent")
+            }, settings
+            assert settings["overrides"]["bulk"] == bulk
         alpha, beta = ((gate / name).read_text() for name in ("WAIT_ALPHA", "WAIT_BETA"))
         assert alpha != beta
         wait_for(lambda: sum(e["type"] == "worker_status" and e.get("status") == "running"
                              for e in snapshot()["events"]) == 2, "two running jobs")
         assert not snapshot()["active"]
+        if mock_desk:
+            # Future heavy jobs use the standard tier, without changing bulk or either active job.
+            response = request(address, op="set_role_model", role="heavy", selection=dict(heavy, fast=False))
+            assert not response["defaults"]["heavy"].get("fast", False), response
         reply = ask("chat", "CHAT_DURING_JOBS", "Reply with CHAT_DURING_JOBS and finish. Keep both jobs running.")
         assert "CHAT_DURING_JOBS" in reply, reply
         ask("follow", f"Fixture follow up {alpha}",
@@ -345,15 +370,32 @@ timeout = 10000
 
         stop()
         start()
+        if mock_desk:
+            settings = request(address, op="get_role_model_settings", thread_id=thread)
+            assert not settings["defaults"]["heavy"].get("fast", False), settings
+            assert settings["overrides"]["bulk"] == bulk, settings
+            with closing(sqlite3.connect(home / "conversations.sqlite3")) as db:
+                spec, saved = db.execute("SELECT spec, remote FROM worker_jobs WHERE id = ?", (alpha,)).fetchone()
+                assert "fast" not in json.loads(spec)
+                assert json.loads(saved)["input"]["fast"] is True
+                assert json.loads(saved)["pending_instructions"] == [2]
+                spec, = db.execute("SELECT spec FROM worker_jobs WHERE id = ?", (beta,)).fetchone()
+                assert json.loads(spec)["fast"] is True
         (gate / "WAIT_ALPHA-release").touch()
         wait_for(lambda: completed("completed", alpha), "completion after hard restart", timeout=120)
         stop()
         start()
         events = snapshot()["events"]
         notifications = [e for e in events if e["type"] == "worker_event"]
-        assert [(e["job_id"], e["status"]) for e in notifications] == [(beta, "cancelled"), (alpha, "completed")]
-        event = next(e for e in notifications if e["job_id"] == alpha)
+        # The synthetic bridge warned once per job. Neither warning is replayed on restart.
+        (gate / "warn-preflight").unlink()
+        preflight = [e for e in notifications if e["status"] == "integration_preflight"]
+        assert sorted(e["job_id"] for e in preflight) == sorted([alpha, beta]), notifications
+        results = [e for e in notifications if e["status"] != "integration_preflight"]
+        assert [(e["job_id"], e["status"]) for e in results] == [(beta, "cancelled"), (alpha, "completed")], results
+        event = results[-1]
         assert "WAIT_ALPHA_COMPLETE" in event["text"]
+        assert sum(e.get("text") == f"Worker {alpha} · follow-up 2 · delivered" for e in events) == 1
         assert any(e["type"] == "reply_delta" for e in events[event["cursor"]:])
         result = request(address, op="get_result", thread_id=thread, result_id=alpha)["result"]
         assert result["job"]["job"] == alpha
@@ -361,10 +403,13 @@ timeout = 10000
         assert receipt["delivery"]["state"] == "delivered" and receipt["outcome"] == "no_change"
 
         if mock_desk:
-            ask("local-edit", "Fixture delegate LOCAL_EDIT", "")
+            ask("local-edit", "Fixture delegate LOCAL_EDIT\n急がないので節約して", "")
             edit = wait_for(lambda: (gate / "LOCAL_EDIT").read_text() if (gate / "LOCAL_EDIT").exists() else None,
                             "ordinary edit")
             wait_for(lambda: completed("completed", edit), "ordinary edit without a card")
+            settings = request(address, op="get_role_model_settings", thread_id=thread)
+            decision = settings["last_auto"]["bulk"]
+            assert decision["fast_reason"] == "economy" and not decision["selection"].get("fast"), decision
             assert not any(e["type"] == "worker_prompt" and e.get("job_id") == edit
                            for e in snapshot()["events"])
             ask("prompt", "Fixture delegate NATIVE_FORM", "")
@@ -400,6 +445,9 @@ timeout = 10000
                 request(address, **body, approved=approved)
             wait_for(lambda: completed("completed", job), "native approvals relayed")
 
+            # A model suggestion remains valid when manual Fast overrides the proposed tier.
+            manual = dict(bulk, auto_fast=False)
+            request(address, op="set_role_model", thread_id=thread, role="bulk", selection=dict(manual, fast=True))
             request(address, op="set_permission_mode", thread_id=thread, mode="plan")
             ask("plan", "Fixture delegate PLAN_JOB", "")
             job = wait_for(lambda: (gate / "PLAN_JOB").read_text() if (gate / "PLAN_JOB").exists() else None,
@@ -407,6 +455,7 @@ timeout = 10000
             (gate / "PLAN_JOB-release").touch()
             wait_for(lambda: completed("completed", job), "Plan worker completion")
 
+            request(address, op="set_role_model", thread_id=thread, role="bulk", selection=manual)
             request(address, op="set_permission_mode", thread_id=thread, mode="accept_edits")
             ask("gated", "Fixture delegate TEST_GATE", "")
             job = wait_for(lambda: (gate / "TEST_GATE").read_text() if (gate / "TEST_GATE").exists() else None,

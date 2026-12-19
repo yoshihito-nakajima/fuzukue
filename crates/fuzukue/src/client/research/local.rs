@@ -19,7 +19,7 @@ pub(super) struct Draft {
     // None means an older draft which did not track references. Preserve
     // the base revision's links even when the first edit is made offline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sources: Option<Vec<fuzukue_server_protocol::source_reference::SourceReference>>,
+    pub sources: Option<Vec<fuzukue_server_protocol::source_reference::versioned::SourceReference>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reviews: Vec<super::sources::ReviewLink>,
 }

@@ -41,7 +41,7 @@ impl Builder {
                 continue;
             }
             match text {
-                r"\\" if outer && align => {
+                r"\\" if outer && (align || name.starts_with("gather")) => {
                     let mut args = Args::after(doc, t.span.start);
                     args.take(TokenKind::Star);
                     args.optional();
@@ -135,7 +135,7 @@ pub(super) fn formula_body(
             return None;
         }
         match text {
-            r"\label" | r"\ref" | r"\eqref" | r"\autoref" => {
+                r"\label" | r"\ref" | r"\eqref" | r"\autoref" | r"\cref" => {
                 let mut args = Args::after(doc, t.span.start);
                 if let Some(key) = args.required() {
                     skip = args.end();

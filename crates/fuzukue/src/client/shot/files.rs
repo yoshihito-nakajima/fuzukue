@@ -214,7 +214,7 @@ impl Runner {
         // Another connection retrying the same post gets only its original receipt.
         let replay = Request::PostFromEditorTab {
             source: source.clone(), client_request_id: request_id,
-            text: "Fixture discuss observations".into(), attachment_ids: Vec::new(),
+            text: "Fixture discuss observations".into(), queue_if_busy: true, attachment_ids: Vec::new(),
         };
         let mut retry = crate::wire::Connection::open(address, &replay).await?;
         ensure!(matches!(retry.bounded_receive().await?, Response::Accepted { .. }));
@@ -225,7 +225,7 @@ impl Runner {
         stale.generation += 1;
         let denied = crate::wire::command(address, &Request::PostFromEditorTab {
             source: stale, client_request_id: "stale-tab".into(),
-            text: "Fixture discuss observations".into(), attachment_ids: Vec::new(),
+            text: "Fixture discuss observations".into(), queue_if_busy: true, attachment_ids: Vec::new(),
         }).await?;
         ensure!(matches!(denied, Response::Error { code, .. } if code == "tab_closed"));
         self.click(cx, "title-add")?;
@@ -683,7 +683,31 @@ impl Runner {
         self.wait_visible(cx, "files-right-preview-text").await?;
         self.capture(cx, "files-font-override.png")?;
         self.click(cx, "files-right-close")?;
+        self.wait(cx, "close only the right Files pane", |client| {
+            client.files_panes.right().is_none() && client.files_panes.active.is_some()
+        }).await?;
+        self.assert_visible(cx, "files-main-preview-text", true)?;
         self.click(cx, "files-main-preview-close")?;
+        self.assert_visible(cx, "files-main-preview", false)?;
+        self.wait_visible(cx, "files-main-close").await?;
+        if std::env::var_os("FUZUKUE_SHOT_SLIDES").is_some() {
+            self.click(cx, "files-main-new-slides")?;
+            self.wait_visible(cx, "slides-canvas").await?;
+            self.click(cx, "slides-rect")?;
+            self.click(cx, "slides-text")?;
+            self.wait_visible(cx, "slides-apply").await?;
+            self.paste_editor(cx, "架空の観測記録  ·  Field notes")?;
+            self.capture(cx, "slides-typing.png")?;
+            self.click(cx, "slides-apply")?;
+            self.click(cx, "slides-duplicate")?;
+            self.click(cx, "slides-object-1")?;
+            self.wait_visible(cx, "slides-grip-1").await?;
+            self.capture(cx, "slides-workspace.png")?;
+            self.resize_scenario(cx, 680., 780.).await?;
+            self.wait_visible(cx, "slides-inspector").await?;
+            self.capture(cx, "slides-compact.png")?;
+            return Ok(());
+        }
         self.verify_files_reading(cx).await
     }
 
@@ -827,7 +851,11 @@ impl Runner {
         self.click(cx, "desk-open-writing-0")?;
         self.wait_visible(cx, "slides-paper").await.context("desk reopened private slides")?;
         self.click(cx, "slides-back")?;
-        self.wait_visible(cx, "reading-paragraph-1").await.context("desk restored the companion note")
+        self.wait_visible(cx, "reading-paragraph-1").await.context("desk restored the companion note")?;
+        self.click(cx, "files-main-close")?;
+        self.wait(cx, "close the main Files pane", |client| {
+            client.files_panes.tabs.is_empty()
+        }).await
     }
 
     fn capture_font_settings(&self, cx: &mut AsyncApp) -> Result<()> {

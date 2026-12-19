@@ -78,6 +78,8 @@ fn question(source: Reference, cursor: u64) -> Response {
                     client_request_id: "sent".into(),
                     attachments: vec![],
                     regenerates: None,
+                    selection: None,
+                    steering: None,
                 },
             },
         }],

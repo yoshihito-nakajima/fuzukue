@@ -52,7 +52,7 @@ impl Server {
                 if !post.valid() {
                     return Ok(error("invalid_request", "Check the message and progress excerpt"));
                 }
-                match self.store.admit_message(&thread_id, &post.request(), &post.text(), &[])? {
+                match self.store.admit_post(&thread_id, &post.request(), &post.text(), &[], None)? {
                     Admission::New(cursor) | Admission::Replay(cursor) => Response::Accepted { thread_id, cursor },
                     Admission::Busy => error("busy", "The chat is busy"),
                     Admission::Conflict => error("conflict", "Message changed"),

@@ -266,7 +266,7 @@ impl Client {
     }
 
     pub(super) fn local_tab_active(&self) -> bool {
-        self.research.active || self.files_panes.active.is_some()
+        self.research.active || self.reading_active || self.files_panes.active.is_some()
     }
 
     pub(super) fn open_research(&mut self, overview: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -285,6 +285,7 @@ impl Client {
         self.flush_desk_position(cx);
         self.activating = None;
         self.files_panes.active = None;
+        self.reading_active = false;
         self.sidebar_search.visible = false;
         self.clear_conversation();
         if matches!(self.right_area, Some(RightArea::History | RightArea::Progress)) {

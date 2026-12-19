@@ -25,8 +25,20 @@ impl ToryoCore {
     pub fn observe_workspace_with_limits(
         &self, actor: &ActorId, workspace: &WorkspaceId,
     ) -> Result<(Version, crate::DocumentPreflight), Error> {
+        self.observe_directory(actor, workspace, None)
+    }
+
+    pub(crate) fn observe_directory(
+        &self, actor: &ActorId, workspace: &WorkspaceId, directory: Option<&DirectoryJobPolicy>,
+    ) -> Result<(Version, crate::DocumentPreflight), Error> {
         let mut runtime = self.inner.lock()?;
         let entry = runtime.state.workspace(actor, workspace)?;
+        if let Some(scope) = directory {
+            if !matches!(entry.workspace.state, WorkspaceState::Closed | WorkspaceState::Open) {
+                return Err(Error::WorkspaceBusy);
+            }
+            self.inner.validate_directory_job(entry, Mode::Writable, scope)?;
+        }
         #[cfg(not(windows))]
         let capture = {
             let staging = self.inner.store.observe()?;
@@ -538,8 +550,13 @@ fn find_slot<'a>(entry: &'a WorkspaceEntry, reference: &SlotRef) -> Option<&'a S
     entry.slots.iter().find(|slot| &slot.reference == reference)
 }
 
+enum SlotChoice {
+    Idle(SlotRef),
+    New,
+}
+
 enum Next {
-    Run(JobId, SlotRef, ExecutionPolicy),
+    Run(JobId, SlotChoice, ExecutionPolicy),
     Changed(JobId),
 }
 
@@ -703,6 +720,9 @@ impl Inner {
             .filter(|entry| entry.job.state == JobState::Queued)
         {
             let job = &entry.job;
+            if entry.agent.as_ref().is_some_and(|a| a.request.start_expired_at(now())) {
+                return Some(Next::Changed(job.id.clone()));
+            }
             let Some(workspace) = state.workspaces.get(&job.ws) else {
                 continue;
             };
@@ -713,7 +733,15 @@ impl Inner {
                 .agent
                 .as_ref()
                 .map_or(entry.command.mode, agent::AgentEntry::mode);
-            let policy = if entry.agent.is_some() {
+            let policy = if let Some(agent) = &entry.agent {
+                if let Some(scope) = &agent.directory_job {
+                    if !agent.directory_ready {
+                        continue;
+                    }
+                    if self.validate_directory_job(workspace, mode, scope).is_err() {
+                        return Some(Next::Changed(job.id.clone()));
+                    }
+                }
                 self.workspace_execution(workspace, mode).policy
             } else {
                 let Some(policy) = self.command_policy(workspace, mode, &job.placement) else {
@@ -729,34 +757,29 @@ impl Inner {
             }
             let slot = match &job.placement {
                 Placement::Slot(reference) => match find_slot(workspace, reference) {
-                    Some(slot) if slot.state == SlotState::Idle => Some(slot),
-                    Some(_) => None,
+                    Some(slot) if slot.state == SlotState::Idle => SlotChoice::Idle(reference.clone()),
+                    Some(_) => continue,
                     None => return Some(Next::Changed(job.id.clone())),
                 },
                 placement if placement.is_shared_build() && shared_claimed >= build_capacity => {
                     self.build_copies.record_dispatch_wait(&self.store.job(entry));
                     continue;
                 }
-                _ => workspace
-                    .slots
-                    .iter()
-                    .find(|slot| slot.state == SlotState::Idle),
+                _ => match workspace.slots.iter().find(|slot| slot.state == SlotState::Idle) {
+                    Some(slot) => SlotChoice::Idle(slot.reference.clone()),
+                    None if workspace.slot_limit().is_none_or(|limit| {
+                        workspace.slots.len() < limit.get() as usize
+                    }) => SlotChoice::New,
+                    None => continue,
+                },
             };
-            if let Some(slot) = slot {
-                if entry.input_policy != git::INPUT_POLICY {
-                    let input = self.store.job(entry).join("input");
-                    if git::verify_pinned_inputs(&input, &input, &workspace.workspace.settings)
-                        .is_err()
-                    {
-                        return Some(Next::Changed(job.id.clone()));
-                    }
+            if entry.input_policy != git::INPUT_POLICY {
+                let input = self.store.job(entry).join("input");
+                if git::verify_pinned_inputs(&input, &input, &workspace.workspace.settings).is_err() {
+                    return Some(Next::Changed(job.id.clone()));
                 }
-                return Some(Next::Run(
-                    job.id.clone(),
-                    slot.reference.clone(),
-                    policy,
-                ));
             }
+            return Some(Next::Run(job.id.clone(), slot, policy));
         }
         None
     }
@@ -784,6 +807,12 @@ impl Inner {
                     }
                 }
                 Next::Run(id, slot, policy) => {
+                    // Allocate only after all eligibility checks. The slot, lease
+                    // and running job become durable in the same commit.
+                    let slot = match slot {
+                        SlotChoice::Idle(reference) => reference,
+                        SlotChoice::New => state.add_slot(&runtime.state.jobs[&id].job.ws).reference.clone(),
+                    };
                     let entry = state.jobs.get_mut(&id).expect("queued job");
                     entry.job.state = JobState::Running;
                     entry.job.slot = Some(slot);
@@ -875,7 +904,10 @@ impl Inner {
         let stderr = directory.join(log_name(ArtifactKind::Stderr));
         let outcome = if stop.reason().is_some() {
             RunOutcome::Stopped { started: false }
-        } else if self.backend.materialize(&input, &work, mode).is_err() {
+        } else if self.backend.materialize(&input, &work, mode).is_err()
+            // Slot allocation and materialization can themselves cross the deadline.
+            || entry.agent.as_ref().is_some_and(|a| a.request.start_expired_at(now()))
+        {
             RunOutcome::StartFailed
         } else if let Some(agent) = &entry.agent {
             let run = agent::AgentRun {

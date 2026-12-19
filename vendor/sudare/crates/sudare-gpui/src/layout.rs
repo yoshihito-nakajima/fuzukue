@@ -157,7 +157,7 @@ impl SudaRe {
                 && self.beamer.is_none()
                 && self.mode == crate::ViewMode::Mixed;
             let overlay;
-            let parts = if manuscript && self.open_formula.is_none() && self.composition.is_none() {
+            let parts = if manuscript && self.open_span.is_none() && self.composition.is_none() {
                 self.manuscript_parts()
             } else {
                 overlay = self.display_parts();
@@ -476,7 +476,7 @@ enum Content {
     Text {
         line: ShapedLine,
         source: bool,
-        generated: bool,
+        atomic: bool,
     },
     Math {
         formula: Rc<Formula>,
@@ -551,7 +551,7 @@ impl Row {
         for fragment in self.fragments.iter() {
             let local = x - fragment.x;
             let (width, _, _) = fragment.content.metrics();
-            if local > width {
+            if local > width || width == px(0.) {
                 continue;
             }
             return match &fragment.content {
@@ -567,11 +567,18 @@ impl Row {
                         spans.inside(side)
                     }
                 }
-                Content::Text { generated: true, .. } => {
+                Content::Text { atomic: true, .. } => {
+                    // Only the edges of generated text have source coordinates.
                     if local < width / 2. {
-                        SourcePoint::new(fragment.span.start, Affinity::Before)
+                        SourcePoint::new(
+                            fragment.span.start,
+                            if extend { Affinity::Before } else { Affinity::After },
+                        )
                     } else {
-                        SourcePoint::new(fragment.span.end, Affinity::After)
+                        SourcePoint::new(
+                            fragment.span.end,
+                            if extend { Affinity::After } else { Affinity::Before },
+                        )
                     }
                 }
                 Content::Text { line, .. } => {
@@ -613,8 +620,12 @@ impl Row {
 impl Fragment {
     fn x_for(&self, byte: usize) -> Pixels {
         match &self.content {
-            Content::Text { line, generated: true, .. } => {
-                if byte < self.span.end { px(0.) } else { line.width }
+            Content::Text { atomic: true, line, .. } => {
+                if byte <= self.span.start {
+                    px(0.)
+                } else {
+                    line.width
+                }
             }
             Content::Text { line, .. } => {
                 let offset = byte.clamp(self.span.start, self.span.end) - self.span.start;
@@ -699,16 +710,25 @@ impl DocumentLayout {
                 }
                 continue;
             }
+            let hidden = matches!(&part.kind, PartKind::Replacement { value, .. } if value.is_empty());
             if matches!(part.block, Block::Start | Block::Both)
-                || flow.block_end && !part.text.starts_with(['\r', '\n']) {
+                || flow.block_end && !hidden && !part.text.starts_with(['\r', '\n'])
+            {
                 flow.break_block(part.span.start);
             }
             match &part.kind {
                 PartKind::Text(style) => flow.text(part.span.start, &part.text, *style, typesetter),
+                PartKind::Replacement { value, style } => {
+                    let mut shaped = shape(value, *style, theme, typesetter);
+                    if let Content::Text { atomic, .. } = &mut shaped {
+                        *atomic = true;
+                    }
+                    flow.push(part.span, shaped);
+                }
                 PartKind::Generated(style) => {
                     let mut content = shape(&part.text, *style, theme, typesetter);
-                    if let Content::Text { generated, .. } = &mut content {
-                        *generated = true;
+                    if let Content::Text { atomic, .. } = &mut content {
+                        *atomic = true;
                     }
                     flow.push(part.span, content);
                     if part.block == Block::Item {
@@ -732,8 +752,9 @@ impl DocumentLayout {
                     if let Some(formula) =
                         typesetter
                             .math
-                            .formula(body, size, ink, display, typesetter.window)
+                            .formula_with_width(body, size, ink, display, wrap.then_some(width), typesetter.window)
                     {
+                        let rendered_size = formula.font_size;
                         flow.push(
                             part.span,
                             Content::Math {
@@ -748,7 +769,7 @@ impl DocumentLayout {
                                     .math
                                     .formula(
                                         &body[..*at],
-                                        BODY_SIZE,
+                                        rendered_size,
                                         theme.formula_ink,
                                         true,
                                         typesetter.window,
@@ -768,7 +789,7 @@ impl DocumentLayout {
                     }
                 }
             }
-            flow.block_end = matches!(part.block, Block::Both | Block::End);
+            flow.block_end = matches!(part.block, Block::End | Block::Both) || hidden && flow.block_end;
         }
 
         flow.rows
@@ -885,7 +906,7 @@ impl DocumentLayout {
         let fragment = row.fragments.iter().find(|fragment| {
             let (width, _, _) = fragment.content.metrics();
             let x = row.x + fragment.x;
-            x <= position.x && position.x <= x + width
+            width > px(0.) && x <= position.x && position.x <= x + width
         })?;
         Some((row.point_at(position.x, false), row.source_span(fragment.span)))
     }
@@ -928,6 +949,17 @@ impl DocumentLayout {
             point(start_x.min(end_x), row.top),
             size((end_x - start_x).abs().max(px(1.)), row.height()),
         )
+    }
+
+    pub(crate) fn replacement_at(&self, byte: usize) -> Option<SourceRange> {
+        let row = &self.rows[self.row_for_point(SourcePoint::new(byte, Affinity::After))];
+        row.fragments.iter().find_map(|fragment| {
+            let span = row.source_span(fragment.span);
+            (span.start <= byte
+                && byte < span.end
+                && matches!(fragment.content, Content::Text { atomic: true, .. }))
+            .then_some(span)
+        })
     }
 
     pub(crate) fn has_formula(&self, span: SourceRange) -> bool {
@@ -980,7 +1012,7 @@ impl DocumentLayout {
                 let end = selected.end.min(fragment.span.end);
                 if start < end {
                     let (left, right) = match fragment.content {
-                        Content::Math { .. } | Content::Text { generated: true, .. } => (px(0.), width),
+                        Content::Math { .. } | Content::Text { atomic: true, .. } => (px(0.), width),
                         _ => (fragment.x_for(start), fragment.x_for(end)),
                     };
                     window.paint_quad(fill(
@@ -1207,7 +1239,11 @@ fn shape_with_font(
     let (font_size, color) = match style {
         TextStyle::Prose => (BODY_SIZE, theme.text),
         TextStyle::Comment => (BODY_SIZE, theme.muted_text),
-        TextStyle::Emphasis => {
+        TextStyle::Bold => {
+            face.weight = gpui_kit::FontWeight::BOLD;
+            (BODY_SIZE, theme.text)
+        }
+        TextStyle::Italic | TextStyle::Emphasis => {
             face.style = gpui_kit::FontStyle::Italic;
             (BODY_SIZE, theme.text)
         }
@@ -1238,6 +1274,6 @@ fn shape_with_font(
     Content::Text {
         line,
         source: style == TextStyle::Source,
-        generated: false,
+        atomic: false,
     }
 }

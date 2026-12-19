@@ -12,6 +12,8 @@ pub const INTEGRATION_PREFLIGHT: &str = "integration_preflight";
 pub const INTEGRATION_RETRY: &str = "integration_retry";
 /// Ordered promotion, conflict paths and dependency-aware work snapshots.
 pub const JOB_ORCHESTRATION: &str = "job_orchestration";
+/// Refuse an expired agent request even after it has waited for a host slot.
+pub const AGENT_START_DEADLINE: &str = "agent_start_deadline_v1";
 pub const INTEGRATION_QUEUE: &str = "integration_queue";
 pub const CONFLICT_RESOLUTION: &str = "conflict_resolution";
 pub const SYNCTEX_NAVIGATION: &str = "synctex_navigation";
@@ -27,8 +29,9 @@ pub const UPDATE_STATUS: &str = "update_status";
 pub const CONVERSATION_MODEL_CHOICES: &str = "conversation_model_choices";
 pub const TORYO_WORKSPACE_SLOTS: &str = "toryo_workspace_slots";
 pub const CHAT_DEFAULTS: &str = "chat_defaults";
+/// Chat defaults accept zero for unlimited thread admission and workspace scheduling.
+pub const UNLIMITED_JOB_CONCURRENCY: &str = "unlimited_job_concurrency";
 pub const ROLE_MODEL_SETTINGS: &str = "role_model_settings";
-pub const ROLE_MODEL_FAST: &str = "role_model_fast";
 pub const ROLE_MODEL_STREAM: &str = "role_model_stream";
 pub const CONVERSATION_MODEL_SETTINGS: &str = "conversation_model_settings";
 pub const REGENERATE_REPLY: &str = "regenerate_reply";
@@ -37,6 +40,9 @@ pub const CONVERSATION_ALERTS: &str = "conversation_alerts";
 pub const THREAD_HISTORY_PAGES: &str = "thread_history_pages";
 /// Optional live fields on OpenWork.desk, independent of replayed history.
 pub const DESK_ACTIVITY: &str = "desk_activity";
+pub const BATCH_WORK_ACTIONS: &str = "batch_work_actions";
+pub const SELECTION_CONTEXT: &str = "selection_context_v1";
+pub const SELECTION_STREAM: &str = "selection_stream_v1";
 pub const CHAT_FOLLOWUPS: &str = "chat_followups";
 pub const RESEARCH_OVERVIEW: &str = "research_overview_v1";
 pub const BREAK_CHAT: &str = "break_chat_v1";
@@ -49,6 +55,8 @@ pub const TAB_WORK_EVENTS: &str = "tab_work_events";
 pub const DESK_PAPERS: &str = "desk_papers";
 /// The host can select a per-directory policy for a particular worker mode.
 pub const DIRECTORY_MODE: &str = "directory_mode";
+/// A local owner can submit one offline agent job without a workspace grant.
+pub const DIRECTORY_JOB: &str = "directory_job";
 pub const PDF_BATCH: &str = "pdf_batch_v1";
 pub const FILE_STREAM: &str = "file_stream";
 /// Additive on the Dev relay, independent of the Workbench protocol number.
@@ -118,7 +126,8 @@ impl WritingCapabilities {
 impl crate::Request {
     pub fn writing_capability(&self) -> Option<&'static str> {
         match self {
-            Self::WriteDocument { text, .. } if text.len() > crate::LEGACY_DOCUMENT_BYTES => Some(LARGE_DOCUMENTS),
+            Self::WriteDocument { text, .. } | Self::WriteDocumentAtLocation { text, .. }
+                if text.len() > crate::LEGACY_DOCUMENT_BYTES => Some(LARGE_DOCUMENTS),
             Self::PostDocumentEdit { edit, .. } if edit.base.text.len() > crate::LEGACY_DOCUMENT_BYTES => Some(LARGE_DOCUMENTS),
             Self::PreviewDocumentEdit { base, proposal, .. }
                 if base.text.len().max(proposal.text.len()) > crate::LEGACY_DOCUMENT_BYTES => Some(LARGE_DOCUMENTS),

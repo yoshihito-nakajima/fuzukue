@@ -176,7 +176,8 @@ impl Runner {
             wire::command(
                 address,
                 &Request::Cancel {
-                    thread_id: busy.clone()
+                    thread_id: busy.clone(),
+                    expected_cursor: None,
                 }
             )
             .await?,

@@ -505,7 +505,7 @@ impl Attempt {
                 && self.cursor.is_none_or(|c| c == cursor)
                 && first.revision == 1
                 && matches!(first.event.body, E::UserMessage {
-                client_request_id,text,attachments,regenerates:None
+                client_request_id,text,attachments,regenerates:None,selection:None,steering:None
             } if client_request_id == self.dispatch.request_id && text == self.dispatch.instruction && attachments.is_empty())
         );
         let mut result = None;

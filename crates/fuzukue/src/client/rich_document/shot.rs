@@ -369,7 +369,7 @@ impl Runner {
             let source = fs::read(&path)?;
             let stem = path.file_stem().and_then(|stem| stem.to_str()).context("Invalid corpus file name")?;
             let viewer = Viewer::open(path.clone())?;
-            ensure!(viewer.document.reader().is_some(), "Expected a reader in {stem}");
+            ensure!(viewer.study.is_some() || viewer.document.reader().is_some(), "Expected a reader in {stem}");
             ensure!(viewer.document.diagnostics.is_empty(), "Reader parse errors in {stem}: {}", viewer.document.diagnostics.len());
             let assets: std::collections::BTreeSet<_> = viewer
                 .document
@@ -382,6 +382,7 @@ impl Runner {
                 .map(str::to_owned)
                 .collect();
             cx.update_window(self.handle, |_, window, cx| self.view.update(cx, |current, cx| {
+                current.release_study_pdf(window, cx);
                 *current = viewer;
                 for source in &assets {
                     current.load_figure(source.clone(), window, cx);
@@ -403,6 +404,9 @@ impl Runner {
             for (layout, width) in [("wide", 1440.), ("narrow", 420.)] {
                 cx.update_window(self.handle, |_, window, _| window.resize(size(px(width), px(900.))))?;
                 self.wait(cx, "corpus viewport", |view| {
+                    if let Some(study) = &view.study {
+                        return study.panes_ready(layout == "wide");
+                    }
                     let actual = view.body.bounds().size.width;
                     actual > px(0.) && (actual > px(900.)) == (layout == "wide")
                 }).await?;
@@ -412,15 +416,136 @@ impl Runner {
                         Some(super::figures::Figure::Ready(_) | super::figures::Figure::Unavailable)
                     ))
                 }).await?;
+                if self.read(cx, |view| view.study.is_some())? {
+                    cx.update_window(self.handle, |_, window, _| {
+                        ensure!(window.shot_element_bounds("study-edit-export").is_some(),
+                            "Missing study export action in {layout} layout");
+                        Ok::<_, anyhow::Error>(())
+                    })??;
+                }
                 capture(cx, self.handle, &self.output.join(format!("{stem}-{layout}.png")))?;
                 if self.read(cx, Viewer::reader_review_toolbar)? {
                     self.verify_review_focus(cx, &stem, layout).await?;
                 }
             }
 
+            if stem == "garden-pdf.study" {
+                self.capture_study_pdf(cx, stem).await?;
+                if std::env::var_os("FUZUKUE_SHOT_DOCUMENT_MODES").is_some() {
+                    self.capture_document_modes(cx).await?;
+                }
+            }
             ensure!(fs::read(&path)? == source, "Reader modified {stem}");
         }
         Ok(())
+    }
+
+    async fn capture_study_frame(&self, cx: &mut AsyncApp, target: &std::path::Path) -> Result<()> {
+        // Layout changes can be observed before X11 presents the corresponding
+        // frame. Let the event loop finish resize and paint before invoking import.
+        let (send, ready) = smol::channel::bounded(1);
+        cx.update_window(self.handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.present_if_needed();
+            window.on_next_frame(move |window, cx| {
+                window.draw(cx).clear(cx);
+                window.present_if_needed();
+                window.on_next_frame(move |_, _| {
+                    let _ = send.try_send(());
+                });
+            });
+        })?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while ready.try_recv().is_err() {
+            ensure!(std::time::Instant::now() < deadline, "No study frame for {}", target.display());
+            smol::Timer::after(Duration::from_millis(10)).await;
+        }
+        capture(cx, self.handle, target)
+    }
+
+    async fn capture_study_pdf(&self, cx: &mut AsyncApp, stem: &str) -> Result<()> {
+        cx.update_window(self.handle, |_, window, _| window.resize(size(px(1440.), px(900.))))?;
+        click(cx, self.handle, "study-follow")?;
+        click(cx, self.handle, "study-contents")?;
+        click(cx, self.handle, "study-section-1")?;
+        self.wait_study_page(cx, 1, true).await?;
+        self.capture_study_frame(cx, &self.output.join(format!("{stem}-pdf-wide.png"))).await?;
+
+        cx.update_window(self.handle, |_, _, cx| {
+            let pdf = self.view.read(cx).shot_study_pdf(cx).context("Missing native PDF pane")?;
+            pdf.update(cx, |pdf, cx| pdf.go_to_page(0, cx));
+            Ok::<_, anyhow::Error>(())
+        })??;
+        self.wait_study_page(cx, 0, false).await?;
+        cx.update_window(self.handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let pdf = self.view.read(cx).shot_study_pdf(cx).context("Missing native PDF pane")?;
+            let bounds = pdf.read(cx).page_screen_bounds(0, (0., 0., 1., 1.))
+                .context("Missing first page bounds")?;
+            click_at(window, cx, bounds.origin + point(px(24.), px(64.)));
+            Ok::<_, anyhow::Error>(())
+        })??;
+        self.wait(cx, "PDF click to follow the first lesson", |view| view.shot_study_section("dawn")).await?;
+
+        cx.update_window(self.handle, |_, window, _| window.resize(size(px(420.), px(900.))))?;
+        self.wait_study_page(cx, 0, false).await?;
+        self.capture_study_frame(cx, &self.output.join(format!("{stem}-pdf-narrow.png"))).await?;
+        click(cx, self.handle, "study-contents")?;
+        click(cx, self.handle, "study-section-2")?;
+        cx.update_window(self.handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            ensure!(window.shot_element_bounds("study-pdf-unavailable").is_some(), "Missing PDF fallback");
+            Ok::<_, anyhow::Error>(())
+        })??;
+        self.capture_study_frame(cx, &self.output.join(format!("{stem}-pdf-missing.png"))).await?;
+        Ok(())
+    }
+
+    async fn capture_document_modes(&self, cx: &mut AsyncApp) -> Result<()> {
+        // Continue from the missing section in the existing synthetic corpus.
+        click(cx, self.handle, "study-mode-edit")?;
+        click(cx, self.handle, "document-create")?;
+        click(cx, self.handle, "document-compare")?;
+        self.capture_study_frame(cx, &self.output.join("document-missing.png")).await?;
+        click(cx, self.handle, "slides-read-previous")?;
+        self.wait_study_page(cx, 1, false).await?;
+        self.capture_study_frame(cx, &self.output.join("document-compare-narrow.png")).await?;
+        cx.update_window(self.handle, |_, w, _| w.resize(size(px(1440.), px(900.))))?;
+        self.wait_study_page(cx, 1, false).await?;
+        click(cx, self.handle, "slides-mode-edit")?;
+        click(cx, self.handle, "slides-rect")?;
+        self.capture_study_frame(cx, &self.output.join("document-edit.png")).await?;
+        click(cx, self.handle, "slides-mode-read")?;
+        self.capture_study_frame(cx, &self.output.join("document-material.png")).await?;
+        click(cx, self.handle, "document-compare")?;
+        self.wait_study_page(cx, 1, false).await?;
+        self.capture_study_frame(cx, &self.output.join("document-compare.png")).await?;
+        Ok(())
+    }
+
+    async fn wait_study_page(&self, cx: &mut AsyncApp, page: usize, quote: bool) -> Result<()> {
+        for _ in 0..80 {
+            if cx.update_window(self.handle, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                self.view.read(cx).shot_study_pdf(cx).is_some_and(|pdf| {
+                    let pdf = pdf.read(cx);
+                    pdf.page_ready(page)
+                        && (pdf.reference_quote_visible(page)
+                            || (!quote && pdf.reading_position().is_some_and(|pos| pos.page == page)))
+                })
+            })? {
+                return Ok(());
+            }
+            smol::Timer::after(Duration::from_millis(25)).await;
+        }
+        let state = cx.update_window(self.handle, |_, _, cx| {
+            self.view.read(cx).shot_study_pdf(cx).map(|pdf| {
+                let pdf = pdf.read(cx);
+                (pdf.page_ready(page), pdf.reading_position().map(|p| (p.page + 1, p.y)))
+            })
+        })?;
+        capture(cx, self.handle, &self.output.join("study-page-timeout.png"))?;
+        bail!("Timed out waiting for study PDF page {}, quote={quote}, (ready, position)={state:?}", page + 1);
     }
 
     async fn verify_review_focus(&self, cx: &mut AsyncApp, stem: &str, layout: &str) -> Result<()> {

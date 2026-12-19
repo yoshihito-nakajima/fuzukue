@@ -42,6 +42,7 @@ fn queued(plan: &Plan, i: usize) -> Attempt {
                 limit: 3,
                 selection: ConversationModelSelection {
                     automatic: false,
+                    auto_fast: false,
                     fast: Default::default(),
                     backend: None,
                     model: "synthetic".into(),
@@ -111,6 +112,8 @@ fn history(a: &Attempt, status: &str) -> Vec<ResearchEvent> {
                 text: a.dispatch.instruction.clone(),
                 attachments: vec![],
                 regenerates: None,
+                selection: None,
+                steering: None,
             },
         ),
         event(

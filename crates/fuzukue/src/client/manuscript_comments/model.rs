@@ -13,7 +13,7 @@ use fuzukue_i18n::Locale;
 use fuzukue_proto::CommentSource;
 use fuzukue_server_protocol::{
     research_desk::{QuestionContent, ResearchAction, MAX_SAVE_BYTES},
-    source_reference::SourceReference,
+    source_reference::versioned::SourceReference,
     DocumentLocator, Request, Response,
 };
 use serde::{Deserialize, Serialize};
@@ -431,6 +431,8 @@ impl Batch {
                 thread_id: thread.into(),
                 client_request_id,
                 text,
+                // Only a direct acceptance can mark these reviewed notes sent.
+                queue_if_busy: false,
                 attachment_ids: vec![],
             },
         })
@@ -725,7 +727,7 @@ mod tests {
                 "A",
                 "doc",
                 b"x",
-                fuzukue_server_protocol::source_reference::SourceLocation::Utf8Span {
+                fuzukue_server_protocol::source_reference::versioned::SourceLocation::Utf8Span {
                     bytes: [0, 1].try_into().unwrap(),
                 },
             )

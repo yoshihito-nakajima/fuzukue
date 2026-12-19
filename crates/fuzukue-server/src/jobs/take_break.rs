@@ -75,15 +75,15 @@ fn take_break_isolates_context_and_keeps_followups_without_dispatch() -> Result<
         context: "Yulang · worker checking nested scopes · verification pending".into(),
     };
     assert_eq!(
-        db.admit_message(&a, &post.request(), &post.text(), &[])?,
+        db.admit_message(&a, &post.request(), &post.text(), &[], false)?,
         Admission::New(1)
     );
     assert_eq!(
-        db.admit_message(&a, &post.request(), &post.text(), &[])?,
+        db.admit_message(&a, &post.request(), &post.text(), &[], false)?,
         Admission::Replay(1)
     );
     assert_eq!(
-        db.admit_message(&a, &post.request(), "different", &[])?,
+        db.admit_message(&a, &post.request(), "different", &[], false)?,
         Admission::Conflict
     );
     let turn = db.active_turn(&a)?.unwrap();
@@ -108,7 +108,7 @@ fn take_break_isolates_context_and_keeps_followups_without_dispatch() -> Result<
         )
     };
     finish(&turn, "Two bindings tell the story.")?;
-    db.admit_message(&a, "ordinary", "private manuscript", &[])?;
+    db.admit_message(&a, "ordinary", "private manuscript", &[], false)?;
     let ordinary = db.active_turn(&a)?.unwrap();
     db.checkpoint(
         &ordinary,
@@ -129,13 +129,13 @@ fn take_break_isolates_context_and_keeps_followups_without_dispatch() -> Result<
     assert!(db.break_history(&a)?.unwrap().events.iter().any(|event| matches!(
         &event.body, Event::Progress { worker_report: Some(fuzukue_server_protocol::WorkerReport::Milestone { message, .. }), .. } if message == "private worker update"
     )));
-    db.admit_message(&a, "break:again", "And just one lookup", &[])?;
+    db.admit_message(&a, "break:again", "And just one lookup", &[], false)?;
     let next = input(&db, &db.active_turn(&a)?.unwrap())?;
     assert_eq!(next["history"][0]["reply"], "Two bindings tell the story.");
     assert!(!next.to_string().contains("private"));
     assert_eq!(db.todo_list(&a, false)?[0].id, todo);
     assert!(db.active_workers()?.is_empty());
-    db.admit_message(&b, "break:insight", "I noticed the common denominator", &[])?;
+    db.admit_message(&b, "break:insight", "I noticed the common denominator", &[], false)?;
     let insight = input(&db, &db.active_turn(&b)?.unwrap())?;
     assert_eq!(
         insight,

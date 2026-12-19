@@ -52,7 +52,7 @@ impl FixtureEditorTabs {
     ) -> Result<(Response, Thread)> {
         let sample = dialogue(language)?;
         let db = &self.store;
-        let cursor = match db.admit_message(thread, request, text, &[])? {
+        let cursor = match db.admit_message(thread, request, text, &[], false)? {
             Admission::Replay(cursor) => cursor,
             Admission::New(cursor) => {
                 let turn = db
@@ -80,7 +80,7 @@ impl FixtureEditorTabs {
                     3 => {
                         // Only the lookup fix is authorized. The earlier docs
                         // item is mechanically ready but explicitly deferred.
-                        let items = db.todo_list(thread, false)?;
+                        let items = db.todo_list_for_ids(thread, false, None)?;
                         let target = items
                             .iter()
                             .find(|t| t.text == sample.task)
@@ -133,7 +133,7 @@ impl FixtureEditorTabs {
                     6 => {
                         // A new, explicit request authorizes just the original
                         // deferred example. No resume command or new thread.
-                        let items = db.todo_list(thread, false)?;
+                        let items = db.todo_list_for_ids(thread, false, None)?;
                         ensure!(items.len() == 2 && items[1].waiting);
                         let example = items
                             .iter()
@@ -182,7 +182,7 @@ impl FixtureEditorTabs {
             .into_iter()
             .find(|j| j.thread_id == thread)
             .context("No running development job")?;
-        let items = db.todo_list(thread, false)?;
+        let items = db.todo_list_for_ids(thread, false, None)?;
         ensure!(items.len() == 3 && items[2].state == "doing" && items[2].spec == sample.spec);
         let evidence = [
             ("file", "src/resolve.rs"),
@@ -258,7 +258,7 @@ fn development_chat_only_closes_the_authorized_item() -> Result<()> {
         for _ in 0..2 {
             tabs.development_post("en", &id, &format!("message-{i}"), text)?;
         }
-        let list = tabs.store.todo_list(&id, false)?;
+        let list = tabs.store.todo_list_for_ids(&id, false, None)?;
         assert_eq!(list.len(), [2, 2, 3, 3, 3, 2, 2][i]);
         assert!(list[1].waiting);
         assert_eq!(list[0].state, if i == 6 { "doing" } else { "todo" });
@@ -276,7 +276,7 @@ fn development_chat_only_closes_the_authorized_item() -> Result<()> {
     }
     drop(tabs);
     let tabs = FixtureEditorTabs::open(&path)?;
-    let all = tabs.store.todo_list(&id, true)?;
+    let all = tabs.store.todo_list_for_ids(&id, true, None)?;
     assert_eq!(all.len(), 3);
     let fixed = all.iter().find(|t| Some(t.id) == bug).unwrap();
     assert_eq!(fixed.state, "done");
@@ -287,7 +287,7 @@ fn development_chat_only_closes_the_authorized_item() -> Result<()> {
         .contains("inner_wins passed"));
     assert_eq!(tabs.store.worker_status(&id, None)?.len(), 2);
     assert_eq!(tabs.store.active_workers()?.len(), 1);
-    assert!(tabs.store.todo_list(&other, true)?.is_empty());
+    assert!(tabs.store.todo_list_for_ids(&other, true, None)?.is_empty());
     assert!(tabs.store.worker_status(&other, None)?.is_empty());
     Ok(())
 }

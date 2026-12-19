@@ -197,6 +197,7 @@ impl History {
                     text,
                     attachments,
                     regenerates,
+                    ..
                 } = link.event.body
                 {
                     self.posts.insert(

@@ -2,7 +2,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use fuzukue_i18n::{FluentArgs, Locale};
 use fuzukue_server_protocol::{
-    rate_limits::{self, RateLimitWindow, WARNING_PERCENT},
+    rate_limits::{self, RateLimitWindow},
     ConversationBackend, Request, Response,
 };
 use gpui_kit::{
@@ -15,6 +15,7 @@ use gpui_kit::{
 
 use super::{sizes::touch_button, wire, Client};
 
+const WARNING_PERCENT: u8 = 20;
 const REFRESH: Duration = Duration::from_secs(15);
 
 pub(super) fn watch(address: SocketAddr, cx: &mut Context<Client>) -> Task<()> {

@@ -3,7 +3,7 @@ use anyhow::ensure;
 use serde_json::json;
 use std::{path::Path, sync::Barrier};
 
-pub(super) fn fixture(home: &Path) -> Result<Server> {
+pub(crate) fn fixture(home: &Path) -> Result<Server> {
     Ok(Server {
         #[cfg(unix)]
         mail: None,
@@ -46,6 +46,107 @@ fn register(server: &Server, file: &str, origin: Option<&str>) -> Result<Value> 
 
 fn get(server: &Server, id: &Value) -> Result<Value> {
     rpc(server, json!({"op": "get_document", "document_id": id}))
+}
+
+async fn document_exchange(server: &Server, request: Request, modern: bool) -> Result<Response> {
+    let mut input = Vec::new();
+    if modern {
+        serde_json::to_writer(&mut input, &Request::Hello { offer: Hello::local(&[]).with_writing() })?;
+        input.push(b'\n');
+    }
+    serde_json::to_writer(&mut input, &request)?;
+    input.push(b'\n');
+    let mut output = Vec::new();
+    server.client(&input[..], &mut output).await?;
+    let mut frames = output.split_inclusive(|&b| b == b'\n');
+    if modern {
+        let Response::HelloAck { ack } = serde_json::from_slice(frames.next().unwrap())?
+            else { anyhow::bail!("missing negotiation") };
+        ensure!(ack.writing().large_documents);
+    }
+    let line = frames.next().context("missing reply")?;
+    ensure!(line.len() as u64 <= MAX_REQUEST && frames.next().is_none());
+    Ok(serde_json::from_slice(line)?)
+}
+
+#[tokio::test]
+async fn literature_write_refuses_moved_and_read_only_targets() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut server = fixture(home.path())?;
+    server.settings = toml::from_str(
+        "port = 0\n[models]\nfront = 'fixture'\n[toryo]\nhost = 'fixture-pc'\nowner_key_file = 'unused'\nproject_model = 'fixture'\nwritable = false\n",
+    )?;
+    let registered = register(&server, "claims/lantern.md", None)?;
+    let document: fuzukue_server_protocol::Document = serde_json::from_value(registered["document"].clone())?;
+    let request = |locator| Request::WriteDocumentAtLocation {
+        document_id: document.id.clone(),
+        locator,
+        operation_id: "passage-fixture".into(),
+        expected_revision: fuzukue_server_protocol::DocumentSnapshot::new("old".into()).revision,
+        text: "revised".into(),
+    };
+    let mut wrong = document.locator.clone();
+    wrong.relative_path = "claims/other.md".into();
+    let moved = server.document_request(request(wrong)).await;
+    assert!(matches!(moved, Response::Error { code, .. } if code == "document_moved"));
+    let range = server.document_request(Request::ReadDocumentRange {
+        document_id: document.id.clone(),
+        expected_locator: Some(fuzukue_server_protocol::DocumentLocator {
+            toryo_id: "another-host".into(), ..document.locator.clone()
+        }),
+        offset: 0,
+        length: 4096,
+        revision: None,
+    }).await;
+    assert!(matches!(range, Response::Error { code, .. } if code == "document_moved"));
+    let read_only = server.document_request(request(document.locator.clone())).await;
+    assert!(matches!(read_only, Response::Error { code, .. } if code == "forbidden"));
+    // The negotiated size changes which frames reach the original rights check.
+    let mut large = request(document.locator.clone());
+    let Request::WriteDocumentAtLocation { text, .. } = &mut large else { unreachable!() };
+    *text = "\x01".repeat(fuzukue_server_protocol::MAX_DOCUMENT_BYTES);
+    assert!(matches!(document_exchange(&server, large.clone(), false).await?,
+        Response::Error { code, .. } if code == "unsupported_capability"));
+    assert!(matches!(document_exchange(&server, large, true).await?,
+        Response::Error { code, .. } if code == "forbidden"));
+    Ok(())
+}
+
+#[test]
+fn literature_passage_receipts_bind_fresh_conversations_to_the_exact_document() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let server = fixture(home.path())?;
+    let parent = rpc(&server, json!({"op": "create_thread", "title": "Prior research"}))?;
+    let document = register(&server, "claims/lantern.md", parent["thread"]["id"].as_str())?;
+    let document = &document["document"];
+    let post = |id: &str, title: &str, locator: &Value| {
+        rpc(&server, json!({
+            "op": "post_document_instruction",
+            "document_id": document["id"],
+            "client_request_id": id,
+            "route": {"type": "passage", "locator": locator, "title": title},
+            "text": "Selected passage only",
+        }))
+    };
+    let mut wrong = document["locator"].clone();
+    wrong["relative_path"] = json!("claims/another.md");
+    assert_eq!(post("moved", "Review", &wrong)?["code"], "document_moved");
+    let research = post("research", "Research", &document["locator"])?;
+    let review = post("review", "Review", &document["locator"])?;
+    assert_eq!(research, post("research", "Research", &document["locator"])?);
+    assert_eq!(review, post("review", "Review", &document["locator"])?);
+    assert_ne!(research["thread_id"], review["thread_id"]);
+    for receipt in [research, review] {
+        assert_eq!(receipt["type"], "accepted");
+        assert_ne!(receipt["thread_id"], parent["thread"]["id"]);
+        let turn = server.store.active_turn(receipt["thread_id"].as_str().unwrap())?.unwrap();
+        assert!(server.store.is_passage_turn(&turn)?);
+        assert_eq!(turn.permission_mode, PermissionMode::Plan);
+        assert_eq!(turn.text, "Selected passage only");
+        assert!(turn.attachments.is_empty());
+    }
+    assert_eq!(get(&server, &document["id"])?["document"], *document);
+    Ok(())
 }
 
 #[test]
@@ -601,7 +702,7 @@ async fn document_preview_and_write_cross_the_real_toryo_bridge() -> Result<()> 
     };
     let mut server = fixture(home.path())?;
     server.settings = toml::from_str(&format!(
-        "port = 0\n[models]\nfront = 'fixture'\n[toryo]\nhost = 'fixture-pc'\n{transport}owner_key_file = {:?}\nproject_workspace = {:?}\nproject_model = 'fixture'\n",
+        "port = 0\n[models]\nfront = 'fixture'\n[toryo]\nhost = 'fixture-pc'\n{transport}owner_key_file = {:?}\nproject_workspace = {:?}\nproject_model = 'fixture'\nwritable = true\n",
         key_file, workspace.id.0,
     ))?;
     let serving = tokio::spawn(toryo.serve());
@@ -649,8 +750,14 @@ async fn document_preview_and_write_cross_the_real_toryo_bridge() -> Result<()> 
     assert_eq!(preview.text, "agent opening\nhuman save\nclosing\n");
     assert_eq!(preview.conflicts.len(), 1);
 
-    let write = |operation_id: &str, revision: String| Request::WriteDocument {
+    let locator = DocumentLocator {
+        toryo_id: "fixture-pc".into(),
+        root_id: workspace.id.0.clone(),
+        relative_path: "fixture.md".into(),
+    };
+    let write = |operation_id: &str, revision: String| Request::WriteDocumentAtLocation {
         document_id: id.clone(),
+        locator: locator.clone(),
         operation_id: operation_id.into(),
         expected_revision: revision,
         text: preview.text.clone(),
@@ -755,6 +862,7 @@ async fn file_listing_reads_and_watch_cross_toryo_bridge() -> Result<()> {
     fs::write(root.join("note.txt"), &manuscript)?;
     let range = |offset, revision| Request::ReadDocumentRange {
         document_id: note.clone(), offset, length: fuzukue_server_protocol::DOCUMENT_CHUNK_BYTES, revision,
+        expected_locator: None,
     };
     let Response::DocumentRangeRead { chunk, .. } = server.document_request(range(0, None)).await
         else { anyhow::bail!("first text range failed") };
@@ -864,26 +972,6 @@ async fn large_document_frames(server: &Server, id: &str, path: &Path, revision:
     use fuzukue_server_protocol::{
         DocumentEditProposal, DocumentSnapshot, DocumentWriteOutcome, MAX_DOCUMENT_BYTES,
     };
-    async fn exchange(server: &Server, request: Request, modern: bool) -> Result<Response> {
-        let mut input = Vec::new();
-        if modern {
-            serde_json::to_writer(&mut input, &Request::Hello { offer: Hello::local(&[]).with_writing() })?;
-            input.push(b'\n');
-        }
-        serde_json::to_writer(&mut input, &request)?;
-        input.push(b'\n');
-        let mut output = Vec::new();
-        server.client(&input[..], &mut output).await?;
-        let mut frames = output.split_inclusive(|&b| b == b'\n');
-        if modern {
-            let Response::HelloAck { ack } = serde_json::from_slice(frames.next().unwrap())?
-                else { anyhow::bail!("missing negotiation") };
-            ensure!(ack.writing().large_documents);
-        }
-        let line = frames.next().context("missing reply")?;
-        ensure!(line.len() as u64 <= MAX_REQUEST && frames.next().is_none());
-        Ok(serde_json::from_slice(line)?)
-    }
     let suffix = "\r\n日本語🚀\\\"";
     let large = DocumentSnapshot::new("\x01".repeat(MAX_DOCUMENT_BYTES - suffix.len()) + suffix);
     let write = |text: String, expected: &str| Request::WriteDocument {
@@ -892,17 +980,17 @@ async fn large_document_frames(server: &Server, id: &str, path: &Path, revision:
     };
     let read = || Request::ReadDocument { document_id: id.into() };
     let save = write(large.text.clone(), &revision);
-    ensure!(matches!(exchange(server, save.clone(), false).await?,
+    ensure!(matches!(document_exchange(server, save.clone(), false).await?,
         Response::Error { code, .. } if code == "unsupported_capability"));
-    ensure!(matches!(exchange(server, save.clone(), true).await?,
+    ensure!(matches!(document_exchange(server, save.clone(), true).await?,
         Response::DocumentWrite { outcome: DocumentWriteOutcome::Saved { revision, .. }, .. }
         if revision == large.revision));
     ensure!(std::fs::read(path)? == large.text.as_bytes());
-    ensure!(matches!(exchange(server, read(), false).await?,
+    ensure!(matches!(document_exchange(server, read(), false).await?,
         Response::Error { code, .. } if code == "file_too_large"));
-    ensure!(matches!(exchange(server, read(), true).await?,
+    ensure!(matches!(document_exchange(server, read(), true).await?,
         Response::DocumentRead { snapshot, .. } if snapshot == large));
-    ensure!(matches!(exchange(server, save, true).await?,
+    ensure!(matches!(document_exchange(server, save, true).await?,
         Response::DocumentWrite { outcome: DocumentWriteOutcome::RevisionChanged {
             current_revision, latest: Some(text) }, .. } if text == large.text && current_revision == large.revision));
     let proposal = DocumentEditProposal {
@@ -911,11 +999,11 @@ async fn large_document_frames(server: &Server, id: &str, path: &Path, revision:
     let request = Request::PreviewDocumentEdit {
         document_id: id.into(), base: large.clone(), proposal: proposal.clone(),
     };
-    ensure!(matches!(exchange(server, request, true).await?,
+    ensure!(matches!(document_exchange(server, request, true).await?,
         Response::DocumentEditPreview { preview, .. }
         if preview.text == proposal.text && preview.current_revision == large.revision));
     for invalid in [large.text.clone() + "!", "bad\0text".into()] {
-        ensure!(matches!(exchange(server, write(invalid, &large.revision), true).await?, Response::Error { .. }));
+        ensure!(matches!(document_exchange(server, write(invalid, &large.revision), true).await?, Response::Error { .. }));
         ensure!(std::fs::read(path)? == large.text.as_bytes());
     }
     Ok(())

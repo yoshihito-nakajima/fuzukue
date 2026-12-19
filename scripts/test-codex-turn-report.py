@@ -1,6 +1,7 @@
-"""Black-box tests using synthetic Codex rollout events only."""
+"""Synthetic session logs only. No access to the user's Codex history."""
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -8,146 +9,114 @@ import unittest
 
 
 SCRIPT = Path(__file__).with_name("codex-turn-report.py")
-PRIVATE = "synthetic-private-marker"
+turns = runpy.run_path(str(SCRIPT))["turns"]
 
 
-def frame(ms, frame_type, **payload):
-    return json.dumps({
-        "timestamp": f"2026-01-01T00:00:{ms // 1000:02d}.{ms % 1000:03d}Z",
-        "type": frame_type, "payload": payload,
-    }) + "\n"
+def row(kind, second=0, **payload):
+    return json.dumps(dict(type=kind, timestamp=f"2026-12-15T01:00:{second:02d}.000Z", payload=payload))
 
 
-def event(ms, kind, **payload):
-    return frame(ms, "event_msg", type=kind, **payload)
+def meta(originator="fuzukue-server", source="vscode"):
+    return row("session_meta", originator=originator, source=source, cwd="/secret-working-dir")
 
 
-def start(ms=0, turn=PRIVATE, model="gpt-6.2-sol", effort="high"):
-    return (event(ms, "task_started", turn_id=turn)
-            + frame(ms + 1, "turn_context", turn_id=turn, model=model, effort=effort, cwd=PRIVATE))
+def message(role, text, second=0):
+    return row("response_item", second, type="message", role=role, content=[dict(text=text)])
 
 
-def tokens(ms, total, inputs=20, cached=7, outputs=4):
-    info = {"last_token_usage": dict(input_tokens=inputs, cached_input_tokens=cached,
-                                    output_tokens=outputs, reasoning_output_tokens=3)}
-    if total is not None:
-        info["total_token_usage"] = {"total_tokens": total}
-    return event(ms, "token_count", info=info, rate_limits={"unrelated": PRIVATE})
+START = row("event_msg", type="task_started", turn_id="secret-id")
+CONTEXT = row("turn_context", model="gpt-6.3-astra", effort="ultra")
+USER = message("user", json.dumps(dict(request_source="user", original_request="secret-text")))
+END = row("event_msg", 9, type="task_complete", duration_ms=9040, time_to_first_token_ms=250)
 
 
-def run(log, *args):
-    return subprocess.run([sys.executable, "-IB", str(SCRIPT), *args],
-                          input=log.encode(), capture_output=True)
+class Report(unittest.TestCase):
+    def test_turn_filter_uses_the_start_time_across_timezones(self):
+        with tempfile.TemporaryDirectory() as root:
+            day = Path(root) / "2026/12/15"
+            day.mkdir(parents=True)
+            (day / "trial.jsonl").write_text("\n".join([
+                meta(), START, CONTEXT, USER, END,
+                row("event_msg", 10, type="task_started"), CONTEXT, USER, END,
+            ]), encoding="utf-8")
+            cmd = [sys.executable, str(SCRIPT), "--sessions-root", root, "--date", "2026-12-15",
+                   "--since", "2026-12-15T10:00:00+09:00", "--until", "2026-12-15T01:00:10Z"]
+            text = subprocess.check_output(cmd, text=True)
+            self.assertIn("ultra fuzukue 1 0 0", text)
+            self.assertNotIn("secret", text)
 
+    def test_per_call_usage_and_first_response_items(self):
+        lines = [
+            meta(), START, CONTEXT, message("user", "secret-instructions"), USER,
+            message("assistant", " ", 1), row("response_item", 2, type="function_call_output"),
+            row("response_item", 3, type="custom_tool_call"), row("response_item", 4, type="function_call"),
+            message("assistant", "secret-response", 5), message("assistant", "later", 7),
+            row("token_usage_record", usage=dict(input_tokens=120, cached_input_tokens=80, output_tokens=10)),
+            row("event_msg", type="token_count", info=dict(total_tokens=900)),
+            row("token_usage_record", usage=dict(input_tokens=180, cached_input_tokens=160, output_tokens=20),
+                turn_token_usage=dict(input_tokens=300)),
+            row("event_msg", type="turn_aborted", turn_id="other"), END,
+        ]
+        [turn] = turns(lines)
+        self.assertEqual(turn["source"], "fuzukue")
+        self.assertEqual(turn["status"], "complete")
+        for key, value in dict(ttft_ms=250, duration_ms=9040, text_ms=5000, tool_ms=3000,
+                               first_uncached=40, input=300, cached=240, output=30, calls=2).items():
+            self.assertEqual(turn[key], value)
 
-class TurnReport(unittest.TestCase):
-    def report(self, log, *args):
-        result = run(log, *args)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stderr, b"")
-        self.assertNotIn(PRIVATE.encode(), result.stdout)
-        rows = result.stdout.decode("ascii").splitlines()
-        self.assertEqual(rows[0], "model effort metric count median p95 max total")
-        return rows[1:]
+    def test_incomplete_aborted_and_unknown_turns_stay_separate(self):
+        lines = [
+            meta(), START, USER, CONTEXT, START, row("event_msg", type="turn_aborted"),
+            START, message("user", "secret-text"), END, START, '{"unfinished":',
+        ]
+        result = list(turns(lines))
+        self.assertEqual([turn["status"] for turn in result], ["missing", "aborted", "complete", "missing"])
+        for turn in result[1:]:
+            self.assertEqual(turn["source"], "fuzukue-unknown")
+            self.assertEqual(turn["model"], "unknown")
+            self.assertEqual(turn["effort"], "unknown")
 
-    def test_first_tool_and_text_from_start_with_step_usage_replays(self):
-        log = (event(0, "user_message", message=PRIVATE)
-               + start(100)
-               + event(102, "agent_reasoning", text=PRIVATE)
-               + frame(103, "response_item", type="message", role="user",
-                       content=[dict(type="output_text", text=PRIVATE)])
-               + event(105, "agent_message", message="  ")
-               + frame(110, "response_item", type="function_call", arguments=PRIVATE)
-               + event(111, "exec_command_begin", command=[PRIVATE])
-               + tokens(115, 1024) + tokens(119, 1024)
-               + event(120, "task_started", turn_id=PRIVATE)
-               + frame(125, "response_item", type="message", role="assistant",
-                       content=[dict(type="output_text", text=PRIVATE)])
-               + event(130, "agent_message", message=PRIVATE)
-               + tokens(150, 1048) + tokens(151, 1024)
-               + event(200, "task_complete", turn_id=PRIVATE, duration_ms=94,
-                       time_to_first_token_ms=2, last_agent_message=PRIVATE))
-        self.assertEqual(self.report(log + log), [
-            "gpt-6.2-sol high first_event_ms 1 10.000 10.000 10.000 -",
-            "gpt-6.2-sol high first_text_ms 1 25.000 25.000 25.000 -",
-            "gpt-6.2-sol high first_tool_ms 1 10.000 10.000 10.000 -",
-            "gpt-6.2-sol high duration_ms 1 94.000 94.000 94.000 -",
-            "gpt-6.2-sol high fresh_input_tokens 1 26.000 26.000 26.000 26",
-            "gpt-6.2-sol high cached_input_tokens 1 14.000 14.000 14.000 14",
-            "gpt-6.2-sol high output_tokens 1 8.000 8.000 8.000 8",
-        ])
+    def test_partial_usage_does_not_undercount_tokens(self):
+        usage = row("token_usage_record", usage=dict(input_tokens=100, cached_input_tokens=90, output_tokens=5))
+        [turn] = turns([meta(), START, USER, usage, row("token_usage_record", usage={}), END])
+        self.assertEqual(turn["calls"], 2)
+        self.assertEqual(turn["first_uncached"], 10)
+        for key in ("input", "cached", "output"):
+            self.assertNotIn(key, turn)
 
-    def test_grouping_latency_coverage_and_cross_turn_replay(self):
-        log = (start() + tokens(8, 24) + event(20, "agent_message", message=PRIVATE)
-               + event(60, "task_complete")
-               + start(100, "second", effort="low") + tokens(101, 24)
-               + event(130, "mcp_tool_call_begin") + tokens(140, 40, 12, 0, 4)
-               + event(150, "task_complete")
-               + start(200, "third", model="gpt-6-luna", effort="low")
-               + event(220, "task_complete", last_agent_message=PRIVATE))
-        rows = self.report(log)
-        self.assertEqual(len(rows), 21)
-        self.assertIn("gpt-6-luna low first_event_ms 0 - - - -", rows)
-        self.assertIn("gpt-6.2-sol high first_event_ms 1 20.000 20.000 20.000 -", rows)
-        self.assertIn("gpt-6.2-sol low first_event_ms 1 30.000 30.000 30.000 -", rows)
-        self.assertIn("gpt-6.2-sol low first_text_ms 0 - - - -", rows)
-        self.assertIn("gpt-6.2-sol low fresh_input_tokens 1 12.000 12.000 12.000 12", rows)
-        self.assertIn("gpt-6.2-sol low cached_input_tokens 1 0.000 0.000 0.000 0", rows)
-
-    def test_median_and_nearest_rank_p95(self):
-        log = "".join(start(i * 100, str(i)) + event(i * 100 + i, "task_complete")
-                      for i in range(1, 21))
-        self.assertIn("gpt-6.2-sol high duration_ms 20 10.500 19.000 20.000 -", self.report(log))
-
-    def test_session_boundaries_and_context_before_start(self):
-        def session(name):
-            return (frame(0, "session_meta", id=name)
-                    + frame(10, "turn_context", model="gpt-6.2-astra", effort="medium",
-                            turn_id="local")
-                    + event(30, "turn_started", turn_id="local")
-                    + frame(30, "response_item", type="custom_tool_call", input=PRIVATE)
-                    + tokens(80, 24)
-                    + event(120, "turn_complete", turn_id="local"))
-
-        rows = self.report(session("a") + session("a") + session("b"))
-        self.assertIn("gpt-6.2-astra medium first_tool_ms 2 0.000 0.000 0.000 -", rows)
-        self.assertIn("gpt-6.2-astra medium output_tokens 2 4.000 4.000 4.000 8", rows)
-
-    def test_malformed_unknown_and_out_of_turn_values_do_not_escape(self):
-        sample = tokens(160, None)
-        rows = self.report(
-            PRIVATE + "\n[]\n" + start() + event(1, "turn_aborted")
-            + start(30, "failed") + event(40, "task_complete", error={"message": PRIVATE})
-            + start(100, "next", "gpt-5-" + PRIVATE, PRIVATE)
-            + event(99, "agent_message", message=PRIVATE)
-            + event(900, "image_generation_begin")
-            + event(105, "task_complete", turn_id="wrong")
-            + frame(110, "response_item", type=["function_call"], content={})
-            + tokens(120, 1, inputs=True) + tokens(130, 2, cached=21)
-            + tokens(135, 3, outputs=-1) + tokens(136, 4, outputs=PRIVATE)
-            + sample * 2 + event(180, "task_complete") + start(300, "unfinished"))
-        self.assertEqual(len(rows), 7)
-        self.assertIn("unknown unknown duration_ms 1 80.000 80.000 80.000 -", rows)
-        self.assertIn("unknown unknown first_event_ms 0 - - - -", rows)
-        self.assertIn("unknown unknown output_tokens 1 4.000 4.000 4.000 4", rows)
-
-    def test_files_are_isolated_and_duplicate_files_do_not_add_turns(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / PRIVATE
-            path.write_text(start() + event(40, "task_complete") + start(100, "unfinished"))
-            rows = self.report(event(200, "task_complete"), path, path, "-")
-            self.assertIn("gpt-6.2-sol high duration_ms 1 40.000 40.000 40.000 -", rows)
-
-    def test_fixed_errors_without_paths_arguments_or_partial_output(self):
-        with tempfile.TemporaryDirectory() as folder:
-            for args, message in [
-                ((), b"No completed turns found.\n"),
-                (("--" + PRIVATE,), b"Invalid arguments. See --help.\n"),
-                (("-", Path(folder) / PRIVATE), b"Cannot read rollout input.\n"),
-            ]:
-                log = start() + event(10, "task_complete") if args else PRIVATE
-                result = run(log, *args)
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (2, b"", message))
+    def test_cli_groups_by_effort_excludes_notifications_and_subagents_and_redacts(self):
+        notification = message("user", json.dumps(dict(request_source="worker_event")))
+        logs = [
+            [meta(), START, CONTEXT, USER, END,
+             START, CONTEXT, USER, row("event_msg", type="task_complete", duration_ms=9060),
+             START, CONTEXT, notification, USER, END,
+             START, row("turn_context", model="secret-model", effort="secret-level"), END],
+            [meta("codex_vscode"), START, CONTEXT, END],
+            [meta("toryo"), START, row("turn_context", model="gpt-6.3-astra", effort="high"), END],
+            [meta("toryo", dict(subagent="secret-id")), START, CONTEXT, END],
+            [meta("codex_vscode", "cli"), START, CONTEXT, END],
+            [meta("secret-app"), START, CONTEXT, END],
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            day = Path(root) / "2026/12/15"
+            day.mkdir(parents=True)
+            for i, log in enumerate(logs):
+                (day / f"secret-{i}.jsonl").write_text("\n".join(log), encoding="utf-8")
+            cmd = [sys.executable, str(SCRIPT), "--sessions-root", root, "--date", "2026-12-15"]
+            result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+            filtered = subprocess.run(cmd + ["--model", "gpt-6.3-astra", "--effort", "ultra"],
+                                      check=True, capture_output=True, text=True)
+        self.assertNotIn("secret", result.stdout + result.stderr)
+        self.assertNotIn(root, result.stdout + result.stderr)
+        self.assertIn("excluded=1", result.stdout)
+        self.assertIn("ultra fuzukue 2 0 0 250/1 - - 9050.0/2", result.stdout)
+        self.assertIn("unknown unknown fuzukue-unknown 1 0 0", result.stdout)
+        self.assertIn("ultra vscode 1 0 0", result.stdout)
+        self.assertIn("high toryo 1 0 0", result.stdout)
+        self.assertEqual(len(result.stdout.splitlines()), 6)
+        self.assertEqual(len(filtered.stdout.splitlines()), 4)
+        self.assertNotIn("toryo", filtered.stdout)
+        self.assertNotIn("unknown", filtered.stdout)
 
 
 if __name__ == "__main__":

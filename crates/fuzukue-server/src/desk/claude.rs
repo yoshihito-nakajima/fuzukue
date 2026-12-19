@@ -18,7 +18,7 @@ fn executable() -> OsString {
     std::env::var_os("FUZUKUE_SERVER_CLAUDE").unwrap_or_else(|| OsString::from("claude"))
 }
 
-pub(super) async fn models(home: &Path) -> Result<Vec<ConversationModelOption>> {
+pub(super) async fn models(home: &Path) -> Result<super::ModelList> {
     let executable = executable();
     let signed_in = tokio::process::Command::from(ClaudeProcess::command(&executable))
         .args(["auth", "status"])
@@ -56,14 +56,14 @@ pub(super) async fn models(home: &Path) -> Result<Vec<ConversationModelOption>> 
         let rows = response["response"]["models"].as_array().context("Claude omitted the model catalog")?;
         let models = rows.iter().filter_map(|row| {
             let model = row["value"].as_str().filter(|value| crate::store::valid_model_id(value))?;
-            Some(ConversationModelOption {
-                supports_fast: false,
+            Some(super::Candidate::from_cli(ConversationModelOption {
                 backend: ConversationBackend::Claude,
+                supports_fast: false,
                 model: model.to_owned(),
                 label: row["displayName"].as_str().unwrap_or(model).to_owned(),
                 efforts: row["supportedEffortLevels"].as_array().into_iter().flatten()
                     .filter_map(|effort| effort.as_str().map(str::to_owned)).collect(),
-            })
+            }, row))
         }).collect();
         process.shutdown().await.map_err(anyhow::Error::msg)?;
         return Ok(models);
@@ -75,6 +75,7 @@ pub(super) async fn consult(
     server: &Server, question: &str, instruction: &str,
     choice: &fuzukue_server_protocol::ConversationModelSelection,
 ) -> Result<String> {
+    anyhow::ensure!(!choice.fast, "Claude does not support Fast");
     let executable = executable();
     let launch = ClaudeLaunch {
         model: choice.model.clone(),
@@ -253,6 +254,9 @@ pub(super) async fn reply(
         let result = async {
             let text = request.input.to_string();
             let mut images = Vec::new();
+            if let Some(target) = server.store.turn_selection(turn)? {
+                images.extend(super::selection_image(&target, true));
+            }
             for file in &turn.attachments {
                 let path = crate::attachments::path(&server.home, file);
                 if let Some(image) = ClaudeProcess::image_content(&path, &file.media_type, file.size)
@@ -280,10 +284,10 @@ pub(super) async fn reply(
                     &Conversation {
                         id: session,
                         runtime: RUNTIME.to_owned(),
-                        fast: false,
                         model_provider: None,
                         model: actual_model,
                         effort: effort.map(str::to_owned),
+                        fast: false,
                     },
                 )?;
                 server.store.set_desk_context_usage(&turn.thread_id, context_used_percent)?;

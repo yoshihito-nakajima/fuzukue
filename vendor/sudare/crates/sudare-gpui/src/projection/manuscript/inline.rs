@@ -197,7 +197,10 @@ fn bibliography(source: &str, body: SourceRange, out: &mut Vec<MathSpans>) {
     let inner = Snapshot::parse(body.slice(source).unwrap().to_owned());
     let mut entry = false;
     for node in inner.nodes() {
-        if node.kind == NodeKind::Opaque(OpaqueReason::UnknownCommand) {
+        if matches!(
+            node.kind,
+            NodeKind::Command(CommandId::Reference) | NodeKind::Opaque(OpaqueReason::UnknownCommand)
+        ) {
             let mut args = Args::after(&inner, node.span.start);
             if &inner.source()[node.span.start..args.end()] == r"\bibitem" {
                 args.group(true);

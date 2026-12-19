@@ -66,6 +66,21 @@ impl CommandSession {
         self.call(move |core, actor| core.get_workspace(actor, &workspace)).await
     }
 
+    /// Resize the actor's selected workspace and optionally their directory workspaces.
+    /// Zero removes the job-count limit without changing the last fixed setting.
+    pub async fn set_workspace_slots(
+        &self,
+        workspace: Option<WorkspaceId>,
+        include_directories: bool,
+        slots: u32,
+    ) -> Result<(), Error> {
+        let limit = std::num::NonZeroU32::new(slots);
+        self.call(move |core, actor| {
+            core.resize_workspaces(actor, workspace.as_ref(), include_directories, limit)
+        })
+        .await
+    }
+
     /// Open a registered workspace for execution.
     pub async fn open_workspace(
         &self,

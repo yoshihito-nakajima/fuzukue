@@ -1,5 +1,5 @@
 use fuzukue_server_protocol::{
-    source_reference::{
+    source_reference::versioned::{
         PdfRegion, SourceId, SourceLocation, SourceReference, Utf8Span,
         MAX_SOURCE_REFERENCE_JSON_BYTES,
     },

@@ -56,6 +56,22 @@ fn escaped_text_pairs_fit_even_at_the_encoding_transition() {
             expected_revision: base.revision.clone(),
             text: proposal.text.clone(),
         });
+        let located = Request::WriteDocumentAtLocation {
+            document_id: id.clone(),
+            locator: DocumentLocator {
+                toryo_id: "host".into(),
+                root_id: "project".into(),
+                relative_path: "研究/manuscript.tex".into(),
+            },
+            operation_id: id.clone(),
+            expected_revision: base.revision.clone(),
+            text: proposal.text.clone(),
+        };
+        assert_eq!(
+            located.writing_capability(),
+            (bytes > LEGACY_DOCUMENT_BYTES).then_some(LARGE_DOCUMENTS)
+        );
+        round_trip(located);
         round_trip(Response::DocumentEditProposal {
             document_id: id.clone(),
             edit,

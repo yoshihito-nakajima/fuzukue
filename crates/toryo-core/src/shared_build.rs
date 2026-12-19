@@ -89,6 +89,12 @@ pub struct BuildReport {
     pub stderr: String,
 }
 
+pub(crate) struct TestedCopy<'a> {
+    _copy: build_copies::BuildCopy<'a>,
+    pub(crate) digest: [u8; 32],
+    pub(crate) execution: WorkspaceExecution,
+}
+
 impl Inner {
     pub(crate) fn windows_test_capabilities(
         &self,
@@ -122,7 +128,14 @@ impl Inner {
         if fs::create_dir(&output).is_err() {
             return RunOutcome::StartFailed;
         }
-        let (result, _) = self.run_with_cache(workspace, context, &output, false);
+        let (result, _) = self.run_with_cache(
+            workspace,
+            context,
+            &output,
+            false,
+            #[cfg(target_os = "macos")]
+            None,
+        );
         if matches!(result, RunOutcome::Unknown { .. }) {
             copy.keep();
         }
@@ -156,6 +169,7 @@ impl Inner {
         context: RunContext<'_>,
         output: &Path,
         configured_test: bool,
+        #[cfg(target_os = "macos")] worker_tests: Option<&mut macos::cargo_reuse::Session>,
     ) -> (RunOutcome, Option<Duration>) {
         let Ok(worker) = self.worker_cache(workspace) else {
             return (RunOutcome::StartFailed, None);
@@ -205,21 +219,28 @@ impl Inner {
             }
         }
         if configured_test {
+            #[cfg(target_os = "macos")]
+            if let Some(session) = worker_tests {
+                return session.run(
+                    &self.build_copies,
+                    self.runner.as_ref(),
+                    context,
+                    output,
+                    &target,
+                );
+            }
             self.runner.run_configured_test_timed(context, output, &target)
         } else {
             (self.runner.run_cached(context, output, &target), None)
         }
     }
 
-    pub(crate) fn test_tree(
+    pub(crate) fn test_execution(
         &self,
         entry: &JobEntry,
-        source: &Path,
-        logs: &Path,
         test: &TestSpec,
         stop: &StopToken,
-        allow_network: bool,
-    ) -> Result<(BuildReport, build_copies::BuildCopy<'_>), Error> {
+    ) -> Result<WorkspaceExecution, Error> {
         test.validate()?;
         let runtime = self.lock()?;
         let workspace = runtime.state.workspace(&entry.job.actor, &entry.job.ws)?;
@@ -231,7 +252,20 @@ impl Inner {
         {
             return Err(Error::WorkspaceClosed);
         }
-        drop(runtime);
+        Ok(execution)
+    }
+
+    pub(crate) fn test_tree(
+        &self,
+        entry: &JobEntry,
+        source: &Path,
+        logs: &Path,
+        test: &TestSpec,
+        stop: &StopToken,
+        allow_network: bool,
+        #[cfg(target_os = "macos")] worker_tests: Option<&mut macos::cargo_reuse::Session>,
+    ) -> Result<(BuildReport, Option<TestedCopy<'_>>), Error> {
+        let execution = self.test_execution(entry, test, stop)?;
         let started = now();
         let began = Instant::now();
         fs::create_dir_all(logs)?;
@@ -239,6 +273,36 @@ impl Inner {
             .prefix("test-")
             .tempdir_in(logs)?
             .keep();
+        let cmd = test.command();
+        let stdout = directory.join("stdout");
+        let stderr = directory.join("stderr");
+        let allow_network = allow_network && execution.policy.allow_network;
+        let save = |outcome: RunOutcome, queue_ms, source_copy_ms, elapsed: Option<Duration>| {
+            let report = BuildReport {
+                windows_test_runner: self.windows_test_capabilities(allow_network),
+                passed: outcome == RunOutcome::Exit(0),
+                outcome: format!("{outcome:?}"),
+                started,
+                finished: now(),
+                timing: Some(BuildTiming {
+                    timeout_ms: cmd.timeout,
+                    queue_ms,
+                    source_copy_ms,
+                    command_ms: elapsed.map(millis),
+                    total_ms: millis(began.elapsed()),
+                }),
+                stdout: preview(&stdout)?,
+                stderr: preview(&stderr)?,
+                log_directory: directory.clone(),
+            };
+            store::write_json(&directory.join("result.json"), &report)?;
+            Ok::<_, Error>(report)
+        };
+        if let Some(error) = self.runner.configured_test_start_error(&cmd.argv[0]) {
+            fs::write(&stderr, error)?;
+            return Ok((save(RunOutcome::StartFailed, 0, 0, None)?, None));
+        }
+
         let queued = Instant::now();
         let mut copy = self
             .build_copies
@@ -247,12 +311,8 @@ impl Inner {
         let admitted = Instant::now();
         let work = copy.path.join("work");
         copy_sources(source, Path::new(""), &work)?;
-        copy.record_source(&work)?;
+        let digest = copy.record_source(&work)?;
         let source_copy_ms = millis(admitted.elapsed());
-        let cmd = test.command();
-        let stdout = directory.join("stdout");
-        let stderr = directory.join("stderr");
-        let allow_network = allow_network && execution.policy.allow_network;
         let output = copy.path.join("output");
         fs::create_dir(&output)?;
         let (outcome, elapsed) = self.run_with_cache(
@@ -275,30 +335,15 @@ impl Inner {
             },
             &output,
             true,
+            #[cfg(target_os = "macos")]
+            worker_tests,
         );
-        let windows_test_runner = self.windows_test_capabilities(allow_network);
         if matches!(outcome, RunOutcome::Unknown { .. }) {
             copy.keep();
         }
-        let report = BuildReport {
-            windows_test_runner,
-            passed: outcome == RunOutcome::Exit(0),
-            outcome: format!("{outcome:?}"),
-            started,
-            finished: now(),
-            timing: Some(BuildTiming {
-                timeout_ms: cmd.timeout,
-                queue_ms: millis(admitted.duration_since(queued)),
-                source_copy_ms,
-                command_ms: elapsed.map(millis),
-                total_ms: millis(began.elapsed()),
-            }),
-            stdout: preview(&stdout)?,
-            stderr: preview(&stderr)?,
-            log_directory: directory.clone(),
-        };
-        store::write_json(&directory.join("result.json"), &report)?;
-        Ok((report, copy))
+        let queue_ms = millis(admitted.duration_since(queued));
+        let report = save(outcome, queue_ms, source_copy_ms, elapsed)?;
+        Ok((report, Some(TestedCopy { _copy: copy, digest, execution })))
     }
 }
 
@@ -339,5 +384,5 @@ fn preview(path: &Path) -> Result<String, Error> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod timeout_tests;
+#[cfg(all(test, unix))]
+pub(crate) mod timeout_tests;

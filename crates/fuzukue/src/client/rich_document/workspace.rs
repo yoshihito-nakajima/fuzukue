@@ -305,6 +305,7 @@ impl Viewer {
             remote.resume_manuscript = false;
             remote.file.locator = locator.clone();
             self.path = locator.relative_path.clone().into();
+            self.refresh_study();
             self.close_yumark(window, cx);
             self.rename_pending = false;
             let is_tex = self.is_tex();
@@ -554,6 +555,8 @@ impl Viewer {
     }
 
     pub(crate) fn release_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_document_modes(window, cx);
+        self.release_study_pdf(window, cx);
         self.forget_yumark_draft(cx);
         self.close_yumark(window, cx);
         self.release_reference(window, cx);
@@ -1127,7 +1130,7 @@ impl Viewer {
             w.reference_error.is_some()
                 || w.reference
                     .as_ref()
-                    .is_some_and(|v| v.read(cx).read_failed())
+                    .is_some_and(|v| v.read(cx).remote_read_failed())
         })
     }
 

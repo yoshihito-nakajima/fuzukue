@@ -314,7 +314,7 @@ impl NativePrompt {
             }
             _ => return Ok(None),
         };
-        super::send_input(server, route, local_job, job, &card, input, None).await?;
+        super::send_input(server, route, local_job, job, &card, input, None, None).await?;
         self.sent = true;
         Ok(None)
     }

@@ -281,6 +281,17 @@ fn catalogs_parse_and_match_code_and_each_other() {
             usage.strings.insert(key);
         }
     }
+    // SlideEditor::label builds the keys of these controls and messages.
+    for suffix in [
+        "arrow", "bold", "bottom", "cancel", "center", "copy", "crop", "delete", "draft",
+        "front", "highlight", "image", "ime", "ink", "layers", "leave", "left", "link", "math",
+        "middle", "missing", "name", "note", "open", "raw", "remove", "replace", "reset",
+        "rotate-arrow", "saved", "selection", "source", "title", "top", "warning",
+    ] {
+        let key = format!("slides-{suffix}");
+        usage.translation_keys.insert(key.clone());
+        usage.strings.insert(key);
+    }
     let missing: Vec<_> = usage
         .translation_keys
         .iter()
@@ -404,13 +415,18 @@ fn ui_source_has_no_new_japanese_literals() {
                 | "client/shot/editor/comments.rs" // Manuscript selections and IME input.
                 | "client/shot/editor/wrapped.rs" // Wrapped Japanese paragraphs.
                 | "client/shot/editor/math_audit.rs" // Synthetic edits.
-                | "client/shot/research.rs" // Sample questions and notes.
+                | "client/shot/editor/split_tex.rs" // Japanese chapter names and manuscript edits.
+                | "client/shot/editor/yumark.rs" // Japanese manuscript and bibliography fixtures.
+                | "client/shot/research.rs" // Synthetic questions, notes, Method and Writing fixtures.
                 | "client/shot/sources.rs" // Repeated multibyte TeX passage.
                 | "client/shot/chat_links.rs" // Japanese link and file samples.
                 | "client/shot/scenarios.rs" // Multilingual message bodies.
                 | "client/shot/chat_markdown.rs" // Japanese Markdown composer fixture.
                 | "client/shot/chat_diagrams.rs" // Japanese chat and inline diagram fixture.
                 | "client/shot/compaction.rs" // Japanese conversation, TODO and draft fixture.
+                | "client/shot/chat_followup.rs" // Synthetic Japanese steering and follow-up messages.
+                | "client/shot/literature.rs" // Synthetic corpus titles and paths.
+                | "client/literature/transport_tests.rs" // Unicode file path fixtures.
                 | "client/shot/followups.rs" // Japanese desk follow-up and activity fixture.
                 | "client/rich_document/shot.rs" // Japanese document fixture expectations.
                 | "shot/navigation_shortcuts_test.rs" // IME preedit test fixture.
@@ -439,6 +455,12 @@ fn ui_source_has_no_new_japanese_literals() {
                 | ("paper.rs", "主張" | "証明") // Source document headings.
                 | ("client/rich_document/citations/tests/editor.rs", "復習に適した間隔は、テストまでの期間によって変わる。") // Synthetic claim in the citation shot.
                 | ("client/shot/arrows.rs", "あ") // IME preedit fixture.
+                | ("client/shot/chat_links.rs", "[図 1.png](file://{path}/%E5%9B%B3%201.png)") // Multibyte filename fixture.
+                | ("client/shot/files.rs", "架空の観測記録  ·  Field notes") // Synthetic multilingual deck title.
+                | ("client/document_dock/native.rs", "庭園の朝を比べたい。" | "夜明けには霧が出て、昼には屋根が乾いていたよ。" | "昼の記録も見比べたい") // Synthetic chat.
+                | ("client/rich_document/study/document_modes/selection_context.rs", "a庭と霧") // UTF-8 selection fixture.
+                | ("client/files_tab/slide_editor/tests.rs", "教材/潮位 1.slides.json") // Multibyte path fixture.
+                | ("client/files_tab/slide_editor/evidence.rs", "実習問題 · Practice" | "書誌のみ。本文・図版は収録不可。" | "観測地点 {n} の水位は？ · What was the water level at station {n}?") // Synthetic lesson.
                 | ("client/shot/tabs.rs", "# Generated draft\n\n猫のメモ\n") // Multibyte edit fixture.
                 | ("thread_info.rs", "情報欄からの見直し依頼") // Planner input.
                 | ("math/glyphs.rs", "KaTeX フォントを登録できない: {error:#}") // Diagnostic log.

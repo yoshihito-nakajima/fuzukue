@@ -40,6 +40,7 @@ pub(super) enum Controls {
 pub(super) enum Place {
     Editor(EditorTab),
     Files(EntityId),
+    Reading(EntityId),
     Desk,
 }
 
@@ -78,6 +79,8 @@ impl Client {
             Some(Place::Desk)
         } else if let Some(id) = self.files_panes.active {
             Some(Place::Files(id))
+        } else if self.reading_active {
+            self.reading_tab.as_ref().map(|tab| Place::Reading(tab.entity_id()))
         } else {
             self.active_tab
                 .map(|i| Place::Editor(self.tabs[i].opening.clone()))
@@ -96,6 +99,7 @@ impl Client {
                 .tabs
                 .iter()
                 .any(|tab| tab.entity_id() == *id),
+            Place::Reading(id) => self.reading_tab.as_ref().is_some_and(|tab| tab.entity_id() == *id),
             Place::Desk => false,
         }
     }
@@ -122,6 +126,8 @@ impl Client {
                 self.activate_tab(index, window, cx);
             }
             Place::Files(id) => self.activate_files(*id, window, cx),
+            Place::Reading(_) if self.is_open_work_tab(place) => self.show_reading(window, cx),
+            Place::Reading(_) => {}
             Place::Desk => self.open_research(false, window, cx),
         }
     }
@@ -176,6 +182,9 @@ impl Client {
         if let Some(tab) = self.files_panes.main() {
             return Some(tab.read(cx).sidebar_title());
         }
+        if self.reading_active {
+            return Some(self.locale.text("literature-reading").to_owned());
+        }
         let tab = &self.tabs[self.active_tab?];
         Some(self.contextual_tab_label(tab, cx))
     }
@@ -226,6 +235,7 @@ impl Client {
                 .iter()
                 .find(|t| t.entity_id() == *id)
                 .map(|t| t.read(cx).sidebar_title()),
+            Some(Place::Reading(_)) => Some(self.locale.text("literature-reading").to_owned()),
             Some(Place::Desk) => Some(self.locale.text("research-title").to_owned()),
             None => None,
         };
@@ -324,7 +334,7 @@ impl Client {
     }
 
     pub(super) fn work_tab_count(&self) -> usize {
-        self.tabs.len() + self.files_panes.tabs.len()
+        self.tabs.len() + self.files_panes.tabs.len() + usize::from(self.reading_tab.is_some())
     }
 
     fn open_items(&self, cx: &Context<Self>) -> Vec<Item> {
@@ -375,6 +385,16 @@ impl Client {
                     self.tab_mark(tab, cx),
                 );
             }
+        }
+        if let Some(reading) = &self.reading_tab {
+            push(
+                Place::Reading(reading.entity_id()),
+                BOOK,
+                self.locale.text("literature-reading").to_owned(),
+                String::new(),
+                String::new(),
+                None,
+            );
         }
         for (tab, label) in self
             .files_panes
@@ -683,6 +703,7 @@ mod tests {
             Tab {
                 opening,
                 viewer: None,
+                literature: None,
                 activity: Default::default(),
                 last_activity: None,
                 memo: None,

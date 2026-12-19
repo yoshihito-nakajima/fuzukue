@@ -3,8 +3,8 @@
 use crate::settings::Toryo;
 use anyhow::{ensure, Context, Result};
 use fuzukue_server_protocol::negotiation::{
-    Hello, HelloAck, CITATION_LITERATURE, CITATION_LOCATIONS, CONFLICT_RESOLUTION, DURABLE_REPLAY, FILE_STREAM, INCOMPATIBLE_VERSION,
-    DIRECTORY_MODE, JOB_ORCHESTRATION, INTEGRATION_QUEUE, INTEGRATION_PREFLIGHT, INTEGRATION_RETRY, UPDATE_REQUIRED, SYNCTEX_NAVIGATION, CITATIONS,
+    Hello, HelloAck, SELECTION_STREAM, CITATION_LITERATURE, CITATION_LOCATIONS, CONFLICT_RESOLUTION, DURABLE_REPLAY, FILE_STREAM, INCOMPATIBLE_VERSION,
+    DIRECTORY_JOB, DIRECTORY_MODE, JOB_ORCHESTRATION, INTEGRATION_QUEUE, INTEGRATION_PREFLIGHT, INTEGRATION_RETRY, UPDATE_REQUIRED, SYNCTEX_NAVIGATION, CITATIONS,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -15,7 +15,11 @@ use tokio::{
     time::timeout,
 };
 
-const MAX_FRAME: u64 = fuzukue_server_protocol::DOCUMENT_FRAME_BYTES as u64;
+const MAX_REQUEST: u64 = fuzukue_server_protocol::DOCUMENT_FRAME_BYTES as u64;
+// Native event frames can be 4 MiB before the envelope and JSON escaping.
+// Match Toryo's status reader. A smaller bound would replay the same cursor
+// forever when a command with 1 MiB of output precedes a cancellation.
+const MAX_REPLY: u64 = 8 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(45);
 
 #[derive(Debug)]
@@ -93,20 +97,22 @@ impl Session {
         mut writer: impl AsyncWrite + Unpin + Send + 'static,
         child: Option<Child>,
         frame: &[u8],
-        required_capability: Option<&'static str>,
+        required_capabilities: &[&'static str],
     ) -> Result<Self> {
         let mut output = BufReader::new(Box::new(reader) as Box<dyn AsyncRead + Unpin + Send>);
-        let greeting = read(&mut output).await?;
+        let greeting = read(&mut output, MAX_REQUEST).await?;
         ensure!(
             greeting.kind == "authenticated",
             "Expected Toryo authentication greeting"
         );
         let mut durable_replay = false;
-        let mut capability_available = required_capability.is_none();
+        let mut missing = required_capabilities.first().copied();
         if let Some(peer) = greeting.hello {
             let offer = Hello::local(&[
                 DURABLE_REPLAY, JOB_ORCHESTRATION, INTEGRATION_QUEUE, INTEGRATION_PREFLIGHT, INTEGRATION_RETRY, CONFLICT_RESOLUTION,
-                FILE_STREAM, DIRECTORY_MODE, fuzukue_server_protocol::negotiation::PDF_BATCH,
+                fuzukue_server_protocol::negotiation::AGENT_START_DEADLINE,
+                toryo_core::local::TIMED_DIRECTORY_DEVELOPMENT,
+                FILE_STREAM, SELECTION_STREAM, DIRECTORY_MODE, DIRECTORY_JOB, fuzukue_server_protocol::negotiation::PDF_BATCH,
             ]).with_writing();
             let hello = toryo_core::local::Request::Hello {
                 offer: offer.clone(),
@@ -115,7 +121,7 @@ impl Session {
             hello.push(b'\n');
             writer.write_all(&hello).await?;
             writer.flush().await?;
-            let response = read(&mut output).await?;
+            let response = read(&mut output, MAX_REQUEST).await?;
             ensure!(
                 response.kind != INCOMPATIBLE_VERSION,
                 "{INCOMPATIBLE_VERSION}: {UPDATE_REQUIRED}"
@@ -126,9 +132,9 @@ impl Session {
                 "Invalid Toryo handshake"
             );
             durable_replay = ack.supports(DURABLE_REPLAY);
-            capability_available = required_capability.is_none_or(|capability| ack.supports(capability));
+            missing = required_capabilities.iter().copied().find(|capability| !ack.supports(capability));
         }
-        if let Some(capability) = required_capability.filter(|_| !capability_available) {
+        if let Some(capability) = missing {
             return Err(MissingCapability(capability).into());
         }
         writer.write_all(frame).await?;
@@ -143,7 +149,7 @@ impl Session {
     }
 
     pub async fn next(&mut self) -> Result<Reply> {
-        read(&mut self.output).await
+        read(&mut self.output, MAX_REPLY).await
     }
 
     pub(super) async fn next_file_chunk(&mut self) -> Result<fuzukue_server_protocol::FileChunk> {
@@ -161,7 +167,7 @@ impl Session {
     pub(crate) fn take_buffered_progress(&mut self, accept: impl FnOnce(&Value) -> bool) -> Option<Value> {
         let bytes = self.output.buffer();
         let len = bytes.iter().position(|&byte| byte == b'\n')? + 1;
-        if len as u64 > MAX_FRAME {
+        if len as u64 > MAX_REPLY {
             return None;
         }
         let reply: Reply = serde_json::from_slice(&bytes[..len]).ok()?;
@@ -205,9 +211,11 @@ impl Session {
     }
 }
 
-async fn read(output: &mut BufReader<impl AsyncRead + Unpin>) -> Result<Reply> {
+async fn read(output: &mut BufReader<impl AsyncRead + Unpin>, limit: u64) -> Result<Reply> {
     let mut frame = Vec::new();
-    output.take(MAX_FRAME).read_until(b'\n', &mut frame).await?;
+    output.take(limit).read_until(b'\n', &mut frame).await?;
+    ensure!(frame.len() < limit as usize || frame.ends_with(b"\n"),
+        "Toryo response exceeds the {} MiB frame limit", limit / (1024 * 1024));
     if !frame.ends_with(b"\n") {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -219,6 +227,11 @@ async fn read(output: &mut BufReader<impl AsyncRead + Unpin>) -> Result<Reply> {
         return Err(RemoteError(reply.value).into());
     }
     Ok(reply)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_SELECTION_HOST: std::cell::RefCell<Option<tokio::io::DuplexStream>>;
 }
 
 impl Toryo {
@@ -238,7 +251,10 @@ impl Toryo {
                 "include_directories":include_directories, "slots":slots,
             }),
             "workspace_slots_set",
-        ).await?;
+        ).await.with_context(|| {
+            let setting = if slots == 0 { "unlimited slots".to_owned() } else { format!("{slots} slots") };
+            format!("Toryo did not confirm {setting} for workspace scheduling")
+        })?;
         Ok(())
     }
 
@@ -246,12 +262,16 @@ impl Toryo {
         self.call("agent", call, reply).await
     }
 
+    pub(crate) async fn timed_directory_open(&self, call: Value) -> Result<Value> {
+        self.call("timed_directory_open", call, "workspace_info").await
+    }
+
     async fn call(&self, scope: &str, call: Value, reply: &str) -> Result<Value> {
         let start = std::time::Instant::now();
         // Snapshotting the selected folder can outlast a connection deadline.
         let copies_tree = matches!(
             call["op"].as_str(),
-            Some("observe_workspace" | "submit" | "develop")
+            Some("observe_workspace" | "submit" | "develop" | "observe_directory_job" | "submit_directory_job" | "develop_directory")
         );
         let mut session = timeout(DEADLINE, self.connect(scope, call))
             .await
@@ -262,7 +282,13 @@ impl Toryo {
             DEADLINE
         };
         let connected = start.elapsed();
-        let response = timeout(deadline, session.next())
+        // Only event/status traffic needs the larger native-event envelope.
+        let limit = if matches!(reply, "document_snapshot" | "document_write" | "document_range") {
+            MAX_REQUEST
+        } else {
+            MAX_REPLY
+        };
+        let response = timeout(deadline, read(&mut session.output, limit))
             .await
             .context("Timed out waiting for Toryo")?;
         if fuzukue_server_protocol::trace_ms() {
@@ -270,6 +296,14 @@ impl Toryo {
                 connected.as_secs_f64() * 1000., (start.elapsed() - connected).as_secs_f64() * 1000.);
         }
         response?.expect(reply)
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn selection_stream(&self, relative_path: &str, revision: &str) -> Result<Session> {
+        timeout(DEADLINE, self.connect("agent", json!({
+            "op":"read_selection_stream", "workspace":self.project_workspace,
+            "relative_path":relative_path, "revision":revision,
+        }))).await?
     }
 
     pub(super) async fn file_stream(&self, locator: &fuzukue_server_protocol::DocumentLocator, watch: bool) -> Result<Session> {
@@ -304,34 +338,53 @@ impl Toryo {
             from_file.trim_start_matches('\u{feff}').trim()
         };
         ensure!(!key.is_empty(), "The Toryo owner key file is empty");
-        let required_capability = match call["op"].as_str() {
-            Some("write_document") if call["text"].is_object() =>
-                Some(fuzukue_server_protocol::negotiation::LARGE_DOCUMENTS),
-            Some("open_directory") if call.get("mode").is_some() => Some(DIRECTORY_MODE),
-            Some("ordered_integration" | "observe_promotion") => Some(JOB_ORCHESTRATION),
-            Some("integration" | "integration_status" | "push") => Some(INTEGRATION_QUEUE),
-            Some("integration_preflight") => Some(INTEGRATION_PREFLIGHT),
-            Some("retry_integration") => Some(INTEGRATION_RETRY),
-            Some("prepare_conflict_resolution" | "reconcile_conflict_resolution") => Some(CONFLICT_RESOLUTION),
-            Some("read_pdf_batch") => Some(fuzukue_server_protocol::negotiation::PDF_BATCH),
-            Some("read_file_stream" | "watch_file_revision") => Some(FILE_STREAM),
-            Some("locate_pdf" | "locate_source_in_pdf") => Some(SYNCTEX_NAVIGATION),
-            Some("search_citations" | "check_citations") => Some(CITATIONS),
-            Some("list_citation_literature") => Some(CITATION_LITERATURE),
-            Some("list_citation_locations") => Some(CITATION_LOCATIONS),
-            _ => None,
+        use fuzukue_server_protocol::negotiation::AGENT_START_DEADLINE;
+        use toryo_core::local::TIMED_DIRECTORY_DEVELOPMENT;
+        let required_capabilities: &[&str] = match call["op"].as_str() {
+            Some("open_directory") if scope == "timed_directory_open" =>
+                &[DIRECTORY_JOB, AGENT_START_DEADLINE, TIMED_DIRECTORY_DEVELOPMENT,
+                    DIRECTORY_MODE, INTEGRATION_QUEUE, JOB_ORCHESTRATION],
+            Some("develop_directory") => &[DIRECTORY_JOB, AGENT_START_DEADLINE, TIMED_DIRECTORY_DEVELOPMENT],
+            Some("submit_directory_job") if !call["input"]["start_before_ms"].is_null() =>
+                &[DIRECTORY_JOB, AGENT_START_DEADLINE],
+            Some("submit" | "develop" | "reconcile_submission" | "reconcile_development")
+                if !call["input"]["start_before_ms"].is_null() => &[AGENT_START_DEADLINE],
+            Some("open_directory") if call.get("for_job").is_some() => &[DIRECTORY_JOB],
+            Some("write_document") if call["text"].is_object() => &[fuzukue_server_protocol::negotiation::LARGE_DOCUMENTS],
+            Some("open_directory") if call.get("mode").is_some() => &[DIRECTORY_MODE],
+            Some("observe_directory_job" | "submit_directory_job" | "start_directory_job") => &[DIRECTORY_JOB],
+            Some("ordered_integration" | "observe_promotion") => &[JOB_ORCHESTRATION],
+            Some("integration" | "integration_status" | "push") => &[INTEGRATION_QUEUE],
+            Some("integration_preflight") => &[INTEGRATION_PREFLIGHT],
+            Some("retry_integration") => &[INTEGRATION_RETRY],
+            Some("prepare_conflict_resolution" | "reconcile_conflict_resolution") => &[CONFLICT_RESOLUTION],
+            Some("read_selection_stream") => &[SELECTION_STREAM],
+            Some("read_pdf_batch") => &[fuzukue_server_protocol::negotiation::PDF_BATCH],
+            Some("read_file_stream" | "watch_file_revision") => &[FILE_STREAM],
+            Some("locate_pdf" | "locate_source_in_pdf") => &[SYNCTEX_NAVIGATION],
+            Some("search_citations" | "check_citations") => &[CITATIONS],
+            Some("list_citation_literature") => &[CITATION_LITERATURE],
+            Some("list_citation_locations") => &[CITATION_LOCATIONS],
+            _ => &[],
         };
         let request = match scope {
-            "agent" => json!({"op":"agent", "owner_key":key, "call":call}),
+            "agent" | "timed_directory_open" => json!({"op":"agent", "owner_key":key, "call":call}),
             _ => json!({"op":"owner_command", "owner_key":key, "command":call}),
         };
         let mut frame = serde_json::to_vec(&request)?;
         frame.push(b'\n');
         ensure!(
-            frame.len() as u64 <= MAX_FRAME,
+            frame.len() as u64 <= MAX_REQUEST,
             "Toryo request exceeds its 1 MiB frame limit"
         );
 
+        #[cfg(test)]
+        if required_capabilities == [SELECTION_STREAM] {
+            if let Ok(stream) = TEST_SELECTION_HOST.try_with(|slot| slot.borrow_mut().take()) {
+                let (reader, writer) = tokio::io::split(stream.context("Unexpected host read")?);
+                return Session::start(reader, writer, None, &frame, required_capabilities).await;
+            }
+        }
         if let Some(connection) = &self.connection {
             use fuzukue_server_protocol::EnvironmentConnection;
             return match connection {
@@ -343,7 +396,7 @@ impl Toryo {
                         &toryo_core::local::discover_pipe(std::path::Path::new(endpoint))?
                     ).await?;
                     let (reader, writer) = tokio::io::split(stream);
-                    Session::start(reader, writer, None, &frame, required_capability).await
+                    Session::start(reader, writer, None, &frame, required_capabilities).await
                 }
                 EnvironmentConnection::Wsl { distro, user, socket } => {
                     let mut command = Command::new("wsl.exe");
@@ -351,7 +404,7 @@ impl Toryo {
                         &self.bridge, "--bridge", socket]);
                     #[cfg(windows)]
                     command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-                    start_bridge(command, &frame, required_capability).await
+                    start_bridge(command, &frame, required_capabilities).await
                 }
                 EnvironmentConnection::Address { address, socket } => {
                     // SSH verifies the host and encrypts the owner authentication frame.
@@ -361,7 +414,7 @@ impl Toryo {
                         "--", address, &format!("toryo-server --bridge {socket}")]);
                     #[cfg(windows)]
                     command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-                    start_bridge(command, &frame, required_capability).await
+                    start_bridge(command, &frame, required_capabilities).await
                 }
             };
         }
@@ -371,7 +424,7 @@ impl Toryo {
             use toryo_core::local::{connect_pipe, discover_pipe};
             let path = discover_pipe(directory)?;
             let (reader, writer) = tokio::io::split(connect_pipe(&path).await?);
-            return Session::start(reader, writer, None, &frame, required_capability).await;
+            return Session::start(reader, writer, None, &frame, required_capabilities).await;
         }
 
         #[cfg(windows)]
@@ -392,11 +445,11 @@ impl Toryo {
         #[cfg(not(windows))]
         let mut command = Command::new(&self.bridge);
         command.args(["--bridge", &self.socket]);
-        start_bridge(command, &frame, required_capability).await
+        start_bridge(command, &frame, required_capabilities).await
     }
 }
 
-async fn start_bridge(mut command: Command, frame: &[u8], required_capability: Option<&'static str>) -> Result<Session> {
+async fn start_bridge(mut command: Command, frame: &[u8], required_capabilities: &[&'static str]) -> Result<Session> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -406,12 +459,31 @@ async fn start_bridge(mut command: Command, frame: &[u8], required_capability: O
         .context("Start the Toryo bridge")?;
     let output = child.stdout.take().expect("piped stdout");
     let input = child.stdin.take().expect("piped stdin");
-    Session::start(output, input, Some(child), frame, required_capability).await
+    Session::start(output, input, Some(child), frame, required_capabilities).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn large_command_output_does_not_hide_the_next_cancellation() -> Result<()> {
+        let progress = json!({"type":"agent_progress","value":{"cursor":943,"event":{
+            "type":"native","method":"item/completed","details":{"item":{
+                "type":"commandExecution","aggregatedOutput":"x\n".repeat(524288)
+            }}
+        }}});
+        let mut stream = Session::from_frames(format!("{progress}\n{}\n{}\n",
+            json!({"type":"agent_progress","value":{"cursor":944,"event":{"type":"state","state":"Cancelled"}}}),
+            json!({"type":"end"})).into_bytes());
+        assert_eq!(stream.next().await?.expect("agent_progress")?["cursor"], 943);
+        stream.acknowledge(943).await?;
+        assert_eq!(stream.next().await?.expect("agent_progress")?["event"]["state"], "Cancelled");
+        assert_eq!(stream.next().await?.kind, "end");
+        let mut oversized = Session::from_frames(vec![b' '; MAX_REPLY as usize + 1]);
+        assert!(oversized.next().await.err().unwrap().to_string().contains("8 MiB"));
+        Ok(())
+    }
 
     #[test]
     fn refused_input_includes_the_relative_path_and_kind() {
@@ -441,7 +513,7 @@ mod tests {
         });
         #[derive(Deserialize)]
         struct RequestHello { offer: Hello }
-        let mut session = Session::start(reader, writer, None, b"{}\n", None).await?;
+        let mut session = Session::start(reader, writer, None, b"{}\n", &[]).await?;
         peer.await??;
         assert_eq!(session.next().await?.kind, "agent_progress");
         session.acknowledge(1).await?;
@@ -460,7 +532,7 @@ mod tests {
             assert_eq!(peer.read_line(&mut request).await?, 0);
             Ok::<_, std::io::Error>(())
         });
-        let result = Session::start(input, output, None, b"{\"op\":\"push\"}\n", Some(INTEGRATION_QUEUE)).await;
+        let result = Session::start(input, output, None, b"{\"op\":\"push\"}\n", &[INTEGRATION_QUEUE]).await;
         assert!(matches!(result, Err(error) if error.is::<MissingCapability>()));
         timeout(Duration::from_secs(3), previous).await???;
         Ok(())
@@ -489,7 +561,7 @@ mod tests {
             output,
             None,
             b"{\"op\":\"status\",\"job\":\"fixture\"}\n",
-            None,
+            &[],
         )
         .await?;
         session.acknowledge(1).await?;

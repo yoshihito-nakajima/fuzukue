@@ -2,7 +2,7 @@
 //! change the teaching order, bind materials, and accept a section.
 use super::*;
 use crate::research::{sources, Client, Context};
-use fuzukue_server_protocol::{source_reference::SourceLocation, WorkRole};
+use fuzukue_server_protocol::{source_reference::versioned::SourceLocation, WorkRole};
 use serde_json::{json, Value};
 
 mod pdf;

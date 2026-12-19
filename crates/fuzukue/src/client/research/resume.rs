@@ -2,7 +2,7 @@
 //! Independent of the draft lock so reading in a second window can't invalidate a draft.
 use super::*;
 use chrono::{Local as Clock, NaiveDate};
-use fuzukue_server_protocol::source_reference::SourceReference;
+use fuzukue_server_protocol::source_reference::versioned::SourceReference;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

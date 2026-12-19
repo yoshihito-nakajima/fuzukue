@@ -34,7 +34,7 @@ pub(super) enum RightArea {
 
 const MIN_WIDTH: f32 = 220.;
 const MAX_WIDTH: f32 = 620.;
-const HANDLE_WIDTH: Pixels = px(16.);
+pub(super) const HANDLE_WIDTH: Pixels = px(16.);
 
 pub(super) struct PaneWidth {
     preferred: f32,
@@ -42,11 +42,12 @@ pub(super) struct PaneWidth {
 }
 
 impl PaneWidth {
-    pub(super) fn load() -> Self {
-        Self::load_from(&Self::path())
+    pub(super) fn dimensions(&self, available: Pixels) -> (Pixels, Pixels) {
+        let maximum = (available - px(240.)).max(available * 0.45).min(px(MAX_WIDTH));
+        (px(self.preferred).min(maximum), maximum)
     }
 
-    fn load_from(path: &Path) -> Self {
+    pub(super) fn load_from(path: &Path) -> Self {
         let preferred = std::fs::read(path).ok()
             .and_then(|bytes| serde_json::from_slice::<f32>(&bytes).ok())
             .filter(|width| width.is_finite())
@@ -316,6 +317,8 @@ impl Client {
                     .flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(text))))
             .child(self.progress_toggle(thread, cx))
             .child(touch_button("work-toggle").ghost()
+                .debug_selector(|| "work-toggle".into())
+                .capture_any_mouse_down(|_, window, _| window.prevent_default())
                 .selected(self.right_area == Some(RightArea::Progress))
                 .accessibility_label(todo.clone())
                 .child(div().text_sm().text_color(cx.theme().muted_foreground).child(todo))
@@ -357,7 +360,7 @@ impl Client {
                 }))
     }
 
-    fn right_pane_divider(&self, width: Pixels, maximum: Pixels, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn right_pane_divider(&self, width: Pixels, maximum: Pixels, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
         let capture = canvas(|_, _, _| (), move |_, (), window, _| {
             let moving = view.clone();
@@ -397,7 +400,8 @@ impl Client {
                 .bg(if self.right_pane.drag.is_some() { accent } else { cx.theme().border })
                 .group_hover("right-pane-divider", move |style| style.bg(accent)))
             .child(capture)
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                window.prevent_default();
                 this.right_pane.drag = Some((event.position.x, width));
                 cx.notify();
                 cx.stop_propagation();
@@ -508,6 +512,8 @@ impl Client {
     pub(super) fn close_right_area_button(&self, id: &'static str, cx: &Context<Self>) -> gpui_kit::component::button::Button {
         let label = self.locale.text("fuzukue-client-close");
         touch_button(id).ghost().icon(IconName::Close).accessibility_label(label).tooltip(label)
+            .debug_selector(|| id.into())
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
             .on_click(cx.listener(|this, _, _, cx| this.select_right_area(None, cx)))
     }
 

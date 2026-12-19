@@ -49,7 +49,7 @@ impl Store {
             };
             tx.execute("INSERT INTO research_questions VALUES (?1, ?2, 1, ?3)",
                 params![thread, id, serde_json::to_string(&content)?])?;
-            let admission = admit_message(tx, thread, id, &step.instruction, &[], Some((id, 1)))?;
+            let admission = admit_message(tx, thread, id, &step.instruction, &[], false, None, None, Some((id, 1)))?;
             let Admission::New(origin) = admission else { bail!("Request ID collision") };
             jobs::delegate_tx(tx, thread, &dest.workspace, &spec, dest.limit, true, Some(dest.selection.model.clone()))?;
             tx.execute("UPDATE turns SET finished=1 WHERE thread_id=?1 AND cursor=?2", params![thread, origin as i64])?;
@@ -62,7 +62,7 @@ impl Store {
     // A stop may race a lost dispatch receipt. Keep a tombstone even if
     // cancellation arrived first. Never cancel another turn in the chat.
     pub(crate) fn cancel_step(&self, thread: &str, id: &str) -> Result<u64> {
-        self.write(|tx| {
+        let (cursor, wake) = self.write(|tx| {
             tx.execute("INSERT OR IGNORE INTO research_plan_stops VALUES (?1, ?2)", params![thread, id])?;
             let job = tx.query_row(
                 "SELECT j.id,j.origin,j.outcome IS NULL FROM worker_jobs j JOIN turns t
@@ -70,11 +70,15 @@ impl Store {
                  WHERE j.thread_id=?1 AND t.request_id=?2 AND json_type(j.spec,'$.proposal')='object'",
                 params![thread,id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,bool>(2)?)),
             ).optional()?;
-            let Some((job, cursor, active)) = job else { return Ok(0) };
+            let Some((job, cursor, active)) = job else { return Ok((0, None)) };
             if active {
                 jobs::cancel_tx(tx, thread, &job)?;
             }
-            Ok(cursor as u64)
-        })
+            Ok((cursor as u64, active.then_some(job)))
+        })?;
+        if let Some(job) = wake {
+            let _ = self.3.send(job);
+        }
+        Ok(cursor)
     }
 }

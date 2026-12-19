@@ -250,12 +250,12 @@ fn compare_full(view: &SudaRe, width: Pixels, window: &Window) -> Rc<DocumentLay
                 (
                     Content::Text {
                         line: a,
-                        generated: ag,
+                        atomic: ag,
                         source: asrc,
                     },
                     Content::Text {
                         line: b,
-                        generated: bg,
+                        atomic: bg,
                         source: bsrc,
                     },
                 ) => {

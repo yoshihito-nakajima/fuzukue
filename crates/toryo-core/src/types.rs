@@ -54,6 +54,7 @@ pub struct Workspace {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RunSettings {
+    /// The fixed job limit. An owner enabling on-demand scheduling retains this value.
     pub slots: NonZeroU32,
     #[serde(with = "crate::paths::many")]
     pub allowed_ignored_inputs: Vec<PathBuf>,
@@ -205,6 +206,15 @@ pub struct ExecutionPolicy {
     pub controls: Vec<ControlReport>,
     /// A prerequisite that prevents launch even with approval.
     pub unavailable: Option<String>,
+}
+
+/// A local server's decision for one directory job. Never a workspace approval.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DirectoryJobPolicy {
+    pub request: RequestId,
+    pub path: String,
+    pub root: String,
+    pub policy: ExecutionPolicy,
 }
 
 /// The current launch policy and whether this workspace has approved it.

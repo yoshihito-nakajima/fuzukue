@@ -6,6 +6,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, mpsc};
+#[cfg(target_os = "macos")]
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
@@ -69,6 +74,25 @@ pub(crate) struct BuildCopies {
     admissions: Mutex<Admissions>,
     ready: Condvar,
     reap: mpsc::SyncSender<()>,
+    #[cfg(target_os = "macos")]
+    seeds: Arc<AtomicUsize>,
+}
+
+/// A disposable, server-private directory. No build slot or maintenance
+/// lease stays occupied while the worker is editing between calls.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub(crate) struct SeedDirectory {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) budget: u64,
+    count: Arc<AtomicUsize>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SeedDirectory {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl BuildCopies {
@@ -134,6 +158,39 @@ impl BuildCopies {
             admissions: Mutex::new(Admissions::default()),
             ready: Condvar::new(),
             reap,
+            #[cfg(target_os = "macos")]
+            seeds: Arc::default(),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn seed_capacity(&self) -> usize {
+        let free = available_space(&self.root).unwrap_or(0);
+        self.settings
+            .output_dirs(free)
+            .saturating_sub(self.settings.parallelism(free))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn reserve_seed(&self) -> Option<SeedDirectory> {
+        let capacity = self.seed_capacity();
+        if capacity == 0 {
+            return None;
+        }
+        // Startup already retires these directories after an interrupted run.
+        let dir = tempfile::Builder::new()
+            .prefix(".retiring-")
+            .tempdir_in(&self.root)
+            .ok()?;
+        self.seeds
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used < capacity).then_some(used + 1)
+            })
+            .ok()?;
+        Some(SeedDirectory {
+            dir,
+            budget: self.settings.estimated_output_bytes,
+            count: self.seeds.clone(),
         })
     }
 
@@ -292,12 +349,13 @@ pub(crate) struct BuildCopy<'a> {
 }
 
 impl BuildCopy<'_> {
-    pub(crate) fn record_source(&self, work: &Path) -> Result<(), crate::Error> {
+    pub(crate) fn record_source(&self, work: &Path) -> Result<[u8; 32], crate::Error> {
         let baseline = Baseline {
             digest: source_digest(work)?,
             slot: self.slot,
         };
-        store::write_json(&self.path.join("baseline.json"), &baseline)
+        store::write_json(&self.path.join("baseline.json"), &baseline)?;
+        Ok(baseline.digest)
     }
 
     pub(crate) fn keep(&mut self) {
@@ -407,12 +465,24 @@ pub(crate) fn test_source_key(output: &Path, work: &Path) -> io::Result<String> 
 }
 
 fn source_digest(path: &Path) -> io::Result<[u8; 32]> {
-    fn visit(path: &Path, digest: &mut Sha256) -> io::Result<()> {
+    tree_digest(path, None)
+}
+
+/// Compare a live worker tree against the private copy's pre-launch baseline.
+/// Reject links, special entries and files that changed while being hashed.
+pub(crate) fn worker_digest(path: &Path) -> io::Result<[u8; 32]> {
+    tree_digest(path, Some(path))
+}
+
+fn tree_digest(path: &Path, worker: Option<&Path>) -> io::Result<[u8; 32]> {
+    fn visit(path: &Path, digest: &mut Sha256, worker: Option<&Path>) -> io::Result<()> {
         let mut entries = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
         entries.sort_unstable_by_key(|entry| entry.file_name());
         for entry in entries {
             let name = entry.file_name();
-            if generated(Path::new(&name)) {
+            if generated(Path::new(&name))
+                || worker.is_some() && !crate::paths::relative(Path::new(&name))
+            {
                 continue;
             }
             let kind = entry.file_type()?;
@@ -426,14 +496,28 @@ fn source_digest(path: &Path) -> io::Result<[u8; 32]> {
             }
             if kind.is_dir() {
                 digest.update(b"D");
-                visit(&entry.path(), digest)?;
+                visit(&entry.path(), digest, worker)?;
                 digest.update(b"E");
             } else if kind.is_file() {
                 digest.update(b"F");
-                let (size, hash) = crate::git::hash_file(&mut File::open(entry.path())?)?;
+                let (size, hash) = if let Some(root) = worker {
+                    let path = entry.path();
+                    let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+                    let mut file = crate::git::open_regular(root, relative)
+                        .map_err(io::Error::other)?
+                        .ok_or(io::ErrorKind::NotFound)?;
+                    let stamp = crate::git::FileStamp::of(entry.metadata()?);
+                    let result = crate::git::hash_file(&mut file)?;
+                    if crate::git::FileStamp::of(file.metadata()?) != stamp {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    result
+                } else {
+                    crate::git::hash_file(&mut File::open(entry.path())?)?
+                };
                 digest.update(size.to_le_bytes());
                 digest.update(hash);
-            } else if kind.is_symlink() {
+            } else if kind.is_symlink() && worker.is_none() {
                 let target = fs::read_link(entry.path())?;
                 let bytes = target.as_os_str().as_encoded_bytes();
                 digest.update(b"L");
@@ -452,7 +536,7 @@ fn source_digest(path: &Path) -> io::Result<[u8; 32]> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut digest = Sha256::new();
-    visit(path, &mut digest)?;
+    visit(path, &mut digest, worker)?;
     Ok(digest.finalize().into())
 }
 

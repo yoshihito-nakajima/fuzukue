@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use fuzukue_cards::latex_book::scan;
-use fuzukue_server_protocol::{DocumentLocator, DocumentSnapshot, source_reference::{SourceLocation, SourceReference}};
+use fuzukue_server_protocol::{DocumentLocator, DocumentSnapshot, source_reference::versioned::{SourceLocation, SourceReference}};
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use sudare_gpui::{Affinity, EditAction, SourceEdit, SourceRange, SudaRe, SudaReOptions, Theme};
 
@@ -1455,6 +1455,31 @@ Second}
         assert!(map.owner(SourceRange::new(start, end), TYPE).is_none());
         let synthetic = replacement(&display, r"\section*{", "");
         assert!(map.owner(synthetic.range, TYPE).is_none());
+    }
+
+    #[test]
+    fn title_after_abstract_and_nested_display_keep_their_file_owners() {
+        let mut root = String::from(concat!(
+            r"\title[Short]{Full title}\begin{document}\begin{abstract}Before\end{abstract}",
+            "\n\\maketitle\n\\input{first}\\end{document}"
+        ));
+        let mut leaf = String::from(r"\begin{proof}\begin{equation}a=b\end{equation}\end{proof}");
+        let (mut display, mut map) =
+            assemble(&root, &[("first", r"\include{second}"), ("second", &leaf)]);
+        assert!(display.contains("\\section*{Full title}\n\\begin{abstract}Before\\end{abstract}"));
+        for (needle, value, id) in
+            [("Before", "概要", None), ("Full title", "題", None), ("a=b", "a=c", Some("second"))]
+        {
+            let edit = replacement(&display, needle, value);
+            let index = map.owner(edit.range, TYPE).unwrap();
+            assert_eq!(map.segments[index].origin.as_deref(), id);
+            let source = if id.is_some() { &mut leaf } else { &mut root };
+            map.replace(&display, &edit, TYPE, index, source).unwrap();
+            edit.apply_to(&mut display).unwrap();
+        }
+        assert!(root.contains(r"\title[Short]{題}"));
+        assert!(root.contains("\\begin{abstract}概要\\end{abstract}\n\\maketitle"));
+        assert!(leaf.contains(r"\begin{equation}a=c\end{equation}"));
     }
 
     #[test]

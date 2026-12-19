@@ -210,7 +210,7 @@ impl Client {
     }
 
     pub(super) fn pending_client_edits(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.research.writing() || self.research.unsaved()
+        self.files_panes.slide_draft(cx) || self.research.writing() || self.research.unsaved()
             || self.tab_busy || self.close_request.is_some() || self.list_error.is_some()
             || self.activating.is_some() || !self.pending_created_tabs.is_empty() || !self.pending_papers.is_empty()
             || self.edit_reviews.values().any(|review| review.busy)
@@ -218,7 +218,7 @@ impl Client {
             || self.tabs.iter().any(|tab| self.tab_has_draft(tab, cx))
             || self.drafts.values().any(|draft| {
                 draft.post.is_some() || draft.action_pending || draft.picking_attachments
-                    || draft.followup_edit.is_some() || !draft.attachments.pending.is_empty() || !draft.input.read(cx).value().is_empty()
+                    || draft.selection.is_some() || draft.followup_edit.is_some() || !draft.attachments.pending.is_empty() || !draft.input.read(cx).value().is_empty()
                     || super::composing(&draft.input, window, cx)
             })
             || self.document_commands.values().any(|command| command.sending

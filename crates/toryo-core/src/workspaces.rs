@@ -2,6 +2,7 @@ use crate::git;
 use crate::paths::relative;
 use crate::store::{Operation, WorkspaceEntry};
 use crate::*;
+use std::num::NonZeroU32;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::path::Path;
 
@@ -53,16 +54,6 @@ impl ToryoCore {
             settings,
             state: WorkspaceState::Closed,
         };
-        let slots = (0..workspace.settings.slots.get())
-            .map(|_| Slot {
-                reference: SlotRef {
-                    id: SlotId(state.allocate("slot")),
-                    generation: 0,
-                },
-                ws: workspace.id.clone(),
-                state: SlotState::Idle,
-            })
-            .collect();
         state.workspaces.insert(
             workspace.id.clone(),
             WorkspaceEntry {
@@ -72,10 +63,13 @@ impl ToryoCore {
                 per_request: false,
                 opened_with: None,
                 approvals: Vec::new(),
+                review_required: false,
                 pending_interruptions: Vec::new(),
-                slots,
+                unlimited_slots: false,
+                slots: Vec::new(),
             },
         );
+        state.resize_slots(&workspace.id);
         let receipt = state.accept(
             actor,
             request,
@@ -94,12 +88,12 @@ impl ToryoCore {
     pub fn open_directory(
         &self, actor: &ActorId, path: &Path, allow_network: bool, approval_workspace: Option<&WorkspaceId>,
     ) -> Result<Workspace, Error> {
-        self.open_directory_for_mode(actor, path, allow_network, approval_workspace, None)
+        self.open_directory_for_mode(actor, path, allow_network, approval_workspace, None, false)
     }
 
     pub(crate) fn open_directory_for_mode(
         &self, actor: &ActorId, path: &Path, allow_network: bool,
-        approval_workspace: Option<&WorkspaceId>, mode: Option<Mode>,
+        approval_workspace: Option<&WorkspaceId>, mode: Option<Mode>, for_job: bool,
     ) -> Result<Workspace, Error> {
         let (root, identity) = git::identify_directory(path)?;
         if [&root, &identity.common].into_iter().any(|path| path.starts_with(&self.inner.store.root)) {
@@ -117,7 +111,12 @@ impl ToryoCore {
                 && (entry.per_request || entry.workspace.state == WorkspaceState::Open));
         if let Some(entry) = candidates().find(|entry| mode.is_none_or(|mode| {
             self.inner.workspace_execution(entry, mode).allows()
-        })).or_else(|| candidates().find(|entry| entry.workspace.state == WorkspaceState::Closed)) {
+        })).or_else(|| candidates().find(|entry| {
+            entry.workspace.state == WorkspaceState::Closed
+                || for_job && entry.per_request && !entry.review_required && entry.approvals.is_empty()
+                    && entry.workspace.state == WorkspaceState::Open
+                    && mode.is_some_and(|mode| self.inner.workspace_execution(entry, mode).policy.supports_directory_job())
+        })) {
             self.validate_directory(entry, mode)?;
             if entry.workspace.state == WorkspaceState::Open {
                 return Ok(entry.workspace.clone());
@@ -126,8 +125,11 @@ impl ToryoCore {
             drop(runtime);
             return self.reopen_directory(actor, &id);
         }
-        let mut settings = runtime.state.workspaces.values().find(matching)
-            .map(|entry| entry.workspace.settings.clone()).unwrap_or_default();
+        let (mut settings, unlimited_slots) = runtime.state.workspaces.values().find(matching)
+            .map(|entry| (entry.workspace.settings.clone(), entry.unlimited_slots))
+            .unwrap_or_default();
+        let review_required = runtime.state.workspaces.values().filter(matching)
+            .any(|entry| entry.review_required || !entry.per_request);
         settings.allow_network = allow_network;
         if let Ok(relative) = self.inner.store.root.strip_prefix(&root) {
             settings.excluded_inputs.push(relative.into());
@@ -140,15 +142,11 @@ impl ToryoCore {
             settings,
             state: WorkspaceState::Closed,
         };
-        let slots = (0..workspace.settings.slots.get()).map(|_| Slot {
-            reference: SlotRef { id: SlotId(state.allocate("slot")), generation: 0 },
-            ws: workspace.id.clone(),
-            state: SlotState::Idle,
-        }).collect();
         let mut entry = WorkspaceEntry {
             workspace: workspace.clone(), owner: actor.clone(), identity, per_request: true,
             opened_with: None,
-            approvals: Vec::new(), pending_interruptions: Vec::new(), slots,
+            approvals: Vec::new(), review_required,
+            pending_interruptions: Vec::new(), unlimited_slots, slots: Vec::new(),
         };
         if let Some(id) = approval_workspace {
             let approved = runtime.state.workspace(actor, id)?;
@@ -173,6 +171,7 @@ impl ToryoCore {
         // Only the owner can review this exact pinned, still-closed workspace.
         // A retry of the original request finds the same ID.
         state.workspaces.insert(workspace.id.clone(), entry);
+        state.resize_slots(&workspace.id);
         self.inner.commit(&mut runtime, state)?;
         validation?;
         drop(runtime);
@@ -180,14 +179,44 @@ impl ToryoCore {
     }
 
     pub(crate) fn reopen_directory(&self, actor: &ActorId, id: &WorkspaceId) -> Result<Workspace, Error> {
+        self.open_job_directory(actor, id, None)
+    }
+
+    pub(crate) fn open_job_directory(
+        &self, actor: &ActorId, id: &WorkspaceId, directory: Option<&DirectoryJobPolicy>,
+    ) -> Result<Workspace, Error> {
         let request = RequestId(format!("open-directory:{:032x}", rand::random::<u128>()));
-        self.open_workspace(actor, &request, id)?;
+        self.transition(actor, &request, id, WorkspaceState::Open, directory)?;
         let workspace = self.get_workspace(actor, id)?;
         match workspace.state {
             WorkspaceState::Open => Ok(workspace),
             WorkspaceState::RecoveryRequired => Err(Error::RecoveryRequired),
             _ => Err(Error::Unavailable),
         }
+    }
+
+    /// Resolve an existing offline checkout for interactive Dev setup.
+    /// A path can be reused after replacing a checkout or remounting a disk.
+    /// Never carry a grant across identities or alter any saved job records.
+    pub fn offline_checkout_for_setup(
+        &self,
+        actor: &ActorId,
+        checkout: &Path,
+        previous: Option<&str>,
+    ) -> Result<Option<Workspace>, Error> {
+        let (root, identity) = git::identify(checkout)?;
+        let runtime = self.inner.lock()?;
+        let matches = runtime.state.workspaces.values().filter(|entry| {
+            let project = &entry.workspace;
+            &entry.owner == actor
+                && project.root == root
+                && entry.identity == identity
+                && !project.settings.allow_network
+                && !project.settings.allow_local_connections
+        });
+        Ok(matches
+            .min_by_key(|entry| previous != Some(entry.workspace.id.0.as_str()))
+            .map(|entry| entry.workspace.clone()))
     }
 
     /// Look up a workspace owned by the actor.
@@ -241,9 +270,9 @@ impl ToryoCore {
         &self,
         actor: &ActorId,
         workspace: &WorkspaceId,
-        slots: std::num::NonZeroU32,
+        slots: NonZeroU32,
     ) -> Result<(), Error> {
-        self.resize_workspaces(actor, Some(workspace), false, slots)
+        self.resize_workspaces(actor, Some(workspace), false, Some(slots))
     }
 
     pub(crate) fn resize_workspaces(
@@ -251,7 +280,7 @@ impl ToryoCore {
         actor: &ActorId,
         workspace: Option<&WorkspaceId>,
         include_directories: bool,
-        slots: std::num::NonZeroU32,
+        limit: Option<NonZeroU32>,
     ) -> Result<(), Error> {
         let mut runtime = self.inner.lock()?;
         if let Some(id) = workspace {
@@ -260,7 +289,7 @@ impl ToryoCore {
         let changed: Vec<_> = runtime.state.workspaces.values()
             .filter(|entry| &entry.owner == actor
                 && (workspace == Some(&entry.workspace.id) || (include_directories && entry.per_request))
-                && entry.workspace.settings.slots != slots)
+                && entry.slot_limit() != limit)
             .map(|entry| entry.workspace.id.clone())
             .collect();
         if changed.is_empty() {
@@ -269,23 +298,21 @@ impl ToryoCore {
 
         let mut state = runtime.state.clone();
         for id in changed {
-            let missing = (slots.get() as usize).saturating_sub(state.workspaces[&id].slots.len());
-            let added: Vec<_> = (0..missing).map(|_| Slot {
-                reference: SlotRef { id: SlotId(state.allocate("slot")), generation: 0 },
-                ws: id.clone(),
-                state: SlotState::Idle,
-            }).collect();
             let entry = state.workspaces.get_mut(&id).expect("workspace exists");
-            entry.workspace.settings.slots = slots;
-            entry.slots.extend(added);
-            entry.retire_idle_slots();
+            entry.unlimited_slots = limit.is_none();
+            if let Some(slots) = limit {
+                entry.workspace.settings.slots = slots;
+            }
+            state.resize_slots(&id);
         }
         self.inner.commit(&mut runtime, state)?;
         self.inner.schedule_dispatch();
         Ok(())
     }
 
-    /// Look up the current slot generations for a workspace.
+    /// Look up the currently addressable slot generations. On-demand workspaces
+    /// keep one slot for explicit placement. Fixed limits above 1024 provision
+    /// the remaining slots as jobs need them.
     pub fn list_slots(&self, actor: &ActorId, workspace: &WorkspaceId) -> Result<Vec<Slot>, Error> {
         let runtime = self.inner.lock()?;
         Ok(runtime.state.workspace(actor, workspace)?.slots.clone())
@@ -320,6 +347,7 @@ impl ToryoCore {
         if entry.workspace.settings.allow_network != allow_network {
             entry.workspace.settings.allow_network = allow_network;
             entry.approvals.clear();
+            entry.review_required = true;
         }
         let accepted = Accepted::SetWorkspaceNetworkAccess(entry.workspace.clone());
         let receipt = state.accept(
@@ -404,7 +432,7 @@ impl ToryoCore {
         request: &RequestId,
         workspace: &WorkspaceId,
     ) -> Result<Receipt<Workspace>, Error> {
-        self.transition(actor, request, workspace, WorkspaceState::Open)
+        self.transition(actor, request, workspace, WorkspaceState::Open, None)
     }
 
     /// Stop active jobs and close the workspace. Queued jobs are held for a later open.
@@ -414,7 +442,7 @@ impl ToryoCore {
         request: &RequestId,
         workspace: &WorkspaceId,
     ) -> Result<Receipt<Workspace>, Error> {
-        self.transition(actor, request, workspace, WorkspaceState::Closed)
+        self.transition(actor, request, workspace, WorkspaceState::Closed, None)
     }
 
     fn transition(
@@ -423,6 +451,7 @@ impl ToryoCore {
         request: &RequestId,
         id: &WorkspaceId,
         target: WorkspaceState,
+        directory: Option<&DirectoryJobPolicy>,
     ) -> Result<Receipt<Workspace>, Error> {
         let opening = target == WorkspaceState::Open;
         let operation = if opening {
@@ -458,8 +487,12 @@ impl ToryoCore {
             WorkspaceState::Open | WorkspaceState::Closed => true,
             _ => return Err(Error::WorkspaceBusy),
         };
+        let validate_open = |entry: &WorkspaceEntry| match directory {
+            Some(scope) => self.inner.validate_directory_job(entry, Mode::Writable, scope),
+            None => self.validate_directory(entry, None),
+        };
         if start && opening {
-            self.validate_open(entry)?;
+            validate_open(entry)?;
         }
 
         let opening_entry = opening.then(|| entry.clone());
@@ -534,7 +567,7 @@ impl ToryoCore {
             self.inner.backend.close(&workspace)
         };
         let validation = if opening && backend_result.is_ok() {
-            self.validate_open(opening_entry.as_ref().expect("opening workspace"))
+            validate_open(opening_entry.as_ref().expect("opening workspace"))
         } else {
             Ok(())
         };
@@ -582,10 +615,6 @@ impl ToryoCore {
         Ok(receipt.workspace())
     }
 
-    fn validate_open(&self, entry: &WorkspaceEntry) -> Result<(), Error> {
-        self.validate_directory(entry, None)
-    }
-
     fn validate_directory(&self, entry: &WorkspaceEntry, requested: Option<Mode>) -> Result<(), Error> {
         let workspace = &entry.workspace;
         let identity = &entry.identity;
@@ -626,6 +655,15 @@ impl ToryoCore {
         }
         let mut state = runtime.state.clone();
         state.workspaces.get_mut(id).expect("workspace exists").approvals.clear();
+        // A manual review can have a second workspace while an automatic
+        // job uses the first. Neither may bypass this revocation next time.
+        for other in state.workspaces.values_mut() {
+            if &other.owner == actor && other.workspace.root == entry.workspace.root
+                && other.identity == entry.identity
+            {
+                other.review_required = true;
+            }
+        }
         self.inner.commit(&mut runtime, state)
     }
 

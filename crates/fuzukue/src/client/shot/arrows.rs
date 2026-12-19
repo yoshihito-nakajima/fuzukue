@@ -29,7 +29,8 @@ impl Runner {
                     client_request_id: format!("line-{index}"),
                     text: format!("Observation {index} — compare the latest reading."),
                     attachments: Vec::new(),
-                    regenerates: None,
+                    selection: None, regenerates: None,
+                    steering: None,
                 },
             }).collect();
             // Measure all rows so changing estimates cannot shift the pixel origin.

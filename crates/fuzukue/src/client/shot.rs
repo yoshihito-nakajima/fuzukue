@@ -1,6 +1,7 @@
 mod arrows;
 mod scenarios;
 mod chat_diagrams;
+mod chat_followup;
 mod chat_links;
 mod chat_markdown;
 mod compaction;
@@ -20,6 +21,7 @@ mod workspace_entry;
 pub(super) use workspace_entry::entry_variants;
 mod github;
 mod history_profile;
+mod literature;
 mod restart;
 mod sidebar_resize;
 mod tabs;
@@ -34,7 +36,8 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context as _, Result};
-use fuzukue_server_protocol::{EventBody, Request, Response};
+use fuzukue_i18n::Locale;
+use fuzukue_server_protocol::{Event, EventBody, Request, Response};
 use gpui_kit::{
     px, AnyWindowHandle, AppContext as _, AsyncApp, Context, Entity, EntityInputHandler as _, Focusable as _,
     Keystroke, MouseDownEvent, MouseUpEvent, OperatingSystem, PlatformInput, Window,
@@ -42,7 +45,7 @@ use gpui_kit::{
 };
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 
-use super::{composing, unexpected, window_options, wire, Client, Role};
+use super::{chat_settings::FastMode, composing, unexpected, window_options, wire, Client, Role};
 
 pub(super) use history_profile::profile_legacy_history;
 pub(super) use sidebar_resize::SidebarResizeLinks;
@@ -99,8 +102,12 @@ pub(super) fn run(
                     actions: Default::default(),
                     output,
                 };
-                let result = if let Ok(suite) = std::env::var("FUZUKUE_SHOT_SCENARIO") {
+                let result = if std::env::var_os("FUZUKUE_SHOT_METHOD_RESEARCH").is_some() {
+                    runner.verify_method_research(cx).await
+                } else if let Ok(suite) = std::env::var("FUZUKUE_SHOT_SCENARIO") {
                     runner.verify_scenario(&suite, address, cx).await
+                } else if std::env::var_os("FUZUKUE_SHOT_JOB_LIMITS").is_some() {
+                    runner.verify_job_limits(address, cx).await
                 } else if std::env::var_os("FUZUKUE_SHOT_TAB_PROFILE").is_some() {
                     runner.profile_tab_switches(cx).await
                 } else if std::env::var_os("FUZUKUE_SHOT_HISTORY_PROFILE").is_some() {
@@ -131,12 +138,16 @@ pub(super) fn run(
                     runner.verify_chat_markdown(cx).await
                 } else if std::env::var_os("FUZUKUE_SHOT_CHAT_DIAGRAMS").is_some() {
                     runner.verify_chat_diagrams(cx).await
+                } else if std::env::var_os("FUZUKUE_SHOT_CHAT_FOLLOWUP").is_some() {
+                    runner.verify_chat_followup(address, cx).await
                 } else if std::env::var("FUZUKUE_SHOT_CHAT_LINKS").as_deref() == Ok("1") {
                     runner.verify_chat_links(cx).await
                 } else if std::env::var("FUZUKUE_SHOT_WORKSPACE_ENTRY").as_deref() == Ok("1") {
                     runner.verify_workspace_entry(cx).await
                 } else if std::env::var("FUZUKUE_SHOT_FOLDER_ACTIONS").as_deref() == Ok("1") {
                     runner.verify_folder_actions(cx).await
+                } else if std::env::var("FUZUKUE_SHOT_LITERATURE").as_deref() == Ok("1") {
+                    runner.verify_literature(cx).await
                 } else if let Ok(stage) = std::env::var("FUZUKUE_SHOT_DESKTOP") {
                     runner.verify_desktop(&stage, cx).await
                 } else if std::env::var("FUZUKUE_SHOT_FILES").as_deref() == Ok("1") {
@@ -188,6 +199,102 @@ struct Runner {
 }
 
 impl Runner {
+    async fn verify_job_limits(&self, address: SocketAddr, cx: &mut AsyncApp) -> Result<()> {
+        use fuzukue_server_protocol::ChatDefaults;
+
+        let defaults = || async {
+            match wire::command(address, &Request::GetChatDefaults).await? {
+                Response::ChatDefaults { settings } => Ok(settings),
+                response => Err(unexpected(response)),
+            }
+        };
+        let original = defaults().await?;
+        self.wait(cx, "initial tabs", |view| !view.tab_busy && !view.fetching)
+            .await?;
+        self.click(cx, "title-settings")?;
+        self.wait_visible(cx, "active-job-limit").await?;
+        self.scroll_settings_to(
+            cx,
+            &[
+                "default-permission-mode",
+                "active-job-limit",
+                "workspace-slots",
+            ],
+        )?;
+        self.capture(cx, "job-limits-fixed.png")?;
+
+        let changes = [
+            (
+                "active-job-limit",
+                "unlimited",
+                ChatDefaults {
+                    max_active_jobs_per_thread: 0,
+                    ..original
+                },
+            ),
+            (
+                "workspace-slots",
+                "unlimited",
+                ChatDefaults {
+                    max_active_jobs_per_thread: 0,
+                    toryo_slots_per_workspace: 0,
+                    ..original
+                },
+            ),
+            (
+                "active-job-limit",
+                "9",
+                ChatDefaults {
+                    max_active_jobs_per_thread: 9,
+                    toryo_slots_per_workspace: 0,
+                    ..original
+                },
+            ),
+        ];
+        for (field, choice, expected) in changes {
+            if choice == "9" {
+                self.key(cx, "escape")?;
+                self.update(cx, |_, window, _| {
+                    window.resize(gpui_kit::size(px(420.), px(690.)))
+                })?;
+                self.click(cx, "title-settings")?;
+                self.wait_visible(cx, field).await?;
+                self.scroll_settings_to(cx, &["active-job-limit", "workspace-slots"])?;
+                self.assert_visible(cx, "active-job-limit-unlimited-current", true)?;
+                self.assert_visible(cx, "workspace-slots-unlimited-current", true)?;
+                self.capture(cx, "job-limits-reopened-narrow.png")?;
+            }
+            self.scroll_settings_to(cx, &[field])?;
+            self.click(cx, field)?;
+            self.wait_visible(cx, &format!("{field}-unlimited")).await?;
+            if choice == "unlimited" {
+                if field == "active-job-limit" {
+                    self.capture(cx, "job-limits-unlimited-menu.png")?;
+                }
+                self.key(cx, "down")?;
+                self.key(cx, "enter")?;
+            } else {
+                // Unlimited is the first entry, followed by each fixed count.
+                for _ in 0..10 {
+                    self.key(cx, "down")?;
+                }
+                self.key(cx, "enter")?;
+            }
+            self.wait_visible(cx, &format!("{field}-{choice}-current"))
+                .await?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while defaults().await? != expected {
+                ensure!(
+                    Instant::now() < deadline,
+                    "Did not save {field} as {choice}"
+                );
+                smol::Timer::after(Duration::from_millis(30)).await;
+            }
+        }
+        self.capture(cx, "job-limits-fixed-narrow.png")?;
+        Ok(())
+    }
+
     async fn verify_reconnect(&self, cx: &mut AsyncApp) -> Result<()> {
         use fuzukue_server_protocol::{ConversationBackend, Event, WorkerReport};
         self.wait(cx, "initial chats", |view| !view.fetching).await?;
@@ -197,7 +304,7 @@ impl Runner {
             for (index, body) in [
                 EventBody::UserMessage {
                     client_request_id: "fixture".into(), text: "前回の観測記録を開いて".into(),
-                    attachments: vec![], regenerates: None,
+                    attachments: vec![], selection: None, regenerates: None, steering: None,
                 },
                 EventBody::Progress {
                     text: "Front desk: Codex app-server stopped".into(),
@@ -648,8 +755,7 @@ impl Runner {
                 ..Default::default()
             }), cx);
             window.draw(cx).clear(cx);
-            // Each of the five roles has a second row for effort and Fast.
-            for _ in 0..20 {
+            for _ in 0..12 {
                 if ["notification-sounds", "test-notification-sound"].iter().all(|id| {
                     window.shot_element_bounds(id).is_some_and(|bounds| {
                         bounds.size.width >= crate::sizes::TOUCH_TARGET
@@ -753,6 +859,7 @@ impl Runner {
             let draft = view.drafts.get_mut(&review).expect("review draft");
             let saved = draft.post.take();
             draft.post = Some(super::Post {
+                selection: None,
                 id: "status-layout-fixture".into(), text: String::new(), attachment_ids: Vec::new(),
                 sending: true, started: Instant::now(),
             });
@@ -778,6 +885,57 @@ impl Runner {
             check_chat_status_layout(window, true)
         })??;
         self.capture(cx, "fuzukue-client-status-narrow.png")?;
+        let (transcript, work) = self.update(cx, |view, _, cx| {
+            let mut active = super::Transcript::default();
+            active.apply(Event { cursor: 1, body: EventBody::UserMessage {
+                client_request_id: "shot-active-tasks".into(),
+                text: "Review the sample design".into(), attachments: vec![],
+                selection: None, regenerates: None, steering: None,
+            }});
+            let (reviewing, preparing, completed, worker) = if view.locale == Locale::JAPANESE {
+                ("設計の例を照合する", "変更案をまとめる", "確認項目を整理する", "参考例を見直す")
+            } else {
+                ("Check the design examples", "Draft the changes", "List the review criteria", "Review reference examples")
+            };
+            active.apply(Event { cursor: 2, body: EventBody::WorkerStatus {
+                job_id: "review-worker".into(), workspace: "sample".into(),
+                status: "running".into(), title: Some(worker.into()), model: None,
+            }});
+            let transcript = view.transcript.replace(active);
+            let work = view.open_work.clone();
+            view.drafts.get_mut(&review).unwrap().post = None;
+            let mut fixture = work.clone();
+            fixture["desk"] = serde_json::json!({"cursor":1, "request_id":"shot-active-tasks", "tasks":{
+                "plan":[{"step":reviewing,"status":"inProgress"},
+                        {"step":preparing,"status":"pending"},
+                        {"step":completed,"status":"completed"}],
+                "activities":[["search",1]]
+            }});
+            fixture["jobs"] = serde_json::json!([{"id":"review-worker","state":"approval","open":true}]);
+            view.set_open_work(fixture);
+            cx.notify();
+            (transcript, work)
+        })?;
+        cx.update_window(self.handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            check_chat_status_layout(window, true)?;
+            let panel = window.shot_element_bounds("turn-tasks").context("Missing active tasks")?;
+            let strip = window.shot_element_bounds("chat-status-row").context("Missing status strip")?;
+            ensure!(panel.bottom() <= strip.top(), "Tasks must leave the composer controls reachable");
+            for index in 0..5 {
+                let row = window.shot_element_bounds(&format!("turn-task-{index}"))
+                    .context("Missing task row")?;
+                ensure!(row.left() >= strip.left() && row.right() <= strip.right(),
+                    "Task row must fit the narrow composer");
+            }
+            Ok::<_, anyhow::Error>(())
+        })??;
+        self.capture(cx, "fuzukue-client-thinking-tasks-narrow.png")?;
+        self.update(cx, |view, _, cx| {
+            view.transcript = transcript;
+            view.set_open_work(work);
+            cx.notify();
+        })?;
         self.update(cx, |view, window, cx| {
             view.drafts.get_mut(&review).expect("review draft").post = saved_post;
             view.open_work["context_used_percent"] = serde_json::json!(42);
@@ -1073,6 +1231,7 @@ impl Runner {
         })??;
         self.assert_visible(cx, "tab-menu-rename", false)?;
         self.capture(cx, "fuzukue-client-thinking-before-reply.png")?;
+        self.assert_visible(cx, "turn-tasks", false)?;
 
         let initial_reply = format!("Fixture reply: {REVIEW}");
         self.wait(cx, "first reply delta", |view| {
@@ -1322,12 +1481,13 @@ impl Runner {
                     .is_some_and(|t| t.pending.is_some())
         })
         .await?;
-        // With an empty composer, the send button stops the turn even while a question is pending.
-        self.click(cx, "send")?;
+        // Clearing the answer exposes Stop in the same composer slot.
+        self.assert_visible(cx, "send", false)?;
+        self.click(cx, "stop")?;
         self.wait(cx, "cancelled job", |view| {
             view.selected.as_deref() == Some(&cancelled)
                 && view.transcript.as_ref().is_some_and(|t| !t.active && t.pending.is_none()
-                    && t.lines.iter().any(|line| line.text == "Cancelled"))
+                    && t.lines.iter().any(|line| line.text == view.locale.text("fuzukue-client-delegation-cancelled")))
         })
         .await?;
         let delegated = seed(address, "Delegated review", "Review the example").await?;
@@ -1434,7 +1594,7 @@ impl Runner {
         let roles = ["front", "light", "heavy", "consult", "bulk"];
         for role in roles {
             self.assert_visible(cx, &format!("chat-model-{role}-model"), false)?;
-            self.assert_visible(cx, &format!("chat-model-{role}-effort"), false)?;
+            self.assert_visible(cx, &format!("chat-model-{role}-reset"), false)?;
         }
         self.click(cx, "title-settings")?;
         for role in roles {
@@ -1449,60 +1609,79 @@ impl Runner {
             }
             self.assert_visible(cx, &model, true)?;
             self.assert_visible(cx, &effort, true)?;
+            self.assert_role_fast(cx, "global", role)?;
         }
         self.scroll_settings_to(cx, &["global-model-front-model"])?;
         self.capture(cx, "fuzukue-client-global-models.png")?;
-        self.click(cx, "global-model-front-fast")?;
-        self.wait_visible(cx, "global-model-front-fast-option-2").await?;
-        self.capture(cx, "fast-unavailable.png")?;
-        self.key(cx, "escape")?;
         self.scroll_settings_to(cx, &["global-model-heavy-model"])?;
-        self.choose_model_option(cx, "global-model-heavy-model", 1).await?;
-        self.wait_role_model(cx, None, "heavy", "fixture-consult", None).await?;
+        self.verify_fixed_fast(cx, None, "heavy").await?;
+        self.choose_model_option(cx, "global-model-heavy-fast", 1).await?;
+        self.wait_role_model(cx, None, "heavy", "fixture-model", None, false, FastMode::On).await?;
+        self.click(cx, "global-model-heavy-model")?;
+        self.wait_visible(cx, "global-model-heavy-model-option-2").await?;
+        self.capture(cx, "global-model-automatic-menu.png")?;
+        self.click(cx, "global-model-heavy-model-option-0")?;
+        self.wait_role_model(cx, None, "heavy", "fixture-model", None, true, FastMode::On).await?;
+        self.assert_role_fast(cx, "global", "heavy")?;
+        self.capture(cx, "global-model-fast.png")?;
+        self.choose_model_option(cx, "global-model-heavy-fast", 2).await?;
+        self.wait_role_model(cx, None, "heavy", "fixture-model", None, true, FastMode::Automatic).await?;
+        self.assert_role_fast(cx, "global", "heavy")?;
+        self.capture(cx, "global-model-auto-fast.png")?;
+        self.assert_visible(cx, "global-model-heavy-effort", false)?;
+        self.assert_visible(cx, "global-model-heavy-base", false)?;
+        self.assert_visible(cx, "global-model-heavy-last-auto", false)?;
+        self.choose_model_option(cx, "global-model-heavy-model", 2).await?;
+        self.wait_role_model(cx, None, "heavy", "fixture-consult", None, false, FastMode::Off).await?;
         self.key(cx, "escape")?;
 
         self.click(cx, "chat-settings")?;
         self.wait_visible(cx, "chat-model-front-model").await?;
-        self.assert_visible(cx, "chat-model-front-effort", false)?;
+        self.assert_visible(cx, "chat-model-front-reset", false)?;
+        self.verify_fixed_fast(cx, Some(&delegated), "front").await?;
+        self.reset_chat_front_model(cx).await?;
         self.click(cx, "chat-model-front-model")?;
-        self.wait_visible(cx, "chat-model-front-model-option-0").await?;
-        self.capture(cx, "chat-model-inherit-menu.png")?;
+        self.wait_visible(cx, "chat-model-front-model-option-2").await?;
+        self.capture(cx, "chat-model-automatic-menu.png")?;
         self.click(cx, "chat-model-front-model-option-2")?;
-        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", None).await?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", None, false, FastMode::Off).await?;
         self.choose_model_option(cx, "chat-model-front-effort", 2).await?;
-        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high")).await?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), false, FastMode::Off).await?;
+        self.choose_model_option(cx, "chat-model-front-model", 0).await?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), true, FastMode::Off).await?;
+        self.assert_visible(cx, "chat-model-front-base", false)?;
+        self.assert_visible(cx, "chat-model-front-reset", true)?;
+        self.assert_visible(cx, "chat-model-front-effort", false)?;
+        self.capture(cx, "chat-model-automatic.png")?;
+        self.assert_role_fast(cx, "chat", "front")?;
+        self.click(cx, "chat-model-front-fast")?;
+        self.wait_visible(cx, "chat-model-front-fast-option-2").await?;
+        self.capture(cx, "chat-model-fast-menu.png")?;
+        self.click(cx, "chat-model-front-fast-option-1")?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), true, FastMode::On).await?;
+        self.capture(cx, "chat-model-fast.png")?;
+        self.choose_model_option(cx, "chat-model-front-fast", 0).await?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), true, FastMode::Off).await?;
+        self.choose_model_option(cx, "chat-model-front-fast", 2).await?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), true, FastMode::Automatic).await?;
+        self.assert_role_fast(cx, "chat", "front")?;
+        self.assert_visible(cx, "chat-model-front-reset", true)?;
+        self.capture(cx, "chat-model-auto-fast.png")?;
+        self.choose_model_option(cx, "chat-model-front-model", 2).await?;
+        self.wait_role_model(cx, Some(&delegated), "front", "fixture-consult", Some("high"), false, FastMode::Off).await?;
         for role in ["light", "heavy", "consult", "bulk"] {
             // The chat settings popover scrolls when the window is short.
             self.scroll_area_to(cx, "chat-settings-content", &[&format!("chat-model-{role}-model")])?;
             self.assert_visible(cx, &format!("chat-model-{role}-model"), true)?;
-            self.assert_visible(cx, &format!("chat-model-{role}-effort"), false)?;
+            self.assert_role_fast(cx, "chat", role)?;
+            self.assert_visible(cx, &format!("chat-model-{role}-reset"), false)?;
         }
         self.scroll_area_to(cx, "chat-settings-content", &["chat-model-front-model"])?;
-        self.choose_model_option(cx, "chat-model-front-fast", 1).await?;
-        self.wait_fast(cx, &delegated, "on", false).await?;
         self.capture(cx, "fuzukue-client-chat-settings.png")?;
-        self.choose_model_option(cx, "chat-model-front-model", 3).await?;
-        self.wait_fast(cx, &delegated, "on", true).await?;
-        self.click(cx, "chat-model-front-fast")?;
-        self.wait_visible(cx, "chat-model-front-fast-option-2").await?;
-        self.capture(cx, "fast-menu.png")?;
-        self.click(cx, "chat-model-front-fast-option-2")?;
-        self.wait_fast(cx, &delegated, "auto", true).await?;
-        self.capture(cx, "fast-auto.png")?;
         self.capture(cx, "dogfood-chat-model.png")?;
         ensure!(matches!(wire::command(address, &Request::GetConversationModel { thread_id: review.clone() }).await?,
             Response::ConversationModel { model: None, .. }));
-        self.choose_model_option(cx, "chat-model-front-model", 0).await?;
-        let until = Instant::now() + Duration::from_secs(12);
-        loop {
-            let visible = cx.update_window(self.handle, |_, window, cx| {
-                window.draw(cx).clear(cx);
-                window.shot_element_bounds("chat-model-front-effort").is_some()
-            })?;
-            if !visible { break; }
-            ensure!(Instant::now() < until, "The inherited role still shows override controls");
-            smol::Timer::after(Duration::from_millis(15)).await;
-        }
+        self.reset_chat_front_model(cx).await?;
         self.click(cx, "chat-settings")?;
         ensure!(matches!(wire::command(address, &Request::SetConversationModel {
             thread_id: delegated.clone(), model: Some("fixture-consult".into()),
@@ -1684,6 +1863,7 @@ impl Runner {
         let request = Request::PostMessage {
             thread_id: thread.clone(),
             client_request_id: "copy-fixture".into(),
+            queue_if_busy: false,
             text: MARKDOWN.into(),
             attachment_ids: Vec::new(),
         };
@@ -1738,6 +1918,69 @@ impl Runner {
         Ok(())
     }
 
+    fn assert_role_fast(&self, cx: &mut AsyncApp, scope: &str, role: &str) -> Result<()> {
+        let id = format!("{scope}-model-{role}");
+        cx.update_window(self.handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let label = window.shot_element_bounds(&format!("{id}-label"))
+                .with_context(|| format!("Missing {id} role label"))?;
+            let fast = window.shot_element_bounds(&format!("{id}-fast"))
+                .with_context(|| format!("Missing {id} Fast control"))?;
+            let gap = fast.left() - label.right();
+            ensure!(
+                (gap - crate::sizes::TARGET_GAP).abs() <= px(2.)
+                    && (label.center().y - fast.center().y).abs() <= px(1.),
+                "{id} Fast must sit immediately beside its role label: {label:?}, {fast:?}"
+            );
+            if let Some(reset) = window.shot_element_bounds(&format!("{id}-reset")) {
+                ensure!(fast.right() <= reset.left() || fast.bottom() <= reset.top(),
+                    "{id} Fast and reset must not overlap: {fast:?}, {reset:?}");
+            }
+            Ok(())
+        })?
+    }
+
+    async fn verify_fixed_fast(&self, cx: &mut AsyncApp, thread: Option<&str>, role: &str) -> Result<()> {
+        let scope = if thread.is_some() { "chat" } else { "global" };
+        let field = format!("{scope}-model-{role}-fast");
+        let address = self.update(cx, |view, _, _| view.address)?;
+        let request = Request::GetRoleModelSettings { thread_id: thread.map(str::to_owned), discover: false };
+        let settings = || async {
+            match wire::command(address, &request).await? {
+                Response::RoleModelSettings { defaults, overrides, .. } => Ok((defaults, overrides)),
+                response => Err(unexpected(response)),
+            }
+        };
+        let before = settings().await?;
+        self.assert_role_fast(cx, scope, role)?;
+        self.click(cx, &field)?;
+        let automatic = format!("{field}-option-2");
+        self.wait_visible(cx, &automatic).await?;
+        self.capture(cx, &format!("{scope}-model-fixed-fast-menu.png"))?;
+        self.click(cx, &automatic)?;
+        // A disabled item neither dismisses the popup nor pins an inherited setting.
+        ensure!(settings().await? == before, "{field} accepted automatic speed for a fixed model");
+        self.assert_visible(cx, &automatic, true)?;
+        self.click(cx, &format!("{field}-option-1"))?;
+        self.wait_role_model(cx, thread, role, "fixture-model", None, false, FastMode::On).await?;
+        self.choose_model_option(cx, &field, 0).await?;
+        self.wait_role_model(cx, thread, role, "fixture-model", None, false, FastMode::Off).await
+    }
+
+    async fn reset_chat_front_model(&self, cx: &mut AsyncApp) -> Result<()> {
+        self.click(cx, "chat-model-front-reset")?;
+        let until = Instant::now() + Duration::from_secs(12);
+        loop {
+            let visible = cx.update_window(self.handle, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.shot_element_bounds("chat-model-front-reset").is_some()
+            })?;
+            if !visible { return Ok(()); }
+            ensure!(Instant::now() < until, "The inherited role still shows override controls");
+            smol::Timer::after(Duration::from_millis(15)).await;
+        }
+    }
+
     async fn choose_model_option(&self, cx: &mut AsyncApp, field: &str, index: usize) -> Result<()> {
         self.click(cx, field)?;
         let option = format!("{field}-option-{index}");
@@ -1745,26 +1988,9 @@ impl Runner {
         self.click(cx, &option)
     }
 
-    async fn wait_fast(
-        &self, cx: &mut AsyncApp, thread: &str, fast: &str, automatic: bool,
-    ) -> Result<()> {
-        let address = self.update(cx, |view, _, _| view.address)?;
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let request = Request::GetRoleModelSettings { thread_id: Some(thread.to_owned()), discover: false };
-        loop {
-            let response = serde_json::to_value(wire::command(address, &request).await?)?;
-            let front = &response["overrides"]["front"];
-            if front["fast"] == fast && front["automatic"].as_bool().unwrap_or(false) == automatic {
-                smol::Timer::after(Duration::from_millis(50)).await;
-                return Ok(());
-            }
-            ensure!(Instant::now() < deadline, "Waiting for Fast {fast}: {response}");
-            smol::Timer::after(Duration::from_millis(15)).await;
-        }
-    }
-
     async fn wait_role_model(
         &self, cx: &mut AsyncApp, thread: Option<&str>, role: &str, model: &str, effort: Option<&str>,
+        automatic: bool, speed: FastMode,
     ) -> Result<()> {
         let address = self.update(cx, |view, _, _| view.address)?;
         let request = Request::GetRoleModelSettings { thread_id: thread.map(str::to_owned), discover: false };
@@ -1774,7 +2000,10 @@ impl Runner {
             let response = serde_json::to_value(response)?;
             let scope = if thread.is_some() { "overrides" } else { "defaults" };
             let choice = &response[scope][role];
-            if choice["model"] == model && choice["effort"].as_str() == effort {
+            if choice["model"] == model && choice["effort"].as_str() == effort
+                && choice["automatic"].as_bool().unwrap_or(false) == automatic
+                && choice["fast"].as_bool().unwrap_or(false) == (speed == FastMode::On)
+                && choice["auto_fast"].as_bool().unwrap_or(false) == (speed == FastMode::Automatic) {
                 // Let the settings pane consume the response before opening its next field.
                 smol::Timer::after(Duration::from_millis(50)).await;
                 return Ok(());
@@ -1798,15 +2027,15 @@ impl Runner {
                     model.backend == ConversationBackend::Claude && model.model == "fixture-sonnet"
                 })
             })? {
-                break index + 1; // The first entry inherits the global setting.
+                break index + 1; // The first entry is automatic.
             }
             ensure!(Instant::now() < deadline, "Missing fixture-sonnet in role settings");
             smol::Timer::after(Duration::from_millis(20)).await;
         };
         self.choose_model_option(cx, "chat-model-front-model", index).await?;
-        self.wait_role_model(cx, Some(thread), "front", "fixture-sonnet", Some("low")).await?;
+        self.wait_role_model(cx, Some(thread), "front", "fixture-sonnet", Some("low"), false, FastMode::Off).await?;
         self.choose_model_option(cx, "chat-model-front-effort", 2).await?;
-        self.wait_role_model(cx, Some(thread), "front", "fixture-sonnet", Some("high")).await?;
+        self.wait_role_model(cx, Some(thread), "front", "fixture-sonnet", Some("high"), false, FastMode::Off).await?;
         self.capture(cx, "chat-model-picker.png")?;
         self.click(cx, "chat-settings")?;
 
@@ -1848,7 +2077,7 @@ impl Runner {
 
         self.click(cx, "chat-settings")?;
         self.wait_visible(cx, "chat-model-front-model").await?;
-        self.choose_model_option(cx, "chat-model-front-model", 0).await?;
+        self.click(cx, "chat-model-front-reset")?;
         self.wait(cx, "the inherited Codex model restores the image limit", |view| {
             view.chat_image_limit.is_none() && view.chat_image_limit_task.is_none()
         }).await?;
@@ -1908,7 +2137,8 @@ impl Runner {
                         client_request_id: format!("message-{pair}"),
                         text: format!("Review heading {pair} and the related notes."),
                         attachments: Vec::new(),
-                        regenerates: None,
+                        selection: None, regenerates: None,
+                        steering: None,
                     },
                 });
                 transcript.apply(Event {
@@ -1999,7 +2229,8 @@ impl Runner {
                     client_request_id: "new-tail-message".into(),
                     text: "A new message at the end.".into(),
                     attachments: Vec::new(),
-                    regenerates: None,
+                    selection: None, regenerates: None,
+                    steering: None,
                 },
             });
             cx.notify();
@@ -2298,6 +2529,7 @@ async fn seed(address: SocketAddr, title: &str, text: &str) -> Result<String> {
     let request = Request::PostMessage {
         thread_id: id.clone(),
         client_request_id: "seed".into(),
+        queue_if_busy: false,
         text: text.into(),
         attachment_ids: Vec::new(),
     };

@@ -1,5 +1,6 @@
 mod location;
 mod reader;
+pub(crate) mod slide_editor;
 mod view;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
@@ -90,7 +91,107 @@ pub(super) struct FilesPanes {
     pub(super) active: Option<EntityId>,
 }
 
+enum ChatFile {
+    Document(String),
+    Slides(DocumentFile),
+    Preview(PreviewFile),
+}
+
+impl From<DocumentFile> for ChatFile {
+    fn from(file: DocumentFile) -> Self {
+        let path = &file.locator.relative_path;
+        if file.opens_in_reader() {
+            return Self::Document(file.id);
+        }
+        let name = path.rsplit('/').next().unwrap_or_default();
+        if name.to_ascii_lowercase().ends_with(".slides.json") {
+            return Self::Slides(file);
+        }
+        Self::Preview(PreviewFile {
+            name: format!("{name} · {}", file.locator.toryo_id),
+            file: Some(file),
+            size: None,
+            study: None,
+        })
+    }
+}
+
 impl FilesPanes {
+    #[cfg(all(target_os = "macos", any(test, feature = "study-window-check")))]
+    pub(super) fn install_dock_fixture(
+        &mut self, pane: Pane, source: DocumentFile, locale: Locale,
+        window: &mut Window, cx: &mut Context<Client>,
+    ) {
+        use slide_editor::{Loaded, Mode, Workspace};
+        let bytes = include_bytes!("../../../../tests/fixtures/study-reader/evidence.slides.json");
+        let loaded = Loaded::from_bytes("garden.slides.json", bytes.to_vec()).unwrap().with_source(source.clone());
+        let client = cx.weak_entity();
+        let tab = cx.new(|cx| {
+            let address = "127.0.0.1:1".parse().unwrap();
+            let mut tab = FilesTab::new(client, pane, address, locale, None, window, cx);
+            let deck = Workspace::embed_loaded(loaded, locale, Mode::Read, None, cx);
+            tab.slide_view = Some(cx.new(|cx| crate::rich_document::Viewer::for_slides(
+                deck.clone(), locale, address, None, cx,
+            )));
+            tab.slides = Some(deck);
+            tab.slide_source = Some(source);
+            tab
+        });
+        match pane {
+            Pane::Main => self.tabs.push(tab),
+            Pane::Right => self.right = Some(tab),
+        }
+    }
+
+    pub(super) fn displayed_slides(&self, pane: Pane, cx: &gpui_kit::App) -> Option<Entity<super::rich_document::Viewer>> {
+        let tab = match pane {
+            Pane::Main => self.main()?,
+            Pane::Right => self.right()?,
+        }.read(cx);
+        if tab.reference_only { return None; }
+        tab.slide_view.clone()
+    }
+
+    pub(super) fn cancel_chat_slides(&self, cx: &mut gpui_kit::App) {
+        if let Some(tab) = self.right() {
+            tab.update(cx, |tab, cx| tab.cancel_chat_slides(cx));
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Entity<FilesTab>> {
+        self.right.iter().chain(&self.tabs)
+    }
+
+    fn open_deck(
+        &self,
+        file: &DocumentFile,
+        cx: &gpui_kit::App,
+    ) -> Option<(EntityId, Entity<super::rich_document::Viewer>)> {
+        self.all().find_map(|entity| {
+            let tab = entity.read(cx);
+            if tab.slide_source.as_ref() != Some(file) {
+                return None;
+            }
+            Some((entity.entity_id(), tab.slide_view.clone()?))
+        })
+    }
+
+    pub(super) fn slide_draft(&self, cx: &gpui_kit::App) -> bool {
+        self.all().any(|tab| tab.read(cx).protect_slides(cx))
+    }
+
+    pub(super) fn slide_busy(&self, cx: &gpui_kit::App) -> bool {
+        self.all().any(|tab| {
+            tab.read(cx).slide_view.as_ref().is_some_and(|s| s.read(cx).deck_busy(cx))
+        })
+    }
+
+    pub(super) fn slide_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.all().any(|tab| {
+            tab.read(cx).slides.as_ref().is_some_and(|s| s.read(cx).focus.contains_focused(window, cx))
+        })
+    }
+
     pub(super) fn main(&self) -> Option<&Entity<FilesTab>> {
         let id = self.active?;
         self.tabs.iter().find(|tab| tab.entity_id() == id)
@@ -102,32 +203,79 @@ impl FilesPanes {
 }
 
 impl Client {
+    pub(super) fn show_literature_reference(
+        &mut self, file: DocumentFile, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.open_files(Pane::Right, window, cx);
+        if let Some(tab) = self.files_panes.right() {
+            tab.update(cx, |tab, cx| {
+                tab.reference_only = true;
+                let name = file.locator.relative_path.rsplit('/').next().unwrap_or_default().to_owned();
+                if matches!(file.media(), Media::Pdf) {
+                    let viewer = super::rich_document::Viewer::read_only_file(
+                        tab.address, file.clone(), tab.locale, None, window, cx,
+                    );
+                    tab.preview_task = None;
+                    let source = PreviewFile { name, file: Some(file), size: None, study: None };
+                    tab.preview = Some((source, Preview::Pdf(viewer)));
+                    cx.notify();
+                } else {
+                    let source = PreviewFile { name, file: Some(file), size: None, study: None };
+                    tab.open_preview(source, window, cx);
+                }
+            });
+        }
+    }
+
     pub(super) fn preview_chat_file(
         &mut self,
         file: DocumentFile,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        // PDF has its own viewer. The Files pane previews text and images in place.
-        if matches!(file.media(), Media::Pdf) {
-            self.open_document_id(file.id, window, cx);
-            return;
+    ) -> Result<(), &'static str> {
+        if self.close_request.is_some() {
+            return Ok(());
         }
-        if let Some(tab) = self.show_files(Pane::Right, None, window, cx) {
-            let name = file
-                .locator
-                .relative_path
-                .rsplit('/')
-                .next()
-                .unwrap_or_default();
-            let preview = PreviewFile {
-                name: format!("{name} · {}", file.locator.toryo_id),
-                file: Some(file),
-                size: None,
-                study: None,
-            };
-            tab.update(cx, |tab, cx| tab.open_preview(preview, window, cx));
+        match ChatFile::from(file) {
+            ChatFile::Document(id) => self.open_document_id(id, window, cx),
+            ChatFile::Slides(file) => {
+                if let Some((id, view)) = self.files_panes.open_deck(&file, cx) {
+                    self.focus_files_editor(id, window, cx);
+                    view.update(cx, |view, cx| view.edit_open_slides(window, cx));
+                    return Ok(());
+                }
+                // Do not start a second workspace while an explicit Files open is pending.
+                if self.files_panes.all().any(|tab| tab.read(cx).loading_deck(&file))
+                {
+                    return Err("slides-loading");
+                }
+                // The client is already being updated. Do not reborrow it via the tab.
+                if self.document_has_local_changes(&file.id, cx) {
+                    return Err("slides-unsaved-source");
+                }
+                self.open_files(Pane::Right, window, cx);
+                if let Some(tab) = self.files_panes.right() {
+                    if tab.read(cx).slides.is_some() || tab.read(cx).slide_task.is_some() {
+                        return Err("fuzukue-client-chat-slides-open");
+                    }
+                    let origin = slide_editor::SlideOpen::Chat {
+                        opening: self.selected_opening.clone(),
+                    };
+                    tab.update(cx, |tab, cx| tab.open_slide_file(file, None, origin, cx));
+                }
+            }
+            ChatFile::Preview(preview) => {
+                self.open_files(Pane::Right, window, cx);
+                if let Some(tab) = self.files_panes.right() {
+                    tab.update(cx, |tab, cx| {
+                        // A text or image link can temporarily cover an editor without closing it.
+                        tab.reference_only = tab.slides.is_some();
+                        tab.open_preview(preview, window, cx);
+                    });
+                }
+            }
         }
+        Ok(())
     }
 
     pub(crate) fn open_desk_reader(&mut self, file: DocumentFile, study: Option<DocumentFile>, window: &mut Window, cx: &mut Context<Self>) {
@@ -195,12 +343,20 @@ impl Client {
         let client = cx.weak_entity();
         let (address, locale) = (self.address, self.locale);
         let new_tab = |cx: &mut Context<Self>, window: &mut Window| {
-            cx.new(|cx| FilesTab::new(client, pane, address, locale, folder, window, cx))
+            let files = cx.new(|cx| {
+                let mut tab = FilesTab::new(client, pane, address, locale, folder, window, cx);
+                tab.view = preferences::load(&pane.preferences_path(&super::client_state_dir()))
+                    .unwrap_or_default();
+                tab.load_listing(cx);
+                tab
+            });
+            // Deck loads, exits and preview overlays can change dock placement.
+            cx.observe(&files, |_, _, cx| cx.notify()).detach();
+            files
         };
         let tab = match pane {
             Pane::Main => {
                 let tab = new_tab(cx, window);
-                cx.observe(&tab, |_, _, cx| cx.notify()).detach();
                 self.files_panes.tabs.push(tab.clone());
                 self.activate_files(tab.entity_id(), window, cx);
                 tab
@@ -211,8 +367,9 @@ impl Client {
                     .right
                     .get_or_insert_with(|| new_tab(cx, window))
                     .clone();
+                self.dock.prefer_right = true;
                 self.select_right_area(Some(RightArea::Files), cx);
-                tab.read(cx).focus.clone().focus(window, cx);
+                tab.update(cx, |tab, cx| tab.focus_contents(window, cx));
                 cx.notify();
                 tab
             }
@@ -237,7 +394,9 @@ impl Client {
         else {
             return;
         };
-        let focus = tab.read(cx).focus.clone();
+        let tab = tab.clone();
+        self.clear_literature_passage(cx);
+        self.reading_active = false;
         self.flush_desk_position(cx);
         self.activating = None;
         self.sidebar.dismiss_overlay(window);
@@ -246,11 +405,22 @@ impl Client {
         self.work_history.visit(crate::navigation::Place::Files(id));
         self.local_selection_version += 1;
         self.sidebar_search.visible = false;
-        self.clear_conversation();
+        // The dock keeps the same live chat, draft and pinned selection.
+        self.dock.prefer_right = false;
+        self.chat_link_task = None;
         if self.right_area == Some(RightArea::History) {
             self.select_right_area(None, cx);
         }
-        focus.focus(window, cx);
+        tab.update(cx, |tab, cx| tab.focus_contents(window, cx));
+        cx.notify();
+    }
+
+    fn focus_files_editor(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.files_panes.right().is_some_and(|tab| tab.entity_id() == id) {
+            self.open_files(Pane::Right, window, cx);
+        } else {
+            self.activate_files(id, window, cx);
+        }
         cx.notify();
     }
 
@@ -263,11 +433,24 @@ impl Client {
         if self.close_request.is_some() {
             return;
         }
+        let workspace = self.files_panes.all().find(|tab| tab.entity_id() == id)
+            .and_then(|tab| tab.read(cx).slides.clone());
+        if let Some(workspace) = workspace {
+            if workspace.read(cx).protected() || workspace.read(cx).mode() == slide_editor::Mode::Present {
+                // A sidebar close may target a background editor. Reveal its
+                // workspace before asking whether to discard the changes.
+                self.focus_files_editor(id, window, cx);
+                workspace.update(cx, |editor, cx| editor.exit(window, cx));
+                return;
+            }
+        }
         if self
             .files_panes
             .right()
             .is_some_and(|tab| tab.entity_id() == id)
         {
+            self.chat_link_task = None;
+            self.dock.prefer_right = false;
             self.files_panes.right = None;
             self.select_right_area(None, cx);
             let focus = self
@@ -326,6 +509,7 @@ enum Loaded {
 enum Preview {
     Loading,
     Text(gpui_kit::SharedString),
+    Pdf(Entity<super::rich_document::Viewer>),
     Reader(Entity<reader::Reader>),
     Image(Arc<RenderImage>),
     Unsupported,
@@ -335,6 +519,7 @@ enum Preview {
 
 pub(super) struct FilesTab {
     client: WeakEntity<Client>,
+    reference_only: bool,
     pane: Pane,
     address: SocketAddr,
     locale: Locale,
@@ -355,6 +540,11 @@ pub(super) struct FilesTab {
     crumb_scroll: ScrollHandle,
     row_scroll: UniformListScrollHandle,
     preview_scroll: ScrollHandle,
+    slides: Option<Entity<slide_editor::Workspace>>,
+    slide_view: Option<Entity<super::rich_document::Viewer>>,
+    slide_source: Option<DocumentFile>,
+    slide_task: Option<slide_editor::SlideTask>,
+    slide_error: Option<String>,
 }
 
 pub(super) struct TabLabel {
@@ -398,6 +588,18 @@ impl FilesPanes {
 }
 
 impl FilesTab {
+    fn focus_contents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reference_only {
+            self.reference_only = false;
+            self.preview_task = None;
+            self.preview = None;
+            cx.notify();
+        }
+        let focus = self.slide_view.as_ref().and_then(|v| v.read(cx).tab_focus(cx))
+            .unwrap_or_else(|| self.focus.clone());
+        focus.focus(window, cx);
+    }
+
     pub(super) fn folder_location(&self) -> Option<(&DocumentRoot, &str)> {
         self.history.current.as_ref().map(|f| (&f.root, f.path.as_str()))
     }
@@ -432,8 +634,9 @@ impl FilesTab {
         if let Some(folder) = &folder {
             path_input.update(cx, |input, cx| input.set_value(&folder.path, window, cx));
         }
-        let mut tab = Self {
+        Self {
             client,
+            reference_only: false,
             pane,
             address,
             locale,
@@ -445,8 +648,7 @@ impl FilesTab {
             listing_task: None,
             preview_task: None,
             sort: SortState::None,
-            view: preferences::load(&pane.preferences_path(&super::client_state_dir()))
-                .unwrap_or_default(),
+            view: ViewPreferences::default(),
             width: 0.,
             focus: cx.focus_handle(),
             invalid_path: false,
@@ -454,9 +656,12 @@ impl FilesTab {
             crumb_scroll: ScrollHandle::new(),
             row_scroll: UniformListScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
-        };
-        tab.load_listing(cx);
-        tab
+            slides: None,
+            slide_view: None,
+            slide_source: None,
+            slide_task: None,
+            slide_error: None,
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "headless-shot"))]
@@ -495,6 +700,15 @@ impl FilesTab {
         cx.notify();
     }
 
+    // A Files gesture can supersede a link before host resolution has even
+    // started the pane's read. Only the right pane receives new chat imports.
+    fn cancel_chat_open(&mut self, cx: &mut Context<Self>) {
+        if self.pane == Pane::Right {
+            let _ = self.client.update(cx, |client, _| client.chat_link_task = None);
+            self.cancel_chat_slides(cx);
+        }
+    }
+
     fn navigate(&mut self, folder: Option<Folder>, window: &mut Window, cx: &mut Context<Self>) {
         self.history.visit(folder);
         self.location_changed(window, cx);
@@ -507,6 +721,7 @@ impl FilesTab {
     }
 
     fn location_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_chat_open(cx);
         let path = self
             .history
             .current
@@ -579,6 +794,7 @@ impl FilesTab {
     }
 
     fn select_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.cancel_chat_open(cx);
         let Listing::Rows(rows) = &self.listing else {
             return;
         };
@@ -609,6 +825,7 @@ impl FilesTab {
     }
 
     fn activate_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_chat_open(cx);
         let Listing::Rows(rows) = &self.listing else {
             return;
         };
@@ -619,7 +836,22 @@ impl FilesTab {
             self.navigate(Some(folder.at(row.key.path.clone())), window, cx);
             return;
         }
+        if row.name.to_ascii_lowercase().ends_with(".slides.json") {
+            self.open_slide_row(index, cx);
+            return;
+        }
         let file = Self::row_file(folder, row);
+        // Files keeps the paper and supplement tools available for every PDF.
+        // The preview can also open the PDF in a document tab with the chat dock.
+        let study = file.as_ref().and_then(|file| study_sibling(rows, file));
+        if let Some(document) = file.as_ref().filter(|file| {
+            let path = &file.locator.relative_path;
+            super::literature::is_index(path) || path.ends_with(".study.md")
+        }) {
+            let id = document.id.clone();
+            let _ = self.client.update(cx, |client, cx| client.open_document_id(id, window, cx));
+            return;
+        }
         // Opening the preview reduces the height of the list. Reveal the
         // selected row in the next layout, including keyboard activation.
         self.row_scroll
@@ -627,7 +859,7 @@ impl FilesTab {
         self.open_preview(
             PreviewFile {
                 name: row.name.clone(),
-                study: file.as_ref().and_then(|file| study_sibling(rows, file)),
+                study,
                 file,
                 size: row.size,
             },
@@ -647,6 +879,7 @@ impl FilesTab {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_chat_slides(cx);
         self.preview_task = None;
         self.preview_scroll = ScrollHandle::new();
         self.preview = Some((preview.clone(), Preview::Loading));
@@ -733,6 +966,15 @@ impl FilesTab {
         cx.notify();
     }
 
+    fn request_close(&self, window: &Window, cx: &mut Context<Self>) {
+        // Finish updating this entity before checking its slide draft.
+        let client = self.client.clone();
+        let id = cx.entity_id();
+        window.defer(cx, move |window, cx| {
+            let _ = client.update(cx, |client, cx| client.close_files(id, window, cx));
+        });
+    }
+
     fn open_folder_tab(&self, folder: Folder, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.client.update(cx, |client, cx| {
             client.open_folder_overview(folder.root, folder.path, window, cx);
@@ -751,7 +993,10 @@ impl FilesTab {
                 None
             };
             if let Some(tab) = client.show_files(other, folder, window, cx) {
-                tab.update(cx, |tab, cx| tab.open_preview(file.clone(), window, cx));
+                tab.update(cx, |tab, cx| {
+                    tab.reference_only = tab.slides.is_some();
+                    tab.open_preview(file.clone(), window, cx);
+                });
             }
         });
     }
@@ -861,6 +1106,35 @@ impl PreviewFile {
             original,
             study,
         }))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn chat_file_dispatch_keeps_resolved_identity_and_preview_labels() {
+    let file = |path: &str| DocumentFile {
+        id: "server-id".into(),
+        locator: DocumentLocator {
+            toryo_id: "desk".into(),
+            root_id: "project".into(),
+            relative_path: path.into(),
+        },
+    };
+    for path in ["教材/庭 1.slides.json", "D:/資料/庭.SLIDES.JSON"] {
+        let source = file(path);
+        assert!(matches!(ChatFile::from(source.clone()), ChatFile::Slides(deck) if deck == source));
+    }
+    for path in ["教材/庭 1.study.md", "/資料/原本.PDF"] {
+        assert!(matches!(ChatFile::from(file(path)), ChatFile::Document(id) if id == "server-id"));
+    }
+    for name in ["庭.md", "図 1.png", "庭.slides.json.txt", "庭.study.json"] {
+        let source = file(&format!("資料.slides.json/{name}"));
+        let ChatFile::Preview(preview) = ChatFile::from(source.clone()) else {
+            panic!("Expected preview for {name}");
+        };
+        assert_eq!(preview.name, format!("{name} · desk"));
+        assert!(preview.file == Some(source));
+        assert!(preview.study.is_none());
     }
 }
 

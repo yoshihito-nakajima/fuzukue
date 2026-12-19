@@ -138,6 +138,18 @@ pub trait Runner: Send + Sync + 'static {
         self.run_shared(context, output)
     }
 
+    /// Report a startup failure that is independent of the source copy.
+    /// Returning None does not replace the runner's launch-time checks.
+    fn configured_test_start_error(&self, _program: &str) -> Option<String> {
+        None
+    }
+
+    /// Only a runner with a revalidated, fixed Rust installation may opt in.
+    #[cfg(target_os = "macos")]
+    fn configured_cargo_bin(&self) -> Option<&Path> {
+        None
+    }
+
     /// Run the owner's configured test on a private copy of the job's files.
     fn run_configured_test(
         &self,

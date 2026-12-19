@@ -491,7 +491,7 @@ impl Reader {
     /// A quote occurrence has no stable PDF rectangle. Only carry forward
     /// measured areas or the page, and let the researcher explicitly choose.
     pub(super) fn source_selection(&self, cx: &gpui_kit::App)
-        -> Option<(String, fuzukue_server_protocol::source_reference::SourceLocation)> {
+        -> Option<(String, fuzukue_server_protocol::source_reference::versioned::SourceLocation)> {
         use crate::research::sources::{pdf_location, span};
         let location = match &self.document {
             Document::Pdf(pdf) => match self.selected.as_ref() {

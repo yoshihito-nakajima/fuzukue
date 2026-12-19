@@ -44,6 +44,8 @@ pub(crate) struct Transcript {
     pub(crate) cursor: u64,
     pub(crate) active: bool,
     turn_started: Option<(u64, std::time::Instant)>,
+    pub(super) turn_request: Option<String>,
+    pub(super) completed_workers: Vec<String>,
     pub(crate) pending: Option<Pending>,
     pub(crate) permission_mode: fuzukue_server_protocol::PermissionMode,
     pub(crate) progress: Option<String>,
@@ -66,6 +68,22 @@ pub(crate) struct Transcript {
 }
 
 impl Transcript {
+    /// Questions route through Answer. An approval can only be decided by
+    /// its explicit controls, never by submitting ordinary chat text.
+    pub(super) fn accepts_input(&self) -> bool {
+        self.pending.as_ref().is_none_or(|pending| pending.kind == PromptKind::Question)
+    }
+
+    pub(super) fn stop_request(&self, thread: &str) -> Option<fuzukue_server_protocol::Request> {
+        if !self.active {
+            return None;
+        }
+        Some(fuzukue_server_protocol::Request::Cancel {
+            thread_id: thread.into(),
+            expected_cursor: Some(self.turn_started?.0),
+        })
+    }
+
     pub(super) fn from_history_with_context(thread: &Thread, context: &[Event], locale: Locale) -> Self {
         let mut transcript = Self { locale: Some(locale), ..Self::default() };
         for event in context.iter().chain(&thread.events) {
@@ -82,7 +100,7 @@ impl Transcript {
     }
 
     pub(super) fn thinking_since(&self) -> Option<(u64, std::time::Instant)> {
-        if self.active && self.reply.is_none() {
+        if self.active {
             self.turn_started
         } else {
             None
@@ -96,10 +114,23 @@ impl Transcript {
         }
         self.cursor = event.cursor;
         match event.body {
-            EventBody::UserMessage { text, attachments, client_request_id, regenerates } => {
+            EventBody::UserMessage { text, attachments, steering: Some(steering), .. } => {
+                if let Some(row) = self.reply_preview.take() {
+                    self.hidden_replies.insert(row);
+                    self.changed_row = Some(row);
+                }
+                self.lines.push(Line { cursor: self.cursor, role: Role::User, text, attachments, result_id: None });
+                self.regenerate_current_turn = false;
+                if !steering.confirmed {
+                    self.diagnostic(Role::Status, "fuzukue-client-steering-unconfirmed", String::new());
+                }
+            }
+            EventBody::UserMessage { text, attachments, client_request_id, regenerates, selection, steering: None } => {
                 self.reconnect = None;
                 self.active = true;
                 self.turn_started = Some((self.cursor, std::time::Instant::now()));
+                self.turn_request = Some(client_request_id.clone());
+                self.completed_workers.clear();
                 self.regenerate_current_turn = ![fuzukue_server_protocol::research_desk::BREAK_PREFIX, "worker:", "external:", "scheduled:"].iter()
                     .any(|prefix| client_request_id.starts_with(prefix));
                 let previous_reply = self.regeneratable_reply.take();
@@ -118,6 +149,10 @@ impl Transcript {
                     } else {locale.format("github-v2-forwarded", &args)};
                     self.push(Role::Status, format!("{heading}\n{}\n\n{}", super::github::comment_heading(&item.comment), item.comment.body));
                 } else if regenerates.is_none() {
+                    let text = if let Some(target) = selection {
+                        let locale = self.locale.unwrap_or(Locale::JAPANESE);
+                        format!("{}\n{text}", crate::selection_context::summary(locale, &target))
+                    } else { text };
                     self.lines.push(Line { cursor: self.cursor, role: Role::User, text, attachments, result_id: None });
                 }
             }
@@ -221,6 +256,14 @@ impl Transcript {
                 if model.is_some() {
                     job.model = model;
                 }
+                if self.active && status == "completed" && !self.completed_workers.contains(&job_id) {
+                    if self.completed_workers.len() == 16 {
+                        self.completed_workers.remove(0);
+                    }
+                    self.completed_workers.push(job_id.clone());
+                } else if status != "completed" {
+                    self.completed_workers.retain(|id| id != &job_id);
+                }
                 let short_id: String = job_id.trim_start_matches("job-").chars().take(8).collect();
                 let title = job.title.as_deref().unwrap_or(&short_id);
                 let label = match status.as_str() {
@@ -274,6 +317,8 @@ impl Transcript {
                 self.reconnect = None;
                 self.active = true;
                 self.turn_started = Some((self.cursor, std::time::Instant::now()));
+                self.turn_request = None;
+                self.completed_workers.clear();
                 self.regeneratable_reply = None;
                 self.regenerate_current_turn = false;
                 self.reply = None;
@@ -284,6 +329,8 @@ impl Transcript {
             }
             EventBody::TurnFinished { outcome } => {
                 self.active = false;
+                self.turn_request = None;
+                self.completed_workers.clear();
                 self.pending = None;
                 if let Some(row) = self.reply_preview.take() {
                     self.hidden_replies.insert(row);
@@ -307,7 +354,7 @@ impl Transcript {
                             return;
                         }
                         ("failed", None) => self.locale().text("fuzukue-client-work-failed").into(),
-                        ("cancelled", _) => "Cancelled".into(),
+                        ("cancelled", _) => self.locale().text("fuzukue-client-delegation-cancelled").into(),
                         _ => outcome,
                     };
                     self.push(role, text);
@@ -334,6 +381,8 @@ impl Transcript {
                     }
                     Some(WorkerReport::Milestone { job_id, message, step, total, .. }) => {
                         let job = self.job_progress.entry(job_id).or_default();
+                        job.public_milestone = fuzukue_server_protocol::turn_tasks::public_task_label(&message)
+                            .map(str::to_owned);
                         job.reported_milestone = Some(message.clone());
                         job.milestone(Some(message), step, total);
                     }
@@ -472,10 +521,39 @@ impl Transcript {
 
 #[cfg(test)]
 #[test]
+fn steering_keeps_the_stop_cursor_and_orders_the_final_reply_after_user_text() {
+    use fuzukue_server_protocol::{Request, Steering};
+
+    for confirmed in [true, false] {
+        let mut transcript = Transcript::default();
+        for (index, body) in [
+            EventBody::UserMessage {
+                client_request_id: "first".into(), text: "Start".into(), attachments: Vec::new(),
+                selection: None, regenerates: None, steering: None,
+            },
+            EventBody::ReplyPreview { text: "Working".into(), replace: true },
+            EventBody::UserMessage {
+                client_request_id: "correction".into(), text: "  訂正\n".into(), attachments: Vec::new(),
+                selection: None, regenerates: None, steering: Some(Steering { turn_cursor: 1, confirmed }),
+            },
+            EventBody::ReplyDelta { text: "Final reply".into(), document_edit: None },
+        ].into_iter().enumerate() {
+            transcript.apply(Event { cursor: index as u64 + 1, body });
+        }
+        assert!(matches!(transcript.stop_request("thread"), Some(Request::Cancel { expected_cursor: Some(1), .. })));
+        assert!(transcript.hidden_replies.contains(&1));
+        assert_eq!(transcript.lines[2].text, "  訂正\n");
+        assert_eq!(transcript.lines.last().unwrap().text, "Final reply");
+        assert_eq!(transcript.lines.len(), if confirmed { 4 } else { 5 });
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn failed_preview_and_reconnect_action_do_not_carry_into_the_next_request() {
     let mut transcript = Transcript::default();
     let message = |id: &str| EventBody::UserMessage {
-        client_request_id: id.into(), text: id.into(), attachments: vec![], regenerates: None,
+        client_request_id: id.into(), text: id.into(), attachments: vec![], selection: None, regenerates: None, steering: None,
     };
     for (index, body) in [
         message("first"),
@@ -592,7 +670,8 @@ fn replay_preserves_prompt_and_job_progress_without_duplicates() {
                 client_request_id: "request".into(),
                 text: "hello".into(),
                 attachments: Vec::new(),
-                regenerates: None,
+                selection: None, regenerates: None,
+                steering: None,
             },
         },
         Event {

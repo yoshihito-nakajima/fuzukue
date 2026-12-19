@@ -239,7 +239,7 @@ pub(crate) struct Capture {
     files: Vec<FileStamp>,
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct FileStamp {
     entry: EntryKey,
     modified: Option<std::time::SystemTime>,

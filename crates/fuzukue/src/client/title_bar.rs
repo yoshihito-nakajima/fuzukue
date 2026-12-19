@@ -124,6 +124,7 @@ impl Client {
                             self.locale.text("fuzukue-client-toggle-sidebar"),
                             Icon::new(IconName::Menu).data(include_bytes!("../../assets/icons/panels-top-left.svg")),
                         )
+                        .capture_any_mouse_down(|_, window, _| window.prevent_default())
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))))
                         .child(self.title_add(available < px(412.), cx))
                         .when(navigation && !below, |controls| controls.child(self.workspace_controls(layout, cx)))
@@ -254,7 +255,7 @@ impl Client {
                         && super::remote_enrollment::configured().is_none()
                     {
                         items.push(item("choose-client-connection", "fuzukue-client-choose-connection")
-                            .disabled(self.tabs.iter().any(|tab| tab.is_saving(cx) || tab.has_unsaved_changes(cx)))
+                            .disabled(self.files_panes.slide_draft(cx) || self.tabs.iter().any(|tab| self.tab_has_draft(tab, cx)))
                             .on_click(self.menu_action(None, cx, |this, window, cx| {
                                 if let Some(launcher) = &this.launcher {
                                     let _ = launcher.update(cx, |launcher, cx| launcher.choose_connection(window, cx));

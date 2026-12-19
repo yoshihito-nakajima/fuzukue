@@ -121,7 +121,7 @@ impl FixtureEditorTabs {
                 .map_or_else(missing, |thread| Response::Thread { thread }),
             ResearchAction::TakeBreak { post } => {
                 anyhow::ensure!(post.valid());
-                let cursor = match db.admit_message(&thread_id, &post.request(), &post.text(), &[])? {
+                let cursor = match db.admit_message(&thread_id, &post.request(), &post.text(), &[], false)? {
                     Admission::Replay(cursor) => cursor,
                     Admission::New(cursor) => {
                         let turn = db.active_turn(&thread_id)?.context("Missing break turn")?;
@@ -153,7 +153,7 @@ impl FixtureEditorTabs {
                     workspace: "Shoreline".into(), host: "fixture".into(), project: "guide".into(),
                     role, permission: db.plan_permission(&thread_id)?, limit: 2,
                     selection: ConversationModelSelection {
-                        automatic: false, fast: Default::default(), backend: None,
+                        automatic: false, fast: Default::default(), auto_fast: Default::default(), backend: None,
                         model: "fixture-model".into(), effort: None,
                     },
                 },

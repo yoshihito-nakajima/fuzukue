@@ -58,9 +58,13 @@ def mac_bundle(launcher, icon):
         "CFBundleVersion": "1",
     }
     resource = Path("Contents/Resources/fuzukue.icns")
-    info = plistlib.dumps(dict(metadata, CFBundleIconFile=resource.name))
+    # The short-lived opener is an agent. The separate client owns the GUI.
+    # Keeping the supervisor outside the bundle lets each Finder/Dock open reach it.
+    resident = dict(metadata, CFBundleVersion="2", LSUIElement=True)
+    with_icon = dict(metadata, CFBundleIconFile=resource.name)
+    info = plistlib.dumps(dict(resident, CFBundleIconFile=resource.name))
     entry = f"#!/bin/sh\nexec {shlex.quote(str(launcher))}"
-    script = (entry + " --finder\n").encode()
+    script = (entry + " --open\n").encode()
     plist = Path("Contents/Info.plist")
     executable = Path("Contents/MacOS/fuzukue-dev")
 
@@ -93,12 +97,13 @@ def mac_bundle(launcher, icon):
     check_directory(app.parent)
     installed = os.path.lexists(app)
     if installed:
-        # Validate every component and both historical entries for this exact
-        # profile before changing anything, including a missing resource.
+        # Validate every component for this exact profile before publishing the icon.
         for directory in (app, app / "Contents", (app / executable).parent):
             check_directory(directory)
-        old_info = recognized(plist, info, plistlib.dumps(metadata))
-        old_script = recognized(executable, script, (entry + "\n").encode())
+        old_info = recognized(plist, info, plistlib.dumps(resident),
+                              plistlib.dumps(with_icon), plistlib.dumps(metadata))
+        old_script = recognized(executable, script, (entry + " --finder\n").encode(),
+                                (entry + "\n").encode())
         if not os.access(app / executable, os.X_OK):
             occupied(app)
         if os.path.lexists((app / resource).parent):

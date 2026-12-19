@@ -1,7 +1,7 @@
 //! Explicit source attachment with the temporary server's documents only.
 use super::*;
 use crate::appearance::{select, Appearance};
-use fuzukue_server_protocol::{source_reference::SourceLocation, DocumentLocator};
+use fuzukue_server_protocol::{source_reference::versioned::SourceLocation, DocumentLocator};
 use gpui_kit::{MouseButton, MouseMoveEvent};
 
 pub(super) const PASSAGE: &str = "北斜面 · $n=42$";

@@ -5,7 +5,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use fuzukue_i18n::{FluentArgs, Locale};
 use fuzukue_server_protocol::{
     Document, DocumentLocator, DocumentRecoveryNotice, DocumentSnapshot, DocumentWriteOutcome,
-    negotiation::WritingCapabilities, PdfRevision, Request, Response, FILE_CHUNK_BYTES, MAX_FILE_BYTES,
+    negotiation::WritingCapabilities, PdfRevision, Request, Response, FILE_CHUNK_BYTES, MAX_DOCUMENT_VIEW_BYTES, MAX_FILE_BYTES,
 };
 use gpui_kit::{Image, ImageFormat, RenderImage, SvgRenderer};
 use serde::{Deserialize, Serialize};
@@ -26,12 +26,28 @@ pub(super) async fn write_document(
     text: String,
     locale: Locale,
 ) -> Result<DocumentWriteOutcome, String> {
+    write_document_at(address, id, None, expected_revision, text, locale).await
+}
+
+pub(super) async fn write_document_at(
+    address: SocketAddr,
+    id: &str,
+    locator: Option<DocumentLocator>,
+    expected_revision: String,
+    text: String,
+    locale: Locale,
+) -> Result<DocumentWriteOutcome, String> {
     if !fuzukue_server_protocol::valid_document_text(&text) {
         return Err(locale.text("fuzukue-client-document-invalid-text").into());
     }
     let operation_id = format!("{:032x}", rand::random::<u128>());
-    let request = Request::WriteDocument {
-        document_id: id.into(), operation_id: operation_id.clone(), expected_revision, text,
+    let request = match locator {
+        Some(locator) => Request::WriteDocumentAtLocation {
+            document_id: id.into(), locator, operation_id: operation_id.clone(), expected_revision, text,
+        },
+        None => Request::WriteDocument {
+            document_id: id.into(), operation_id: operation_id.clone(), expected_revision, text,
+        },
     };
     let unconfirmed = || locale.text("fuzukue-client-document-save-unconfirmed").to_owned();
     let update = || locale.text("fuzukue-client-document-old-limit").to_owned();
@@ -148,6 +164,10 @@ pub(super) enum Media {
 }
 
 impl DocumentFile {
+    pub(super) fn opens_in_reader(&self) -> bool {
+        matches!(self.media(), Media::Pdf) || self.locator.relative_path.ends_with(".study.md")
+    }
+
     /// A project listing is addressed by host. Confirm the ID still belongs
     /// to this exact workspace and path before following a PDF association.
     pub(super) async fn verify_locator(&self, address: SocketAddr) -> Result<()> {
@@ -198,11 +218,19 @@ impl DocumentFile {
             .find_map(|entry| {
                 let matches_path = entry.relative_path == locator.relative_path
                     || (windows_path && entry.relative_path.eq_ignore_ascii_case(&locator.relative_path));
-                matches_path.then_some(entry.document_id).flatten()
+                (matches_path && !entry.is_directory).then_some(entry.document_id).flatten()
                     .map(|id| (id, entry.relative_path))
             })
             .with_context(|| locator.relative_path.clone())?;
-        Ok(Self { id, locator: DocumentLocator { relative_path, ..locator } })
+        let locator = DocumentLocator { relative_path, ..locator };
+        // A workspace listing is keyed by host. Confirm its document belongs
+        // to the requested root, even if that host has since been reconfigured.
+        match wire::command(address, &Request::GetDocument { document_id: id.clone() }).await? {
+            Response::Document { document } if document.id == id && document.locator == locator => {
+                Ok(Self { id, locator })
+            }
+            response => Err(read_response_error(response)),
+        }
     }
 
     pub async fn read(
@@ -243,6 +271,14 @@ impl DocumentFile {
 
     // Keep read_text strict for editable inputs. Only read-only consumers assemble ranges.
     pub(super) async fn read_view_text(&self, address: SocketAddr, invalid: &str) -> Result<DocumentSnapshot> {
+        self.read_ranges(address, MAX_DOCUMENT_VIEW_BYTES, invalid, None).await
+    }
+
+    pub(super) async fn read_bounded_text(&self, address: SocketAddr, limit: usize) -> Result<DocumentSnapshot> {
+        self.read_ranges(address, limit, "Invalid or oversized literature index file", Some(&self.locator)).await
+    }
+
+    async fn read_ranges(&self, address: SocketAddr, limit: usize, invalid: &str, expected_locator: Option<&DocumentLocator>) -> Result<DocumentSnapshot> {
         use fuzukue_server_protocol::DOCUMENT_CHUNK_BYTES;
         let mut connection = wire::Connection::connect(address).await?;
         let mut text = String::new();
@@ -252,13 +288,14 @@ impl DocumentFile {
             let offset = text.len();
             let response = connection.exchange(&Request::ReadDocumentRange {
                 document_id: self.id.clone(), offset, length: DOCUMENT_CHUNK_BYTES,
+                expected_locator: expected_locator.cloned(),
                 revision: revision.clone(),
             }).await?;
             let chunk = match response {
                 Response::DocumentRangeRead { document_id, chunk } if document_id == self.id => chunk,
                 response => return Err(read_response_error(response)),
             };
-            ensure!(chunk.matches_request(offset, DOCUMENT_CHUNK_BYTES, revision.as_deref())
+            ensure!(chunk.total_bytes <= limit && chunk.matches_request(offset, DOCUMENT_CHUNK_BYTES, revision.as_deref())
                 && *total.get_or_insert(chunk.total_bytes) == chunk.total_bytes, "{invalid}");
             if offset == 0 {
                 text.try_reserve_exact(chunk.total_bytes)?;

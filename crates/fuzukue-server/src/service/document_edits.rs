@@ -79,8 +79,8 @@ impl Server {
             Request::RenameDocument { document_id, operation_id, destination, expected_revision } => {
                 self.rename_document(&document_id, &operation_id, &destination, &expected_revision).await
             }
-            Request::ReadDocumentRange { document_id, offset, length, revision } => {
-                match self.read_document_range(&document_id, offset, length, revision.as_deref()).await {
+            Request::ReadDocumentRange { document_id, expected_locator, offset, length, revision } => {
+                match self.read_document_range(&document_id, expected_locator.as_ref(), offset, length, revision.as_deref()).await {
                     Ok(chunk) => Response::DocumentRangeRead { document_id, chunk },
                     Err(response) => response,
                 }
@@ -166,19 +166,21 @@ impl Server {
                     ),
                 }
             }
-            Request::WriteDocument {
-                document_id,
-                operation_id,
-                expected_revision,
-                text,
-            } => {
+            request @ (Request::WriteDocument { .. } | Request::WriteDocumentAtLocation { .. }) => {
+                let (document_id, locator, operation_id, expected_revision, text) = match request {
+                    Request::WriteDocument { document_id, operation_id, expected_revision, text } =>
+                        (document_id, None, operation_id, expected_revision, text),
+                    Request::WriteDocumentAtLocation { document_id, locator, operation_id, expected_revision, text } =>
+                        (document_id, Some(locator), operation_id, expected_revision, text),
+                    _ => unreachable!(),
+                };
                 if !valid_request_id(&operation_id) || operation_id.len() > 4096
                     || !valid_document_text(&text)
                 {
                     return error("invalid_document_edit", "Invalid document save ID or text");
                 }
                 match self
-                    .write_document(&document_id, expected_revision, text)
+                    .write_document(&document_id, locator.as_ref(), expected_revision, text)
                     .await
                 {
                     Ok(outcome) => Response::DocumentWrite {
@@ -243,7 +245,7 @@ impl Server {
         Response::FileCreated { document }
     }
 
-    fn document_route(&self, id: &str) -> Result<(DocumentLocator, Toryo), Response> {
+    pub(super) fn document_route(&self, id: &str) -> Result<(DocumentLocator, Toryo), Response> {
         match self.store.unresolved_document_rename(id)
             .map_err(|_| error("storage", "Conversation storage is unavailable"))?
             .as_deref()
@@ -342,10 +344,14 @@ impl Server {
     }
 
     async fn read_document_range(
-        &self, id: &str, offset: usize, length: usize, revision: Option<&str>,
+        &self, id: &str, expected_locator: Option<&DocumentLocator>,
+        offset: usize, length: usize, revision: Option<&str>,
     ) -> Result<fuzukue_server_protocol::DocumentChunk, Response> {
         let _paths = self.document_paths.read().await;
         let (locator, route) = self.document_route(id)?;
+        if expected_locator.is_some_and(|expected| expected != &locator) {
+            return Err(error("document_moved", "The document location changed"));
+        }
         let value = route.agent(json!({
             "op": "read_document_range", "workspace": locator.root_id,
             "relative_path": locator.relative_path, "offset": offset, "length": length, "revision": revision,
@@ -469,11 +475,18 @@ impl Server {
     async fn write_document(
         &self,
         id: &str,
+        expected_locator: Option<&DocumentLocator>,
         expected_revision: String,
         text: String,
     ) -> Result<DocumentWriteOutcome, Response> {
         let _paths = self.document_paths.read().await;
         let (locator, route) = self.document_route(id)?;
+        if expected_locator.is_some_and(|expected| expected != &locator) {
+            return Err(error("document_moved", "The document location changed"));
+        }
+        if expected_locator.is_some() && !route.writable {
+            return Err(error("forbidden", "The document's environment is read-only"));
+        }
         let outcome = route
             .command(
                 json!(toryo_core::local::Request::WriteDocument {

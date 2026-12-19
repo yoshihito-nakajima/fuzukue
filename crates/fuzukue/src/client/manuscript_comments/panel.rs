@@ -76,6 +76,11 @@ impl Client {
             .id("manuscript-comment-panel")
             .w_full()
             .flex_shrink_0()
+            // In the stacked dock the list shares a short pane with the
+            // manuscript. Keep the toolbar visible and scroll the rows.
+            .when(self.dock.full_width && !state.editing(), |panel| {
+                panel.max_h(gpui_kit::relative(2. / 3.))
+            })
             .bg(cx.theme().background)
             .border_t_1()
             .border_color(border)
@@ -94,6 +99,7 @@ impl Client {
         let mut heading =
             h_flex()
                 .w_full()
+                .flex_shrink_0()
                 .gap_2()
                 .min_h(px(42.))
                 .child(div().font_semibold().child(if state.editing() {
@@ -379,6 +385,7 @@ impl Client {
         }
         let mut rows = v_flex()
             .id("comment-list")
+            .min_h_0()
             .max_h(px(324.))
             .overflow_y_scroll()
             .gap_2();

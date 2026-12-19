@@ -1,5 +1,5 @@
 //! See docs/research-desk.md. The enclosing thread scopes every ID and cursor.
-use crate::{source_reference::SourceReference, Event};
+use crate::{source_reference::versioned::SourceReference, Event};
 use serde::{Deserialize, Serialize};
 
 /// Bound the entire save frame, including whitespace around nested references.

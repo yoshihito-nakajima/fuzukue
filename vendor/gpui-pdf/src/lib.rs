@@ -740,6 +740,13 @@ pub struct PdfView {
     /// Highlights to draw (markup), provided by the host.
     #[cfg(feature = "markup")]
     highlights: Vec<Highlight>,
+    /// A document host's current reference, separate from interactive markup.
+    #[cfg(feature = "markup")]
+    reference_highlight: Option<Highlight>,
+    #[cfg(feature = "markup")]
+    reference_reveal: bool,
+    #[cfg(feature = "markup")]
+    reference_offset: Option<Point<Pixels>>,
     /// Per-page extracted text layer, built lazily for pages with highlights.
     #[cfg(feature = "markup")]
     page_text: std::collections::HashMap<usize, TextSlot>,
@@ -947,6 +954,12 @@ impl PdfView {
             form_fields: Vec::new(),
             #[cfg(feature = "markup")]
             highlights: Vec::new(),
+            #[cfg(feature = "markup")]
+            reference_highlight: None,
+            #[cfg(feature = "markup")]
+            reference_reveal: false,
+            #[cfg(feature = "markup")]
+            reference_offset: None,
             #[cfg(feature = "markup")]
             page_text: std::collections::HashMap::new(),
             #[cfg(feature = "markup")]
@@ -1207,6 +1220,8 @@ impl PdfView {
         self.fit_viewport = (0., 0.);
         self.reading_restore = Some(position);
         self.center_pending = None;
+        #[cfg(feature = "markup")]
+        { self.pending_page_click = None; }
         cx.notify();
     }
 
@@ -1428,6 +1443,62 @@ impl PdfView {
         cx.notify();
     }
 
+    /// The first line of a located quote is in view, even if the top of
+    /// the viewport is on the previous page at the document's scroll limit.
+    #[cfg(feature = "markup")]
+    pub fn reference_quote_visible(&self, page: usize) -> bool {
+        let Some(reference) = self.reference_highlight.as_ref().filter(|h| h.page == page) else {
+            return false;
+        };
+        let Some(TextSlot::Ready(text)) = self.page_text.get(&page) else {
+            return false;
+        };
+        let Some(rect) = text.locate(&reference.quote, reference.occurrence).first().copied() else {
+            return false;
+        };
+        let viewport = self.scroll.bounds();
+        self.page_screen_bounds(page, (rect.x, rect.y, rect.w, rect.h))
+            .is_some_and(|bounds| {
+                bounds.size.width > px(0.) && bounds.size.height > px(0.)
+                    && viewport.contains(&bounds.center())
+            })
+    }
+
+    /// Show a read-only reference and optionally reveal its quote after layout
+    /// and text extraction.
+    #[cfg(feature = "markup")]
+    pub fn set_reference_highlight(&mut self, highlight: Option<Highlight>, reveal: bool, cx: &mut Context<Self>) {
+        self.reference_reveal = highlight.is_some() && reveal;
+        self.reference_offset = None;
+        self.reference_highlight = highlight;
+        cx.notify();
+    }
+
+    #[cfg(feature = "markup")]
+    fn reveal_reference_when_ready(&mut self, cx: &mut Context<Self>) {
+        let Some(reference) = self.reference_highlight.as_ref().filter(|_| self.reference_reveal) else { return };
+        let page = reference.page;
+        if self.dims.is_empty() || self.reading_restore.is_some() {
+            return;
+        }
+        let offset = self.scroll.offset();
+        let start = *self.reference_offset.get_or_insert(offset);
+        if start != offset || page >= self.dims.len() {
+            self.reference_reveal = false;
+            return;
+        }
+        match self.page_text.get(&page) {
+            Some(TextSlot::Ready(text)) => {
+                if !text.locate(&reference.quote, reference.occurrence).is_empty() {
+                    self.reveal_highlight(page, cx);
+                }
+                self.reference_reveal = false;
+            }
+            Some(TextSlot::Failed) => self.reference_reveal = false,
+            _ => self.ensure_page_text(page, cx),
+        }
+    }
+
     /// Set the handler invoked with a highlight's `id` when it's clicked (e.g. to jump
     /// to the source note). (`markup` feature.)
     #[cfg(feature = "markup")]
@@ -1545,7 +1616,14 @@ impl PdfView {
         } else {
             page_top_y(&self.dims, pw, page)
         };
-        if let Some(h) = self.highlights.iter().find(|h| h.page == page && id.is_none_or(|id| h.id == id)) {
+        // An explicit annotation jump takes precedence over an automatic
+        // reference reveal on the same page. References are not clickable.
+        let reference = self.reference_highlight.as_ref()
+            .filter(|h| id.is_none() && self.reference_reveal && h.page == page);
+        let revealing_reference = reference.is_some();
+        if let Some(h) = reference.or_else(|| self.highlights.iter().find(|h| {
+            h.page == page && id.is_none_or(|id| h.id == id)
+        })) {
             let rect = h.region.or_else(|| match self.page_text.get(&page) {
                 Some(TextSlot::Ready(pt)) => pt.locate(&h.quote, h.occurrence).first().copied(),
                 _ => None,
@@ -1560,6 +1638,10 @@ impl PdfView {
         }
         self.scroll.set_offset(point(px(0.0), px(-y)));
         // Flash, then clear after a beat (unless a newer reveal supersedes this one).
+        if revealing_reference {
+            cx.notify();
+            return;
+        }
         self.flash = Some(page);
         self.flash_gen = self.flash_gen.wrapping_add(1);
         let token = self.flash_gen;
@@ -1941,6 +2023,7 @@ impl PdfView {
     #[cfg(feature = "markup")]
     fn finish_page_gesture(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(press) = self.viewport_press.take() else { return };
+        self.reference_reveal = false;
         let moved = std::mem::take(&mut self.drag_moved) || selection_motion(press, event.position);
         self.drag_pointer = None;
         self.drag_scroll = None;
@@ -1997,6 +2080,12 @@ impl PdfView {
             create(page, selection.quote, selection.occurrence, self.active_color_name(), window, cx);
         }
         cx.notify();
+    }
+
+    /// True even while the selected pages' text layers are still loading.
+    #[cfg(feature = "markup")]
+    pub fn has_text_selection(&self) -> bool {
+        self.text_sel.is_some()
     }
 
     /// Resolve a single-page copy selection using the same occurrence
@@ -2311,6 +2400,7 @@ impl PdfView {
             let mut pages: Vec<usize> = self
                 .highlights
                 .iter()
+                .chain(self.reference_highlight.iter())
                 .filter(|h| h.region.is_none())
                 .map(|h| h.page)
                 .filter(|p| (start..=end).contains(p))
@@ -2525,6 +2615,8 @@ impl PdfView {
             if let Some(position) = self.reading_restore.take() {
                 self.apply_reading_offset(position);
             }
+            #[cfg(feature = "markup")]
+            self.reveal_reference_when_ready(cx);
         }
         let position = self.reading_position();
         if position != self.last_reading_position {
@@ -2637,6 +2729,16 @@ impl PdfView {
             #[cfg(feature = "markup")]
             let slot = {
                 let mut slot = slot;
+                if let Some(h) = self.reference_highlight.as_ref().filter(|h| h.page == i)
+                    && let Some(TextSlot::Ready(text)) = self.page_text.get(&i)
+                {
+                    for r in text.locate(&h.quote, h.occurrence) {
+                        slot = slot.child(div().absolute()
+                            .left(relative(r.x)).top(relative(r.y))
+                            .w(relative(r.w)).h(relative(r.h))
+                            .rounded(px(1.)).bg(h.color));
+                    }
+                }
                 // Brighten + outline the page's highlights briefly after a jump from
                 // a note, so the clicked one is easy to spot.
                 let flashing = self.flash == Some(i);
@@ -2670,7 +2772,10 @@ impl PdfView {
                             .bg(fill)
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, event, window, cx| {
-                                if plain_pointer_click(event) && let Some(cb) = this.on_highlight.clone() {
+                                if plain_pointer_click(event)
+                                    && !matches!(event, gpui::ClickEvent::Mouse(event) if event.up.modifiers.secondary(cx))
+                                    && let Some(cb) = this.on_highlight.clone()
+                                {
                                     cb(id, window, cx);
                                 }
                             }));
@@ -2962,7 +3067,7 @@ impl PdfView {
                 .text_color(style.header_fg)
                 .bg(mark_bg)
                 .hover(|s| s.bg(style.placeholder_bg))
-                .child("✎")
+                .child(locale.text("pdf-highlight-label"))
                 .child(div().w(px(12.0)).h(px(2.0)).rounded(px(1.0)).bg(active))
                 .on_click(cx.listener(|this, _, _window, cx| this.toggle_select_mode(cx)))
                 .tooltip(self.tip(locale.text("pdf-highlight")));
@@ -3044,8 +3149,8 @@ impl PdfView {
                     .flex()
                     .flex_row()
                     .gap(px(2.0))
-                    .child(pen)
-                    .child(area)
+                    .children(self.on_create.is_some().then_some(pen))
+                    .children(self.on_create_area.is_some().then_some(area))
                     .children(dropdown),
             )
         };
@@ -3208,7 +3313,7 @@ impl PdfView {
                 }
                 // ⌘⇧H: toggle highlight mode.
                 #[cfg(feature = "markup")]
-                if secondary && ev.keystroke.modifiers.shift && key == "h" {
+                if secondary && ev.keystroke.modifiers.shift && key == "h" && this.on_create.is_some() {
                     this.toggle_select_mode(cx);
                     return;
                 }

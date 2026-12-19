@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, BufWriter, Write};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 mod native;
@@ -43,6 +44,8 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => State::default(),
             Err(error) => return Err(error.into()),
         };
+        #[cfg(target_os = "macos")]
+        state.restore_directory_reviews();
         let native = native::NativeLog::open(&root, &mut state)?;
         Ok((Self { root, lock, native }, state))
     }
@@ -149,6 +152,28 @@ pub(crate) struct State {
 }
 
 impl State {
+    // Before review_required, revocation cleared approvals but left the
+    // owner's request journal intact. Do not mistake that for a fresh folder.
+    #[cfg(target_os = "macos")]
+    fn restore_directory_reviews(&mut self) {
+        for (owner, requests) in &self.requests {
+            for request in requests.values() {
+                let (id, mode) = match &request.operation {
+                    Operation::ApproveWeakIsolation(id) => (id, None),
+                    Operation::ApproveExecutionPolicy(policy) => (&policy.workspace, Some(policy.mode)),
+                    _ => continue,
+                };
+                if let Some(entry) = self.workspaces.get_mut(id) {
+                    if &entry.owner == owner && entry.per_request
+                        && !entry.approvals.iter().any(|p| mode == Some(p.mode))
+                    {
+                        entry.review_required = true;
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn record_job_progress(&mut self) {
         for entry in self.jobs.values_mut() {
             if let Some(agent) = &mut entry.agent {
@@ -168,6 +193,21 @@ impl State {
 
     pub(crate) fn allocate(&mut self, prefix: &str) -> String {
         format!("{prefix}-{:016x}", self.next_sequence())
+    }
+
+    pub(crate) fn add_slot(&mut self, workspace: &WorkspaceId) -> &mut Slot {
+        let reference = SlotRef { id: SlotId(self.allocate("slot")), generation: 0 };
+        let slots = &mut self.workspaces.get_mut(workspace).expect("workspace exists").slots;
+        slots.push(Slot { reference, ws: workspace.clone(), state: SlotState::Idle });
+        slots.last_mut().expect("just added a slot")
+    }
+
+    pub(crate) fn resize_slots(&mut self, workspace: &WorkspaceId) {
+        let entry = self.workspaces.get_mut(workspace).expect("workspace exists");
+        entry.retire_idle_slots();
+        for _ in entry.slots.len()..entry.resident_slots() {
+            self.add_slot(workspace);
+        }
     }
 
     pub(crate) fn workspace(
@@ -307,14 +347,31 @@ pub(crate) struct WorkspaceEntry {
     pub(crate) opened_with: Option<String>,
     #[serde(default)]
     pub(crate) approvals: Vec<ExecutionPolicy>,
+    /// An offline owner revocation or network change requires explicit review.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) review_required: bool,
     #[serde(default)]
     pub(crate) pending_interruptions: Vec<JobId>,
+    /// Older stores are fixed. Keep the last positive setting for the fixed API.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unlimited_slots: bool,
     pub(crate) slots: Vec<Slot>,
 }
 
 impl WorkspaceEntry {
+    pub(crate) fn slot_limit(&self) -> Option<NonZeroU32> {
+        (!self.unlimited_slots).then_some(self.workspace.settings.slots)
+    }
+
+    fn resident_slots(&self) -> usize {
+        // Keep one addressable slot in on-demand mode. Bound eager allocation
+        // even for a huge fixed count. Dispatch can grow up to the full limit.
+        const MAX_EAGER_SLOTS: u32 = 1024;
+        self.slot_limit().unwrap_or(NonZeroU32::MIN).get().min(MAX_EAGER_SLOTS) as usize
+    }
+
     pub(crate) fn retire_idle_slots(&mut self) {
-        let mut excess = self.slots.len().saturating_sub(self.workspace.settings.slots.get() as usize);
+        let mut excess = self.slots.len().saturating_sub(self.resident_slots());
         self.slots.retain(|slot| {
             if excess > 0 && slot.state == SlotState::Idle {
                 excess -= 1;

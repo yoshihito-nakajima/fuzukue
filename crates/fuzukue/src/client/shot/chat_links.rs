@@ -204,6 +204,132 @@ impl Runner {
             view.scroll.scroll_px_offset_for_scrollbar().y < px(-1.)
         })
         .await?;
+
+        self.link_rows(cx, &[format!("[Delivery]({path}/DELIVERY.md)")])?;
+        self.link_gesture(cx, 0, Gesture::Tap)?;
+        self.wait_visible(cx, "files-right-preview-text").await?;
+
+        // The right pane is still at its roots. No deck row has been listed or selected.
+        self.link_rows(
+            cx,
+            &[
+                format!("[Garden slides](file://{path}/%E5%BA%AD%201.slides.json)"),
+                format!("[Other slides]({path}/other.slides.json)"),
+                format!("[Missing slides]({path}/missing.slides.json)"),
+                "[Garden study](./%E5%BA%AD%201.study.md)".into(),
+                format!("[Delivery]({path}/DELIVERY.md)"),
+            ],
+        )?;
+        self.link_gesture(cx, 2, Gesture::Mouse(MouseButton::Left))?;
+        self.wait_link_warning(cx).await?;
+        self.assert_visible(cx, "files-right-preview-text", true)?;
+        self.assert_visible(cx, "slides-strip", false)?;
+        self.link_gesture(cx, 0, Gesture::Mouse(MouseButton::Left))?;
+        self.wait_visible(cx, "slides-strip").await?;
+        self.assert_visible(cx, "files-right-preview-text", false)?;
+        self.wait_visible(cx, "slides-evidence-badge-0").await?;
+        self.click(cx, "slides-evidence-badge-0")?;
+        self.wait_visible(cx, "slides-evidence-image").await?;
+        self.assert_visible(cx, "slides-evidence-answer", true)?;
+        self.capture(cx, "chat-link-evidence.png")?;
+        self.click(cx, "slides-evidence-questions")?;
+        self.wait_visible(cx, "slides-evidence-directory").await?;
+        self.capture(cx, "chat-link-evidence-questions.png")?;
+        self.click(cx, "slides-evidence-question-1")?;
+        self.wait_visible(cx, "slides-evidence-no-image").await?;
+        self.click(cx, "slides-evidence-translation")?;
+        self.capture(cx, "chat-link-evidence-missing.png")?;
+        self.key(cx, "escape")?;
+        self.assert_visible(cx, "slides-evidence-dialog", false)?;
+        self.click(cx, "slides-evidence-badge-1")?;
+        self.wait_visible(cx, "slides-evidence-no-image").await?;
+        self.assert_visible(cx, "slides-evidence-next", false)?;
+        self.click(cx, "slides-evidence-original")?;
+        self.capture(cx, "chat-link-evidence-restricted.png")?;
+        self.click(cx, "slides-evidence-close")?;
+        self.click(cx, "slides-object-0")?;
+        self.key(cx, "ctrl-d")?;
+        self.wait_visible(cx, "slides-grip-4").await?;
+        self.capture(cx, "chat-link-edit.png")?;
+        for row in [1, 2] {
+            self.link_gesture(cx, row, Gesture::Mouse(MouseButton::Left))?;
+            self.wait_link_warning(cx).await?;
+            self.assert_visible(cx, "slides-grip-4", true)?;
+        }
+        self.click(cx, "slides-mode-read")?;
+        self.wait_visible(cx, "slides-read-navigation").await?;
+        self.click(cx, "slides-evidence-item-0")?;
+        self.wait_visible(cx, "slides-evidence-image").await?;
+        self.wait_visible(cx, "slides-evidence-lesson-text").await?;
+        self.capture(cx, "chat-link-lesson-read.png")?;
+        self.click(cx, "slides-evidence-explanation")?;
+        self.capture(cx, "chat-link-evidence-read.png")?;
+        self.key(cx, "escape")?;
+        self.link_gesture(cx, 0, Gesture::Tap)?;
+        self.wait_visible(cx, "slides-strip").await?;
+        self.assert_visible(cx, "slides-grip-4", true)?;
+        self.link_gesture(cx, 4, Gesture::Mouse(MouseButton::Left))?;
+        self.wait_visible(cx, "files-right-preview-text").await?;
+        self.click(cx, "files-right-preview-close")?;
+        self.wait_visible(cx, "slides-grip-4").await?;
+        self.key(cx, "ctrl-z")?;
+        self.assert_visible(cx, "slides-object-4", false)?;
+        self.resize_scenario(cx, 780., 840.).await?;
+        self.wait_visible(cx, "slides-canvas").await?;
+        self.capture(cx, "chat-link-edit-narrow.png")?;
+        self.click(cx, "slides-evidence")?;
+        self.wait_visible(cx, "slides-evidence-dialog").await?;
+        self.wait_visible(cx, "slides-evidence-lesson-text").await?;
+        self.capture(cx, "chat-link-lesson-narrow.png")?;
+        self.click(cx, "slides-evidence-glossary")?;
+        self.capture(cx, "chat-link-evidence-narrow.png")?;
+        self.key(cx, "escape")?;
+        self.resize_scenario(cx, 1280., 900.).await?;
+        // Leave an unsaved edit in Files while the study and PDF take the top pane.
+        self.click(cx, "slides-object-0")?;
+        self.key(cx, "ctrl-d")?;
+        self.wait_visible(cx, "slides-grip-4").await?;
+        self.link_gesture(cx, 3, Gesture::Mouse(MouseButton::Left))?;
+        self.wait_visible(cx, "study-modes").await?;
+        self.assert_visible(cx, "slides-strip", true)?;
+        self.capture(cx, "chat-link-study.png")?;
+        let (thread, input) = self.update(cx, |view, window, cx| {
+            let thread = view.selected.clone().context("Study lost the chat")?;
+            let input = view.drafts[&thread].input.clone();
+            input.update(cx, |draft, cx| draft.set_value("Garden notes", window, cx));
+            Ok::<_, anyhow::Error>((thread, input))
+        })??;
+        self.click(cx, "document-dock-below")?;
+        self.wait_visible(cx, "document-dock-chat").await?;
+        self.assert_visible(cx, "slides-strip", false)?;
+        self.link_rows(cx, &["[Garden PDF](./garden.pdf)".into()])?;
+        self.capture(cx, "document-dock-study.png")?;
+        self.link_gesture(cx, 0, Gesture::Mouse(MouseButton::Left))?;
+        self.wait_visible(cx, "pdf-page-image-0").await?;
+        self.capture(cx, "document-dock-pdf.png")?;
+        self.link_rows(cx, &["[Garden slides](./%E5%BA%AD%201.slides.json)".into()])?;
+        self.link_gesture(cx, 0, Gesture::Mouse(MouseButton::Left))?;
+        self.wait_visible(cx, "slides-grip-4").await?;
+        self.update(cx, |view, window, cx| {
+            let work = window.shot_element_bounds("document-dock-work").context("Missing top pane")?;
+            let chat = window.shot_element_bounds("document-dock-chat").context("Missing chat")?;
+            ensure!(work.size.width > px(620.) && work.size.width == chat.size.width && work.bottom() < chat.top());
+            ensure!(view.selected.as_ref() == Some(&thread) && view.drafts[&thread].input == input);
+            ensure!(input.read(cx).value().as_ref() == "Garden notes");
+            Ok::<_, anyhow::Error>(())
+        })??;
+        self.capture(cx, "document-dock-slides.png")?;
+        self.click(cx, "document-dock-history")?;
+        self.assert_visible(cx, "history", false)?;
+        self.assert_visible(cx, "chat-composer", true)?;
+        self.resize_scenario(cx, 420., 780.).await?;
+        self.capture(cx, "document-dock-input.png")?;
+        self.click(cx, "document-dock-only")?;
+        self.assert_visible(cx, "chat-composer", false)?;
+        self.capture(cx, "document-dock-only.png")?;
+        self.click(cx, "document-dock-restore")?;
+        self.click(cx, "document-dock-history")?;
+        self.wait_visible(cx, "history").await?;
         ensure!(
             fs::read_to_string(log)?
                 == format!("{HTTP}\n{HTTPS}\nhttps://example.invalid/failure\n"),
@@ -225,6 +351,8 @@ impl Runner {
                 text: question.into(),
                 client_request_id: "chat-links".into(),
                 regenerates: None,
+                selection: None,
+                steering: None,
                 attachments: vec![],
             },
             EventBody::ReplyDelta {

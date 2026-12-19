@@ -194,6 +194,7 @@ async fn standalone_codex_client_interactive_smoke() {
         panic!("expected version")
     };
     let input = AgentRequest {
+        start_before_ms: None,
         workspace,
         snapshot: version.id,
         adapter: AgentAdapter::Codex,

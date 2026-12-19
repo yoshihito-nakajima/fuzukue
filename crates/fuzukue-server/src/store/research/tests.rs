@@ -265,7 +265,7 @@ fn overview_sweeps_all_pages_and_isolates_equal_ids_and_late_activity() -> Resul
 #[test]
 fn overview_upgrades_existing_links_and_tracks_renames_without_reposting() -> Result<()> {
     use fuzukue_server_protocol::{
-        source_reference::{SourceLocation, SourceReference},
+        source_reference::versioned::{SourceLocation, SourceReference},
         Response,
     };
     let home = tempfile::tempdir()?;
@@ -327,7 +327,7 @@ fn plan_admission_reconnect_partial_failure_and_cancel_are_scoped() -> Result<()
     let dest = PlanDestination {
         workspace: "shore".into(), project: "guide".into(), host: "fixture".into(),
         role: Default::default(), selection: ConversationModelSelection {
-            model: "fixture".into(), automatic: false, fast: Default::default(), backend: None, effort: None,
+            model: "fixture".into(), automatic: false, auto_fast: Default::default(), fast: Default::default(), backend: None, effort: None,
         },
         permission: db.plan_permission(&thread)?, limit: 2,
     };
@@ -355,6 +355,10 @@ fn plan_admission_reconnect_partial_failure_and_cancel_are_scoped() -> Result<()
     assert_eq!(db.dispatch_step(&thread, &a)?, Admission::Conflict);
     assert_eq!(db.cancel_step(&thread, &step(3).request_id)?, 0);
     assert_eq!(db.dispatch_step(&thread, &step(3))?, Admission::Conflict);
+    let mut unlimited = step(4);
+    unlimited.destination.limit = 0;
+    assert!(matches!(db.dispatch_step(&thread, &unlimited)?, Admission::New(_)));
+    db.cancel_step(&thread, &unlimited.request_id)?;
     for job in jobs {
         assert_eq!(db.worker_cancelled(&job.id)?, job.origin == 1);
         let spec: crate::jobs::Delegate = serde_json::from_str(&job.spec)?;
@@ -365,6 +369,6 @@ fn plan_admission_reconnect_partial_failure_and_cancel_are_scoped() -> Result<()
     }
     assert!(!db.admit_external_events()?);
     db.set_permission_mode(&thread, PermissionMode::Plan)?;
-    assert_eq!(db.dispatch_step(&thread, &step(4))?, Admission::Conflict);
+    assert_eq!(db.dispatch_step(&thread, &step(5))?, Admission::Conflict);
     Ok(())
 }

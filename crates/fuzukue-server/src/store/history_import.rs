@@ -66,12 +66,33 @@ fn source_schema(
         .context("source schema")?;
     // Both versions can reopen with marker 14. Never infer v23 just because
     // github_intake is missing from what could be a damaged v24 database.
-    ensure!(SCHEMA_VERSION == 24, "source schema");
+    ensure!(SCHEMA_VERSION == 29, "source schema");
     let schema = match (marker, source_v23) {
         (23, _) | (14, true) => 23,
         (24 | 14, false) => 24,
+        (25, false) => 25,
+        (26, false) => 26,
+        (27, false) => 27,
+        (28, false) => 28,
+        (29, false) => 29,
         _ => anyhow::bail!("source schema"),
     };
+    if schema < 29 {
+        expected.retain(|(name, column)| name != "timed_authorizations"
+            && !(name == "timed_work" && column.starts_with(r#"["released","#)));
+    }
+    if schema < 28 {
+        expected.retain(|(name, _)| !matches!(name.as_str(), "timed_work" | "timed_stages"));
+    }
+    if schema < 25 {
+        expected.retain(|(name, _)| name != "chat_followups");
+    }
+    if schema < 27 {
+        expected.retain(|(name, _)| name != "turn_selections");
+    }
+    if schema < 26 {
+        expected.retain(|(name, _)| name != "chat_steers");
+    }
     if schema == 23 {
         // v23 already had issue links, inbox and posted comments.
         expected.retain(|(name, _)| name != "github_intake");
@@ -79,8 +100,10 @@ fn source_schema(
     let actual = columns(src).context("source schema")?;
     // The additive per-desk state is absent from older snapshots and is
     // never imported. Still validate its columns when present.
-    if !actual.iter().any(|(table, _)| table == "desk_compactions") {
-        expected.retain(|(table, _)| table != "desk_compactions");
+    for optional in ["desk_compactions", "automatic_roles", "last_auto_models", "fast_roles", "auto_fast_roles", "fast_desk_sessions", "worker_inputs", "research_plan_stops"] {
+        if !actual.iter().any(|(table, _)| table == optional) {
+            expected.retain(|(table, _)| table != optional);
+        }
     }
     // A transcript import excludes live turns, private questions and their
     // links. Accept the complete additive schema or a pre-desk snapshot.
@@ -479,7 +502,7 @@ fn verify(store: &Store) -> Result<()> {
     ensure!(store.active_workers()?.is_empty() && store.active_turns()?.is_empty());
     store.read(|db| {
         check(db)?;
-        ensure!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? == 24);
+        ensure!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? == SCHEMA_VERSION);
         ensure!(!db.query_row(
             "SELECT EXISTS(SELECT 1 FROM events GROUP BY thread_id
             HAVING min(cursor)!=1 OR max(cursor)!=count(*))",
@@ -499,6 +522,9 @@ fn verify(store: &Store) -> Result<()> {
             "todo_worker_jobs",
             "schedules",
             "external_events",
+            "chat_followups",
+            "chat_steers",
+            "turn_selections",
             "github_intake",
             "github_inbox",
             "github_posted_comments",

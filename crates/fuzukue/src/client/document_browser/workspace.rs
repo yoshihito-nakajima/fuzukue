@@ -66,6 +66,8 @@ impl Client {
         } else if let Some((root, path)) = &active_folder {
             let name = breadcrumbs(path).pop().map_or_else(|| root.name.clone(), |(name, _)| name);
             Some(format!("{name} · {}", root.toryo_id))
+        } else if self.reading_active {
+            Some(self.locale.text("literature-reading").to_owned())
         } else {
             self.work_caption(cx).map(|title| {
                 if let Some(doc) = self.active_tab.and_then(|i| self.tabs[i].document.as_ref()) {

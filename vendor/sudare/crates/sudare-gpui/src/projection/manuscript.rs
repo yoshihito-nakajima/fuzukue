@@ -30,6 +30,7 @@ struct Counters {
     subsection: usize,
     // A shared \newtheorem uses the same entry as its parent theorem.
     values: HashMap<String, (usize, Option<HeadingLevel>)>,
+    aliases: HashMap<String, String>,
     theorems: HashMap<String, Theorem>,
 }
 
@@ -95,7 +96,33 @@ impl Counters {
         })
     }
 
-    fn declare(&mut self, mut args: Args<'_>) -> Option<usize> {
+    fn counter(&self, name: &str) -> Option<String> {
+        let name = self.aliases.get(name).map_or(name, String::as_str);
+        if self.values.contains_key(name) {
+            Some(name.to_owned())
+        } else {
+            self.theorems.get(name)?.counter.clone()
+        }
+    }
+
+    fn declare(&mut self, command: &str, mut args: Args<'_>) -> Option<usize> {
+        if command == r"\newaliascnt" {
+            let name = args.required()?;
+            let counter = self.counter(args.required()?)?;
+            self.aliases.insert(name.into(), counter);
+            return Some(args.end());
+        }
+        if command == r"\numberwithin" {
+            let counter = self.counter(args.required()?)?;
+            let level = match args.required()? {
+                "chapter" if self.chapters => HeadingLevel::Chapter,
+                "section" => HeadingLevel::Section,
+                "subsection" => HeadingLevel::Subsection,
+                _ => return None,
+            };
+            self.values.get_mut(&counter)?.1 = Some(level);
+            return Some(args.end());
+        }
         let starred = args.take(TokenKind::Star);
         let name = args.required()?;
         let shared = args.optional();
@@ -109,11 +136,7 @@ impl Counters {
         let counter = if starred {
             None
         } else if let Some(other) = shared {
-            Some(if self.values.contains_key(other) {
-                other.to_owned()
-            } else {
-                self.theorems.get(other)?.counter.clone()?
-            })
+            Some(self.counter(other)?)
         } else {
             let parent = match within {
                 None => None,
@@ -316,7 +339,9 @@ fn reference(labels: &HashMap<String, Target>, command: &str, key: &str) -> Opti
     let target = labels.get(key)?;
     Some(if command.starts_with(r"\eqref") {
         format!("({})", target.number)
-    } else if command.starts_with(r"\autoref") {
+    } else if command.starts_with(r"\cref") && target.name == "Equation" {
+        format!("Equation ({})", target.number)
+    } else if command.starts_with(r"\autoref") || command.starts_with(r"\cref") {
         format!("{} {}", target.name, target.number)
     } else {
         target.number.clone()
@@ -342,15 +367,15 @@ impl Builder {
     ) -> Option<usize> {
         let mut args = Args::after(doc, node.span.start);
         let command = &doc.source()[node.span.start..args.end()];
-        if command == r"\newtheorem" {
-            return self.counters.declare(args);
+        if matches!(command, r"\newtheorem" | r"\newaliascnt" | r"\numberwithin") {
+            return self.counters.declare(command, args);
         }
         if command == r"\texorpdfstring" && matches!(style, TextStyle::Heading(_)) {
             return self.heading_alternative(doc.source(), node.span, args, style);
         }
         if !matches!(
             command,
-            r"\label" | r"\ref" | r"\eqref" | r"\autoref" | r"\cite"
+            r"\label" | r"\ref" | r"\eqref" | r"\autoref" | r"\cref" | r"\cite"
         ) {
             return None;
         }
@@ -378,6 +403,22 @@ impl Builder {
 
     fn visit(&mut self, doc: &Snapshot, mut current: Option<Target>, depth: usize) {
         let source = doc.source();
+        // Commands and environments outside the manuscript counters use
+        // the same source-backed typography as the standalone editor.
+        let mut ordinary = Projector {
+            snapshot: doc,
+            numbers: Numbers::new(doc),
+            parts: Vec::new(),
+            math_preview: self.math_preview,
+            open: &|_| false,
+            skip: 0,
+        };
+        // Write into the same buffer so adjacent text tokens shape as one run.
+        let mut project = |parts: &mut Vec<Part>, node: &Node, style| {
+            ordinary.parts = std::mem::take(parts);
+            ordinary.nodes(std::slice::from_ref(node), style, None);
+            *parts = std::mem::take(&mut ordinary.parts);
+        };
         // Each trivia node is one lexer token. Walk the tokens in source
         // order so looking up spaces and line breaks stays linear.
         let mut tokens = doc.tokens().iter();
@@ -435,12 +476,15 @@ impl Builder {
                             self.math(source, spans, Block::Heading(level), None, false);
                             continue;
                         }
-                        if child.kind == NodeKind::Opaque(OpaqueReason::UnknownCommand)
-                            && self.command(doc, child, current.as_ref(), style).is_some()
+                        if matches!(
+                            child.kind,
+                            NodeKind::Command(CommandId::Reference | CommandId::TextFormatting)
+                                | NodeKind::Opaque(OpaqueReason::UnknownCommand)
+                        ) && self.command(doc, child, current.as_ref(), style).is_some()
                         {
                             continue;
                         }
-                        push_text(&mut self.parts, source, child.span, style, false);
+                        project(&mut self.parts, child, style);
                     }
                     self.generated(
                         SourceRange::new(title.end, node.span.end),
@@ -450,30 +494,43 @@ impl Builder {
                     );
                     continue;
                 }
-                NodeKind::Command(CommandId::TextFormatting) if self.math_preview => {
-                    if self.emphasis(doc, node).is_some() {
+                NodeKind::Command(CommandId::TextFormatting) => {
+                    if source[node.span.start..node.span.end].starts_with(r"\texorpdfstring") {
+                        push_text(&mut self.parts, source, node.span, TextStyle::Source, false);
+                        continue;
+                    }
+                    if self.math_preview && self.emphasis(doc, node).is_some() {
                         continue;
                     }
                 }
-                NodeKind::Opaque(OpaqueReason::UnknownCommand) => {
+                NodeKind::Command(CommandId::Declaration | CommandId::Reference)
+                | NodeKind::Opaque(OpaqueReason::UnknownCommand) => {
                     if let Some(end) = self.command(doc, node, current.as_ref(), TextStyle::Prose) {
                         skip = end;
                         continue;
                     }
                 }
-                NodeKind::Opaque(OpaqueReason::UnknownEnvironment) if depth < 16 => {
+                NodeKind::Environment | NodeKind::Math(MathKind::Environment { .. })
+                | NodeKind::Opaque(OpaqueReason::UnknownEnvironment) if depth < 16 => {
                     if self.environment(doc, node.span, depth).is_some() {
+                        continue;
+                    }
+                    // Keep the whole structure editable if parsing its rows failed.
+                    if matches!(
+                        environment_bounds(doc, node.span),
+                        Some(("enumerate" | "itemize" | "tabular" | "table" | "table*", _))
+                    ) {
+                        push_text(&mut self.parts, source, node.span, TextStyle::Source, false);
                         continue;
                     }
                 }
                 NodeKind::Math(kind)
                     if self.math_preview
-                        && !node.math_has_supported_syntax()
+                        && !matches!(kind, MathKind::Environment { .. })
                         && renderer_candidate(node) =>
                 {
-                    // The structural editor recognizes fewer commands and
-                    // argument forms than RaTeX. Use the equation renderer for
-                    // closed math too, retaining the original span for reveal.
+                    // Resolve even nested formulas against the entire manuscript
+                    // so they see parent macros and forward references.
                     let display = matches!(kind, MathKind::Brackets | MathKind::DisplayDollar);
                     let block = if display { Block::Both } else { Block::Inline };
                     self.math(source, node.math_spans().unwrap(), block, None, false);
@@ -481,7 +538,7 @@ impl Builder {
                 }
                 _ => {}
             }
-            project_node(&mut self.parts, doc, node, self.math_preview, false);
+            project(&mut self.parts, node, TextStyle::Prose);
         }
     }
 
@@ -498,7 +555,7 @@ impl Builder {
             "tabular" if !self.in_cell => return self.tabular(doc, span, body, depth),
             _ => {}
         }
-        if matches!(name, "equation" | "equation*" | "align" | "align*") {
+        if matches!(name, "equation" | "equation*" | "align" | "align*" | "gather" | "gather*") {
             self.equations(doc, span, body, name);
             return Some(());
         }

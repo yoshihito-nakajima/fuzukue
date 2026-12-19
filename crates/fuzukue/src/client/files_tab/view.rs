@@ -42,6 +42,13 @@ enum FileStatus {
 
 impl gpui_kit::Render for FilesTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.reference_only {
+            return v_flex().id("literature-reference").size_full().min_h_0()
+                .children(self.preview(cx)).into_any_element();
+        }
+        if let Some(editor) = &self.slide_view {
+            return editor.clone().into_any_element();
+        }
         let bounds = self.measure_width(cx);
         let toolbar = self.toolbar(cx);
         let breadcrumbs = self.breadcrumb_bar(cx);
@@ -117,10 +124,10 @@ impl gpui_kit::Render for FilesTab {
             .child(bounds)
             .child(toolbar)
             .children(breadcrumbs)
-            .when(
-                !matches!(self.preview, Some((_, Preview::Reader(_)))),
-                |root| {
-                    root.child(
+            .children(self.slide_error.clone().map(|error| div().px_2().text_sm().child(error)))
+            .when(!matches!(self.preview, Some((_, Preview::Reader(_)))), |root| {
+                root.child(self.slide_actions(cx))
+                    .child(
                         v_flex()
                             .flex_1()
                             .min_h_0()
@@ -129,9 +136,9 @@ impl gpui_kit::Render for FilesTab {
                             .on_key_down(cx.listener(Self::row_key))
                             .child(content),
                     )
-                },
-            )
+            })
             .children(preview)
+            .into_any_element()
     }
 }
 
@@ -224,12 +231,7 @@ impl FilesTab {
                             .icon(IconName::Close)
                             .tooltip(close)
                             .accessibility_label(close)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let id = cx.entity_id();
-                                let _ = this
-                                    .client
-                                    .update(cx, |client, cx| client.close_files(id, window, cx));
-                            })),
+                            .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
                     ),
             )
     }
@@ -562,6 +564,8 @@ impl FilesTab {
                             EntryKind::Folder => desk_ui::FOLDER,
                             EntryKind::File => FILE_ICON,
                         }, cx))
+                        .children(crate::literature::is_index(&row.name).then(|| div().flex_none().text_xs()
+                            .child(self.locale.text("literature-title"))))
                         .child(div().min_w_0().truncate().child(label.clone())),
                     Column::Size => {
                         let value = row.size.map_or_else(
@@ -780,6 +784,7 @@ impl FilesTab {
                 )
                 .child(text.clone())
                 .into_any_element(),
+            Preview::Pdf(viewer) => viewer.clone().into_any_element(),
             Preview::Image(data) => img(data.clone())
                 .id(self.pane.id("preview-image"))
                 .absolute()
@@ -818,6 +823,22 @@ impl FilesTab {
                                 .font_semibold()
                                 .child(file.name.clone()),
                         )
+                        .children(file.file.as_ref()
+                            .filter(|file| super::super::method::is_source(&file.locator.relative_path)
+                                || matches!(preview, Preview::Reader(_))
+                                    && matches!(file.media(), super::Media::Pdf))
+                            .map(|file| {
+                                let id = file.id.clone();
+                                let label = self.locale.text("fuzukue-client-files-open-in-tab");
+                                touch_button(self.pane.id("preview-source-tab"))
+                                    .ghost()
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let _ = this.client.update(cx, |client, cx| {
+                                            client.open_document_id(id.clone(), window, cx);
+                                        });
+                                    }))
+                            }))
                         .when_some(file.file.as_ref().filter(|f| {
                             f.locator.relative_path.to_ascii_lowercase().ends_with(".tex")
                         }), |row, source| {
@@ -882,7 +903,7 @@ impl FilesTab {
                                     })),
                             )
                         })
-                        .child(
+                        .when(!self.reference_only, |header| header.child(
                             touch_button(self.pane.id("preview-other"))
                                 .ghost()
                                 .icon(IconName::ExternalLink)
@@ -891,7 +912,7 @@ impl FilesTab {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_in_other_pane(window, cx)
                                 })),
-                        )
+                        ))
                         .child(
                             touch_button(self.pane.id("preview-close"))
                                 .ghost()
@@ -900,7 +921,15 @@ impl FilesTab {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.preview = None;
                                     this.preview_task = None;
-                                    this.focus.focus(window, cx);
+                                    if std::mem::take(&mut this.reference_only) {
+                                        if let Some(editor) = &this.slides {
+                                            editor.read(cx).tab_focus(cx).focus(window, cx);
+                                        } else {
+                                            this.request_close(window, cx);
+                                        }
+                                    } else {
+                                        this.focus.focus(window, cx);
+                                    }
                                     cx.notify();
                                 })),
                         ),

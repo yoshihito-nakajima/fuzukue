@@ -69,8 +69,13 @@ struct ResizeDrag {
 }
 
 impl Sidebar {
+    #[cfg(all(target_os = "linux", feature = "headless-shot"))]
     pub(super) fn load() -> Self {
-        let mut preferences: Preferences = std::fs::read(Self::path()).ok()
+        Self::load_from(&super::client_state_dir())
+    }
+
+    pub(super) fn load_from(profile: &std::path::Path) -> Self {
+        let mut preferences: Preferences = std::fs::read(profile.join("sidebar.json")).ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         preferences.width = preferences.width.clamp(MIN_WIDTH, MAX_WIDTH);
@@ -763,6 +768,34 @@ impl Client {
                     self.sidebar_tab(index, tab, label, cx)
                 }),
             )
+            .children(self.reading_tab.as_ref().map(|_| {
+                let active = self.reading_active && self.files_panes.active.is_none() && !self.sidebar_search.visible;
+                let theme = cx.theme();
+                let foreground = if active { theme.sidebar_accent_foreground } else { theme.sidebar_foreground };
+                let label = self.locale.text("literature-reading");
+                let mut args = fuzukue_i18n::FluentArgs::new();
+                args.set("title", label);
+                let close = self.locale.format("fuzukue-client-close-tab", &args);
+                sidebar_tab_row()
+                    .child(sidebar_tab_background(active, foreground, cx))
+                    .child(sidebar_tab_button("literature-reading-sidebar", foreground, cx)
+                        .accessibility_label(label)
+                        .child(tab_content("reading", label.to_owned(), desk_ui::BOOK, foreground, false))
+                        .on_click(cx.listener(|this, _, window, cx| this.show_reading(window, cx))))
+                    .child(icon_button("literature-reading-close", &close, CLOSE, foreground, theme.ring)
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(reading) = this.reading_tab.take() {
+                                this.work_history.forget(&crate::navigation::Place::Reading(reading.entity_id()));
+                                if std::mem::take(&mut this.reading_active) {
+                                    if let Some(index) = this.active_tab {
+                                        this.focus_tab(index, window, cx);
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        })))
+            }))
             .children(self.files_panes.tabs.iter().zip(self.files_panes.labels(cx))
                 .map(|(tab, label)| self.files_sidebar_tab(tab, label, cx)))
     }
@@ -1047,6 +1080,9 @@ impl Client {
     }
 
     pub(super) fn tab_label(&self, tab: &Tab, cx: &Context<Self>) -> String {
+        if let Some(literature) = &tab.literature {
+            return literature.read(cx).title().unwrap_or_else(|| self.locale.text("literature-title")).to_owned();
+        }
         let label = match &tab.opening.target {
             EditorTabTarget::Conversation { thread_id } => self
                 .threads

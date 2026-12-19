@@ -21,16 +21,28 @@ pub(crate) mod document_renames;
 pub(crate) mod documents;
 mod jobs;
 pub(crate) mod tabs;
-pub(crate) use jobs::{DocumentPublication, WorkerJob, WorkerOutcome};
+pub(crate) use jobs::{DocumentPublication, Submission, WorkerJob, WorkerOutcome};
+pub(crate) use jobs::timed_work;
 
 pub(crate) mod memory;
 pub(crate) mod todos;
 
 mod model_roles;
+mod steering;
+mod turn_tasks;
+mod worker_control;
 
-const SCHEMA_VERSION: u32 = 24;
+const SCHEMA_VERSION: u32 = 29;
 
-pub struct Store(Mutex<Connection>);
+mod selection_context;
+pub(crate) use selection_context::FrozenSelection;
+
+pub struct Store(
+    Mutex<Connection>,
+    tokio::sync::broadcast::Sender<String>,
+    Mutex<std::collections::HashMap<String, turn_tasks::ActiveTasks>>,
+    tokio::sync::broadcast::Sender<String>,
+);
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct PendingWork {
@@ -55,10 +67,10 @@ pub(crate) fn valid_model_id(id: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conversation {
+    pub fast: bool,
     pub id: String,
     pub runtime: String,
     pub model_provider: Option<String>,
-    pub fast: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
 }
@@ -67,6 +79,7 @@ pub struct Conversation {
 pub enum Admission {
     New(u64),
     Replay(u64),
+    Queued,
     Busy,
     Conflict,
     Missing,
@@ -287,6 +300,7 @@ impl Store {
         documents::init_recents(&tx)?;
         document_renames::migrate(&tx)?;
         todos::init_worker_links(&tx)?;
+        todos::init_literature_reviews(&tx)?;
         if version < 15 {
             // Earlier servers would see a draft's worker job as queued.
             jobs::migrate_drafts(&tx)?;
@@ -323,7 +337,6 @@ impl Store {
           CREATE TABLE IF NOT EXISTS reference_folders (
               toryo_id TEXT NOT NULL, path TEXT NOT NULL, UNIQUE(toryo_id, path)
           );")?;
-        model_roles::init(&tx)?;
         if version < history_pages::SCHEMA_VERSION {
             history_pages::migrate(&tx)?;
         }
@@ -370,19 +383,46 @@ impl Store {
             jobs::migrate_integration_status(&tx)?;
             jobs::migrate_conflict_resolution(&tx)?;
         }
-        if version < SCHEMA_VERSION {
+        model_roles::init(&tx)?;
+        if version < 24 {
             github::migrate(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
+        if version < 25 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS chat_followups (
+                    sequence INTEGER PRIMARY KEY,
+                    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                    request_id TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    attachments TEXT NOT NULL,
+                    UNIQUE (thread_id, request_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS chat_delivery ON chat_followups(thread_id, sequence);",
+            )?;
+        }
+        if version < 26 {
+            steering::migrate(&tx)?;
+            history_pages::index_turn_starts(&tx)?;
+        }
+        if version < 27 {
+            selection_context::migrate(&tx)?;
+        }
+        if version < 29 {
+            timed_work::migrate(&tx)?;
+        }
+        // The legacy, idempotent tab/rename initializers also write version 14.
+        // Keep the current marker on reopen so older servers cannot skip the queue.
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS runnable_workers ON worker_jobs(id)
              WHERE outcome IS NULL OR json_extract(remote, '$.integration_retry') = 1;",
         )?;
-        jobs::inputs::init(&tx)?;
         compaction::init(&tx)?;
+        jobs::inputs::init(&tx)?;
         research::init(&tx)?;
         tx.commit()?;
-        Ok(Self(Mutex::new(conn)))
+        Ok(Self(Mutex::new(conn), tokio::sync::broadcast::channel(64).0, Mutex::default(),
+            tokio::sync::broadcast::channel(64).0))
     }
 
     pub(crate) fn running_work_aliases(&self) -> Result<Vec<(String, String, String)>> {
@@ -466,20 +506,37 @@ impl Store {
     }
 
     pub(crate) fn conversation_selection(&self, thread: &str) -> Result<Option<ConversationModelSelection>> {
-        self.read(|conn| Ok(conn.query_row(
-            "SELECT backend, model, effort, automatic, fast FROM conversation_models WHERE thread_id = ?1",
+        self.read(|conn| Self::read_conversation_selection(conn, thread))
+    }
+
+    fn read_conversation_selection(conn: &Connection, thread: &str) -> Result<Option<ConversationModelSelection>> {
+        Ok(conn.query_row(
+            "SELECT backend, model, effort,
+                EXISTS(SELECT 1 FROM automatic_roles WHERE scope = ?1 AND role = 'front'),
+                EXISTS(SELECT 1 FROM fast_roles WHERE scope = ?1 AND role = 'front'),
+                EXISTS(SELECT 1 FROM auto_fast_roles WHERE scope = ?1 AND role = 'front')
+             FROM conversation_models WHERE thread_id = ?1",
             [thread],
-            model_roles::selection,
-        ).optional()?))
+            |row| Ok(ConversationModelSelection {
+                auto_fast: row.get(5)?,
+                fast: row.get(4)?,
+                automatic: row.get(3)?,
+                backend: model_backend(row.get::<_, Option<String>>(0)?.as_deref()),
+                model: row.get(1)?,
+                effort: row.get(2)?,
+            }),
+        ).optional()?)
     }
 
     pub(crate) fn last_conversation_model(&self, thread: &str) -> Result<Option<ConversationModelSelection>> {
         self.read(|conn| Ok(conn.query_row(
-            "SELECT runtime, model, effort, fast FROM desk_conversations WHERE thread_id = ?1 AND model IS NOT NULL",
+            "SELECT runtime, model, effort, EXISTS(SELECT 1 FROM fast_desk_sessions WHERE thread_id = ?1)
+             FROM desk_conversations WHERE thread_id = ?1 AND model IS NOT NULL",
             [thread],
             |row| Ok(ConversationModelSelection {
+                auto_fast: false,
+                fast: row.get(3)?,
                 automatic: false,
-                fast: if row.get(3)? { fuzukue_server_protocol::FastMode::On } else { Default::default() },
                 backend: model_backend(Some(&row.get::<_, String>(0)?)),
                 model: row.get(1)?,
                 effort: row.get(2)?,
@@ -504,8 +561,9 @@ impl Store {
 
     pub(crate) fn set_conversation_model(&self, thread: &str, model: Option<&str>) -> Result<()> {
         let selection = model.map(|model| ConversationModelSelection {
+            auto_fast: false,
+            fast: false,
             automatic: false,
-            fast: Default::default(),
             backend: None,
             model: model.to_owned(),
             effort: None,
@@ -527,28 +585,25 @@ impl Store {
                 "Unknown conversation");
             anyhow::ensure!(!compaction::running(tx, thread)? && (!legacy || active(tx, thread)?.is_none()),
                 "The conversation is busy");
-            if let Some(choice) = selection {
-                anyhow::ensure!(valid_model_id(&choice.model) && choice.effort.as_deref().is_none_or(valid_model_id),
-                    "Invalid model or effort");
-            }
-            let before = tx.query_row(
-                "SELECT backend, model, effort, automatic, fast FROM conversation_models WHERE thread_id = ?1",
-                [thread], model_roles::selection,
-            ).optional()?;
+            let values = selection.map(|choice| {
+                let backend = choice.backend.map(|backend| backend.as_str());
+                (choice.model.as_str(), backend, choice.effort.as_deref())
+            });
+            anyhow::ensure!(values.is_none_or(|(model, _, effort)| valid_model_id(model)
+                && effort.is_none_or(valid_model_id)), "Invalid model or effort");
+            let before = Self::read_conversation_selection(tx, thread)?;
             if before.as_ref() == selection {
                 return Ok(());
             }
             if legacy {
                 tx.execute("UPDATE desk_conversations SET resumable = 0 WHERE thread_id = ?1", [thread])?;
             }
-            if let Some(choice) = selection {
-                tx.execute("INSERT INTO conversation_models(thread_id, model, backend, effort, automatic, fast)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            if let Some((model, backend, effort)) = values {
+                tx.execute("INSERT INTO conversation_models(thread_id, model, backend, effort) VALUES (?1, ?2, ?3, ?4)
                     ON CONFLICT(thread_id) DO UPDATE SET model = excluded.model,
-                    backend = excluded.backend, effort = excluded.effort,
-                    automatic = excluded.automatic, fast = excluded.fast",
-                    params![thread, choice.model, choice.backend.map(|b| b.as_str()), choice.effort,
-                        choice.automatic, model_roles::fast_name(choice.fast)])?;
+                    backend = excluded.backend, effort = excluded.effort",
+                    params![thread, model, backend, effort])?;
+                model_roles::opt_in(tx, thread, fuzukue_server_protocol::ModelRole::Front, selection)?;
             } else {
                 tx.execute("DELETE FROM conversation_models WHERE thread_id = ?1", [thread])?;
             }
@@ -581,17 +636,18 @@ impl Store {
     fn read_conversation(conn: &Connection, thread_id: &str) -> Result<Option<Conversation>> {
         Ok(conn
             .query_row(
-                "SELECT conversation_id, runtime, model_provider, model, effort, fast
+                "SELECT conversation_id, runtime, model_provider, model, effort,
+                        EXISTS(SELECT 1 FROM fast_desk_sessions WHERE thread_id = ?1)
                  FROM desk_conversations WHERE thread_id = ?1 AND resumable = 1",
                 [thread_id],
                 |row| {
                     Ok(Conversation {
+                        fast: row.get(5)?,
                         id: row.get(0)?,
                         runtime: row.get(1)?,
                         model_provider: row.get(2)?,
                         model: row.get(3)?,
                         effort: row.get(4)?,
-                        fast: row.get(5)?,
                     })
                 },
             )
@@ -615,26 +671,46 @@ impl Store {
         Ok(())
     }
 
+    // A turn-level effort change retains the native context and its
+    // compaction state. Updating conversation_id would clear the Fast marker.
+    pub(crate) fn update_conversation_effort(&self, thread: &str, session: &Conversation) -> Result<()> {
+        self.write(|tx| {
+            anyhow::ensure!(!compaction::running(tx, thread)?, "The conversation is busy");
+            let changed = tx.execute(
+                "UPDATE desk_conversations SET effort = ?2, model_provider = ?5
+                 WHERE thread_id = ?1 AND resumable = 1 AND conversation_id = ?3
+                   AND runtime = ?4 AND (model_provider IS NULL OR model_provider = ?5) AND model IS ?6
+                   AND EXISTS(SELECT 1 FROM fast_desk_sessions WHERE thread_id = ?1) = ?7",
+                params![thread, session.effort, session.id, session.runtime,
+                    session.model_provider, session.model, session.fast],
+            )?;
+            anyhow::ensure!(changed == 1, "The desk session changed");
+            Ok(())
+        })
+    }
+
     pub fn set_conversation(&self, thread_id: &str, conversation: &Conversation) -> Result<()> {
         self.write(|tx| {
             compaction::reset(tx, thread_id)?;
             tx.execute(
                 "INSERT INTO desk_conversations
-                     (thread_id, conversation_id, runtime, model_provider, model, effort, fast)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     (thread_id, conversation_id, runtime, model_provider, model, effort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(thread_id) DO UPDATE SET conversation_id = excluded.conversation_id,
                      runtime = excluded.runtime, model_provider = excluded.model_provider,
-                     model = excluded.model, effort = excluded.effort, fast = excluded.fast, resumable = 1",
+                     model = excluded.model, effort = excluded.effort, resumable = 1",
                 params![
                     thread_id,
                     conversation.id,
                     conversation.runtime,
                     conversation.model_provider,
                     conversation.model,
-                    conversation.effort,
-                    conversation.fast
+                    conversation.effort
                 ],
             )?;
+            if conversation.fast {
+                tx.execute("INSERT INTO fast_desk_sessions(thread_id) VALUES (?1)", [thread_id])?;
+            }
             Ok(())
         })
     }
@@ -672,6 +748,21 @@ impl Store {
             let value = f(&tx)?;
             tx.commit()?;
             Ok(value)
+        })
+    }
+
+    // A stale selection is an ordinary conflict, not a database error. Commit
+    // only if every item passed the same checks as its single-action request.
+    fn write_batch(&self, f: impl FnOnce(&Transaction<'_>) -> Result<Action>) -> Result<Action> {
+        self.access("write", |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let action = f(&tx)?;
+            if matches!(action, Action::Accepted(_)) {
+                tx.commit()?;
+            } else {
+                tx.rollback()?;
+            }
+            Ok(action)
         })
     }
 
@@ -766,6 +857,7 @@ impl Store {
             if permission_mode(tx, id)? == mode {
                 return Ok(Action::Accepted(last_cursor(tx, id)? as u64));
             }
+            timed_work::stop(tx, id, None, "権限が変更された", false)?;
             tx.execute(
                 "UPDATE threads SET permission_mode = ?2 WHERE id = ?1",
                 params![id, serde_json::to_string(&mode)?],
@@ -816,22 +908,26 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn has_conversation_alert(&self, after: i64, through: i64) -> Result<bool> {
+        Ok(!self.conversation_alerts(after, through)?.is_empty())
+    }
+
+    pub(crate) fn conversation_alerts(&self, after: i64, through: i64) -> Result<Vec<(String, bool)>> {
         self.read(|conn| {
-            Ok(conn.query_row(
-                "SELECT EXISTS (
-                     SELECT 1 FROM events WHERE rowid > ?1 AND rowid <= ?2
+            let mut statement = conn.prepare(
+                "SELECT DISTINCT thread_id, json_extract(body, '$.type') IN ('approval', 'worker_prompt')
+                     FROM events WHERE rowid > ?1 AND rowid <= ?2
                      AND (json_extract(body, '$.type') = 'approval'
                          OR (json_extract(body, '$.type') = 'turn_finished'
                              AND json_extract(body, '$.outcome') = 'completed')
                          OR (json_extract(body, '$.type') = 'worker_status'
                              AND json_extract(body, '$.status') = 'completed')
                          OR (json_extract(body, '$.type') = 'worker_prompt'
-                             AND json_extract(body, '$.kind') = 'approval'))
-                 )",
-                params![after, through],
-                |row| row.get(0),
-            )?)
+                             AND json_extract(body, '$.kind') = 'approval'))",
+            )?;
+            let rows = statement.query_map(params![after, through], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 
@@ -841,20 +937,30 @@ impl Store {
 
     #[cfg(test)]
     pub fn admit(&self, id: &str, request: &str, text: &str) -> Result<Admission> {
-        self.admit_message(id, request, text, &[])
+        self.admit_message(id, request, text, &[], false)
     }
 
     pub fn admit_message(
-        &self, id: &str, request: &str, text: &str, attachment_ids: &[String],
+        &self, id: &str, request: &str, text: &str, attachment_ids: &[String], queue_if_busy: bool,
     ) -> Result<Admission> {
-        self.admit_post(id, request, text, attachment_ids, None)
+        let mut stopped = Vec::new();
+        let admission = self.write(|tx| {
+            admit_message(tx, id, request, text, attachment_ids, queue_if_busy, Some(&mut stopped), None, None)
+        })?;
+        for job in stopped {
+            let _ = self.3.send(job);
+        }
+        if admission == Admission::Queued {
+            let _ = self.1.send(id.to_owned());
+        }
+        Ok(admission)
     }
 
     pub(crate) fn admit_post(
         &self, id: &str, request: &str, text: &str, attachment_ids: &[String],
         question: Option<(&str, u64)>,
     ) -> Result<Admission> {
-        self.write(|tx| admit_message(tx, id, request, text, attachment_ids, question))
+        self.write(|tx| admit_message(tx, id, request, text, attachment_ids, false, None, None, question))
     }
 
     pub(crate) fn regenerate_reply(&self, id: &str, expected_cursor: u64) -> Result<Action> {
@@ -882,7 +988,7 @@ impl Store {
                 return Ok(Action::Conflict);
             }
             let events = events_after(tx, id, previous - 1, i64::MAX)?;
-            let Some(EventBody::UserMessage { text, attachments, regenerates, .. }) = events.first().map(|event| &event.body)
+            let Some(EventBody::UserMessage { text, attachments, regenerates, selection, .. }) = events.first().map(|event| &event.body)
                 else { return Ok(Action::Conflict) };
             let completed = events.iter().any(|event| {
                 matches!(&event.body, EventBody::TurnFinished { outcome } if outcome == "completed")
@@ -892,14 +998,18 @@ impl Store {
             });
             let edited_document = events.iter().any(|event| matches!(event.body,
                 EventBody::ReplyDelta { document_edit: Some(_), .. } | EventBody::DocumentCreated { .. }));
-            if !completed || !has_reply || edited_document {
+            let steered = events.iter().any(|event| matches!(event.body,
+                EventBody::UserMessage { steering: Some(_), .. }));
+            if !completed || !has_reply || edited_document || steered {
                 return Ok(Action::Conflict);
             }
             let cursor = append(tx, id, &EventBody::UserMessage {
                 client_request_id: request_id.clone(),
                 text: text.clone(),
                 attachments: attachments.clone(),
+                selection: selection.clone(),
                 regenerates: Some(regenerates.unwrap_or(previous as u64)),
+                steering: None,
             })?;
             record_turn(tx, id, cursor, &request_id, text)?;
             research::link_turn(tx, id, previous, cursor, cursor)?;
@@ -974,12 +1084,7 @@ impl Store {
                     return Ok(admitted);
                 };
                 if worker {
-                    let body: EventBody = serde_json::from_str(&text)?;
-                    let cursor = append(tx, &thread, &body)?;
-                    record_turn(tx, &thread, cursor, &format!("worker:{id}"), &text)?;
-                    if let EventBody::WorkerEvent { job_id, .. } = &body {
-                        research::link_worker(tx, &thread, job_id, cursor, true)?;
-                    }
+                    jobs::admit_notices(tx, &thread, id, &text)?;
                 } else {
                     let request = if crate::github::reserved_key(&key) {
                         tx.execute("UPDATE desk_conversations SET resumable = 0 WHERE thread_id = ?1", [&thread])?;
@@ -1100,14 +1205,24 @@ impl Store {
             if changed != 1 {
                 bail!("Turn is no longer active");
             }
+            if finished {
+                steering::finish(tx, turn)?;
+            }
             for event in events {
                 let cursor = append(tx, &turn.thread_id, event)?;
                 if !matches!(event, EventBody::ReplyPreview { .. }) {
                     research::link_turn(tx, &turn.thread_id, turn.cursor, turn.cursor, cursor)?;
                 }
             }
+            // The terminal event and the next turn commit together, so no
+            // competing post, compaction, or restart can overtake this queue.
+            if finished {
+                timed_work::deliver(tx, &turn.thread_id)?;
+            }
             if !batch.is_empty() {
                 followups::deliver(tx, turn, batch)?;
+            } else if finished {
+                promote_followup(tx, &turn.thread_id)?;
             }
             Ok(claim_title && tx.execute(
                 "UPDATE threads SET title_attempted = 1
@@ -1118,10 +1233,10 @@ impl Store {
     }
 
     pub(crate) fn answer_worker(&self, id: &str, prompt_id: &str, text: &str) -> Result<Action> {
-        self.write(|tx| jobs::decide(tx, id, prompt_id, &PromptKind::Question, &EventBody::WorkerAnswered {
+        self.decide(id, prompt_id, PromptKind::Question, EventBody::WorkerAnswered {
             prompt_id: prompt_id.to_owned(),
             text: text.to_owned(),
-        }))
+        })
     }
 
     pub fn answer(&self, id: &str, prompt_id: &str, text: &str) -> Result<Action> {
@@ -1138,28 +1253,79 @@ impl Store {
         })
     }
 
+    pub(crate) fn approve_batch(&self, thread: &str, prompt_ids: &[String], approved: bool) -> Result<Action> {
+        let mut workers = std::collections::BTreeSet::new();
+        let action = self.write_batch(|tx| {
+            let mut last = Action::Conflict;
+            let mut seen = std::collections::HashSet::new();
+            for prompt_id in prompt_ids {
+                if !seen.insert(prompt_id) {
+                    return Ok(Action::Conflict);
+                }
+                let mut wake = None;
+                let event = EventBody::ApprovalDecided { prompt_id: prompt_id.clone(), approved };
+                last = Self::decide_in(tx, thread, prompt_id, &PromptKind::Approval, &event, &mut wake)?;
+                if !matches!(last, Action::Accepted(_)) {
+                    return Ok(last);
+                }
+                if let Some(job) = wake {
+                    // An approval answered in this group no longer needs its
+                    // own desk turn or a reminder queued before the answer.
+                    tx.execute(
+                        "UPDATE external_events SET delivered = 1 WHERE thread_id = ?1 AND worker
+                         AND delivered = 0 AND event_key IN (?2, ?3)
+                         AND json_extract(text, '$.prompt_id') = ?4",
+                        params![thread, format!("\0worker:{prompt_id}"), format!("\0worker:reminder:{prompt_id}"), prompt_id],
+                    )?;
+                    workers.insert(job);
+                }
+            }
+            Ok(last)
+        })?;
+        if matches!(action, Action::Accepted(_)) {
+            for job in workers {
+                let _ = self.3.send(job);
+            }
+        }
+        Ok(action)
+    }
+
     fn decide(&self, id: &str, prompt_id: &str, kind: PromptKind, event: EventBody) -> Result<Action> {
-        self.write(|tx| {
-            if title(tx, id)?.is_none() {
-                return Ok(Action::Missing);
-            }
-            let Some((turn, Some(pending), None)) = active(tx, id)? else {
-                return jobs::decide(tx, id, prompt_id, &kind, &event);
-            };
-            if pending != prompt_id {
-                return jobs::decide(tx, id, prompt_id, &kind, &event);
-            }
-            if prompt_kind(tx, id, turn, prompt_id)? != kind {
-                return Ok(Action::Conflict);
-            }
-            let cursor = append(tx, id, &event)?;
-            research::link_turn(tx, id, turn, turn, cursor)?;
-            tx.execute(
-                "UPDATE turns SET pending = NULL WHERE thread_id = ?1 AND cursor = ?2",
-                params![id, turn],
-            )?;
-            Ok(Action::Accepted(cursor as u64))
-        })
+        let mut wake = None;
+        let action = self.write(|tx| Self::decide_in(tx, id, prompt_id, &kind, &event, &mut wake))?;
+        // Notify only after the worker can read the committed answer.
+        if let Some(job) = wake {
+            let _ = self.3.send(job);
+        }
+        Ok(action)
+    }
+
+    fn decide_in(
+        tx: &Transaction<'_>, id: &str, prompt_id: &str, kind: &PromptKind, event: &EventBody,
+        wake: &mut Option<String>,
+    ) -> Result<Action> {
+        if title(tx, id)?.is_none() {
+            return Ok(Action::Missing);
+        }
+        if matches!(event, EventBody::WorkerAnswered { .. }) {
+            return jobs::decide(tx, id, prompt_id, kind, event, wake);
+        }
+        let Some((turn, Some(pending), None)) = active(tx, id)? else {
+            return jobs::decide(tx, id, prompt_id, kind, event, wake);
+        };
+        if pending != prompt_id {
+            return jobs::decide(tx, id, prompt_id, kind, event, wake);
+        }
+        if prompt_kind(tx, id, turn, prompt_id)? != *kind {
+            return Ok(Action::Conflict);
+        }
+        let cursor = append(tx, id, event)?;
+        research::link_turn(tx, id, turn, turn, cursor)?;
+        tx.execute(
+            "UPDATE turns SET pending = NULL WHERE thread_id = ?1 AND cursor = ?2",
+            params![id, turn],
+        )?;
+        Ok(Action::Accepted(cursor as u64))
     }
 
     pub fn prompt_decision(&self, turn: &Turn, prompt_id: &str) -> Result<Option<EventBody>> {
@@ -1186,6 +1352,7 @@ impl Store {
     }
 
     /// Persist cancellation intent. A worker confirms the terminal outcome.
+    #[cfg(test)]
     pub fn cancel(&self, id: &str) -> Result<Action> {
         self.cancel_turn(id, None)
     }
@@ -1198,11 +1365,19 @@ impl Store {
             let Some((turn, _, previous)) = active(tx, id)? else {
                 return Ok(Action::Conflict);
             };
-            if expected.is_some_and(|cursor| cursor != turn as u64) {
-                return Ok(Action::Conflict);
+            if let Some(cursor) = expected.filter(|&cursor| cursor != turn as u64) {
+                // Clients predating the steering field use the last user
+                // message as the stop cursor.
+                if !steering::owns_event(tx, id, turn, cursor)? {
+                    return Ok(Action::Conflict);
+                }
             }
             if let Some(cursor) = previous {
                 return Ok(Action::Accepted(cursor as u64));
+            }
+            timed_work::cancel_allocation(tx, id, turn)?;
+            if timed_work::is_origin(tx, id, turn)? {
+                timed_work::stop_origin(tx, id, turn, "開始の依頼が取り消された", true)?;
             }
             let cursor = append(
                 tx,
@@ -1285,7 +1460,7 @@ fn active(conn: &Connection, id: &str) -> Result<Option<Active>> {
 }
 
 fn admit(tx: &Transaction<'_>, id: &str, request: &str, text: &str) -> Result<Admission> {
-    admit_message(tx, id, request, text, &[], None)
+    admit_message(tx, id, request, text, &[], false, None, None, None)
 }
 
 fn enqueue_external_event(tx: &Transaction<'_>, thread: &str, key: &str, text: &str) -> Result<ExternalEventAdmission> {
@@ -1303,6 +1478,8 @@ fn enqueue_external_event(tx: &Transaction<'_>, thread: &str, key: &str, text: &
 
 fn admit_message(
     tx: &Transaction<'_>, id: &str, request: &str, text: &str, attachment_ids: &[String],
+    queue_if_busy: bool, direct_post: Option<&mut Vec<String>>,
+    selection: Option<&FrozenSelection>,
     question: Option<(&str, u64)>,
 ) -> Result<Admission> {
     if title(tx, id)?.is_none() {
@@ -1312,9 +1489,17 @@ fn admit_message(
         .query_row(
             "SELECT turns.cursor, text, COALESCE(json_extract(body, '$.attachments'), '[]')
              FROM turns JOIN events USING (thread_id, cursor)
-             WHERE thread_id = ?1 AND request_id = ?2",
+             WHERE thread_id = ?1 AND request_id = ?2
+             UNION ALL
+             SELECT NULL, text, attachments FROM chat_followups
+             WHERE thread_id = ?1 AND request_id = ?2
+             UNION ALL
+             SELECT events.cursor, json_extract(body, '$.text'), '[]'
+             FROM chat_steers JOIN events ON events.thread_id = chat_steers.thread_id
+                  AND events.cursor = chat_steers.event_cursor
+             WHERE chat_steers.thread_id = ?1 AND request_id = ?2",
             params![id, request],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
         )
         .optional()?;
     if let Some((cursor, previous, attachments)) = previous {
@@ -1322,12 +1507,16 @@ fn admit_message(
         let same_attachments = attachments.iter().map(|file| &file.id).eq(attachment_ids);
         // The original binding is immutable, even if the question has since
         // been edited or archived. A plain chat retry cannot steal a handoff.
-        let binding = research::previous(tx, id, cursor)?;
+        let binding = match cursor {
+            Some(cursor) => research::previous(tx, id, cursor)?,
+            None => None,
+        };
         if binding.as_ref().map(|(key, rev)| (key.as_str(), *rev)) != question {
             return Ok(Admission::Conflict);
         }
-        return Ok(if previous == text && same_attachments {
-            Admission::Replay(cursor as u64)
+        let same_target = selection_context::matches_target(tx, id, cursor, selection)?;
+        return Ok(if previous == text && same_attachments && same_target {
+            cursor.map_or(Admission::Queued, |cursor| Admission::Replay(cursor as u64))
         } else {
             Admission::Conflict
         });
@@ -1337,7 +1526,17 @@ fn admit_message(
             return Ok(rejected);
         }
     }
-    if desk_busy(tx, id)? {
+    let queued = match active(tx, id)? {
+        // A pending question or approval must go through its own decision path.
+        Some((cursor, pending, cancel)) if queue_if_busy => {
+            Some((cursor, pending.is_none() && cancel.is_none()))
+        }
+        Some(_) => return Ok(Admission::Busy),
+        None if compaction::running(tx, id)? => return Ok(Admission::Busy),
+        None => None,
+    };
+    // Never convert an activation into steering or a delayed grant.
+    if queued.is_some() && direct_post.is_some() && (timed_work::is_start(text) || timed_work::timed_message(text)) {
         return Ok(Admission::Busy);
     }
     let mut attachments = Vec::with_capacity(attachment_ids.len());
@@ -1350,16 +1549,59 @@ fn admit_message(
     for attachment in &attachments {
         tx.execute("UPDATE attachments SET sent = 1 WHERE id = ?1", [&attachment.id])?;
     }
-    let cursor = create_turn(tx, id, request, request, text, attachments)?;
+    // Only a fresh direct chat post may stop a worker. Never parse a replay,
+    // attachment, schedule, forwarded message or a worker's own report as a command.
+    let direct = direct_post.is_some() && attachments.is_empty() && crate::service::valid_request_id(request);
+    if let Some(stopped) = direct_post.filter(|_| attachments.is_empty()) {
+        if let Some(todo) = worker_control::stop_target(text) {
+            *stopped = worker_control::stop_todo(tx, id, todo)?;
+        } else if direct && text.trim() == "/timed-work stop" {
+            *stopped = timed_work::stop(tx, id, None, "ユーザーが停止した", true)?;
+        }
+    }
+    if let Some((cursor, steerable)) = queued {
+        tx.execute(
+            "INSERT INTO chat_followups(thread_id, request_id, text, attachments)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![id, request, text, serde_json::to_string(&attachments)?],
+        )?;
+        if steerable && attachments.is_empty() && !text.trim().is_empty() {
+            steering::target(tx, id, request, cursor)?;
+        }
+        return Ok(Admission::Queued);
+    }
+    let cursor = create_turn(tx, id, request, request, text, attachments, selection)?;
+    if direct && timed_work::is_start(text) {
+        timed_work::capture(tx, id, cursor, text)?;
+    } else if direct && selection.is_none() {
+        timed_work::capture_budget(tx, id, cursor, text)?;
+    }
+    if let Some(target) = selection {
+        target.save(tx, id, cursor)?;
+    }
     if let Some((key, revision)) = question {
         research::admit(tx, id, cursor, key, revision)?;
     }
     Ok(Admission::New(cursor as u64))
 }
 
+fn promote_followup(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    let next = tx.query_row(
+        "DELETE FROM chat_followups WHERE sequence = (
+            SELECT sequence FROM chat_followups WHERE thread_id = ?1 ORDER BY sequence LIMIT 1
+         ) RETURNING request_id, text, attachments",
+        [id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+    ).optional()?;
+    if let Some((request, text, attachments)) = next {
+        create_turn(tx, id, &request, &request, &text, serde_json::from_str(&attachments)?, None)?;
+    }
+    Ok(())
+}
+
 fn create_turn(
     tx: &Transaction<'_>, id: &str, request: &str, client_request: &str, text: &str,
-    attachments: Vec<Attachment>,
+    attachments: Vec<Attachment>, selection: Option<&FrozenSelection>,
 ) -> Result<i64> {
     // Background turns continue independently of the tab and its archive state.
     if !["external:", "scheduled:"].iter().any(|prefix| request.starts_with(prefix)) {
@@ -1372,7 +1614,9 @@ fn create_turn(
             client_request_id: client_request.to_owned(),
             text: text.to_owned(),
             attachments,
+            selection: selection.map(|s| Box::new(s.reference.clone())),
             regenerates: None,
+            steering: None,
         },
     )?;
     record_turn(tx, id, cursor, request, text)?;
@@ -1463,6 +1707,126 @@ fn decode_event(row: rusqlite::Result<(i64, String)>) -> Result<Event> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn chat_followup_order_and_duplicate_protection_survive_reopen() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("chat.sqlite3");
+        let db = Store::open(&path)?;
+        let id = db.create_with_permission("Notes", PermissionMode::Plan)?.id;
+        let other = db.create("Other")?.id;
+        db.admit(&id, "first", "Start")?;
+        // Upgrade an active pre-queue conversation.
+        db.write(|tx| {
+            tx.execute_batch("DROP TABLE chat_followups; PRAGMA user_version = 24;")?;
+            Ok(())
+        })?;
+        drop(db);
+        let db = Store::open(&path)?;
+        let post = |db: &Store, key: &str, text: &str| db.admit_message(&id, key, text, &[], true);
+        let source = "  **次**  \n\n```rs\n  let x = 1;\n```\n";
+        assert_eq!(post(&db, "second", source)?, Admission::Queued);
+        assert_eq!(post(&db, "third", "End")?, Admission::Queued);
+        assert_eq!(db.admit(&other, "second", "Independent")?, Admission::New(1));
+        drop(db);
+
+        let db = Store::open(&path)?;
+        let version = db.read(|conn| Ok(conn.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?))?;
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(post(&db, "second", source)?, Admission::Queued);
+        assert_eq!(post(&db, "second", "Changed")?, Admission::Conflict);
+        let work = db.open_work(&id)?;
+        assert_eq!(work["chat_followups"][0]["preview"], source);
+        assert_eq!(work["chat_followups"][1]["request_id"], "third");
+        assert_eq!(db.events_after(&id, 0)?.len(), 1);
+        let first = db.active_turn(&id)?.unwrap();
+        assert!(!db.cancel_requested(&first)?);
+        let finished = || EventBody::TurnFinished { outcome: "completed".into() };
+        db.checkpoint(&first, None, None, &[
+            EventBody::ReplyDelta { text: "First reply".into(), document_edit: None }, finished(),
+        ])?;
+        let second = db.active_turn(&id)?.unwrap();
+        assert_eq!(second.request_id, "second");
+        assert_eq!(second.permission_mode, PermissionMode::Plan);
+        assert_eq!(second.text, source);
+        assert_eq!(post(&db, "second", source)?, Admission::Replay(4));
+        assert_eq!(post(&db, "second", "Changed")?, Admission::Conflict);
+        assert!(db.checkpoint(&first, None, None, &[finished()]).is_err());
+        db.checkpoint(&second, None, None, &[finished()])?;
+        let third = db.active_turn(&id)?.unwrap();
+        assert_eq!(third.request_id, "third");
+        assert_eq!(third.cursor, 6);
+        db.checkpoint(&third, None, None, &[finished()])?;
+        assert!(db.open_work(&id)?.get("chat_followups").is_none());
+        assert_eq!(db.events_after(&id, 0)?.len(), 7);
+        assert_eq!(db.active_turns()?.len(), 1);
+        assert_eq!(db.active_turns()?[0].thread_id, other);
+        // A racing completion that committed first takes the normal admission path.
+        assert_eq!(post(&db, "fourth", "After")?, Admission::New(8));
+        Ok(())
+    }
+
+    #[test]
+    fn chat_followup_retry_racing_completion_creates_one_turn() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = Store::open(&temp.path().join("chat.sqlite3"))?;
+        let id = db.create("Chat")?.id;
+        db.admit(&id, "start", "Start")?;
+        let first = db.active_turn(&id)?.unwrap();
+        let send = || db.admit_message(&id, "next", "Follow up", &[], true);
+        let barrier = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| -> Result<()> {
+            let submit = || {
+                barrier.wait();
+                send()
+            };
+            let original = scope.spawn(submit);
+            let retry = scope.spawn(submit);
+            barrier.wait();
+            db.checkpoint(&first, None, None, &[EventBody::TurnFinished { outcome: "completed".into() }])?;
+            for receipt in [original, retry] {
+                assert!(matches!(receipt.join().unwrap()?, Admission::Queued | Admission::New(3) | Admission::Replay(3)));
+            }
+            Ok(())
+        })?;
+        assert_eq!(send()?, Admission::Replay(3));
+        assert_eq!(db.active_turns()?.len(), 1);
+        assert_eq!(db.events_after(&id, 0)?.len(), 3);
+        assert!(db.open_work(&id)?.get("chat_followups").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn chat_followup_checks_attachments_and_waits_for_approval() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = Store::open(&temp.path().join("chat.sqlite3"))?;
+        let id = db.create("Files")?.id;
+        db.admit(&id, "start", "Start")?;
+        let file = Attachment {
+            id: db.new_attachment_id()?, thread_id: id.clone(), name: "notes.txt".into(),
+            media_type: "text/plain".into(), size: 4, uploaded_at: 1,
+        };
+        let files = std::slice::from_ref(&file.id);
+        let post = || db.admit_message(&id, "next", "", files, true);
+        assert_eq!(post()?, Admission::AttachmentMissing);
+        db.insert_attachment(&file)?;
+        assert_eq!(post()?, Admission::Queued);
+        assert_eq!(db.admit_message(&id, "next", "", &[], true)?, Admission::Conflict);
+        assert!(matches!(db.remove_attachment(&id, &file.id)?, AttachmentRemoval::Queued));
+        let turn = db.active_turn(&id)?.unwrap();
+        db.checkpoint(&turn, None, Some("approval"), &[EventBody::Approval {
+            prompt_id: "approval".into(), text: "Proceed?".into(),
+        }])?;
+        assert_eq!(post()?, Admission::Queued);
+        assert_eq!(db.admit_message(&id, "after-approval", "yes", &[], true)?, Admission::Queued);
+        assert_eq!(db.get(&id)?.unwrap().pending.unwrap().id, "approval");
+        assert!(matches!(db.approve(&id, "approval", false)?, Action::Accepted(_)));
+        db.checkpoint(&turn, None, None, &[EventBody::TurnFinished { outcome: "denied".into() }])?;
+        let delivered = db.active_turn(&id)?.unwrap();
+        assert!(delivered.text.is_empty());
+        assert_eq!(delivered.attachments, [file]);
+        Ok(())
+    }
 
     #[test]
     fn title_claim_survives_restart_and_manual_rename_wins() -> Result<()> {
@@ -1627,12 +1991,41 @@ mod tests {
     }
 
     #[test]
+    fn effort_change_preserves_fast_and_native_context_only_for_the_same_session() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = Store::open(&temp.path().join("desk.db"))?;
+        let thread = db.create("effort")?.id;
+        let mut session = Conversation {
+            id: "native".into(), runtime: "codex".into(), model: Some("fixture".into()),
+            effort: Some("medium".into()), fast: true, model_provider: None,
+        };
+        db.set_conversation(&thread, &session)?;
+        let snapshot = || db.read(|conn| compaction::snapshot(conn, &thread));
+        let original = snapshot()?;
+        session.effort = Some("high".into());
+        session.model_provider = Some("openai".into());
+        db.update_conversation_effort(&thread, &session)?;
+        assert_eq!(snapshot()?, original);
+        for stale in [
+            Conversation { id: "replaced".into(), ..session.clone() },
+            Conversation { runtime: "claude".into(), ..session.clone() },
+            Conversation { model: Some("other".into()), ..session.clone() },
+            Conversation { model_provider: Some("other".into()), ..session.clone() },
+            Conversation { fast: false, ..session.clone() },
+        ] {
+            assert!(db.update_conversation_effort(&thread, &stale).is_err());
+        }
+        assert_eq!(db.conversation(&thread)?, Some(session));
+        Ok(())
+    }
+
+    #[test]
     fn desk_conversation_settings_survive_reopen_and_replacement() -> Result<()> {
         fn conversation(id: &str) -> Conversation {
             Conversation {
+                fast: false,
                 id: id.into(),
                 runtime: "codex".into(),
-                fast: false,
                 model_provider: Some("openai".into()),
                 model: Some("fixture".into()),
                 effort: Some("low".into()),
@@ -1789,7 +2182,7 @@ mod tests {
                 uploaded_at: 1,
             };
             db.insert_attachment(&file)?;
-            assert_eq!(db.admit_message(&thread_id, "with-file", "", &[file.id.clone()])?,
+            assert_eq!(db.admit_message(&thread_id, "with-file", "", &[file.id.clone()], false)?,
                 Admission::New(1));
             drop(db);
 
@@ -1852,9 +2245,9 @@ mod tests {
         assert_eq!(
             db.conversation(&id)?,
             Some(Conversation {
+                fast: false,
                 id: "resumable".into(),
                 runtime: "codex".into(),
-                fast: false,
                 model_provider: None,
                 model: None,
                 effort: None,
@@ -2088,8 +2481,7 @@ mod dogfood_model_tests {
         let store = Store::open(&path)?;
         let first = store.create("First")?.id;
         let second = store.create("Second")?.id;
-        let runtime = Conversation { id: "session-a".into(), runtime: "codex".into(),
-            fast: false,
+        let runtime = Conversation { fast: false, id: "session-a".into(), runtime: "codex".into(),
             model_provider: None, model: Some("default".into()), effort: None };
         store.set_conversation(&first, &runtime)?;
         store.set_conversation(&second, &runtime)?;

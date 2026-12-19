@@ -16,7 +16,7 @@ use fuzukue_i18n::Locale;
 use fuzukue_server_protocol::{
     citations::{ReleaseComparison, ReviewRow},
     research_desk::ResearchAction,
-    source_reference::{SourceLocation as Location, SourceReference as Reference},
+    source_reference::versioned::{SourceLocation as Location, SourceReference as Reference},
     EventBody, Request, Response,
 };
 use gpui_kit::SvgRenderer;

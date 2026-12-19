@@ -104,6 +104,7 @@ const MAX_OUTLINE_BYTES: usize = 8 << 20;
 #[derive(PartialEq, Eq, Hash)]
 struct FormulaKey {
     expanded: String,
+    width: Option<u32>,
     size: u32,
     display: bool,
     ink: [u32; 4],
@@ -125,10 +126,25 @@ impl MathCache {
         display: bool,
         window: &Window,
     ) -> Option<Rc<Formula>> {
+        self.formula_with_width(body, size, ink, display, None, window)
+    }
+
+    pub fn formula_with_width(
+        &mut self,
+        body: &str,
+        size: f32,
+        ink: Rgba,
+        display: bool,
+        width: Option<Pixels>,
+        window: &Window,
+    ) -> Option<Rc<Formula>> {
+        // Only display math scales to the available column width.
+        let width = width.filter(|_| display);
         // Projection has already expanded scoped macros. Source spans,
         // equation numbers and alignment are properties of the occurrence.
         let key = FormulaKey {
             expanded: body.to_owned(),
+            width: width.map(|w| f32::from(w).to_bits()),
             size: size.to_bits(),
             ink: [ink.r, ink.g, ink.b, ink.a].map(f32::to_bits),
             display,
@@ -143,7 +159,7 @@ impl MathCache {
         if self.formulas.len() == MAX_FORMULAS || self.bytes >= MAX_FORMULA_BYTES {
             *self = Self::default();
         }
-        let formula = Formula::new(body, size, ink, display, window, &mut self.fonts).map(Rc::new);
+        let formula = Formula::with_width(body, size, ink, display, width, window, &mut self.fonts).map(Rc::new);
         let bytes = body.len() + formula.as_ref().map_or(0, |f| f.storage());
         if self.fonts.full || self.bytes + bytes > MAX_FORMULA_BYTES {
             // A single large formula may exceed either budget. It remains
@@ -320,6 +336,7 @@ impl ttf_parser::OutlineBuilder for GlyphOutline {
 }
 
 pub(super) struct Formula {
+    pub(super) font_size: f32,
     pub size: Size<Pixels>,
     pub baseline: Pixels,
     draw: Vec<Draw>,
@@ -350,6 +367,7 @@ impl Formula {
         let padding = px(2.);
         let baseline = padding + px((root.ascent * font_size as f64) as f32);
         let mut formula = Self {
+            font_size,
             size: size(
                 px((root.width * font_size as f64) as f32) + padding * 2.,
                 px(((root.ascent + root.descent) * font_size as f64) as f32) + padding * 2.,
@@ -457,6 +475,18 @@ impl Formula {
         window: &Window,
         fonts: &mut GlyphFonts,
     ) -> Option<Self> {
+        Self::with_width(body, font_size, rgba, display, None, window, fonts)
+    }
+
+    pub(super) fn with_width(
+        body: &str,
+        font_size: f32,
+        rgba: Rgba,
+        display: bool,
+        width: Option<Pixels>,
+        window: &Window,
+        fonts: &mut GlyphFonts,
+    ) -> Option<Self> {
         let nodes = ratex_parser::parse(body).ok()?;
         let options = LayoutOptions {
             style: if display {
@@ -470,11 +500,19 @@ impl Formula {
         let laid_out = layout(&nodes, &options);
         validate_layout(&laid_out).ok()?;
         let list = to_display_list(&laid_out);
+        // Leave room for tags. Very wide equations can still scroll instead
+        // of shrinking the glyphs below a readable size.
+        let font_size = if let Some(width) = width.filter(|_| display && list.width > 0.) {
+            font_size.min(((f32::from(width) - 4.) / list.width as f32).max(12.))
+        } else {
+            font_size
+        };
         let em = |value: f64| px(value as f32 * font_size);
         // Leave room for italic overhang and subpixel antialiasing.
         let padding = px((font_size / 16.0).max(1.0));
         let position = |x, y| point(padding + em(x), padding + em(y));
         let mut formula = Self {
+            font_size,
             size: size(
                 em(list.width).max(px(0.)) + 2. * padding,
                 em(list.total_height()) + 2. * padding,
@@ -813,6 +851,11 @@ mod tests {
                     &cache.formula(body, size, ink, display, window).unwrap()
                 ));
             }
+            let narrow = cache.formula_with_width(body, 18., black, true, Some(px(10.)), window).unwrap();
+            assert!(narrow.font_size < f.font_size);
+            assert!(Rc::ptr_eq(&narrow, &cache.formula_with_width(
+                body, 18., black, true, Some(px(10.)), window,
+            ).unwrap()));
             let weak = Rc::downgrade(&f);
             drop(f);
             for i in 0..MAX_FORMULAS {

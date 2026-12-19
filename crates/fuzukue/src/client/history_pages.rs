@@ -363,7 +363,8 @@ mod tests {
                 client_request_id: format!("request-{cursor}"),
                 text: text.into(),
                 attachments: vec![],
-                regenerates: None,
+                selection: None, regenerates: None,
+                steering: None,
             },
         }
     }

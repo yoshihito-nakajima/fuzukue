@@ -167,6 +167,11 @@ impl Server {
             matches!(
                 self.document_request(Request::ReadDocumentRange {
                     document_id: id.clone(),
+                    expected_locator: Some(fuzukue_server_protocol::DocumentLocator {
+                        toryo_id: route.host.clone(),
+                        root_id: route.project_workspace.clone(),
+                        relative_path: path.clone(),
+                    }),
                     offset: 0,
                     length: 4,
                     revision: None,

@@ -1,274 +1,331 @@
-//! A selection in a saved artifact. A reference never grants access.
-//! Resolve the scoped identity under a fresh grant before checking the bytes.
-//! Use [`SourceReference::decode`] for untrusted JSON. See docs/source-reference.md.
-//!
-//! ```
-//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use fuzukue_server_protocol::source_reference::{SourceLocation, SourceReference};
-//!
-//! let saved = "1. 概要\n".as_bytes();
-//! let location = SourceLocation::Utf8Span { bytes: [3, 9].try_into()? };
-//! let selection = SourceReference::new("project_A", "note_7", saved, location)?;
-//! let frame = serde_json::to_vec(&selection)?;
-//! let received = SourceReference::decode(&frame)?;
-//!
-//! // Use only the snapshot obtained after a fresh access check.
-//! assert_eq!(received.utf8_selection(saved), Some("概要"));
-//! assert_eq!(received.utf8_selection("2. 概要\n".as_bytes()), None);
-//! # Ok(())
-//! # }
-//! ```
+//! Versioned research coordinates. A reference is data, never a read grant.
 
-use crate::{synctex_navigation::deserialize_sha256, PageFraction};
-use serde::{
-    de::{value::MapAccessDeserializer, Error, MapAccess, Visitor},
-    Deserialize, Deserializer, Serialize,
-};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fmt, marker::PhantomData, num::NonZeroU32, ops::Range};
+
+use crate::PageFraction;
 
 pub const SOURCE_REFERENCE_VERSION: u8 = 1;
 pub const MAX_SOURCE_REFERENCE_JSON_BYTES: usize = 16 * 1024;
+pub const MAX_SOURCE_EXCERPT_BYTES: usize = 1024;
+const MAX_LABEL_BYTES: usize = 256;
 
-/// A case-sensitive token of 1–128 ASCII letters, digits, underscores or hyphens.
-/// Only the assigning resolver knows its meaning. Never interpret it as a path.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-pub struct SourceId(String);
+/// Project identity without transmitting host names, path spellings or workspace IDs.
+pub fn project_scope(locator: &crate::DocumentLocator) -> String {
+    let mut hash = Sha256::new();
+    hash.update((locator.toryo_id.len() as u64).to_be_bytes());
+    hash.update(locator.toryo_id.as_bytes());
+    hash.update(locator.root_id.as_bytes());
+    format!("{:x}", hash.finalize())
+}
 
-impl TryFrom<String> for SourceId {
-    type Error = &'static str;
+/// Opaque, grant-local keys. Colons support existing logical IDs and labels.
+pub fn valid_source_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_LABEL_BYTES
+        && !matches!(id, "." | "..")
+        && id
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+}
 
-    fn try_from(id: String) -> Result<Self, Self::Error> {
-        if !(1..=128).contains(&id.len())
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
-            return Err("invalid opaque source identifier");
+fn valid_heading(heading: &str) -> bool {
+    !heading.is_empty()
+        && heading == heading.trim()
+        && heading.len() <= MAX_LABEL_BYTES
+        && !heading
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    Pdf,
+    Text,
+    Literature,
+    Method,
+    Writing,
+    Book,
+    Slide,
+    Study,
+}
+
+impl SourceKind {
+    pub fn accepts(self, locator: &SourceLocator) -> bool {
+        use SourceLocator::*;
+        match self {
+            Self::Pdf => matches!(locator, PdfPage { .. }),
+            Self::Text => matches!(locator, Utf8Span { .. }),
+            Self::Literature => matches!(
+                locator,
+                Card { .. }
+                    | Evidence {
+                        on: None,
+                        field: None | Some(EvidenceField::Text | EvidenceField::Finding),
+                        ..
+                    }
+            ),
+            Self::Method => matches!(locator, Card { .. } | Question { .. }),
+            Self::Writing | Self::Book => matches!(locator, Card { .. }),
+            Self::Slide => {
+                matches!(locator, Slide { .. } | Question { .. })
+                    || matches!(locator, Evidence { field, .. } if study_field(*field))
+            }
+            Self::Study => {
+                matches!(locator, Section { .. })
+                    || matches!(locator, Evidence { field, on: None, .. } if study_field(*field))
+            }
         }
-        Ok(Self(id))
     }
 }
 
-impl SourceId {
+fn study_field(field: Option<EvidenceField>) -> bool {
+    matches!(
+        field,
+        None | Some(EvidenceField::Quote | EvidenceField::Original | EvidenceField::Translation)
+    )
+}
+
+/// Fractions of the displayed page measured from the upper-left corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PdfRegion {
+    pub left: PageFraction,
+    pub top: PageFraction,
+    pub right: PageFraction,
+    pub bottom: PageFraction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlideItem {
+    pub slide: String,
+    pub item: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceField {
+    Text,
+    Finding,
+    Quote,
+    Original,
+    Translation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SourceLocator {
+    PdfPage {
+        page: std::num::NonZeroU32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<PdfRegion>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        figure: Option<String>,
+    },
+    /// Half-open byte range in the exact UTF-8 revision.
+    Utf8Span {
+        start: u32,
+        end: u32,
+    },
+    Section {
+        id: String,
+    },
+    Card {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section: Option<String>,
+    },
+    Question {
+        id: String,
+    },
+    Slide {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<String>,
+    },
+    Evidence {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<EvidenceField>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<SlideItem>,
+    },
+}
+
+impl SourceLocator {
+    /// Whether the locator names a text selection. The binding and source
+    /// permissions still determine whether that selection can be disclosed.
+    pub fn names_excerpt(&self) -> bool {
+        matches!(
+            self,
+            Self::Utf8Span { .. }
+                | Self::Section { .. }
+                | Self::Card {
+                    section: Some(_),
+                    ..
+                }
+                | Self::Question { .. }
+                | Self::Slide { item: Some(_), .. }
+                | Self::Evidence { field: Some(_), .. }
+        )
+    }
+
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::PdfPage { region, figure, .. } => {
+                region.is_none_or(|r| {
+                    f32::from(r.left) < f32::from(r.right) && f32::from(r.top) < f32::from(r.bottom)
+                }) && figure.as_deref().is_none_or(valid_heading)
+            }
+            Self::Utf8Span { start, end } => start < end,
+            Self::Section { id } | Self::Question { id } => valid_source_id(id),
+            Self::Card { id, section } => {
+                valid_source_id(id) && section.as_deref().is_none_or(valid_heading)
+            }
+            Self::Slide { id, item } => {
+                valid_source_id(id) && item.as_deref().is_none_or(valid_source_id)
+            }
+            Self::Evidence { id, on, .. } => {
+                valid_source_id(id)
+                    && on
+                        .as_ref()
+                        .is_none_or(|at| valid_source_id(&at.slide) && valid_source_id(&at.item))
+            }
+        }
+    }
+
+    pub fn utf8_selection<'a>(&self, text: &'a str) -> Option<&'a str> {
+        match *self {
+            Self::Utf8Span { start, end } if start < end => text.get(start as usize..end as usize),
+            _ => None,
+        }
+    }
+}
+
+/// Lowercase SHA-256 of the exact authorized artifact bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct SourceRevision(String);
+
+impl SourceRevision {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self(format!("{:x}", Sha256::digest(bytes)))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// `[left, top, right, bottom]` on the intrinsically rotated CropBox.
-/// Fractions increase rightwards and downwards from the upper left.
-/// Undo all viewer transforms before capture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "[f64; 4]")]
-pub struct PdfRegion([PageFraction; 4]);
-
-impl TryFrom<[f64; 4]> for PdfRegion {
+impl TryFrom<String> for SourceRevision {
     type Error = &'static str;
 
-    fn try_from(edges: [f64; 4]) -> Result<Self, Self::Error> {
-        // Check before rounding to PageFraction. A value just above 1 can round to 1.
-        if !edges.iter().all(|edge| (0.0..=1.0).contains(edge)) {
-            return Err("PDF region outside the page");
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.len() == 64
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            Ok(Self(value))
+        } else {
+            Err("invalid source revision")
         }
-        let [left, top, right, bottom] = edges.map(|v| PageFraction::try_from(v as f32));
-        [left?, top?, right?, bottom?].try_into()
     }
 }
 
-impl TryFrom<[PageFraction; 4]> for PdfRegion {
-    type Error = &'static str;
-
-    fn try_from(edges: [PageFraction; 4]) -> Result<Self, Self::Error> {
-        let [left, top, right, bottom] = edges.map(f32::from);
-        if left >= right || top >= bottom {
-            return Err("expected a nonempty PDF region");
-        }
-        Ok(Self(edges))
-    }
-}
-
-impl PdfRegion {
-    pub fn edges(self) -> [PageFraction; 4] {
-        self.0
-    }
-
-    /// Both boxes are `[x_min, y_min, x_max, y_max]` in unrotated PDF user
-    /// space (y increases upwards). Supply the page's clockwise `/Rotate` in degrees.
-    pub fn from_pdf_rect(
-        crop_box: [f64; 4],
-        rotate: i32,
-        rect: [f64; 4],
-    ) -> Result<Self, &'static str> {
-        let normalize = |min: f64, max: f64, start: f64, end: f64| {
-            let size = max - min;
-            if !(size.is_finite() && min <= start && start < end && end <= max) {
-                return Err("expected a rectangle inside the CropBox");
-            }
-            Ok(((start - min) / size, (end - min) / size))
-        };
-        let [x0, y0, x1, y1] = crop_box;
-        let [left, bottom, right, top] = rect;
-        let (left, right) = normalize(x0, x1, left, right)?;
-        let (bottom, top) = normalize(y0, y1, bottom, top)?;
-        let edges = match rotate.rem_euclid(360) {
-            0 => [left, 1.0 - top, right, 1.0 - bottom],
-            90 => [bottom, left, top, right],
-            180 => [1.0 - right, bottom, 1.0 - left, top],
-            270 => [1.0 - top, 1.0 - right, 1.0 - bottom, 1.0 - left],
-            _ => return Err("expected a multiple of 90 degrees"),
-        };
-        edges.try_into()
-    }
-}
-
-/// A nonempty, zero-based, half-open byte range. Boundaries require the saved text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "[u32; 2]")]
-pub struct Utf8Span([u32; 2]);
-
-impl TryFrom<[u32; 2]> for Utf8Span {
-    type Error = &'static str;
-
-    fn try_from([start, end]: [u32; 2]) -> Result<Self, Self::Error> {
-        if start >= end {
-            return Err("expected a nonempty UTF-8 span");
-        }
-        Ok(Self([start, end]))
-    }
-}
-
-impl Utf8Span {
-    pub fn range(self) -> Range<usize> {
-        self.0[0] as usize..self.0[1] as usize
-    }
-
-    fn select(self, saved: &[u8]) -> Option<&str> {
-        std::str::from_utf8(saved).ok()?.get(self.range())
-    }
-}
-
-/// PDF pages are one-based. Section, slide and item IDs must survive reordering.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SourceLocation {
-    PdfPage { page: NonZeroU32 },
-    PdfRegion { page: NonZeroU32, bounds: PdfRegion },
-    Utf8Span { bytes: Utf8Span },
-    StudySection { section: SourceId },
-    Slide { slide: SourceId },
-    SlideItem { slide: SourceId, item: SourceId },
-}
-
-/// One frozen location. The digest covers the entire saved artifact, including
-/// original line endings. No text, local locator, or authority travels with it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceReference(#[serde(deserialize_with = "object")] ReferenceV1);
+/// The host binds the opaque (scope, source) pair to a document or artifact.
+/// Locators and any cached excerpt require fresh authorization before use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceReference(ReferenceV1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReferenceV1 {
-    #[serde(deserialize_with = "version")]
     version: u8,
-    scope: SourceId,
-    source: SourceId,
-    #[serde(deserialize_with = "deserialize_sha256")]
-    sha256: String,
-    #[serde(deserialize_with = "object")]
-    location: SourceLocation,
-}
-
-// Derived structs and internally tagged enums can also accept positional arrays.
-// Require named fields without collecting a JSON Value, which loses duplicate keys.
-fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D::Error> {
-    struct Object<T>(PhantomData<T>);
-
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
-        type Value = T;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a source reference or location object")
-        }
-
-        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
-            T::deserialize(MapAccessDeserializer::new(map))
-        }
-    }
-
-    de.deserialize_map(Object(PhantomData))
-}
-
-fn version<'de, D: Deserializer<'de>>(de: D) -> Result<u8, D::Error> {
-    match u8::deserialize(de)? {
-        SOURCE_REFERENCE_VERSION => Ok(SOURCE_REFERENCE_VERSION),
-        _ => Err(D::Error::custom("unsupported source reference version")),
-    }
-}
-
-fn digest(saved: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(saved))
+    scope: String,
+    source: String,
+    kind: SourceKind,
+    revision: SourceRevision,
+    locator: SourceLocator,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    excerpt: Option<String>,
 }
 
 impl SourceReference {
-    /// Capture the exact authorized bytes. The caller checks page and ID existence.
     pub fn new(
-        scope: impl Into<String>,
-        source: impl Into<String>,
-        saved: &[u8],
-        location: SourceLocation,
+        scope: String,
+        source: String,
+        kind: SourceKind,
+        revision: SourceRevision,
+        locator: SourceLocator,
+        excerpt: Option<String>,
     ) -> Result<Self, &'static str> {
-        let scope = SourceId::try_from(scope.into())?;
-        let source = SourceId::try_from(source.into())?;
-        if let SourceLocation::Utf8Span { bytes } = &location {
-            bytes.select(saved).ok_or("invalid UTF-8 selection")?;
-        }
-        Ok(Self(ReferenceV1 {
+        Self::checked(ReferenceV1 {
             version: SOURCE_REFERENCE_VERSION,
             scope,
             source,
-            sha256: digest(saved),
-            location,
-        }))
+            kind,
+            revision,
+            locator,
+            excerpt,
+        })
     }
 
-    /// Check the entire frame before parsing. Plain Serde cannot bound input bytes.
-    pub fn decode(json: &[u8]) -> serde_json::Result<Self> {
-        if json.len() > MAX_SOURCE_REFERENCE_JSON_BYTES {
-            return Err(serde_json::Error::custom("source reference exceeds 16 KiB"));
+    fn checked(wire: ReferenceV1) -> Result<Self, &'static str> {
+        if wire.version != SOURCE_REFERENCE_VERSION {
+            return Err("unsupported source reference version");
         }
-        serde_json::from_slice(json)
+        if !valid_source_id(&wire.scope) || !valid_source_id(&wire.source) {
+            return Err("invalid source identity");
+        }
+        if !wire.kind.accepts(&wire.locator) || !wire.locator.is_valid() {
+            return Err("invalid source locator");
+        }
+        if wire.excerpt.as_deref().is_some_and(|text| {
+            !wire.locator.names_excerpt()
+                || text.trim().is_empty()
+                || text.len() > MAX_SOURCE_EXCERPT_BYTES
+                || text
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+        }) {
+            return Err("invalid source excerpt");
+        }
+        Ok(Self(wire))
     }
 
     pub fn scope(&self) -> &str {
-        self.0.scope.as_str()
+        &self.0.scope
     }
 
     pub fn source(&self) -> &str {
-        self.0.source.as_str()
+        &self.0.source
     }
 
-    pub fn sha256(&self) -> &str {
-        &self.0.sha256
+    pub fn kind(&self) -> SourceKind {
+        self.0.kind
     }
 
-    pub fn location(&self) -> &SourceLocation {
-        &self.0.location
+    pub fn revision(&self) -> &SourceRevision {
+        &self.0.revision
     }
 
-    /// Check the saved edition only. The resolver still checks identity and access.
-    pub fn matches_revision(&self, saved: &[u8]) -> bool {
-        self.sha256() == digest(saved)
+    pub fn locator(&self) -> &SourceLocator {
+        &self.0.locator
     }
 
-    /// Only use with freshly authorized bytes for this exact scoped source.
-    pub fn utf8_selection<'a>(&self, saved: &'a [u8]) -> Option<&'a str> {
-        let SourceLocation::Utf8Span { bytes } = self.location() else {
-            return None;
-        };
-        if !self.matches_revision(saved) {
-            return None;
-        }
-        bytes.select(saved)
+    pub fn excerpt(&self) -> Option<&str> {
+        self.0.excerpt.as_deref()
     }
 }
+
+impl<'de> Deserialize<'de> for SourceReference {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::checked(ReferenceV1::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Versioned references for selections in a saved artifact.
+pub mod versioned;

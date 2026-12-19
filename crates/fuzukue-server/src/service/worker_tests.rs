@@ -2,6 +2,8 @@ use super::{document_tests::fixture, *};
 use serde_json::json;
 use std::{fs, os::unix::fs::PermissionsExt};
 
+mod timed_directory;
+
 fn fake_server(home: &Path, reply: &str) -> Result<Server> {
     fake_server_with_config(home, reply, "", r#"echo '{"type":"authenticated"}'"#)
 }
@@ -470,8 +472,13 @@ esac"#);
 // Exercise both entry points against exactly the same writable project.
 // The bridge records the request without contacting a model or running a command.
 fn writable_project(home: &Path) -> Result<Server> {
-    use fuzukue_server_protocol::negotiation::{Hello, INTEGRATION_PREFLIGHT};
-    let offer = Hello::local(&[INTEGRATION_PREFLIGHT]);
+    project_with_deadlines(home, false)
+}
+
+fn project_with_deadlines(home: &Path, timed: bool) -> Result<Server> {
+    use fuzukue_server_protocol::negotiation::{Hello, AGENT_START_DEADLINE, INTEGRATION_PREFLIGHT};
+    let offer = if timed { Hello::local(&[INTEGRATION_PREFLIGHT, AGENT_START_DEADLINE]) }
+        else { Hello::local(&[INTEGRATION_PREFLIGHT]) };
     let ack = offer.negotiate(&offer).unwrap();
     let greeting = format!(
         "printf '%s\\n' '{}'\nIFS= read -r hello || exit 1\nprintf '%s\\n' '{}'",
@@ -496,6 +503,110 @@ writable = true
 allow_network = true
 test = { argv = ["synthetic-check"], timeout_ms = 1000 }
 "#, &greeting)
+}
+
+#[tokio::test]
+async fn timed_work_direct_post_runs_local_desk_and_forwards_host_deadline() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let server = Arc::new(project_with_deadlines(home.path(), true)?);
+    let db = &server.store;
+    let thread = db.create("Timed fixture")?.id;
+    let todo = db.todo_add(&thread, "Check the tide table")?;
+    let text = format!("/timed-work 60 #{todo}");
+    let (_, new) = post_message(db, thread.clone(), "direct".into(), &text, &[], false)?;
+    assert!(new);
+    let turn = db.active_turn(&thread)?.unwrap();
+    let call = |name, args| jobs::tools::call(&server, &thread, name, args, None);
+    assert!(call("start_timed_work", json!({"origin":turn.cursor,"deadline_ms":1})).is_err());
+    assert!(call("start_timed_work", json!({"origin":turn.cursor,"stages":[999]})).is_err());
+    jobs::run_desk(&server,turn).await?;
+    let status = call("timed_work_status",json!({}))?;
+    assert_eq!(status["pending_todo_ids"],json!([todo]));
+    let job = db.active_workers()?.pop().unwrap();
+    tokio::time::timeout(Duration::from_secs(10),jobs::run_worker(&server,&job,watch::channel(false).1)).await??;
+    let recorded: Value = serde_json::from_str(&fs::read_to_string(home.path().join("calls.submissions"))?)?;
+    assert_eq!(recorded["call"]["input"]["start_before_ms"],status["deadline_ms"]);
+    let mut request: toryo_core::AgentRequest = serde_json::from_value(recorded["call"]["input"].clone())?;
+    let deadline = request.start_before_ms.unwrap();
+    assert!(!request.start_expired_at(toryo_core::Time(deadline - 1)));
+    assert!(request.start_expired_at(toryo_core::Time(deadline)));
+    assert!(request.start_expired_at(toryo_core::Time(deadline + 1)));
+    request.start_before_ms = None;
+    assert!(!request.start_expired_at(toryo_core::Time(u64::MAX)));
+    assert!(serde_json::to_value(&request)?.get("start_before_ms").is_none());
+    assert_eq!(recorded["call"]["op"],"develop");
+    assert!(db.admit_external_events()?);
+    let event = db.active_turn(&thread)?.unwrap();
+    assert!(call("start_timed_work", json!({"origin":event.cursor})).is_err());
+    assert_eq!(db.worker_status(&thread,None)?.len(),1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_work_no_default_project_requires_explicit_scope() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut server = writable_project(home.path())?;
+    let fixture = server.settings.workspace(None)?;
+    server.settings = toml::from_str(&format!(
+        "[models]\nfront='fixture'\n[toryo]\nhost='developer'\nbridge={:?}\nsocket={:?}\nowner_key_file={:?}\nproject_model='fixture'\nwritable=true\n",
+        fixture.bridge, fixture.socket, fixture.owner_key_file,
+    ))?;
+    let server = Arc::new(server);
+    let db = &server.store;
+    assert!(server.settings.workspace(None)?.project_workspace.is_empty());
+    assert!(server.settings.workspace(None)?.test.is_none());
+    let thread = db.create("Directory fixture")?.id;
+    let todo = db.todo_add(&thread, "Check synthetic data")?;
+    assert!(post_message(db, thread.clone(), "direct".into(), &format!("/timed-work 60 #{todo}"), &[], false)?.1);
+    jobs::run_desk(&server, db.active_turn(&thread)?.unwrap()).await?;
+    assert!(db.timed_work_status(&thread)?.is_none());
+    assert!(db.worker_status(&thread, None)?.is_empty());
+    assert!(!home.path().join("calls").exists());
+    assert!(db.events_after(&thread, 0)?.iter().any(|event| matches!(
+        &event.body, EventBody::ReplyDelta { text, .. } if text.contains("既定のプロジェクトが必要")
+    )));
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_work_expired_before_dispatch_never_calls_the_bridge() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let server = Arc::new(project_with_deadlines(home.path(), true)?);
+    let db = &server.store;
+    let thread = db.create("Delayed start")?.id;
+    db.todo_add(&thread, "Check one")?;
+    db.admit(&thread, "direct", "/timed-work 60 #1")?;
+    jobs::run_desk(&server,db.active_turn(&thread)?.unwrap()).await?;
+    let claimed = db.active_workers()?.pop().unwrap();
+    db.write(|tx| { tx.execute("UPDATE timed_work SET deadline_ms=1",[])?; Ok(()) })?;
+    assert!(db.dispatchable_workers(&Default::default(),1)?.is_empty());
+    jobs::run_worker(&server,&claimed,watch::channel(false).1).await?;
+    assert!(!home.path().join("calls.submissions").exists());
+    assert!(!home.path().join("calls").exists());
+    assert!(db.tick_timed_work(1)?);
+    assert!(!db.tick_timed_work(2)?);
+    assert!(db.active_workers()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_work_legacy_host_refuses_before_transmitting_job() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let server = Arc::new(writable_project(home.path())?);
+    let db = &server.store;
+    let thread = db.create("Older host")?.id;
+    db.todo_add(&thread, "Check one")?;
+    db.todo_add(&thread, "Check two")?;
+    db.admit(&thread, "direct", "/timed-work 60 #1 #2")?;
+    jobs::run_desk(&server,db.active_turn(&thread)?.unwrap()).await?;
+    let job = db.active_workers()?.pop().unwrap();
+    jobs::run_worker(&server,&job,watch::channel(false).1).await?;
+    assert!(!home.path().join("calls.submissions").exists());
+    assert!(db.active_workers()?.is_empty());
+    let status = db.timed_work_status(&thread)?.unwrap();
+    assert_eq!(status["stages"][0]["state"],"failed");
+    assert_eq!(status["stages"][1]["state"],"cancelled");
+    Ok(())
 }
 
 #[tokio::test]

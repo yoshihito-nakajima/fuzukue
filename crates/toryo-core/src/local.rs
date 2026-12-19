@@ -166,6 +166,7 @@ pub enum Response {
     Workspace(Receipt<Workspace>),
     WorkspaceInfo(Workspace),
     WorkspaceSlotsSet,
+    DirectoryJobStarted,
     WorkspaceExecution(WorkspaceExecution),
     Version(Version),
     Accepted(Receipt<Job>),
@@ -322,6 +323,9 @@ impl LocalServer {
     }
 }
 
+/// Support for reviewed directory development with a bound test and deadline.
+pub const TIMED_DIRECTORY_DEVELOPMENT: &str = "timed_directory_development_v1";
+
 async fn serve_connection(
     reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
@@ -333,14 +337,18 @@ async fn serve_connection(
         return send(&mut writer, Response::Error(Error::Forbidden)).await;
     }
     let local = Hello::local(&[
+        #[cfg(unix)]
+        negotiation::SELECTION_STREAM,
         negotiation::DURABLE_REPLAY, negotiation::INTEGRATION_QUEUE, negotiation::JOB_ORCHESTRATION,
+        negotiation::AGENT_START_DEADLINE, TIMED_DIRECTORY_DEVELOPMENT,
         negotiation::INTEGRATION_PREFLIGHT, negotiation::INTEGRATION_RETRY, negotiation::CONFLICT_RESOLUTION,
-        negotiation::FILE_STREAM, negotiation::PDF_BATCH, negotiation::DIRECTORY_MODE,
+        negotiation::FILE_STREAM, negotiation::DIRECTORY_MODE, negotiation::DIRECTORY_JOB, negotiation::PDF_BATCH,
     ]).with_writing();
     // Version 1 reads the authentication tag and ignores extra greeting fields.
     send(&mut writer, serde_json::json!({"type":"authenticated", "hello":local})).await?;
 
     let mut reader = BufReader::new(reader);
+    let mut selection_stream = false;
     let mut orchestration = false;
     let mut durable_replay = false;
     let mut writing = negotiation::WritingCapabilities::default();
@@ -349,6 +357,7 @@ async fn serve_connection(
             let Some(ack) = local.negotiate(&offer) else {
                 return send(&mut writer, Response::IncompatibleVersion(negotiation::UPDATE_REQUIRED.into())).await;
             };
+            selection_stream = ack.supports(negotiation::SELECTION_STREAM);
             orchestration = ack.supports(negotiation::JOB_ORCHESTRATION);
             durable_replay = ack.supports(negotiation::DURABLE_REPLAY);
             writing = ack.writing();
@@ -365,6 +374,9 @@ async fn serve_connection(
         Err(error) => return send(&mut writer, Response::Error(error)).await,
     };
 
+    if !selection_stream && matches!(request, Request::Agent { call: AgentCall::ReadSelectionStream { .. }, .. }) {
+        return send(&mut writer, Response::Error(Error::NotImplemented)).await;
+    }
     if let Request::OwnJob { owner_key: key, target } = request {
         if !owner_key.as_deref().is_some_and(|owner| owner.matches(&key)) {
             return send(&mut writer, Response::Error(Error::Forbidden)).await;
@@ -656,4 +668,52 @@ async fn send(writer: &mut (impl AsyncWrite + Unpin), response: impl Serialize) 
     let mut frame = serde_json::to_vec(&response)?;
     frame.push(b'\n');
     writer.write_all(&frame).await
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn native_document_owner_honors_negotiated_limits() -> anyhow::Result<()> {
+    use fuzukue_server_protocol::{
+        DocumentSnapshot, DocumentWriteOutcome, ENVIRONMENT_DOCUMENT_ROOT, MAX_DOCUMENT_BYTES,
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let file = root.join("原稿.tex");
+    let base = DocumentSnapshot::new("before".into());
+    std::fs::write(&file, &base.text)?;
+    let session = CommandSession::new(crate::ToryoCore::open(root.join("state"))?, "fixture".into());
+    let owner = agent::OwnerKey::generate()?;
+    let workspace = WorkspaceId(ENVIRONMENT_DOCUMENT_ROOT.into());
+    let path = file.to_str().unwrap().to_string();
+    let large = DocumentSnapshot::new("\x01".repeat(MAX_DOCUMENT_BYTES - 3) + "終");
+    let save = Request::OwnerCommand {
+        owner_key: owner.expose().into(),
+        command: Box::new(Request::WriteDocument {
+            workspace: workspace.clone(), relative_path: path.clone(),
+            expected_revision: base.revision, text: large.text.clone(),
+        }),
+    };
+    let read = Request::Agent {
+        owner_key: owner.expose().into(),
+        call: AgentCall::ReadDocument { workspace, relative_path: path },
+    };
+    let exchange = async |request: Request, modern: bool| -> anyhow::Result<Response> {
+        let peer = Hello::local(&[]).with_writing();
+        let offer = if modern { peer.clone() } else { Hello::local(&[]) };
+        let writing = peer.negotiate(&offer).unwrap().writing();
+        let mut bytes = serde_json::to_vec(&request)?;
+        bytes.push(b'\n');
+        let request = read_request(&mut BufReader::new(&bytes[..])).await?.unwrap()?;
+        let mut reply = Vec::new();
+        serve_request(&mut reply, &session, request, Some(&owner), false, writing, false).await?;
+        assert!(reply.ends_with(b"\n") && reply.len() <= MAX_REQUEST_BYTES as usize);
+        Ok(serde_json::from_slice(&reply)?)
+    };
+    assert!(matches!(exchange(save.clone(), false).await?, Response::Error(Error::DocumentTooLarge)));
+    assert_eq!(std::fs::read(&file)?, base.text.as_bytes());
+    assert!(matches!(exchange(save, true).await?, Response::DocumentWrite(
+        DocumentWriteOutcome::Saved { revision, .. }) if revision == large.revision));
+    assert!(matches!(exchange(read.clone(), false).await?, Response::Error(Error::DocumentTooLarge)));
+    assert!(exchange(read, true).await? == Response::DocumentSnapshot(large));
+    Ok(())
 }

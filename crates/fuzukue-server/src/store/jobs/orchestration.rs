@@ -60,6 +60,11 @@ pub(super) fn refresh(tx: &Transaction<'_>, thread: &str) -> Result<()> {
         .query_map([thread], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, spec) in waiting {
+        // A late completion or integration must not release an expired stage
+        // even in the interval before the service clock seals its report.
+        if timed_work::expired(tx, &id, crate::jobs::overview::now_ms())? {
+            continue;
+        }
         let mut blocked = Vec::new();
         let mut failed = Vec::new();
         let mut stmt = tx.prepare_cached(
@@ -83,6 +88,7 @@ pub(super) fn refresh(tx: &Transaction<'_>, thread: &str) -> Result<()> {
             {
                 failed.push(parent);
             } else if !matches!(integration.as_deref(), Some("integrated" | "not_applicable") | None)
+                || (integration.as_deref() == Some("integrated") && !timed_work::verified_parent(tx, thread, &parent)?)
                 || (integration.is_none() && legacy_result(tx, thread, &parent)?.is_some())
             {
                 blocked.push(parent);
@@ -190,7 +196,23 @@ pub(super) fn warn_overlap(tx: &Transaction<'_>, job: &WorkerJob, remote: &Value
     if !warnings.is_empty() {
         let text =
             format!("Possible file overlap with other active work. Both jobs continue. {}", json!(warnings));
-        worker_notice(tx, &job.thread_id, &job.id, "overlap_warning", &text)?;
+        // This is an advisory about paths, never a request for a decision.
+        // Keep the full detail for job_status, but don't manufacture another
+        // desk turn (or replay one after restart) for a progress update.
+        let event = EventBody::WorkerEvent {
+            job_id: job.id.clone(), status: "overlap_warning".into(), text, prompt_id: None,
+        };
+        let added = tx.execute(
+            "INSERT INTO external_events(thread_id, event_key, text, worker, delivered)
+             VALUES (?1, ?2, ?3, 1, 1) ON CONFLICT(thread_id, event_key) DO NOTHING",
+            params![job.thread_id, format!("\0worker:overlap_warning-{}", job.id), serde_json::to_string(&event)?],
+        )?;
+        if added == 1 {
+            append(tx, &job.thread_id, &EventBody::Progress {
+                text: format!("Possible file overlap · {} · {} other job(s) · both continue", job.id, warnings.len()),
+                worker_report: None,
+            })?;
+        }
     }
     Ok(())
 }
@@ -199,8 +221,12 @@ impl Store {
     // Several dependents can become ready in the same transaction. Reattach
     // existing work first. A cancellation never needs an execution slot.
     pub(crate) fn dispatchable_workers(&self, claimed: &HashSet<String>, limit: u32) -> Result<Vec<WorkerJob>> {
-        let ready = self.active_workers()?;
-        let mut used = HashMap::<String, u32>::new();
+        let mut ready = self.active_workers()?;
+        let Some(limit) = NonZeroU32::new(limit) else {
+            ready.retain(|job| !claimed.contains(&job.id));
+            return Ok(ready);
+        };
+        let mut used = HashMap::<String, usize>::new();
         for job in &ready {
             if claimed.contains(&job.id) {
                 *used.entry(job.thread_id.clone()).or_default() += 1;
@@ -212,7 +238,7 @@ impl Store {
                 continue;
             }
             let count = used.entry(job.thread_id.clone()).or_default();
-            if job.remote.is_some() || *count < limit {
+            if job.remote.is_some() || *count < limit.get() as usize {
                 *count += 1;
             } else if !self.worker_cancelled(&job.id)? {
                 continue;
@@ -273,6 +299,7 @@ impl Store {
     pub(crate) fn queue_rebase(&self, thread: &str, id: &str) -> Result<String> {
         self.write(|tx| {
             let origin = live_origin(tx, thread)?;
+            timed_work::check_action(tx, thread, id)?;
             ensure!(
                 super::super::permission_mode(tx, thread)? != fuzukue_server_protocol::PermissionMode::Plan,
                 "Reapplying a result requires a writable permission mode"
@@ -621,7 +648,7 @@ mod tests {
         let todo = db.todo_add(&thread, "Implement")?;
         let (draft, _) =
             db.delegate_with_start(&thread, "p", &json!({"instruction":"draft", "refs":[todo]}), 3, false, None)?;
-        let (id, _) = db.delegate(&thread, "p", &json!({"instruction":"A","closes":[todo]}), 3)?;
+        let (id, _) = db.delegate(&thread, "p", &json!({"instruction":"A","closes":[todo],"allow_duplicate":true}), 3)?;
         let job = db.active_workers()?.pop().unwrap();
         for state in ["queued", "running", "approval"] {
             if state == "running" {
@@ -682,13 +709,33 @@ mod tests {
             let info = status(&db, &thread, &id)?;
             assert_eq!(info["status"], "running");
             if index == 0 {
-                first = id;
+                first = id.clone();
             }
             if index < 2 {
                 assert!(info.get("overlap_warning").is_none());
             } else {
                 let text = info["overlap_warning"].as_str().unwrap();
                 assert!(text.contains(&first) && text.contains("docs/shared.md") && text.contains("docs/2.md"));
+                // Even after replay of a checkpoint there is one durable notice
+                // and no model turn to drain after the desk becomes idle.
+                db.checkpoint_worker(&job, Some(&remote.to_string()), &[])?;
+                db.read(|conn| {
+                    let counts: (i64, i64) = conn.query_row(
+                        "SELECT count(*), sum(delivered) FROM external_events
+                         WHERE thread_id=?1 AND event_key=?2",
+                        params![thread, format!("\0worker:overlap_warning-{id}")],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    assert_eq!(counts, (1, 1));
+                    let updates: i64 = conn.query_row(
+                        "SELECT count(*) FROM events WHERE thread_id=?1
+                         AND json_extract(body, '$.type')='progress'
+                         AND json_extract(body, '$.text') LIKE 'Possible file overlap%'",
+                        [&thread], |r| r.get(0),
+                    )?;
+                    assert_eq!(updates, 1);
+                    Ok(())
+                })?;
                 assert_eq!(db.integration_peers(&job, "host", "ws", "main")?, ["remote-0"]);
                 assert!(db.integration_peers(&job, "host", "ws", "side")?.is_empty());
             }

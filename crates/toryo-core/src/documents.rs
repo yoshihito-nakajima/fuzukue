@@ -189,15 +189,32 @@ impl ToryoCore {
         Self::load_binary_snapshot(self.resolve_document_path(actor, workspace, relative_path)?)
     }
 
+    // Unlike the viewer, never resolve environment paths, sidecars or cached revisions.
+    #[cfg(unix)]
+    pub(crate) fn selection_snapshot(
+        &self, actor: &ActorId, workspace: &WorkspaceId, relative: &str, revision: &str,
+    ) -> Result<BinarySnapshot, Error> {
+        if workspace.0 == fuzukue_server_protocol::ENVIRONMENT_DOCUMENT_ROOT {
+            return Err(Error::Forbidden);
+        }
+        let root = self.document_root(actor, workspace)?;
+        let path = document_path(&root, relative)?;
+        selection_context_snapshot(&root, &path, revision)
+    }
+
     fn load_binary_snapshot(path: PathBuf) -> Result<BinarySnapshot, Error> {
-        if !fs::symlink_metadata(&path).map_err(read_error)?.is_file() { return Err(Error::InvalidInput); }
-        let media_type = binary_type(&path).ok_or(Error::InvalidInput)?;
+        let file = open_document_file(&path)?;
+        Self::load_open_binary_snapshot(&path, file)
+    }
+
+    fn load_open_binary_snapshot(path: &Path, file: File) -> Result<BinarySnapshot, Error> {
+        let media_type = binary_type(path).ok_or(Error::InvalidInput)?;
         let mut bytes = Vec::new();
-        File::open(&path).map_err(read_error)?.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(read_error)?;
+        file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(read_error)?;
         if bytes.len() as u64 > MAX_FILE_BYTES { return Err(Error::DocumentTooLarge); }
         let revision = format!("{:x}", Sha256::digest(&bytes));
         let pdf_revision = (media_type == "application/pdf")
-            .then(|| synctex_navigation::completed_build(&path, &revision)).flatten();
+            .then(|| synctex_navigation::completed_build(path, &revision)).flatten();
         Ok(BinarySnapshot { revision, pdf_revision, bytes, media_type })
     }
 
@@ -207,8 +224,7 @@ impl ToryoCore {
         if binary_type(&path).is_none() {
             return self.text_revision(path);
         }
-        if !fs::symlink_metadata(&path).map_err(read_error)?.is_file() { return Err(Error::InvalidInput); }
-        let mut file = File::open(path).map_err(read_error)?.take(MAX_FILE_BYTES + 1);
+        let mut file = open_document_file(&path)?.take(MAX_FILE_BYTES + 1);
         let mut hash = Sha256::new();
         let mut buffer = [0u8; 32768];
         loop {
@@ -229,7 +245,7 @@ impl ToryoCore {
 
     fn resolve_document_path(&self, actor: &ActorId, workspace: &WorkspaceId, path: &str) -> Result<PathBuf, Error> {
         if workspace.0 == fuzukue_server_protocol::ENVIRONMENT_DOCUMENT_ROOT {
-            native_path(path)
+            native_document_path(path)
         } else {
             document_path(&self.document_root(actor, workspace)?, path)
         }
@@ -281,13 +297,28 @@ fn native_path(path: &str) -> Result<PathBuf, Error> {
     path.canonicalize().map_err(read_error)
 }
 
+fn native_document_path(path: &str) -> Result<PathBuf, Error> {
+    let canonical = native_path(path)?;
+    // Unix document IDs identify the exact path listed by the owning host.
+    // A symlink inserted after listing must not redirect a registered document.
+    #[cfg(unix)]
+    if canonical.as_os_str() != std::ffi::OsStr::new(path) {
+        return Err(Error::OutsideWorkspace);
+    }
+    Ok(canonical)
+}
+
 fn home_directory() -> Result<PathBuf, Error> {
     let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var_os(variable).map(PathBuf::from).ok_or(Error::Unavailable)
 }
 
 pub(crate) fn list_native_files(path: &str) -> Result<Vec<FileEntry>, Error> {
-    let path = if path.is_empty() { home_directory()? } else { native_path(path)? };
+    let path = if path.is_empty() {
+        home_directory()?.canonicalize().map_err(read_error)?
+    } else {
+        native_document_path(path)?
+    };
     let entry = |path: PathBuf, metadata: &Metadata| -> Option<FileEntry> {
         let name = path.file_name()?.to_str()?.to_owned();
         let display = path.to_str()?;
@@ -308,9 +339,15 @@ pub(crate) fn list_native_files(path: &str) -> Result<Vec<FileEntry>, Error> {
     let mut entries = Vec::new();
     for item in fs::read_dir(path).map_err(read_error)? {
         let item = item.map_err(read_error)?;
-        if let Ok(kind) = fs::metadata(item.path()) {
+        #[cfg(unix)]
+        let metadata = fs::symlink_metadata(item.path());
+        #[cfg(not(unix))]
+        let metadata = fs::metadata(item.path());
+        if let Ok(kind) = metadata {
             if kind.is_dir() || kind.is_file() {
-                let path = if kind.is_file() { item.path().canonicalize().map_err(read_error)? } else { item.path() };
+                let path = item.path();
+                #[cfg(not(unix))]
+                let path = if kind.is_file() { path.canonicalize().map_err(read_error)? } else { path };
                 entries.extend(entry(path, &kind));
             }
         }
@@ -367,6 +404,94 @@ fn document_path(root: &Path, relative_path: &str) -> Result<PathBuf, Error> {
     Ok(canonical)
 }
 
+#[cfg(unix)]
+fn selection_file_allowed(links: u64, device: u64, root_device: u64) -> bool {
+    links == 1 && device == root_device
+}
+
+#[cfg(unix)]
+fn selection_context_snapshot(root: &Path, path: &Path, revision: &str) -> Result<BinarySnapshot, Error> {
+    use std::os::unix::fs::MetadataExt;
+    let relative = path.strip_prefix(root).map_err(|_| Error::OutsideWorkspace)?;
+    let name = relative.to_str().ok_or(Error::InvalidInput)?;
+    if name
+        .split('/')
+        .any(|part| part.starts_with('.') || part.is_empty())
+    {
+        return Err(Error::Forbidden);
+    }
+    let limit = if name.ends_with(".pdf") {
+        MAX_FILE_BYTES
+    } else if name.ends_with(".study.md") {
+        1024 * 1024
+    } else if [".slides.json", ".md", ".tex", ".rs", ".lean", ".txt"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+    {
+        fuzukue_server_protocol::MAX_DOCUMENT_VIEW_BYTES as u64
+    } else {
+        return Err(Error::InvalidInput);
+    };
+    let file = open_document_file(path)?;
+    let before = file.metadata().map_err(read_error)?;
+    if before.len() > limit
+        || !selection_file_allowed(
+            before.nlink(),
+            before.dev(),
+            root.metadata().map_err(read_error)?.dev(),
+        )
+    {
+        return Err(Error::Forbidden);
+    }
+    let mut bytes = Vec::with_capacity(before.len() as usize);
+    (&file)
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    let after = file.metadata().map_err(read_error)?;
+    if bytes.len() as u64 != before.len()
+        || after.nlink() != 1
+        || before.len() != after.len()
+        || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
+        || format!("{:x}", Sha256::digest(&bytes)) != revision
+    {
+        return Err(Error::DocumentRevisionChanged);
+    }
+    Ok(BinarySnapshot {
+        bytes,
+        revision: revision.into(),
+        pdf_revision: None,
+        media_type: "application/octet-stream",
+    })
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn selection_context_checks_file_identity_and_revision() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let file = root.join("note.txt");
+    let bytes = b"garden";
+    fs::write(&file, bytes).unwrap();
+    let revision = format!("{:x}", Sha256::digest(bytes));
+    assert_eq!(
+        selection_context_snapshot(&root, &file, &revision).unwrap().bytes,
+        bytes
+    );
+    assert!(selection_context_snapshot(&root, &file, "stale").is_err());
+    assert!(document_path(&root, "../note.txt").is_err());
+    std::os::unix::fs::symlink(&file, root.join("link.txt")).unwrap();
+    assert!(document_path(&root, "link.txt").is_err());
+    // Some sandboxed filesystems forbid creating any hard link.
+    match fs::hard_link(&file, root.join("copy.txt")) {
+        Ok(()) => assert!(selection_context_snapshot(&root, &file, &revision).is_err()),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            assert!(!selection_file_allowed(2, 1, 1));
+        }
+        Err(err) => panic!("Cannot create fixture link: {err}"),
+    }
+}
+
 fn read_snapshot(path: &Path) -> Result<DocumentSnapshot, Error> {
     read_snapshot_with_limit(path).map_err(|error| match error {
         Error::DocumentTooLarge => Error::InvalidInput,
@@ -375,12 +500,8 @@ fn read_snapshot(path: &Path) -> Result<DocumentSnapshot, Error> {
 }
 
 fn read_snapshot_with_limit(path: &Path) -> Result<DocumentSnapshot, Error> {
-    if !fs::symlink_metadata(path).map_err(read_error)?.is_file() {
-        return Err(Error::InvalidInput);
-    }
     let mut bytes = Vec::new();
-    File::open(path)
-        .map_err(read_error)?
+    open_document_file(path)?
         .take(MAX_DOCUMENT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(read_error)?;
@@ -392,6 +513,44 @@ fn read_snapshot_with_limit(path: &Path) -> Result<DocumentSnapshot, Error> {
         return Err(Error::InvalidInput);
     }
     Ok(DocumentSnapshot::new(text))
+}
+
+fn open_document_file(path: &Path) -> Result<File, Error> {
+    #[cfg(unix)]
+    let file: File = {
+        use rustix::fs::{open, openat, Mode, OFlags};
+        use std::path::Component;
+
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let map = |error: rustix::io::Errno| read_error(error.into());
+        let mut directory = open("/", flags | OFlags::DIRECTORY, Mode::empty()).map_err(map)?;
+        let mut parts = path.components();
+        if parts.next() != Some(Component::RootDir) {
+            return Err(Error::OutsideWorkspace);
+        }
+        let mut parts = parts.peekable();
+        loop {
+            let Some(Component::Normal(name)) = parts.next() else {
+                return Err(Error::OutsideWorkspace);
+            };
+            if parts.peek().is_none() {
+                break openat(&directory, name, flags | OFlags::NONBLOCK, Mode::empty())
+                    .map_err(map)?.into();
+            }
+            directory = openat(&directory, name, flags | OFlags::DIRECTORY, Mode::empty()).map_err(map)?;
+        }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if !fs::symlink_metadata(path).map_err(read_error)?.is_file() {
+            return Err(Error::InvalidInput);
+        }
+        File::open(path).map_err(read_error)?
+    };
+    if !file.metadata().map_err(read_error)?.is_file() {
+        return Err(Error::InvalidInput);
+    }
+    Ok(file)
 }
 
 fn read_error(error: io::Error) -> Error {

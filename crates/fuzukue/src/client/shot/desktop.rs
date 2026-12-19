@@ -80,7 +80,7 @@ impl Runner {
             &self.output,
             "settings",
             if after {
-                &["default-permission-mode", "save-active-job-limit"]
+                &["default-permission-mode", "active-job-limit"]
             } else {
                 &[]
             },

@@ -424,6 +424,8 @@ fn finishing_one_worker_retains_parallel_work_and_the_earlier_result() {
             text: "next".into(),
             attachments: vec![],
             regenerates: None,
+            selection: None,
+            steering: None,
         },
     );
     let current = state.summary();

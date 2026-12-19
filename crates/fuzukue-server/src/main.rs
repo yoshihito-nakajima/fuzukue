@@ -14,6 +14,7 @@ use std::{
 use fuzukue_server_protocol::{
     negotiation::{self, Hello}, DocumentCreation, Event, EventBody as E, Pending, PromptKind, Request as Q, Response as R,
     ConversationBackend, ConversationModelOption, ConversationModelSelection, ModelRole, Thread, ThreadSummary,
+    validate_active_job_limit, validate_toryo_workspace_slots,
 };
 
 #[derive(Deserialize)]
@@ -53,8 +54,9 @@ fn fixture_role_models(s: &State, thread: Option<&str>, discover: bool) -> R {
     let defaults = ModelRole::ALL.into_iter().map(|role| {
         let selection = global.and_then(|settings| settings.get(&role)).cloned().unwrap_or_else(|| {
             ConversationModelSelection {
+                auto_fast: false,
+                fast: false,
                 automatic: false,
-                fast: Default::default(),
                 backend: Some(ConversationBackend::Codex),
                 model: if role == ModelRole::Consult { "fixture-consult" } else { "fixture-model" }.into(),
                 effort: None,
@@ -65,8 +67,9 @@ fn fixture_role_models(s: &State, thread: Option<&str>, discover: bool) -> R {
     let mut overrides = thread.and_then(|thread| s.role_models.get(thread)).cloned().unwrap_or_default();
     if let Some(model) = thread.and_then(|thread| s.models.get(thread)) {
         overrides.entry(ModelRole::Front).or_insert_with(|| ConversationModelSelection {
+            auto_fast: false,
+            fast: false,
             automatic: false,
-            fast: Default::default(),
             backend: Some(ConversationBackend::Codex),
             model: model.clone(),
             effort: None,
@@ -74,14 +77,14 @@ fn fixture_role_models(s: &State, thread: Option<&str>, discover: bool) -> R {
     }
     let catalog = discover.then(|| ["fixture-model", "fixture-consult"].into_iter().map(|model| {
         ConversationModelOption {
-            supports_fast: model == "fixture-consult",
+            supports_fast: model == "fixture-model",
             backend: ConversationBackend::Codex,
             model: model.into(),
             label: model.into(),
             efforts: vec!["low".into(), "high".into()],
         }
     }).collect());
-    R::RoleModelSettings { defaults, overrides, catalog }
+    R::RoleModelSettings { supports_auto_fast: true, defaults, overrides, catalog, last_auto: Some(Default::default()) }
 }
 
 fn handle(s: &mut State, q: Q) -> R {
@@ -93,15 +96,13 @@ fn handle(s: &mut State, q: Q) -> R {
         Q::ReconnectBackend { thread_id, .. } => R::Accepted { thread_id, cursor: 0 },
         Q::GetChatDefaults => R::ChatDefaults { settings: s.chat_defaults },
         Q::SetChatDefaults { default_permission_mode, max_active_jobs_per_thread, toryo_slots_per_workspace } => {
-            if toryo_slots_per_workspace.is_some_and(|slots| {
-                !fuzukue_server_protocol::TORYO_SLOTS_PER_WORKSPACE_RANGE.contains(&slots)
-            }) {
-                return error("invalid_request", "The workspace slot count must be between 1 and 8");
+            if let Some(Err(message)) = max_active_jobs_per_thread.map(validate_active_job_limit) {
+                return error("invalid_request", message);
+            }
+            if let Some(Err(message)) = toryo_slots_per_workspace.map(validate_toryo_workspace_slots) {
+                return error("invalid_request", message);
             }
             if let Some(limit) = max_active_jobs_per_thread {
-                if !fuzukue_server_protocol::ACTIVE_JOB_LIMIT_RANGE.contains(&limit) {
-                    return error("invalid_request", "The active job limit must be between 1 and 16");
-                }
                 s.chat_defaults.max_active_jobs_per_thread = limit;
             }
             if let Some(slots) = toryo_slots_per_workspace {
@@ -304,7 +305,11 @@ fn handle(s: &mut State, q: Q) -> R {
             None => error("not_found", "thread not found"),
         },
         Q::Hello { offer } => {
-            let mut local = Hello::local(&[negotiation::PDF_BATCH, negotiation::LARGE_DOCUMENTS, negotiation::CONVERSATION_MODEL_CHOICES, negotiation::ROLE_MODEL_SETTINGS, negotiation::ROLE_MODEL_FAST, negotiation::CHAT_DEFAULTS, negotiation::TORYO_WORKSPACE_SLOTS]);
+            let mut local = Hello::local(&[
+                negotiation::PDF_BATCH, negotiation::CONVERSATION_MODEL_CHOICES, negotiation::ROLE_MODEL_SETTINGS,
+                negotiation::CHAT_DEFAULTS, negotiation::TORYO_WORKSPACE_SLOTS,
+                negotiation::UNLIMITED_JOB_CONCURRENCY, negotiation::LARGE_DOCUMENTS,
+            ]);
             if std::env::var_os("FUZUKUE_SHOT_CITATIONS").is_some() {
                 local.capabilities.extend([negotiation::CITATIONS.to_owned(), negotiation::CITATION_LOCATIONS.to_owned(), negotiation::CITATION_LITERATURE.to_owned()]);
             }
@@ -332,7 +337,7 @@ fn handle(s: &mut State, q: Q) -> R {
                 Q::PostMessage { thread_id, .. }
                 | Q::Answer { thread_id, .. }
                 | Q::Approve { thread_id, .. }
-                | Q::Cancel { thread_id } => thread_id,
+                | Q::Cancel { thread_id, .. } => thread_id,
                 _ => return error("unsupported", "Request requires the regular server"),
             };
             let Some(t) = s.threads.iter_mut().find(|t| &t.id == id) else {
@@ -362,7 +367,8 @@ fn handle(s: &mut State, q: Q) -> R {
                             client_request_id,
                             text: text.clone(),
                             attachments: Vec::new(),
-                            regenerates: None,
+                            selection: None, regenerates: None,
+                            steering: None,
                         },
                     );
                     t.active = true;
@@ -465,8 +471,11 @@ fn handle(s: &mut State, q: Q) -> R {
                         cursor,
                     }
                 }
-                Q::Cancel { .. } => {
-                    if !t.active {
+                Q::Cancel { expected_cursor, .. } => {
+                    let active_cursor = t.events.iter().rev()
+                        .find(|event| matches!(event.body, E::UserMessage { .. } | E::WorkerEvent { .. }))
+                        .map(|event| event.cursor);
+                    if !t.active || expected_cursor.is_some_and(|cursor| Some(cursor) != active_cursor) {
                         return error("conflict", "no active turn");
                     }
                     t.pending = None;
@@ -693,6 +702,7 @@ fn client(
             tabs.close_draft_window(window_id).map_err(io::Error::other)?;
             return send(&mut stream, &R::EditorTabDraftSessionClosed);
         }
+        let chat_shot = std::env::var_os("FUZUKUE_SHOT_CHAT_FOLLOWUP").is_some();
         if let Q::WatchEditorTabOpenWork { tab, thread_id } = &q {
             if !tabs.has_thread(tab, thread_id).map_err(io::Error::other)? {
                 return send(&mut stream, &error("tab_closed", "The editor view is no longer available"));
@@ -710,12 +720,22 @@ fn client(
                 }
                 return Ok(());
             }
-            send(&mut stream, &R::OpenWork {
-                thread_id: thread_id.clone(),
-                work: serde_json::json!({"todos": [], "jobs": []}),
-            })?;
+            let mut previous = None;
             while tabs.has_thread(tab, thread_id).map_err(io::Error::other)?
-                && !subscriber_closed(&mut stream, Duration::from_millis(100))? {}
+            {
+                if chat_shot || previous.is_none() {
+                    let work = if chat_shot {
+                        tabs.chat_work(thread_id).map_err(io::Error::other)?
+                    } else {
+                        serde_json::json!({"todos": [], "jobs": []})
+                    };
+                    if previous.as_ref() != Some(&work) {
+                        send(&mut stream, &R::OpenWork { thread_id: thread_id.clone(), work: work.clone() })?;
+                        previous = Some(work);
+                    }
+                }
+                if subscriber_closed(&mut stream, Duration::from_millis(100))? { break; }
+            }
             return Ok(());
         }
         let subscription = match &q {
@@ -844,12 +864,25 @@ fn client(
                 }
                 response
             }
-        } else if matches!(q, Q::PostDocumentEdit { .. }) {
+        } else if chat_shot && matches!(q, Q::PostMessage { .. } | Q::Cancel { .. }) {
+            let (response, thread) = tabs.chat_followup(q).map_err(io::Error::other)?;
+            if let Some(thread) = thread {
+                let current = next.threads.iter_mut().find(|t| t.id == thread.id)
+                    .ok_or_else(|| io::Error::other("Missing chat fixture"))?;
+                *current = thread;
+            }
+            response
+        } else if matches!(q, Q::PostDocumentEdit { .. } | Q::PostDocumentInstruction {
+            route: fuzukue_server_protocol::DocumentRoute::Passage { .. }, ..
+        }) {
             for thread in &next.threads {
                 tabs.sync_thread(thread).map_err(io::Error::other)?;
             }
-            let (response, thread) = tabs.post_edit(&q, next.chat_defaults.default_permission_mode)
-                .map_err(io::Error::other)?;
+            let (response, thread) = if matches!(q, Q::PostDocumentEdit { .. }) {
+                tabs.post_edit(&q, next.chat_defaults.default_permission_mode)
+            } else {
+                tabs.post_passage(&q)
+            }.map_err(io::Error::other)?;
             if let Some(thread) = thread {
                 if let Some(existing) = next.threads.iter_mut().find(|existing| existing.id == thread.id) {
                     *existing = thread;
@@ -1018,12 +1051,54 @@ fn fixture() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_advertises_unlimited_and_preserves_zero_in_saved_chat_defaults() -> anyhow::Result<()> {
+        use fuzukue_server_protocol::{ChatDefaults, PermissionMode};
+
+        let mut state = State::default();
+        state.chat_defaults.default_permission_mode = PermissionMode::Confirm;
+        let hello = |state: &mut State, capabilities: &[&str]| {
+            let R::HelloAck { ack } = handle(state, Q::Hello { offer: Hello::local(capabilities) }) else {
+                panic!("Expected HelloAck");
+            };
+            ack
+        };
+        let previous = hello(&mut state, &[negotiation::CHAT_DEFAULTS]);
+        assert!(previous.supports(negotiation::CHAT_DEFAULTS));
+        assert!(!previous.supports(negotiation::UNLIMITED_JOB_CONCURRENCY));
+        assert!(hello(&mut state, &[negotiation::UNLIMITED_JOB_CONCURRENCY])
+            .supports(negotiation::UNLIMITED_JOB_CONCURRENCY));
+
+        let set = |state: &mut State, limit, slots| handle(state, Q::SetChatDefaults {
+            default_permission_mode: None,
+            max_active_jobs_per_thread: Some(limit),
+            toryo_slots_per_workspace: Some(slots),
+        });
+        let R::ChatDefaults { settings } = set(&mut state, 0, 0) else {
+            panic!("Expected ChatDefaults");
+        };
+        assert_eq!(settings, ChatDefaults {
+            default_permission_mode: PermissionMode::Confirm,
+            max_active_jobs_per_thread: 0,
+            toryo_slots_per_workspace: 0,
+        });
+        assert!(matches!(set(&mut state, 1, 9), R::Error { code, .. } if code == "invalid_request"));
+        assert!(matches!(set(&mut state, 17, 1), R::Error { code, .. } if code == "invalid_request"));
+        let mut reloaded = serde_json::from_slice(&serde_json::to_vec(&state)?)?;
+        assert!(matches!(handle(&mut reloaded, Q::GetChatDefaults), R::ChatDefaults { settings: actual } if actual == settings));
+        assert!(matches!(set(&mut reloaded, 1, 8), R::ChatDefaults { settings }
+            if settings.max_active_jobs_per_thread == 1 && settings.toryo_slots_per_workspace == 8));
+        Ok(())
+    }
+
     fn post(s: &mut State, id: &str, key: &str, text: &str) -> R {
         handle(
             s,
             Q::PostMessage {
                 thread_id: id.into(),
                 client_request_id: key.into(),
+                queue_if_busy: false,
                 attachment_ids: Vec::new(),
                 text: text.into(),
             },
@@ -1077,6 +1152,7 @@ mod tests {
             &Q::PostMessage {
                 thread_id: id.clone(),
                 client_request_id: "wire-1".into(),
+                queue_if_busy: false,
                 attachment_ids: Vec::new(),
                 text: "[question]".into(),
             },
@@ -1173,7 +1249,7 @@ mod tests {
             R::Accepted { .. }
         ));
         assert!(matches!(
-            handle(&mut s, Q::Cancel { thread_id: id }),
+            handle(&mut s, Q::Cancel { thread_id: id, expected_cursor: None }),
             R::Accepted { .. }
         ));
         assert!(!s.threads[0].active);

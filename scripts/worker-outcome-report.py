@@ -1,158 +1,121 @@
 #!/usr/bin/env python3
-"""Summarize finished workers in a self-contained, offline fuzukue SQLite snapshot."""
+"""Compare finished worker jobs by final model and role, one JSON row per group.
+
+Dates use the originating turn's start time (local time unless an offset is
+given). Jobs with no timestamp are excluded when a time bound is specified.
+Report, job and integration counts describe separate outcomes. Duration is
+the median of recorded completed_duration_ms values. Sent counts server
+dispatches, not worker reads. Only aggregates and allowlisted labels leave
+the read-only database connection.
+"""
+import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
-from dataclasses import dataclass, field
+from datetime import datetime
+import json
 from pathlib import Path
+import re
 import sqlite3
-import sys
-from typing import Optional
+from statistics import median
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))  # Also support python3 -I.
-from report_common import MODELS, ReportParser, fail, label, number, obj, record, summary
+MODEL = re.compile(r"gpt-[0-9]{1,2}(?:\.[0-9]{1,2})?-(?:astra|sol|terra|luna|mini|codex)")
+DEFAULT_DB = Path.home() / ".fuzukue-dev/server/conversations.sqlite3"
 
-
-ROLES = ("light", "heavy", "bulk")
-STATUSES = ("completed", "failed", "cancelled", "interrupted", "undelivered", "stale", "unreported")
-REPORTS = ("succeeded", "failed", "no_change", "cancelled", "unreported")
-INTEGRATIONS = ("integrated", "stopped", "needs_rebase", "not_started", "pending", "not_applicable")
-RECEIPTS = {"promoted": "integrated", "conflict": "needs_rebase",
-            "tests_failed": "stopped", "needs_user": "stopped"}
-
-
-@dataclass
-class History:
-    model: Optional[str] = None
-    reported: Optional[str] = None
-    integration: Optional[str] = None
-    artifacts: set = field(default_factory=set)
-
-
-def history(db):
-    # A finished job's compact checkpoint no longer includes input.model.
-    # Fold replayed events into one record per local job, in cursor order.
-    jobs = defaultdict(History)
-    for thread, raw in db.execute("""
-        SELECT thread_id, body FROM events
-        WHERE CASE WHEN json_valid(body) THEN
-            json_extract(body, '$.type') IN ('worker_status', 'result_linked', 'document_created')
-            OR (json_extract(body, '$.type') = 'progress'
-                AND json_extract(body, '$.worker_report.kind') IN ('outcome', 'file_edits', 'integration'))
-        END
-        ORDER BY thread_id, cursor
-    """):
-        event = record(raw)
-        kind = event.get("type")
-        report = obj(event.get("worker_report"))
-        if kind == "progress":
-            job_id = report.get("job_id")
-        elif kind == "result_linked":
-            # job_id here is Toryo's ID. result_id is the local worker ID.
-            job_id = event.get("result_id")
-        elif kind == "document_created":
-            job_id = event.get("operation_id")
-        else:
-            job_id = event.get("job_id")
-        if not isinstance(job_id, str) or not job_id:
-            continue
-        job = jobs[thread, job_id]
-        if kind == "worker_status" and event.get("model"):
-            job.model = label(event["model"], MODELS)
-        elif kind == "result_linked":
-            job.artifacts.add("linked")
-        elif kind == "document_created":
-            if isinstance(event.get("documents"), list) and event["documents"]:
-                job.artifacts.add("published")
-        elif kind == "progress":
-            if report.get("kind") == "outcome":
-                job.reported = label(report.get("outcome"), REPORTS)
-                evidence = report.get("evidence")
-                if isinstance(evidence, list) and any(obj(e).get("kind") == "artifact" for e in evidence):
-                    job.artifacts.add("reported")
-            elif report.get("kind") == "file_edits":
-                if isinstance(report.get("paths"), list) and report["paths"]:
-                    job.artifacts.add("edits")
-            elif report.get("kind") == "integration":
-                outcome = obj(report.get("event")).get("outcome")
-                if isinstance(outcome, str) and outcome in RECEIPTS:
-                    job.integration = RECEIPTS[outcome]
-    return jobs
+# The draft spec.model and queued status can both contain a suggestion.
+# Match only the terminal status. Rank reports independently so duplicate
+# progress events and multiple follow-ups never multiply the job count.
+QUERY = """
+WITH jobs AS (
+    SELECT w.id, w.thread_id, w.origin, w.outcome, w.completed_duration_ms,
+           CASE WHEN json_valid(w.spec) THEN json_extract(w.spec, '$.role') END AS role,
+           CASE WHEN json_valid(w.remote) THEN json_extract(w.remote, '$.integration.status') END AS integration
+    FROM worker_jobs w LEFT JOIN turns t ON t.thread_id=w.thread_id AND t.cursor=w.origin
+    WHERE w.outcome IS NOT NULL
+      AND (:since IS NULL OR t.started_at_ms >= :since)
+      AND (:until IS NULL OR t.started_at_ms < :until)
+), records AS (
+    SELECT thread_id, cursor,
+           json_extract(body, '$.type') AS kind,
+           json_extract(body, '$.status') AS status,
+           json_extract(body, '$.model') AS model,
+           json_extract(body, '$.worker_report.outcome') AS report,
+           CASE json_extract(body, '$.type')
+             WHEN 'worker_status' THEN json_extract(body, '$.job_id')
+             WHEN 'progress' THEN json_extract(body, '$.worker_report.job_id')
+           END AS job_id
+    FROM events
+    WHERE CASE WHEN json_valid(body) THEN
+        json_extract(body, '$.type')='worker_status' OR
+        (json_extract(body, '$.type')='progress' AND json_extract(body, '$.worker_report.kind')='outcome')
+    END
+), latest AS (
+    SELECT j.id, r.kind, r.model, r.report,
+           row_number() OVER (PARTITION BY j.id, r.kind ORDER BY r.cursor DESC) AS seq
+    FROM records r JOIN jobs j ON j.id=r.job_id AND j.thread_id=r.thread_id
+    WHERE r.cursor >= j.origin AND (r.kind='progress' OR r.status=j.outcome)
+), messages AS (
+    SELECT job_id, sum(sent=1) AS sent, sum(sent=0) AS unsent
+    FROM worker_messages GROUP BY job_id
+)
+SELECT s.model, j.role, r.report, j.outcome, j.integration, j.completed_duration_ms,
+       coalesce(m.sent,0), coalesce(m.unsent,0)
+FROM jobs j
+LEFT JOIN latest s ON s.id=j.id AND s.kind='worker_status' AND s.seq=1
+LEFT JOIN latest r ON r.id=j.id AND r.kind='progress' AND r.seq=1
+LEFT JOIN messages m ON m.job_id=j.id
+"""
 
 
-@dataclass
-class Group:
-    duration: list = field(default_factory=list)
-    status: Counter = field(default_factory=Counter)
-    reported: Counter = field(default_factory=Counter)
-    artifacts: Counter = field(default_factory=Counter)
-    integration: Counter = field(default_factory=Counter)
+def report(path, since=None, until=None):
+    groups = defaultdict(lambda: dict(jobs=0, report=Counter(), job=Counter(), integration=Counter(),
+                                      durations=[], sent=0, unsent=0))
+    uri = path.expanduser().resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        for model, role, result, status, integration, duration, sent, unsent in db.execute(
+            QUERY, dict(since=since, until=until)
+        ):
+            if not isinstance(model, str) or not MODEL.fullmatch(model):
+                model = "unknown"
+            role = role if role in ("light", "heavy", "bulk") else "unknown"
+            group = groups[model, role]
+            group["jobs"] += 1
+            for field, label, allowed in [
+                ("report", result, ("succeeded", "no_change", "failed", "blocked", "cancelled", "unreported")),
+                ("job", status, ("completed", "failed", "cancelled", "interrupted")),
+                ("integration", integration, ("integrated", "stopped", "pending")),
+            ]:
+                group[field][label if label in allowed else "missing" if label is None else "unknown"] += 1
+            if type(duration) is int and duration >= 0:
+                group["durations"].append(duration)
+            group["sent"] += sent
+            group["unsent"] += unsent
+    for (model, role), group in sorted(groups.items()):
+        samples = group.pop("durations")
+        yield dict(model=model, role=role, **group, duration_samples=len(samples),
+                   median_duration_ms=median(samples) if samples else None)
 
 
-def groups(db):
-    jobs = history(db)
-    result = defaultdict(Group)
-    for thread, job_id, spec, remote, status, duration in db.execute("""
-        SELECT thread_id, id, spec, remote, outcome, completed_duration_ms
-        FROM worker_jobs WHERE outcome IS NOT NULL
-    """):
-        job = jobs[thread, job_id]
-        spec, remote = record(spec), record(remote)
-        model = obj(remote.get("input")).get("model") or job.model or spec.get("model")
-        group = result[label(model, MODELS), label(spec.get("role"), ROLES)]
-        group.status[label(status, STATUSES)] += 1
-        if number(duration) is not None:
-            group.duration.append(duration)
-
-        # Never infer a report from completion, a link, or a successful integration.
-        reported = remote.get("reported_outcome")
-        if reported is None:
-            reported = job.reported or "unreported"
-        group.reported[label(reported, REPORTS)] += 1
-
-        integration = obj(remote.get("integration"))
-        state = integration.get("status", job.integration)
-        if state == "stopped" and integration.get("needs_rebase") is True:
-            state = "needs_rebase"
-        group.integration[label(state, INTEGRATIONS)] += 1
-
-        if remote.get("has_saved_worker_output") is True:
-            job.artifacts.add("saved")
-        git = obj(integration.get("result")) or obj(remote.get("git_result"))
-        if git.get("commit"):
-            job.artifacts.add("git")
-        if isinstance(git.get("changed_paths"), list) and git["changed_paths"]:
-            job.artifacts.add("changed")
-        group.artifacts.update(job.artifacts)
-    return result
+def timestamp(value):
+    return round(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
 
 
-def counts(counter):
-    return ",".join(f"{name}={count}" for name, count in sorted(counter.items())) or "-"
-
-
-def main():
-    parser = ReportParser(prog="worker-outcome-report.py", description=__doc__)
-    parser.add_argument("snapshot", type=Path, help="Standalone database file without a WAL or journal")
-    args = parser.parse_args()
-    try:
-        path = args.snapshot.resolve(strict=True)
-        if not path.is_file() or any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-journal")):
-            fail("Expected a standalone SQLite snapshot.")
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-            db.execute("PRAGMA trusted_schema=OFF")
-            db.execute("PRAGMA query_only=ON")
-            db.execute("PRAGMA temp_store=MEMORY")
-            rows = groups(db)
-    except (OSError, ValueError, RuntimeError, sqlite3.Error):
-        fail("Cannot read worker snapshot.")
-    if not rows:
-        fail("No finished workers found.")
-    print("model role jobs duration_count median_ms p95_ms max_ms status reported artifacts integration")
-    for (model, role), group in sorted(rows.items()):
-        print(model, role, sum(group.status.values()), *summary(group.duration),
-              counts(group.status), counts(group.reported),
-              counts(group.artifacts), counts(group.integration))
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "Invalid arguments. See --help.\n")
 
 
 if __name__ == "__main__":
-    main()
+    parser = Parser(description=__doc__)
+    parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+    parser.add_argument("--since", type=timestamp, help="Inclusive ISO date or timestamp")
+    parser.add_argument("--until", type=timestamp, help="Exclusive ISO date or timestamp")
+    try:
+        args = parser.parse_args()
+        if args.since is not None and args.until is not None and args.since >= args.until:
+            parser.error("invalid interval")
+        for row in report(args.db, args.since, args.until):
+            print(json.dumps(row, sort_keys=True))
+    except (sqlite3.Error, OSError, ValueError, OverflowError, RuntimeError):
+        parser.exit(1, "Cannot read worker history. Check the database and schema.\n")

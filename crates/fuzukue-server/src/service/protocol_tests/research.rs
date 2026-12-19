@@ -1,6 +1,6 @@
 use super::*;
 use fuzukue_server_protocol::{
-    source_reference::{SourceLocation, SourceReference},
+    source_reference::versioned::{SourceLocation, SourceReference},
     WorkerReport,
 };
 

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -17,17 +18,24 @@ macro_rules! assets {
 }
 
 const ASSETS: &[(&str, &[u8])] = assets![
+    "book-harness/SKILL.md",
+    "book-harness/references/source-reference.md",
+    "literature-harness/SKILL.md",
+    "literature-harness/references/inhibitor.md",
+    "literature-harness/references/source-reference.md",
+    "slide-harness/SKILL.md",
+    "slide-harness/references/native-slides.md",
+    "slide-harness/references/source-impact.md",
+    "slide-harness/references/source-reference.md",
     "method-harness/SKILL.md",
+    "method-harness/assets/native-check.toml",
+    "method-harness/assets/native-preview-scripts.html",
+    "method-harness/assets/native-preview.css",
+    "method-harness/assets/native-reader.html",
+    "method-harness/assets/native.toml",
     "method-harness/agents/openai.yaml",
     "method-harness/references/harness.md",
-    "method-harness/scripts/book_links.py",
-    "method-harness/scripts/claim_readings.py",
-    "method-harness/scripts/closed_formula.py",
-    "method-harness/scripts/lineage.py",
-    "method-harness/scripts/method.py",
-    "method-harness/scripts/passages.py",
-    "method-harness/scripts/method_reader.py",
-    "method-harness/scripts/source_images.py",
+    "method-harness/references/source-reference.md",
     "paper-structure/SKILL.md",
     "paper-structure/agents/openai.yaml",
     "paper-writing/SKILL.md",
@@ -42,6 +50,9 @@ const ASSETS: &[(&str, &[u8])] = assets![
     "writing-harness/assets/card-templates/ja/explanation.md",
     "writing-harness/assets/card-templates/ja/proposition.md",
     "writing-harness/assets/comment-layer.js",
+    "writing-harness/assets/native-reader.html",
+    "writing-harness/assets/native-viewer.html",
+    "writing-harness/assets/native.toml",
     "writing-harness/assets/review-README.md",
     "writing-harness/assets/template/harness.toml",
     "writing-harness/assets/template/story.md",
@@ -52,14 +63,12 @@ const ASSETS: &[(&str, &[u8])] = assets![
     "writing-harness/references/harnesses.md",
     "writing-harness/references/outputs-and-editor.md",
     "writing-harness/references/review-loop.md",
-    "writing-harness/scripts/cards.py",
-    "writing-harness/scripts/comment_layer.py",
-    "writing-harness/scripts/exemplar.py",
-    "writing-harness/scripts/external_tools.py",
-    "writing-harness/scripts/pipeline.py",
-    "writing-harness/scripts/reader.py",
-    "writing-harness/scripts/xref.py",
+    "writing-harness/references/source-reference.md",
 ];
+
+const FAMILIES: &[&str] = &["book", "literature", "method", "slide", "writing"];
+mod worker;
+mod audit;
 
 pub(crate) fn stage(dir: &Path) -> Result<()> {
     for (name, bytes) in ASSETS {
@@ -69,8 +78,8 @@ pub(crate) fn stage(dir: &Path) -> Result<()> {
     }
     let executable = std::env::current_exe()?;
     let executable = executable.to_str().context("Server executable path is not UTF-8")?;
-    for skill in ["method-harness", "writing-harness"] {
-        fs::write(dir.join(skill).join("fuzukue-server-path.txt"), executable)?;
+    for family in FAMILIES {
+        fs::write(dir.join(format!("{family}-harness")).join("fuzukue-server-path.txt"), executable)?;
     }
     Ok(())
 }
@@ -135,10 +144,11 @@ fn load_book_facts(workspace: &Path, deck: &Path) -> Result<serde_json::Value> {
 }
 
 mod native;
+pub(crate) use native::{method_source_card, writing_source_card};
 
 pub fn cli(args: impl Iterator<Item = OsString>) -> Result<()> {
     let args: Vec<_> = args.collect();
-    if matches!(args.first().and_then(|value| value.to_str()), Some("method" | "writing" | "comment-layer")) {
+    if matches!(args.first().and_then(|value| value.to_str()), Some("studio" | "read-batch" | "book" | "literature" | "method" | "slide" | "writing" | "comment-layer" | "source-reference" | "source-impact")) {
         let status = native::dispatch(&args);
         if status != 0 {
             std::process::exit(status);
@@ -148,6 +158,15 @@ pub fn cli(args: impl Iterator<Item = OsString>) -> Result<()> {
     let usage = native::USAGE;
     match args.as_slice() {
         [flag] if flag == OsStr::new("--help") => println!("{usage}"),
+        [command, options @ ..] if command == OsStr::new("audit-skills") => audit::check(options)?,
+        [command, family, rest @ ..] if command == OsStr::new("guide") && rest.len() <= 1 => {
+            let bytes = worker::guide(family, rest.first().map(OsString::as_os_str))?;
+            io::stdout().lock().write_all(bytes)?;
+        }
+        [command, dir] if command == OsStr::new("export-worker-skills") => worker::export(Path::new(dir), None)?,
+        [command, dir, flag, launcher] if command == OsStr::new("export-worker-skills") && flag == OsStr::new("--launcher") => {
+            worker::export(Path::new(dir), Some(Path::new(launcher)))?;
+        }
         [command, dir] if command == OsStr::new("export-skills") => {
             let dir = Path::new(dir);
             fs::create_dir(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -160,4 +179,137 @@ pub fn cli(args: impl Iterator<Item = OsString>) -> Result<()> {
         _ => bail!("{usage}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_impact_and_reference_guides_are_exported_audited_and_loaded_on_demand() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let assets = root.join("skills");
+        let workers = root.join("workers");
+        fs::create_dir(&assets).unwrap();
+        stage(&assets).unwrap();
+        worker::export(&workers, None).unwrap();
+        let args = [
+            "--assets".into(), assets.clone().into_os_string(),
+            "--workers".into(), workers.clone().into_os_string(),
+        ];
+        audit::check(&args).unwrap();
+        let reference = "references/source-reference.md";
+        for family in FAMILIES {
+            let name = format!("{family}-harness");
+            let skill = worker::guide(OsStr::new(family), None).unwrap();
+            let detail = worker::guide(OsStr::new(family), Some(OsStr::new(reference))).unwrap();
+            assert_eq!(fs::read(assets.join(&name).join(reference)).unwrap(), detail);
+            let route = format!("guide {family} {reference}");
+            assert!(std::str::from_utf8(skill).unwrap().contains(&route));
+            let worker = fs::read_to_string(workers.join(&name).join("SKILL.md")).unwrap();
+            assert!(worker.contains(&route));
+            assert!(worker.len() < 2048);
+            assert!(!worker.contains("printf"));
+            assert!(!workers.join(&name).join(reference).exists());
+        }
+        let impact = "references/source-impact.md";
+        let detail = worker::guide(OsStr::new("slide"), Some(OsStr::new(impact))).unwrap();
+        assert_eq!(fs::read(assets.join("slide-harness").join(impact)).unwrap(), detail);
+        assert!(!workers.join("slide-harness").join(impact).exists());
+        for root in [&assets, &workers] {
+            let skill = fs::read_to_string(root.join("slide-harness/SKILL.md")).unwrap();
+            assert!(skill.contains("guide slide references/source-impact.md"));
+            assert!(!skill.contains("--allow-fingerprint"));
+        }
+        fs::write(assets.join("book-harness").join(reference), b"changed").unwrap();
+        assert!(audit::check(&args).is_err());
+    }
+
+    #[test]
+    fn literature_reference_and_slide_reference_match_exports_and_stay_on_demand() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let assets = root.join("skills");
+        let workers = root.join("workers");
+        let launcher = root.join("worker launcher");
+        fs::write(&launcher, "").unwrap();
+        stage(&assets).unwrap();
+        worker::export(&workers, Some(&launcher)).unwrap();
+        audit::check(&[
+            "--assets".into(),
+            assets.clone().into_os_string(),
+            "--workers".into(),
+            workers.clone().into_os_string(),
+            "--launcher".into(),
+            launcher.into_os_string(),
+        ])
+        .unwrap();
+
+        let literature = OsStr::new("literature");
+        let reference = "references/inhibitor.md";
+        let guide = worker::guide(literature, Some(OsStr::new(reference))).unwrap();
+        let full = assets.join("literature-harness");
+        assert_eq!(fs::read(full.join(reference)).unwrap(), guide);
+        let default = worker::guide(literature, None).unwrap();
+        assert_eq!(fs::read(full.join("SKILL.md")).unwrap(), default);
+        let default = std::str::from_utf8(default).unwrap();
+        assert!(default.contains("[the inhibitor guide](references/inhibitor.md)"));
+        assert!(default.contains("## Reading evidence"));
+
+        let guide = std::str::from_utf8(guide).unwrap();
+        let case_rules = [
+            "Tocris", "bibliographic_leads", "DEG", "問い01", "問い02", "問い03", "rights_note",
+            "七群", "not_measured", "IC50",
+        ];
+        let slide = OsStr::new("slide");
+        let slide_reference = "references/native-slides.md";
+        let slide_guide = worker::guide(slide, Some(OsStr::new(slide_reference))).unwrap();
+        let full = assets.join("slide-harness");
+        assert_eq!(fs::read(full.join(slide_reference)).unwrap(), slide_guide);
+        let slide_default = worker::guide(slide, None).unwrap();
+        assert_eq!(fs::read(full.join("SKILL.md")).unwrap(), slide_default);
+        let slide_default = std::str::from_utf8(slide_default).unwrap();
+        assert!(slide_default.contains("(references/native-slides.md)"));
+        assert!(slide_default.contains("export DECK --out OUTPUT.tex"));
+        assert!(guide.contains("guide slide references/native-slides.md"));
+
+        let slide_guide = std::str::from_utf8(slide_guide).unwrap();
+        let slide_rules = ["evidence_study", "evidence_figures", "evidence_sections"];
+        for rule in slide_rules {
+            assert!(slide_guide.contains(rule), "slide guide lost {rule}");
+            assert!(!slide_default.contains(rule), "default slide skill includes {rule}");
+        }
+        for rule in case_rules {
+            assert!(guide.contains(rule), "guide lost {rule}");
+            assert!(!default.contains(rule), "default skill includes {rule}");
+            assert!(!slide_default.contains(rule), "default slide skill includes {rule}");
+            assert!(!slide_guide.contains(rule), "slide guide includes {rule}");
+        }
+        for family in FAMILIES {
+            let dir = workers.join(format!("{family}-harness"));
+            let text = fs::read_to_string(dir.join("SKILL.md")).unwrap();
+            assert_eq!(dir.read_dir().unwrap().count(), 1);
+            assert!(text.len() < 2048, "{family} worker exceeds the size budget");
+            assert_eq!(
+                text.contains("guide literature references/inhibitor.md"),
+                *family == "literature",
+            );
+            assert_eq!(
+                text.contains("guide slide references/native-slides.md"),
+                *family == "slide",
+            );
+            for rule in case_rules {
+                assert!(!text.contains(rule), "{family} worker includes {rule}");
+            }
+            for rule in slide_rules {
+                assert!(!text.contains(rule), "{family} worker includes {rule}");
+            }
+        }
+        assert!(worker::guide(OsStr::new("writing"), Some(OsStr::new(reference))).is_err());
+        assert!(worker::guide(literature, Some(OsStr::new(slide_reference))).is_err());
+        assert!(worker::guide(slide, Some(OsStr::new(reference))).is_err());
+        assert!(worker::guide(literature, Some(OsStr::new("references/../SKILL.md"))).is_err());
+        assert!(worker::guide(OsStr::new("writing"), Some(OsStr::new("references/cards.md"))).is_ok());
+    }
 }

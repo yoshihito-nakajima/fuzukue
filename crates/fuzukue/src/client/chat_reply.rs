@@ -51,20 +51,21 @@ fn user_extensions() -> MarkdownExtensions {
 
 fn message(
     id: String,
+    code_id: String,
     text: String,
     extensions: MarkdownExtensions,
     copy_code: &'static str,
-    cx: &Context<crate::Client>,
+    client: gpui_kit::WeakEntity<crate::Client>,
+    cx: &gpui_kit::App,
 ) -> TextView {
-    let client = cx.weak_entity();
-    TextView::markdown(id.clone(), text)
+    TextView::markdown(id, text)
         .markdown_extensions(extensions)
         .selection_format(SelectionFormat::Markdown)
         .min_w_0()
         .code_block_actions(move |block, _, _| {
             let code = block.code();
             let start = block.span.map_or(0, |span| span.start);
-            touch_button(format!("copy-code-{id}-{start}"))
+            touch_button(format!("copy-code-{code_id}-{start}"))
                 .label(copy_code)
                 .ghost()
                 .on_click(move |_, _, cx| {
@@ -85,16 +86,20 @@ fn message(
 }
 
 pub(super) fn user(
+    id: String,
     index: usize,
     text: String,
     copy_code: &'static str,
-    cx: &Context<crate::Client>,
+    client: gpui_kit::WeakEntity<crate::Client>,
+    cx: &gpui_kit::App,
 ) -> TextView {
     message(
+        id,
         format!("user-{index}"),
         text,
         user_extensions(),
         copy_code,
+        client,
         cx,
     )
 }
@@ -124,11 +129,14 @@ pub(super) fn render(
                         .into_any_element(),
                 }
             });
+    let id = format!("reply-{index}");
     message(
-        format!("reply-{index}"),
+        id.clone(),
+        id,
         text.to_owned(),
         extensions,
         copy_code,
+        cx.weak_entity(),
         cx,
     )
     .w_full()

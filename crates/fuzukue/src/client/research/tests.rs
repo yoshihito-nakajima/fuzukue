@@ -20,6 +20,8 @@ fn start() -> ResearchEvent {
             text: "same".into(),
             attachments: vec![],
             regenerates: None,
+            selection: None,
+            steering: None,
         },
     )
 }

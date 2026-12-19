@@ -40,13 +40,13 @@ pub(super) async fn post(
     if stream.supports(negotiation::DESK_PAPERS) != Some(true) {
         return Ok((stream.exchange(&request).await?, None));
     }
-    let Request::PostMessage { thread_id, client_request_id, text, attachment_ids } = request else {
+    let Request::PostMessage { thread_id, client_request_id, text, attachment_ids, queue_if_busy } = request else {
         unreachable!()
     };
     anyhow::ensure!(matches!(&source.target, fuzukue_server_protocol::EditorTabTarget::Conversation { thread_id: id } if id == &thread_id),
         "Conversation changed before sending");
     let response = stream.exchange(&Request::PostFromEditorTab {
-        source: source.clone(), client_request_id, text, attachment_ids,
+        source: source.clone(), client_request_id, text, attachment_ids, queue_if_busy,
     }).await?;
     Ok((response, Some(stream)))
 }
@@ -65,6 +65,10 @@ impl Connection {
             remote.wait(address).await?;
         }
         let connect = async {
+            #[cfg(all(test, unix))]
+            if let Some(stream) = socket_fixture::connect(address)? {
+                return Ok(stream);
+            }
             let stream = TcpStream::connect(address)
                 .await
                 .with_context(|| format!("Connecting to {address}"))?;
@@ -104,9 +108,10 @@ impl Connection {
             negotiation::DURABLE_REPLAY,
             negotiation::CONVERSATION_MODEL_CHOICES,
             negotiation::CONVERSATION_MODEL_SETTINGS,
-            negotiation::ROLE_MODEL_SETTINGS, negotiation::ROLE_MODEL_FAST,
+            negotiation::ROLE_MODEL_SETTINGS,
             negotiation::ROLE_MODEL_STREAM,
             negotiation::CHAT_DEFAULTS, negotiation::TORYO_WORKSPACE_SLOTS,
+            negotiation::UNLIMITED_JOB_CONCURRENCY,
             negotiation::REGENERATE_REPLY,
             negotiation::CONVERSATION_ALERTS,
             negotiation::CHAT_TITLE_UPDATES,
@@ -115,7 +120,9 @@ impl Connection {
             negotiation::CREATE_FILE_PROTOCOL,
             negotiation::TAB_WORK_EVENTS, negotiation::DESK_PAPERS,
             negotiation::DESK_REPLY_PREVIEW,
+            negotiation::BATCH_WORK_ACTIONS,
             negotiation::CHAT_FOLLOWUPS,
+            negotiation::SELECTION_CONTEXT,
             negotiation::RESEARCH_DESK,
             negotiation::BREAK_CHAT,
             negotiation::PLAN_DISPATCH,
@@ -155,7 +162,7 @@ impl Connection {
         self.send(request).await?;
         if matches!(request, Request::ReadDocument { .. } | Request::ReadDocumentRange { .. }
             | Request::GetDocumentEditProposal { .. } | Request::PreviewDocumentEdit { .. }
-            | Request::WriteDocument { .. } | Request::PostDocumentEdit { .. })
+            | Request::WriteDocument { .. } | Request::WriteDocumentAtLocation { .. } | Request::PostDocumentEdit { .. })
         {
             bounded(self.receive_document()).await?
         } else {
@@ -189,6 +196,16 @@ impl Connection {
     }
 
     fn append_request(&mut self, buffer: &mut Vec<u8>, request: &Request) -> Result<()> {
+        if matches!(request, Request::ApproveBatch { .. } | Request::RetryIntegrationBatch { .. })
+            && self.supports(negotiation::BATCH_WORK_ACTIONS) != Some(true)
+        {
+            anyhow::bail!("Server update required for batch work actions");
+        }
+        if matches!(request, Request::PostSelection { .. })
+            && self.supports(negotiation::SELECTION_CONTEXT) != Some(true)
+        {
+            anyhow::bail!("selection_context_unsupported");
+        }
         if matches!(request, Request::ResearchOverview { .. })
             && self.supports(negotiation::RESEARCH_OVERVIEW) != Some(true)
         {
@@ -218,6 +235,14 @@ impl Connection {
             && self.supports(negotiation::CREATE_FILE_PROTOCOL) != Some(true)
         {
             anyhow::bail!("Server update required to create files");
+        }
+        if matches!(
+            request,
+            Request::SetChatDefaults { max_active_jobs_per_thread: Some(0), .. }
+                | Request::SetChatDefaults { toryo_slots_per_workspace: Some(0), .. }
+        ) && self.supports(negotiation::UNLIMITED_JOB_CONCURRENCY) != Some(true)
+        {
+            bail!("Server update required for unlimited job concurrency");
         }
         let started = Instant::now();
         if let Some(capability) = request.writing_capability() {
@@ -301,6 +326,47 @@ impl Connection {
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) mod socket_fixture {
+    use super::*;
+    use std::{cell::RefCell, os::unix::net::UnixStream};
+
+    type Accept = Box<dyn Fn(smol::Async<UnixStream>)>;
+    thread_local! {
+        static FIXTURE: RefCell<Option<(SocketAddr, Accept)>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn run<T>(
+        address: SocketAddr,
+        accept: impl Fn(smol::Async<UnixStream>) + 'static,
+        test: impl FnOnce() -> T,
+    ) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FIXTURE.with(|fixture| fixture.replace(None));
+            }
+        }
+        assert!(FIXTURE.with(|fixture| fixture.replace(Some((address, Box::new(accept)))).is_none()));
+        let _reset = Reset;
+        test()
+    }
+
+    pub(super) fn connect(address: SocketAddr) -> Result<Option<Box<dyn WireStream>>> {
+        FIXTURE.with(|fixture| {
+            let fixture = fixture.borrow();
+            let Some((bound, accept)) = fixture.as_ref() else { return Ok(None) };
+            if *bound != address {
+                return Ok(None);
+            }
+            let (client, server) = UnixStream::pair()?;
+            accept(smol::Async::new(server)?);
+            let stream: Box<dyn WireStream> = Box::new(smol::Async::new(client)?);
+            Ok(Some(stream))
+        })
+    }
+}
+
 pub(super) fn transient(error: &anyhow::Error) -> bool {
     error.chain().any(|source| source.is::<std::io::Error>())
 }
@@ -363,6 +429,46 @@ mod tests {
             connection.append_request(&mut buffer, accepted).unwrap();
             assert_eq!(buffer, format!("{}\n", serde_json::to_string(accepted).unwrap()).as_bytes());
         }
+    }
+
+    #[test]
+    fn selection_context_old_peer_receives_no_partial_post() {
+        use fuzukue_server_protocol::source_reference::*;
+        let offer = Hello::local(&[negotiation::SELECTION_CONTEXT]);
+        let mut connection = Connection {
+            stream: BufReader::new(Box::new(smol::io::Cursor::new(Vec::<u8>::new()))),
+            peer: None,
+            enrolled: false,
+            timing: None,
+        };
+        let request = Request::PostSelection {
+            thread_id: "chat".into(),
+            client_request_id: "id".into(),
+            text: "this?".into(),
+            attachment_ids: vec![],
+            selection: Box::new(
+                SourceReference::new(
+                    "desk".into(),
+                    "garden".into(),
+                    SourceKind::Text,
+                    SourceRevision::from_bytes(b"abc"),
+                    SourceLocator::Utf8Span { start: 0, end: 2 },
+                    None,
+                )
+                .unwrap(),
+            ),
+        };
+        let mut buffer = Vec::new();
+        assert!(connection.append_request(&mut buffer, &request).is_err());
+        connection.peer = offer.negotiate(&Hello::local(&[negotiation::CHAT_FOLLOWUPS]));
+        assert!(connection.append_request(&mut buffer, &request).is_err());
+        assert!(buffer.is_empty());
+        connection.peer = offer.negotiate(&offer);
+        connection.append_request(&mut buffer, &request).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Request>(&buffer).unwrap(),
+            Request::PostSelection { .. }
+        ));
     }
 
     #[test]

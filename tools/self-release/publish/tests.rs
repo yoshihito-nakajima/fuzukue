@@ -51,7 +51,7 @@ pub(super) fn commit(root: &Path, current: u32) -> String {
     git(root, &["rev-parse", "HEAD"])
 }
 
-pub(super) fn fixture(root: &Path, revision: &str, protocol: Protocol, platform: Platform) {
+pub(super) fn fixture_artifacts(root: &Path, revision: &str, platform: Platform) -> Vec<Artifact> {
     let mut artifacts = Vec::new();
     for role in ORDER {
         for file in platform.files(role) {
@@ -69,6 +69,11 @@ pub(super) fn fixture(root: &Path, revision: &str, protocol: Protocol, platform:
             artifacts.push(artifact);
         }
     }
+    artifacts
+}
+
+pub(super) fn fixture(root: &Path, revision: &str, protocol: Protocol, platform: Platform) {
+    let artifacts = fixture_artifacts(root, revision, platform);
     write_json(
         &root.join("manifest.json"),
         &Release {
@@ -401,7 +406,12 @@ fn update_channel_self_build_retries_a_signed_revision_at_the_same_sequence() {
         assert_eq!(channel.revision, second);
         assert_eq!(channel.sequence, 2);
         let release = crate::update_channel::ClientRelease::read(root, "dogfood", &public).unwrap();
-        for platform in [LINUX_X64, WINDOWS_X64] {
+        for platform in [
+            LINUX_X64,
+            WINDOWS_X64,
+            #[cfg(target_os = "macos")]
+            Platform::native().unwrap(),
+        ] {
             assert!(release.open_client(platform).is_ok());
         }
     }

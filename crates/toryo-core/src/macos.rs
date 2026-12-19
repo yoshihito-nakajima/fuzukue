@@ -10,7 +10,11 @@ use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
 use std::path::Path;
 use std::time::Duration;
 
+pub(crate) mod cargo_reuse;
 mod launch;
+mod toolchain;
+#[cfg(test)]
+mod directory_tests;
 pub(crate) use launch::stop_agent_group;
 
 const BASE: &str = include_str!("macos/seatbelt_base_policy.sbpl");
@@ -108,12 +112,14 @@ fn profile_args(rules: String, parameters: Vec<OsString>) -> Vec<OsString> {
 /// runner to reap and must keep SIGCHLD auto-reaping disabled.
 #[derive(Debug)]
 pub struct MacosSeatbeltRunner {
+    cargo: toolchain::Cargo,
     unavailable: Option<String>,
 }
 
 impl Default for MacosSeatbeltRunner {
     fn default() -> Self {
         Self {
+            cargo: toolchain::Cargo::configured(),
             unavailable: probe(profile(None, None, IpAccess::Off), launch::Start::Handshake)
                 .err()
                 .map(|report| {
@@ -159,20 +165,43 @@ impl Runner for MacosSeatbeltRunner {
     }
 
     fn run(&self, context: RunContext<'_>) -> RunOutcome {
-        self.execute(context, None, false)
+        self.execute(context, None, None, false)
     }
 
     fn run_shared(&self, context: RunContext<'_>, output: &Path) -> RunOutcome {
-        self.execute(context, Some(output), false)
+        self.execute(context, Some(output), None, false)
+    }
+
+    fn configured_test_start_error(&self, program: &str) -> Option<String> {
+        match self.cargo.resolve(program) {
+            Ok(Some(_)) => return None,
+            Err(message) => return Some(message.into()),
+            Ok(None) => {}
+        }
+        // Only bare names use the fixed, absolute system PATH. A job script
+        // may still change while the request waits for a shared build slot.
+        (!program.contains('/') && !test_executable_exists(program, Path::new("/")))
+            .then(|| missing_test_executable(program))
+    }
+
+    fn configured_cargo_bin(&self) -> Option<&Path> {
+        self.cargo.resolve("cargo").ok().flatten()
     }
 
     fn run_configured_test(
         &self,
         context: RunContext<'_>,
         output: &Path,
-        _target: &Path,
+        target: &Path,
     ) -> RunOutcome {
-        self.execute(context, Some(output), true)
+        // The shared cache lease does not make its target writable in Seatbelt.
+        // Only offline configured tests may use the sibling vendor bundle.
+        let cache = if !context.allow_network && !context.allow_local_connections {
+            target.parent()
+        } else {
+            None
+        };
+        self.execute(context, Some(output), cache, true)
     }
 }
 
@@ -181,6 +210,7 @@ impl MacosSeatbeltRunner {
         &self,
         context: RunContext<'_>,
         output: Option<&Path>,
+        offline_cache: Option<&Path>,
         configured_test: bool,
     ) -> RunOutcome {
         if self.unavailable.is_some() {
@@ -189,25 +219,25 @@ impl MacosSeatbeltRunner {
         if context.stop.reason().is_some() {
             return RunOutcome::Stopped { started: false };
         }
+        let mut rust_bin = None;
         if configured_test {
             let Some(program) = context.command.argv.first() else {
                 return RunOutcome::StartFailed;
             };
-            if !test_executable_exists(program, context.cwd) {
-                let _ = fs::write(
-                    context.stderr,
-                    format!(
-                        "Configured test command {program:?} was not found or is not executable. \
-                         Bare commands are searched on the job's PATH ({}). \
-                         For tools outside that PATH, such as in ~/.cargo/bin, configure an absolute executable path.\n",
-                        launch::SANDBOX_PATH,
-                    ),
-                );
+            match self.cargo.resolve(program) {
+                Ok(bin) => rust_bin = bin,
+                Err(message) => {
+                    let _ = fs::write(context.stderr, message);
+                    return RunOutcome::StartFailed;
+                }
+            }
+            if rust_bin.is_none() && !test_executable_exists(program, context.cwd) {
+                let _ = fs::write(context.stderr, missing_test_executable(program));
                 return RunOutcome::StartFailed;
             }
         }
 
-        run(&context, output).unwrap_or(RunOutcome::StartFailed)
+        run(&context, output, offline_cache, rust_bin).unwrap_or(RunOutcome::StartFailed)
     }
 
     fn control_reports(&self, mode: Mode, ip_access: IpAccess) -> Vec<ControlReport> {
@@ -256,6 +286,16 @@ impl MacosSeatbeltRunner {
         })
         .collect()
     }
+}
+
+fn missing_test_executable(program: &str) -> String {
+    format!(
+        "Configured test command {program:?} was not found or is not executable. \
+         Bare commands are searched on the job's PATH ({}). \
+         Report this to the owner before retrying run_tests. Configure ./script for a project script \
+         or an absolute executable path for tools outside that PATH, such as in ~/.cargo/bin.\n",
+        launch::SANDBOX_PATH,
+    )
 }
 
 fn test_executable_exists(program: &str, cwd: &Path) -> bool {
@@ -321,11 +361,23 @@ fn configured_test_reports_a_command_missing_from_the_job_path() {
         stderr: &stderr,
         stop: &StopToken::default(),
     };
-    let runner = MacosSeatbeltRunner { unavailable: None };
+    let runner = MacosSeatbeltRunner { unavailable: None, cargo: Default::default() };
+    assert!(runner.configured_test_start_error("sh").is_none());
+    assert!(
+        runner
+            .configured_test_start_error("./missing-script")
+            .is_none()
+    );
     let (outcome, elapsed) = runner.run_configured_test_timed(context, work, work);
     assert_eq!(outcome, RunOutcome::StartFailed);
     assert!(elapsed.is_none());
     let diagnostic = fs::read_to_string(stderr).unwrap();
+    assert_eq!(
+        runner.configured_test_start_error(program).unwrap(),
+        diagnostic
+    );
+    assert!(diagnostic.contains("./script"));
+    assert!(!diagnostic.contains(work.to_string_lossy().as_ref()));
     assert!(diagnostic.contains(program));
     assert!(diagnostic.contains(launch::SANDBOX_PATH));
     assert!(diagnostic.contains("~/.cargo/bin"));
@@ -413,9 +465,14 @@ fn macos_startup_probe_diagnostics() {
     );
 }
 
-fn run(context: &RunContext<'_>, output: Option<&Path>) -> io::Result<RunOutcome> {
+fn run(
+    context: &RunContext<'_>,
+    output: Option<&Path>,
+    offline_cache: Option<&Path>,
+    rust_bin: Option<&Path>,
+) -> io::Result<RunOutcome> {
     fs::DirBuilder::new().mode(0o700).create(context.scratch)?;
-    let outcome = run_in_sandbox(context, output);
+    let outcome = run_in_sandbox(context, output, offline_cache, rust_bin);
     if matches!(outcome, Ok(RunOutcome::Unknown { .. })) {
         return outcome;
     }
@@ -429,7 +486,12 @@ fn run(context: &RunContext<'_>, output: Option<&Path>) -> io::Result<RunOutcome
     outcome
 }
 
-fn run_in_sandbox(context: &RunContext<'_>, output: Option<&Path>) -> io::Result<RunOutcome> {
+fn run_in_sandbox(
+    context: &RunContext<'_>,
+    output: Option<&Path>,
+    offline_cache: Option<&Path>,
+    rust_bin: Option<&Path>,
+) -> io::Result<RunOutcome> {
     let work = context.working_tree.canonicalize()?;
     let scratch = context.scratch.canonicalize()?;
     let cwd = context.cwd.canonicalize()?;
@@ -441,7 +503,35 @@ fn run_in_sandbox(context: &RunContext<'_>, output: Option<&Path>) -> io::Result
         let relative = cwd.strip_prefix(&work).map_err(io::Error::other)?;
         crate::build_copies::link_outputs(&work, relative, output)?;
     }
-    let env = output.as_ref().map(|output| crate::build_copies::build_env(&output.join("target"), &cwd.join(crate::build_copies::LATEX)));
+    let mut env = match build_environment(
+        &work,
+        &cwd,
+        &scratch,
+        output.as_deref(),
+        offline_cache,
+        &context.command.argv,
+    ) {
+        Ok(env) => env,
+        Err(error) => {
+            fs::write(
+                context.stderr,
+                format!("Could not prepare offline Cargo sources: {error}\n"),
+            )?;
+            return Ok(RunOutcome::StartFailed);
+        }
+    };
+    // Keep the system PATH and the private Cargo home. Only the direct
+    // configured invocation gets the three paths from the trusted install.
+    let mut pinned;
+    let argv = if let Some(bin) = rust_bin {
+        pinned = context.command.argv.clone();
+        pinned[0] = bin.join("cargo").into_os_string().into_string().map_err(|_| io::ErrorKind::InvalidInput)?;
+        env.push(("RUSTC", bin.join("rustc").into_os_string()));
+        env.push(("RUSTDOC", bin.join("rustdoc").into_os_string()));
+        &pinned
+    } else {
+        &context.command.argv
+    };
     let rules = profile_with_output(
         (context.command.mode == Mode::Writable).then_some(work.as_path()),
         Some(&scratch),
@@ -457,9 +547,9 @@ fn run_in_sandbox(context: &RunContext<'_>, output: Option<&Path>) -> io::Result
     let outcome = launch::run_with_env(
         rules,
         launch::Start::Handshake,
-        env.as_ref().map_or(&[], |env| &env[..]),
+        &env,
         launch::Launch {
-            argv: &context.command.argv,
+            argv,
             cwd: &cwd,
             scratch: &scratch,
             output: [&stdout_write, &stderr_write],
@@ -475,6 +565,30 @@ fn run_in_sandbox(context: &RunContext<'_>, output: Option<&Path>) -> io::Result
         let _ = save_log(stderr_read, context.stderr);
     }
     Ok(outcome)
+}
+
+fn build_environment(
+    work: &Path,
+    cwd: &Path,
+    scratch: &Path,
+    output: Option<&Path>,
+    offline_cache: Option<&Path>,
+    argv: &[String],
+) -> io::Result<Vec<(&'static str, OsString)>> {
+    let mut env = Vec::new();
+    if let Some(output) = output {
+        env.extend(crate::build_copies::build_env(
+            &output.join("target"),
+            &cwd.join(crate::build_copies::LATEX),
+        ));
+    }
+    if let Some(cache) = offline_cache {
+        if let Some(home) = crate::offline_cargo::configure(cache, work, scratch, argv)? {
+            env.push(("CARGO_HOME", home.into_os_string()));
+            env.push(("CARGO_NET_OFFLINE", "true".into()));
+        }
+    }
+    Ok(env)
 }
 
 fn started(outcome: &RunOutcome) -> bool {

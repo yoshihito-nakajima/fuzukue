@@ -68,7 +68,10 @@ impl Builder {
         // Only top-level commands are markers. A nested list, verbatim text,
         // math and a macro definition each remain a single syntax node here.
         for node in inner.nodes() {
-            if node.kind == NodeKind::Opaque(OpaqueReason::UnknownCommand) {
+            if matches!(
+                node.kind,
+                NodeKind::Command(CommandId::Item) | NodeKind::Opaque(OpaqueReason::UnknownCommand)
+            ) {
                 let mut item = Args::after(&inner, node.span.start);
                 if &inner.source()[node.span.start..item.end()] == r"\item" {
                     let custom = item.group(true).and_then(|s| s.slice(inner.source()));

@@ -37,7 +37,7 @@ impl Draft {
         }
         let post = self.post();
         thread.events.iter().any(|e| matches!(&e.body,
-            E::UserMessage {client_request_id, text, attachments, regenerates: None}
+            E::UserMessage {client_request_id, text, attachments, regenerates: None, selection: None, steering: None}
             if client_request_id == &post.request() && text == &post.text() && attachments.is_empty()))
     }
 }
@@ -586,6 +586,8 @@ mod tests {
                     text: frozen.message.clone(),
                     attachments: vec![],
                     regenerates: None,
+                    selection: None,
+                    steering: None,
                 },
             }],
         };
