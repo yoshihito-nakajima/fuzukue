@@ -22,6 +22,7 @@ pub(crate) mod documents;
 mod jobs;
 pub(crate) mod tabs;
 pub(crate) use jobs::{DocumentPublication, Submission, WorkerJob, WorkerOutcome};
+pub(crate) use jobs::timed_work;
 
 pub(crate) mod memory;
 pub(crate) mod todos;
@@ -31,7 +32,7 @@ mod steering;
 mod turn_tasks;
 mod worker_control;
 
-const SCHEMA_VERSION: u32 = 27;
+const SCHEMA_VERSION: u32 = 28;
 
 mod selection_context;
 pub(crate) use selection_context::FrozenSelection;
@@ -405,6 +406,9 @@ impl Store {
         }
         if version < 27 {
             selection_context::migrate(&tx)?;
+        }
+        if version < 28 {
+            timed_work::migrate(&tx)?;
         }
         // The legacy, idempotent tab/rename initializers also write version 14.
         // Keep the current marker on reopen so older servers cannot skip the queue.
@@ -853,6 +857,7 @@ impl Store {
             if permission_mode(tx, id)? == mode {
                 return Ok(Action::Accepted(last_cursor(tx, id)? as u64));
             }
+            timed_work::stop(tx, id, None, "権限が変更された", false)?;
             tx.execute(
                 "UPDATE threads SET permission_mode = ?2 WHERE id = ?1",
                 params![id, serde_json::to_string(&mode)?],
@@ -1211,6 +1216,9 @@ impl Store {
             }
             // The terminal event and the next turn commit together, so no
             // competing post, compaction, or restart can overtake this queue.
+            if finished {
+                timed_work::deliver(tx, &turn.thread_id)?;
+            }
             if !batch.is_empty() {
                 followups::deliver(tx, turn, batch)?;
             } else if finished {
@@ -1366,6 +1374,9 @@ impl Store {
             }
             if let Some(cursor) = previous {
                 return Ok(Action::Accepted(cursor as u64));
+            }
+            if timed_work::is_origin(tx, id, turn)? {
+                timed_work::stop(tx, id, None, "開始の依頼が取り消された", true)?;
             }
             let cursor = append(
                 tx,
@@ -1523,6 +1534,10 @@ fn admit_message(
         None if compaction::running(tx, id)? => return Ok(Admission::Busy),
         None => None,
     };
+    // Never convert an activation into steering or a delayed grant.
+    if queued.is_some() && direct_post.is_some() && timed_work::is_start(text) {
+        return Ok(Admission::Busy);
+    }
     let mut attachments = Vec::with_capacity(attachment_ids.len());
     for attachment_id in attachment_ids {
         let Some(attachment) = attachments::get(tx, id, attachment_id, true)? else {
@@ -1535,9 +1550,12 @@ fn admit_message(
     }
     // Only a fresh direct chat post may stop a worker. Never parse a replay,
     // attachment, schedule, forwarded message or a worker's own report as a command.
+    let direct = direct_post.is_some() && attachments.is_empty() && crate::service::valid_request_id(request);
     if let Some(stopped) = direct_post.filter(|_| attachments.is_empty()) {
         if let Some(todo) = worker_control::stop_target(text) {
             *stopped = worker_control::stop_todo(tx, id, todo)?;
+        } else if direct && text.trim() == "/timed-work stop" {
+            *stopped = timed_work::stop(tx, id, None, "ユーザーが停止した", true)?;
         }
     }
     if let Some((cursor, steerable)) = queued {
@@ -1552,6 +1570,9 @@ fn admit_message(
         return Ok(Admission::Queued);
     }
     let cursor = create_turn(tx, id, request, request, text, attachments, selection)?;
+    if direct && timed_work::is_start(text) {
+        timed_work::capture(tx, id, cursor, text)?;
+    }
     if let Some(target) = selection {
         target.save(tx, id, cursor)?;
     }

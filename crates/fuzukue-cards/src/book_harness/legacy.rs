@@ -18,6 +18,7 @@ pub(super) struct Route {
     pub order: Vec<String>,
     pub graph: Graph,
     pub metadata: BTreeMap<String, Value>,
+    pub omitted_proofs: BTreeSet<String>,
     aliases: BTreeMap<String, String>,
 }
 
@@ -30,7 +31,8 @@ pub(super) fn card_aliases<'a>(fields: &'a Value, id: &str) -> Result<Vec<&'a st
         .with_context(|| format!("invalid aliases for {id}"))?
         .iter()
         .map(|alias| {
-            alias.as_str()
+            alias
+                .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .with_context(|| format!("invalid alias for {id}"))
         })
@@ -81,9 +83,6 @@ impl Route {
         }
         // Assign distinct section keys across the entire included outline.
         // Preserve the selected route's original items and alias spellings in layout.
-        let mut outline = Value::Mapping(Default::default());
-        outline["sections"] = Value::Sequence(ordered);
-        let mut sections = course::sections_in(&outline)?;
         let mut metadata = BTreeMap::new();
         let mut revisions = BTreeMap::new();
         let graph = Graph::load_cards_with_parser(
@@ -96,7 +95,7 @@ impl Route {
                     return Ok(None);
                 };
                 workspace_paths::resolve(workspace, root, path.strip_prefix(root)?)?;
-                let fields: Value = serde_yaml::from_str(front)?;
+                let fields = card_fields(front)?;
                 let tex_dir = path.parent().filter(|_| path.ends_with("card.md"));
                 // Old exercise cards use a list of source records in `from`. Keep it
                 // in the original metadata, separate from a lecture's single origin.
@@ -159,15 +158,7 @@ impl Route {
                 "ambiguous book alias {alias}"
             );
         }
-        for section in &mut sections {
-            let mut seen = BTreeSet::new();
-            section.cards.retain_mut(|id| {
-                if let Some(target) = aliases.get(id) {
-                    id.clone_from(target);
-                }
-                seen.insert(id.clone())
-            });
-        }
+        let (sections, omitted_proofs) = placements(ordered, &metadata, &aliases, &graph)?;
         let (slug, layout, revision) = routes.pop().context("missing selected route")?;
         Ok(Self {
             slug,
@@ -178,6 +169,7 @@ impl Route {
             order,
             graph,
             metadata,
+            omitted_proofs,
             aliases,
         })
     }
@@ -185,6 +177,175 @@ impl Route {
     pub fn canonical<'a>(&'a self, name: &'a str) -> &'a str {
         self.aliases.get(name).map_or(name, String::as_str)
     }
+}
+
+// YAML 1.2 reads some plain hexadecimal fingerprints (e.g. 12345e23)
+// as floats. Recover the original scalar, never stringify a rounded number.
+// Explicit integer, nested and malformed values still fail normal validation.
+fn card_fields(front: &str) -> Result<Value> {
+    let mut fields: Value = serde_yaml::from_str(front)?;
+    if let Some(map) = fields.get_mut("anchors").and_then(Value::as_mapping_mut) {
+        if map.values().any(Value::is_f64) {
+            #[derive(serde::Deserialize)]
+            struct Exact {
+                anchors: BTreeMap<String, String>,
+            }
+            // Only selected cards must pass fingerprint validation. Preserve
+            // malformed metadata so the reader can report its owning card.
+            let Ok(exact) = serde_yaml::from_str::<Exact>(front) else {
+                return Ok(fields);
+            };
+            for (key, value) in map.iter_mut() {
+                if !value.is_f64() {
+                    continue;
+                }
+                let Some(raw) = key.as_str().and_then(|id| exact.anchors.get(id)) else {
+                    continue;
+                };
+                if raw.len() == 8
+                    && raw.contains('e')
+                    && raw.bytes().all(|b| b == b'e' || b.is_ascii_digit())
+                {
+                    *value = Value::String(raw.clone());
+                }
+            }
+        }
+    }
+    Ok(fields)
+}
+
+fn placements(
+    mut sections: Vec<Value>,
+    metadata: &BTreeMap<String, Value>,
+    aliases: &BTreeMap<String, String>,
+    graph: &Graph,
+) -> Result<(Vec<course::BookSection>, BTreeSet<String>)> {
+    let canonical = |id: &str| aliases.get(id).cloned().unwrap_or_else(|| id.to_owned());
+    let split_claim = |id: &str| {
+        metadata
+            .get(id)
+            .and_then(|fields| fields["kind"].as_str())
+            .is_some_and(|kind| matches!(kind, "A1" | "A2" | "A5"))
+    };
+    // Older books can leave owner unset when there is exactly one
+    // supporting proof. This is a reading choice, never an edit grant.
+    let mut proofs = BTreeMap::<String, Vec<(&str, Option<bool>)>>::new();
+    for (id, fields) in metadata {
+        if fields["kind"] == "A3" {
+            if let Some(claim) = fields["proves"].as_str() {
+                let flag = if fields["owner"].is_null() {
+                    None
+                } else {
+                    Some(fields["owner"].as_bool().unwrap_or(false))
+                };
+                proofs.entry(canonical(claim)).or_default().push((id, flag));
+            }
+        }
+    }
+    let owner = |id: &str| {
+        let candidates = proofs.get(id)?;
+        if let [(only, None)] = candidates.as_slice() {
+            // An imported inline proof, even a blank one, is not a request
+            // to choose a separate proof. Only infer for split A2 cards.
+            let card = graph.cards.get(id)?;
+            let mut conclusion = false;
+            if card.kind != "A2" || card.proof.is_some() {
+                return None;
+            }
+            for (name, body) in crate::markdown::card_sections(&card.body) {
+                match name {
+                    "証明" | "Proof" | "本文" | "Body" => return None,
+                    "結論" | "Conclusion" => conclusion = !body.trim().is_empty(),
+                    _ => {}
+                }
+            }
+            return conclusion.then(|| (*only).to_owned());
+        }
+        let mut owners = candidates.iter().filter(|(_, flag)| *flag == Some(true));
+        let first = owners.next()?.0;
+        owners.next().is_none().then(|| first.to_owned())
+    };
+    let rows = |item: &Value| {
+        let claim = item
+            .as_str()
+            .or_else(|| item["card"].as_str())
+            .map(canonical);
+        let deferred = item["proof_of"].as_str().map(canonical);
+        let proof = item["proof"].as_str();
+        let explicit = match (&claim, &deferred, proof) {
+            (_, Some(id), _) if split_claim(id) => owner(id),
+            (_, Some(id), _) => owner(id).or_else(|| Some(id.clone())),
+            (None, None, Some(proof)) => Some(canonical(proof)),
+            (Some(id), None, Some(proof))
+                if split_claim(id) && !matches!(proof, "omit" | "later" | "owner" | "appendix") =>
+            {
+                Some(canonical(proof))
+            }
+            _ => None,
+        };
+        (claim, explicit)
+    };
+    let explicitly_placed: BTreeSet<_> = sections
+        .iter()
+        .flat_map(|section| section["items"].as_sequence().into_iter().flatten())
+        .flat_map(|item| {
+            let (claim, proof) = rows(item);
+            [claim, proof].into_iter().flatten()
+        })
+        .collect();
+    let mut implicit = BTreeSet::new();
+    let mut omit = BTreeSet::new();
+    let mut read = BTreeSet::new();
+    for section in &mut sections {
+        let Some(items) = section.get("items").and_then(Value::as_sequence) else {
+            continue;
+        };
+        let mut placed = Vec::new();
+        for item in items {
+            let (claim, explicit) = rows(item);
+            if let Some(target) = item["proof_of"].as_str() {
+                ensure!(
+                    explicit.is_some(),
+                    "unresolved owner for deferred proof of {target}"
+                );
+            }
+            if let (Some(id), Some(proof)) = (&claim, &explicit) {
+                ensure!(
+                    proofs.get(id).is_some_and(|choices| choices
+                        .iter()
+                        .any(|(candidate, _)| *candidate == proof.as_str())),
+                    "card {proof} does not prove {id}"
+                );
+            }
+            let mut automatic = None;
+            if let Some(id) = claim {
+                if split_claim(&id) {
+                    match item["proof"].as_str().unwrap_or("owner") {
+                        "omit" => {
+                            omit.insert(id.clone());
+                        }
+                        "appendix" => {}
+                        "owner" => {
+                            read.insert(id.clone());
+                            automatic = owner(&id).filter(|proof| {
+                                !explicitly_placed.contains(proof) && implicit.insert(proof.clone())
+                            });
+                        }
+                        _ => {
+                            read.insert(id.clone());
+                        }
+                    }
+                }
+                placed.push(Value::String(id));
+            }
+            placed.extend(explicit.or(automatic).map(Value::String));
+        }
+        section["items"] = Value::Sequence(placed);
+    }
+    omit.retain(|id| !read.contains(id));
+    let mut outline = Value::Mapping(Default::default());
+    outline["sections"] = Value::Sequence(sections);
+    Ok((course::sections_in(&outline)?, omit))
 }
 
 fn visit(

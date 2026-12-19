@@ -26,6 +26,7 @@ fn setup(root: &Path, adapter: CodexAdapter, retention: Retention) -> (ToryoCore
     open(&core, &workspace, "open");
     let snapshot = core.observe_workspace(&owner(), &workspace).unwrap().id;
     let input = AgentRequest {
+        start_before_ms: None,
         workspace,
         snapshot,
         adapter: AgentAdapter::Codex,

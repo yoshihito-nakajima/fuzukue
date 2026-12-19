@@ -366,6 +366,21 @@ pub(crate) fn call(
 ) -> Result<Value> {
     let store = &server.store;
     match name {
+        "start_timed_work" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Start { origin: i64 }
+            let Start { origin } = serde_json::from_value(args)?;
+            let route = server.settings.workspace(None)?;
+            let status = store.start_timed_work(thread, origin, &route,
+                server.settings.chat_defaults().max_active_jobs_per_thread, super::overview::now_ms())?;
+            server.announce_changes();
+            Ok(status)
+        }
+        "timed_work_status" => {
+            ensure!(args == json!({}), "This tool takes no arguments");
+            Ok(store.timed_work_status(thread)?.unwrap_or(Value::Null))
+        }
         "todo_list" => {
             let input: TodoList = serde_json::from_value(args)?;
             Ok(serde_json::to_value(store.todo_list_for_ids(
@@ -600,6 +615,8 @@ pub(crate) fn definitions() -> Vec<Value> {
         })
     };
     let mut tools = vec![
+        tool("start_timed_work", "Register the exact direct /timed-work command on its initial turn only. The server binds the deadline, ordered TODOs and report to the original chat post.", json!({"origin":{"type":"integer","minimum":1}}), &["origin"], false),
+        tool("timed_work_status", "Read this thread's time remaining, pending stages, next runnable job, holds and report state.", json!({}), &[], true),
         tool("retry_integration", "For needs_rebase set rebase=true to start or locate the single follow-up job that reapplies the retained patch to the latest promotion tip. Otherwise start integration of a saved not_started result, supplying test when the job and matching project have no test. Retry a stopped integration without changing its test. Already integrated results are a no-op. If the desk integrated a heavily edited result by hand, record its commit with git update-ref refs/toryo/manual-integrations/<Toryo-job-id> <commit> in the original repository. Use the Toryo job ID from the result link or the final agent-* component of the job result ref. The recorded commit must be on the configured promotion branch.", json!({"job_id":string,"test":test,"rebase":{"type":"boolean","default":false}}), &["job_id"], false),
         tool("consult", "Request read-only advice on consequential choices or when asked. Include relevant decisions and code facts. Advice cannot authorize actions.", json!({"question":string,"fast":fast,"effort":effort}), &["question"], true),
         tool("running_work_status", "Only when the user asks what running work is doing, summarize commands, results, errors and waits since the last status request. Covers all running Toryo jobs unless job_id is supplied. Set language to the conversation's language.", json!({"job_id":string,"language":string,"fast":fast,"effort":effort}), &["language"], true),

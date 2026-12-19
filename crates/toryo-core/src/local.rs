@@ -337,6 +337,7 @@ async fn serve_connection(
         #[cfg(unix)]
         negotiation::SELECTION_STREAM,
         negotiation::DURABLE_REPLAY, negotiation::INTEGRATION_QUEUE, negotiation::JOB_ORCHESTRATION,
+        negotiation::AGENT_START_DEADLINE,
         negotiation::INTEGRATION_PREFLIGHT, negotiation::INTEGRATION_RETRY, negotiation::CONFLICT_RESOLUTION,
         negotiation::FILE_STREAM, negotiation::DIRECTORY_MODE, negotiation::DIRECTORY_JOB, negotiation::PDF_BATCH,
     ]).with_writing();

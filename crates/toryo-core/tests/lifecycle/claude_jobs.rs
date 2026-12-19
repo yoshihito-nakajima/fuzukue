@@ -39,6 +39,7 @@ fn setup_with_runner(
     open(&core, &workspace, "open");
     let snapshot = core.observe_workspace(&owner(), &workspace).unwrap().id;
     let input = AgentRequest {
+        start_before_ms: None,
         workspace,
         snapshot,
         adapter: AgentAdapter::Claude,

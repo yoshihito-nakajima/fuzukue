@@ -85,9 +85,19 @@ fn canonical(route: Option<&legacy::Route>, id: &str) -> String {
     route.map_or(id, |r| r.canonical(id)).to_owned()
 }
 
-static REFERENCES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\[\[([^\]|\n]+)(?:\|[^\]\n]+)?\]\]|\[by:\s*([^\]\n]+)\]|\\(?:Cref|cref|ref|eqref)\*?\s*\{(card:[^}]+)\}").unwrap()
+// Double brackets in a formal power series are not wiki links. Keep
+// explicit TeX references in the same expression visible to the checker.
+static FORMULAS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)\\\$|\$\$.*?\$\$|\$(?:\\\$|[^$\n])*\$|\\\[.*?\\\]|\\\(.*?\\\)|\\begin\{(?:equation|align|gather|multline)\*?\}.*?\\end\{(?:equation|align|gather|multline)\*?\}").unwrap()
 });
+
+static REFERENCES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[\[([^\]|\n]+)(?:\|[^\]\n]+)?\]\]|\[by:\s*([^\]\n]+)\]").unwrap()
+});
+
+// A TeX reference can itself occur inside double brackets in a formula.
+static TEX_REFERENCES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\\(?:Cref|cref|ref|eqref)\*?\s*\{(card:[^}]+)\}").unwrap());
 
 fn neighbours(card: &Card, route: Option<&legacy::Route>, parts: &[ExcerptPart]) -> Result<Edges> {
     let mut edges = Edges::new();
@@ -104,8 +114,19 @@ fn neighbours(card: &Card, route: Option<&legacy::Route>, parts: &[ExcerptPart])
     }
     // Scan just the displayed parts, never [[references]] in private notes.
     for part in parts {
-        for cap in REFERENCES.captures_iter(&crate::strip_code(&part.text)) {
+        let text = crate::strip_code(&part.text);
+        let mut formulas = FORMULAS.find_iter(&text).peekable();
+        for cap in REFERENCES.captures_iter(&text) {
             if let Some(id) = cap.get(1) {
+                while formulas.peek().is_some_and(|m| m.end() <= id.start()) {
+                    formulas.next();
+                }
+                if formulas
+                    .peek()
+                    .is_some_and(|m| m.start() <= id.start() && m.end() >= id.end())
+                {
+                    continue;
+                }
                 if !id.as_str().starts_with("file:") {
                     add(id.as_str(), "mention");
                 }
@@ -113,17 +134,36 @@ fn neighbours(card: &Card, route: Option<&legacy::Route>, parts: &[ExcerptPart])
                 for id in by.as_str().split(',') {
                     add(id, "by");
                 }
-            } else {
-                for id in cap[3]
-                    .split(',')
-                    .filter_map(|s| s.trim().strip_prefix("card:"))
-                {
-                    add(id, "ref");
-                }
+            }
+        }
+        for cap in TEX_REFERENCES.captures_iter(&text) {
+            for id in cap[1]
+                .split(',')
+                .filter_map(|s| s.trim().strip_prefix("card:"))
+            {
+                add(id, "ref");
             }
         }
     }
     if let Some(meta) = route.and_then(|r| r.metadata.get(&card.id)) {
+        if let Some(anchors) = meta.get("anchors") {
+            match anchors {
+                Value::Mapping(fingerprints) => {
+                    super::pool::anchor_fingerprints(fingerprints)
+                        .with_context(|| format!("{}: invalid anchors", card.id))?;
+                }
+                Value::Sequence(references) => {
+                    for id in references {
+                        let id = id
+                            .as_str()
+                            .filter(|id| !id.trim().is_empty())
+                            .with_context(|| format!("{}: invalid anchors reference", card.id))?;
+                        add(id, "anchors");
+                    }
+                }
+                _ => bail!("{}: invalid anchors", card.id),
+            }
+        }
         for field in [
             "references",
             "forward",
@@ -131,7 +171,6 @@ fn neighbours(card: &Card, route: Option<&legacy::Route>, parts: &[ExcerptPart])
             "answered_by",
             "conventions",
             "well_defined",
-            "anchors",
             "relations",
         ] {
             if meta[field].is_null() {
@@ -293,6 +332,7 @@ impl<'a> Reader<'a> {
         for (id, targets) in &links {
             let card = &graph.cards[id];
             if card.kind == "A2"
+                && !route.is_some_and(|route| route.omitted_proofs.contains(id))
                 && card
                     .proof
                     .as_ref()

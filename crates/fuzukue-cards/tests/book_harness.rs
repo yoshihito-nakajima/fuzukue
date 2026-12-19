@@ -977,6 +977,55 @@ T&F
 }
 
 #[test]
+fn truth_tables_check_exclusive_or_and_keep_opaque_headers_distinct() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    copy_layout("templates/book", &root.join("book"));
+    let card = root.join("book/cards/expl/ch1-intro.md");
+    let input = r#"---
+id: ch1-intro
+---
+## Statement
+\begin{array}{cc|ccc}
+a&b&a\oplus b&a⊕b& x\in C \\
+T&T&F&F&F\\
+T&F&T&T&T\\
+F&T&T&T&T\\
+F&F&F&F&F
+\end{array}
+"#;
+    fs::write(&card, input).unwrap();
+    let args = [
+        "book",
+        "check-truth-tables",
+        "book",
+        "--card",
+        "ch1-intro",
+        "--count",
+        "1",
+        "--aliases",
+        "aliases.json",
+    ];
+    assert!(!cli(root, &args[..7]).status.success());
+    fs::write(
+        root.join("aliases.json"),
+        r#"{"1":{"x\\in C":"(a∨b)∧¬(a∧b)"}}"#,
+    )
+    .unwrap();
+    let result = json(root, &args);
+    assert_eq!(result["tables"][0]["outputs"], 12);
+    for (a, b) in [
+        ("T&T&F&F&F", "T&T&T&F&F"),
+        ("T&F&T&T&T", "T&F&T&F&T"),
+        (r"x\in C", r"x\notin C"),
+        (r"a\oplus b", r"a\oplus b\oplus a"),
+    ] {
+        fs::write(&card, input.replace(a, b)).unwrap();
+        assert!(!cli(root, &args).status.success(), "{a} -> {b}");
+    }
+}
+
+#[test]
 fn fitch_scope_and_named_rows_round_trip_without_overwriting() {
     let tmp = tempfile::tempdir_in(".").unwrap();
     let root = tmp.path();
@@ -1343,6 +1392,219 @@ fn tex_mirror_rejects_unsafe_ids_bad_ranges_and_incomplete_sources() {
     .unwrap();
     assert!(!cli(root, &base).status.success());
     assert!(!root.join("result").exists());
+}
+
+#[test]
+fn route_preflight_accepts_fingerprint_anchors_without_adding_edges() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    lesson_book(root);
+    let claim = root.join("legacy/pool/claim.md");
+    let original = fs::read_to_string(&claim).unwrap();
+    let write = |value: &str| {
+        fs::write(
+            &claim,
+            original.replacen("kind: A2\n", &format!("kind: A2\nanchors: {value}\n"), 1),
+        )
+        .unwrap()
+    };
+    let preflight = ["book", "preflight", "legacy", "--route", "intro"];
+    let lesson = [
+        "book",
+        "plan-lesson",
+        "legacy",
+        "--route",
+        "intro",
+        "--goal",
+        "claim",
+    ];
+    let baseline = json(root, &lesson);
+    for anchors in ["{}", "{sample-id: '9fa79e59'}", "{sample-id: 12345e23}"] {
+        write(anchors);
+        assert_eq!(json(root, &preflight)["ok"], true);
+        let candidate = json(root, &lesson);
+        assert_eq!(candidate["order"], baseline["order"]);
+        assert_eq!(candidate["boundary"], baseline["boundary"]);
+    }
+    write("[other]");
+    let legacy = json(root, &lesson);
+    assert_eq!(
+        legacy["boundary"]["other"]["claim"],
+        serde_json::json!(["anchors"])
+    );
+    for anchors in [
+        "{sample-id: 12345678}",
+        "{sample-id: 1.23e+04}",
+        "{sample-id: 'junk'}",
+        "{'': '9fa79e59'}",
+        "['']",
+        "null",
+    ] {
+        write(anchors);
+        let failure = cli(root, &preflight);
+        assert!(!failure.status.success(), "accepted {anchors}");
+        assert!(String::from_utf8_lossy(&failure.stderr).contains("invalid anchors"));
+    }
+}
+
+#[test]
+fn route_preflight_validates_anchor_shapes_on_selected_cards_only() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    lesson_book(root);
+    fs::write(root.join("legacy/pool/unplaced.md"),
+        "---\nid: unplaced\nkind: A1\nanchors: {a: 12345e23, b: [bad]}\n---\n## Definition\nNot on this route.\n").unwrap();
+    let preflight = ["book", "preflight", "legacy", "--route", "intro"];
+    assert_eq!(json(root, &preflight)["ok"], true);
+    fs::write(
+        root.join("legacy/route/intro/route.yaml"),
+        "sections:\n- key: main\n  items: [unplaced]\n",
+    )
+    .unwrap();
+    let failure = cli(root, &preflight);
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("invalid anchors"));
+}
+
+#[test]
+fn route_reader_requires_explicit_proofs_to_match_their_claim() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    lesson_book(root);
+    let book = root.join("legacy");
+    fs::write(
+        book.join("pool/second.md"),
+        "---\nid: second\nkind: A2\n---\n## Conclusion\nAnother result.\n",
+    )
+    .unwrap();
+    fs::write(
+        book.join("pool/second-proof.md"),
+        "---\nid: second-proof\nkind: A3\nproves: second\n---\n## Steps\nBy definition.\n",
+    )
+    .unwrap();
+    let structure = ["book", "structure", "legacy", "--route", "intro"];
+    let place = |items: &str| {
+        fs::write(
+            book.join("route/intro/route.yaml"),
+            format!("sections:\n- key: main\n  items: [{items}]\n"),
+        )
+        .unwrap()
+    };
+    place("{card: claim, proof: proof}, {card: second, proof: second-proof}");
+    assert_eq!(
+        json(root, &structure)["sections"][0]["cards"],
+        serde_json::json!(["claim", "proof", "second", "second-proof"])
+    );
+    for items in [
+        "{card: old-id, proof: second-proof}, {card: second, proof: proof}",
+        "{card: claim, proof: demo}",
+    ] {
+        place(items);
+        let failure = cli(root, &structure);
+        assert!(!failure.status.success());
+        assert!(String::from_utf8_lossy(&failure.stderr).contains("does not prove"));
+    }
+}
+
+#[test]
+fn route_preflight_distinguishes_series_from_links() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    lesson_book(root);
+    let claim = root.join("legacy/pool/claim.md");
+    let s = fs::read_to_string(&claim).unwrap();
+    let preflight = ["book", "preflight", "legacy", "--route", "intro"];
+    let math = r"$A[[T]]$ and \[ A[[T_1,T_2]] \] and \(A[[T]]\)";
+    let body = s.replacen("## 結論\n", &format!("## 結論\n{math}\n"), 1);
+    assert_ne!(body, s);
+    fs::write(&claim, &body).unwrap();
+    assert_eq!(json(root, &preflight)["ok"], true);
+    for link in [
+        "[[absent]]",
+        r"$\cref{card:absent}$",
+        r"$A[[T_{\cref{card:absent}}]]$",
+    ] {
+        fs::write(&claim, body.replace(math, &format!("{math} {link}"))).unwrap();
+        let result = cli(root, &preflight);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stdout).contains("absent"));
+    }
+}
+
+#[test]
+fn route_reader_places_unique_owner_and_respects_deferred_and_omit() {
+    let tmp = tempfile::tempdir_in(".").unwrap();
+    let root = tmp.path();
+    let deck = root.join("legacy");
+    fs::create_dir_all(deck.join("pool")).unwrap();
+    fs::create_dir_all(deck.join("route/r")).unwrap();
+    fs::write(
+        deck.join("pool/claim.md"),
+        "---\nid: claim\naliases: [old]\nkind: A2\n---\n## 結論\nA result.\n",
+    )
+    .unwrap();
+    let owner =
+        "---\nid: owner-proof\nkind: A3\nproves: old\nowner: true\n---\n## 段階\nBy symmetry.\n";
+    fs::write(deck.join("pool/proof.md"), owner).unwrap();
+    let route = |items: &str| fs::write(deck.join("route/r/route.yaml"), items).unwrap();
+    let preflight = ["book", "preflight", "legacy", "--route", "r"];
+    let structure = ["book", "structure", "legacy", "--route", "r"];
+    route("sections:\n- key: first\n  items: [old]\n");
+    assert_eq!(
+        json(root, &structure)["sections"][0]["cards"],
+        serde_json::json!(["claim", "owner-proof"])
+    );
+    assert_eq!(json(root, &preflight)["ok"], true);
+    route("sections:\n- key: first\n  items: [{card: old, proof: later}]\n- key: later\n  items: [{proof_of: old}]\n");
+    let deferred = json(root, &structure);
+    assert_eq!(
+        deferred["sections"][1]["cards"],
+        serde_json::json!(["owner-proof"])
+    );
+    assert_eq!(json(root, &preflight)["ok"], true);
+    route("sections:\n- key: first\n  items: [{card: old, proof: later}]\n- key: later\n  items: [{proof_of: claim}, owner-proof]\n");
+    let result = json(root, &structure);
+    assert_eq!(result["sections"][0]["cards"], serde_json::json!(["claim"]));
+    assert_eq!(
+        result["sections"][1]["cards"],
+        serde_json::json!(["owner-proof"])
+    );
+    assert_eq!(json(root, &preflight)["ok"], true);
+    route("sections:\n- key: first\n  items: [{card: claim, proof: omit}]\n");
+    assert_eq!(
+        json(root, &structure)["sections"][0]["cards"],
+        serde_json::json!(["claim"])
+    );
+    assert_eq!(json(root, &preflight)["ok"], true);
+    fs::write(
+        deck.join("pool/other.md"),
+        owner.replace("owner-proof", "other-proof"),
+    )
+    .unwrap();
+    route("sections:\n- key: first\n  items: [claim]\n");
+    assert_eq!(
+        json(root, &structure)["sections"][0]["cards"],
+        serde_json::json!(["claim"])
+    );
+    assert!(!cli(root, &preflight).status.success());
+    route("sections:\n- key: first\n  items: [{card: claim, proof: later}, owner-proof, {proof_of: old}]\n");
+    assert!(!cli(root, &structure).status.success());
+    fs::remove_file(deck.join("pool/other.md")).unwrap();
+    route("sections:\n- key: first\n  items: [{card: old, proof: later}, {proof_of: claim}]\n");
+    fs::write(
+        deck.join("pool/proof.md"),
+        owner.replace("owner: true\n", ""),
+    )
+    .unwrap();
+    assert_eq!(json(root, &preflight)["ok"], true);
+    fs::write(
+        deck.join("pool/proof.md"),
+        owner.replace("owner: true", "owner: false"),
+    )
+    .unwrap();
+    assert!(!cli(root, &structure).status.success());
+    fs::remove_file(deck.join("pool/proof.md")).unwrap();
+    assert!(!cli(root, &structure).status.success());
 }
 
 fn review_fixture() -> tempfile::TempDir {

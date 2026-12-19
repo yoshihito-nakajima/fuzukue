@@ -201,6 +201,28 @@ fn fingerprint(route: &Route, id: &str) -> Option<String> {
     Some(digest(data.as_bytes())[..8].to_owned())
 }
 
+pub(super) fn anchor_fingerprints(anchors: &serde_yaml::Mapping) -> Result<Vec<(&str, &str)>> {
+    anchors
+        .iter()
+        .map(|(target, fingerprint)| {
+            let target = target
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .context("invalid Book anchor target")?;
+            let fingerprint = fingerprint
+                .as_str()
+                .filter(|hash| {
+                    hash.len() == 8
+                        && hash
+                            .bytes()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                })
+                .context("invalid Book anchor fingerprint")?;
+            Ok((target, fingerprint))
+        })
+        .collect()
+}
+
 pub(super) fn sync(workspace: &Path, deck: &Path, cfg: &DeckConfig, route: &Route) -> Result<bool> {
     let main = reading_sync::manuscript_main(workspace, deck, cfg)?;
     let base = main.as_deref().and_then(Path::parent).unwrap_or(deck);
@@ -230,12 +252,10 @@ pub(super) fn sync(workspace: &Path, deck: &Path, cfg: &DeckConfig, route: &Rout
             }
         }
         if let Some(anchors) = route.metadata[id].get("anchors") {
-            for (target, expected) in anchors.as_mapping().context("invalid Book anchors")? {
-                let target =
-                    route.canonical(target.as_str().context("invalid Book anchor target")?);
-                let expected = expected
-                    .as_str()
-                    .context("invalid Book anchor fingerprint")?;
+            for (target, expected) in
+                anchor_fingerprints(anchors.as_mapping().context("invalid Book anchors")?)?
+            {
+                let target = route.canonical(target);
                 let actual = fingerprint(route, target);
                 checked += 1;
                 if actual.as_deref() != Some(expected) {

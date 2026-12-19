@@ -60,6 +60,11 @@ pub(super) fn refresh(tx: &Transaction<'_>, thread: &str) -> Result<()> {
         .query_map([thread], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, spec) in waiting {
+        // A late completion or integration must not release an expired stage
+        // even in the interval before the service clock seals its report.
+        if timed_work::expired(tx, &id, crate::jobs::overview::now_ms())? {
+            continue;
+        }
         let mut blocked = Vec::new();
         let mut failed = Vec::new();
         let mut stmt = tx.prepare_cached(
@@ -293,6 +298,7 @@ impl Store {
     pub(crate) fn queue_rebase(&self, thread: &str, id: &str) -> Result<String> {
         self.write(|tx| {
             let origin = live_origin(tx, thread)?;
+            timed_work::check_action(tx, thread, id)?;
             ensure!(
                 super::super::permission_mode(tx, thread)? != fuzukue_server_protocol::PermissionMode::Plan,
                 "Reapplying a result requires a writable permission mode"

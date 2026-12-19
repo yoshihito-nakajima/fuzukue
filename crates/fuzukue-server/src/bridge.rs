@@ -110,6 +110,7 @@ impl Session {
         if let Some(peer) = greeting.hello {
             let offer = Hello::local(&[
                 DURABLE_REPLAY, JOB_ORCHESTRATION, INTEGRATION_QUEUE, INTEGRATION_PREFLIGHT, INTEGRATION_RETRY, CONFLICT_RESOLUTION,
+                fuzukue_server_protocol::negotiation::AGENT_START_DEADLINE,
                 FILE_STREAM, SELECTION_STREAM, DIRECTORY_MODE, DIRECTORY_JOB, fuzukue_server_protocol::negotiation::PDF_BATCH,
             ]).with_writing();
             let hello = toryo_core::local::Request::Hello {
@@ -333,6 +334,9 @@ impl Toryo {
         };
         ensure!(!key.is_empty(), "The Toryo owner key file is empty");
         let required_capability = match call["op"].as_str() {
+            Some("submit" | "develop" | "reconcile_submission" | "reconcile_development")
+                if !call["input"]["start_before_ms"].is_null() =>
+                Some(fuzukue_server_protocol::negotiation::AGENT_START_DEADLINE),
             Some("open_directory") if call.get("for_job").is_some() => Some(DIRECTORY_JOB),
             Some("write_document") if call["text"].is_object() =>
                 Some(fuzukue_server_protocol::negotiation::LARGE_DOCUMENTS),
