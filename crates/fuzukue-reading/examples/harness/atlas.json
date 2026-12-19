@@ -1,0 +1,69 @@
+{
+  "version":1, "id":"sky-bookmark", "title":"空色しおりと色の街（架空）",
+  "study_id":"atlas",
+  "study_sha256":"ce704712a8ed91a1b864c2d70ec7f0e6275ce43872c4a43b026a33aee30e8276",
+  "figures":[{
+    "id":"Fig1", "section":"plate", "file":"tide-bars.png",
+    "permitted":true, "rights":"架空教材の自作図・再利用可",
+    "sha256":"e1f1c151f721087ce8ebb5c4d8c5fcbfa677622a4ddd9fc40bfece9a91b052cd",
+    "panels":{"A":[0.1,0.08,0.48,0.1], "B":[0.5,0.08,0.05,0.1]},
+    "marks":[
+      {"id":"blue","kind":"marker","bounds":[0.265,0.13,0.13,0.105],"text":"1"},
+      {"id":"edge","kind":"rect","bounds":[0.19,0.25,0.285,0.12]},
+      {"id":"green","kind":"marker","bounds":[0.62,0.31,0.13,0.105],"text":"2"}
+    ]
+  }],
+  "slides":[
+    {
+      "id":"product", "title":"製品概要　空色しおり", "notes":"架空の図鑑に登場する小物を紹介する。",
+      "fields":[
+        {"id":"name","role":"summary","label":"目録の記載","state":"observed","read":"commentary","refs":[{"section":"catalog"}]},
+        {"id":"use","role":"body","label":"使い道","state":"inferred","text":"青い区画に戻るための手がかりかもしれない。","refs":[{"section":"catalog"},{"section":"route"}]},
+        {"id":"edition","role":"limit","label":"対応する版","state":"unknown"}
+      ]
+    },
+    {
+      "id":"pathway","title":"経路の全体像　色の道","notes":"道順としおりの意味を分けて話す。",
+      "fields":[
+        {"id":"route","role":"summary","label":"案内図の凡例","state":"observed","read":"commentary","refs":[{"section":"route"}]},
+        {"id":"choice","role":"body","label":"分かれ道","state":"inferred","text":"しおりの色から青の道を予想する。","refs":[{"section":"route"},{"section":"catalog"}]},
+        {"id":"end","role":"limit","label":"終点","state":"unknown"}
+      ]
+    },
+    {
+      "id":"index","title":"原著の図一覧　色の街","notes":"全体図の番号と拡大する区画を示す。",
+      "visual":{"figure":"Fig1","marks":["blue","green"]},
+      "fields":[
+        {"id":"a","role":"point","label":"1　図 1 A","state":"observed","text":"左側の青い区画。次に拡大。","refs":[{"section":"plate","figure":"Fig1","panel":"A"}]},
+        {"id":"b","role":"detail","label":"2　図 1 B","state":"observed","text":"右側の緑の区画。","refs":[{"section":"plate","figure":"Fig1","panel":"B"}]},
+        {"id":"scale","role":"caution","label":"縮尺","state":"unknown"}
+      ]
+    },
+    {
+      "id":"detail-a","title":"図 1 A　青い区画を読む","notes":"発表メモ。枠は青い区画の上端。高さの意味は保留。",
+      "visual":{"figure":"Fig1","panel":"A","marks":["blue","edge"]},
+      "fields":[
+        {"id":"prior","role":"point","label":"01　先行情報と予想","state":"inferred","text":"案内図から青の道を予想。","refs":[{"section":"route"},{"section":"catalog"}]},
+        {"id":"result","role":"detail","label":"02　観察結果","state":"observed","text":"青い区画は図の左側にある。","refs":[{"section":"plate","figure":"Fig1","panel":"A"}]},
+        {"id":"meaning","role":"caution","label":"03　解釈と不確かさ","state":"inferred","text":"色は一致。行き先は未確定。","refs":[{"section":"plate","figure":"Fig1","panel":"A"},{"section":"route"}]}
+      ]
+    },
+    {
+      "id":"reading","title":"図 1 A　原文と訳を見比べる","notes":"原文と訳を照合してから解説を読む。",
+      "visual":{"figure":"Fig1","panel":"A","marks":["blue","edge"]},
+      "fields":[
+        {"id":"original","role":"point","label":"原文","state":"observed","read":"original","refs":[{"section":"plate","figure":"Fig1","panel":"A"}]},
+        {"id":"translation","role":"detail","label":"訳","state":"observed","read":"translation","refs":[{"section":"plate","figure":"Fig1","panel":"A"}]},
+        {"id":"commentary","role":"caution","label":"解説","state":"inferred","read":"commentary","refs":[{"section":"plate","figure":"Fig1","panel":"A"}]}
+      ]
+    },
+    {
+      "id":"appendix","title":"付録　別版を探す手がかり","notes":"別冊の本文は未許諾。所在のみを案内。",
+      "fields":[
+        {"id":"locator","role":"summary","label":"架空の別冊　目次 p. 1","state":"observed","read":"commentary","refs":[{"section":"archive"}]},
+        {"id":"match","role":"body","label":"図との対応","state":"unknown"},
+        {"id":"review","role":"limit","label":"次に照合する版","state":"unknown"}
+      ]
+    }
+  ]
+}

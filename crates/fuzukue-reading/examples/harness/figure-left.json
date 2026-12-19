@@ -1,0 +1,21 @@
+{
+  "version":1, "id":"figure-left", "background":"#FAFCFC",
+  "slots":{
+    "title":{"rect":[40,24,880,54],"style":{"font_size":32,"bold":true,"color":"#15344A"}},
+    "figure":{"rect":[36,88,400,380]},
+    "credit":{"rect":[40,486,880,36],"style":{"font_size":14,"color":"#446072"}},
+    "point":{"rect":[468,96,456,108],"style":{"font_size":21,"color":"#22547A"}},
+    "detail":{"rect":[468,228,456,108],"style":{"font_size":21,"bold":true,"color":"#096C64"}},
+    "caution":{"rect":[468,360,456,108],"style":{"font_size":21,"color":"#844626"}},
+    "summary":{"rect":[40,116,880,100],"style":{"font_size":26,"bold":true,"color":"#22547A"}},
+    "body":{"rect":[40,248,880,100],"style":{"font_size":24,"color":"#096C64"}},
+    "limit":{"rect":[40,380,880,100],"style":{"font_size":22,"color":"#844626"}}
+  },
+  "annotations":{
+    "marker":{"color":"#672607","fill":"#FFD68C","font_size":18,"bold":true,"align":"center"},
+    "rect":{"color":"#BD4E16"},
+    "highlight":{"fill":"#F0C060"},
+    "note":{"font_size":14,"color":"#15344A","fill":"#FFF0B4"},
+    "arrow":{"fill":"#BD4E16"}
+  }
+}

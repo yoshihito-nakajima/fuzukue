@@ -579,5 +579,7 @@ fn symlinks_cannot_redirect_figure_reads_or_outputs() {
 
 #[path = "slides_cli/evidence.rs"]
 mod evidence;
+#[path = "slides_cli/harness.rs"]
+mod harness;
 #[path = "slides_cli/references.rs"]
 mod references;

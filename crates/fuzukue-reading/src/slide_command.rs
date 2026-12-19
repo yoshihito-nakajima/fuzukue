@@ -10,6 +10,8 @@ use fuzukue_reading::{deck, deck::Deck, deck_export};
 pub const USAGE: &str = r#"reading-companion slides import INPUT.tex [--images DIR] --out NEW.slides.json
 reading-companion slides import INPUT.study.md [--evidence SPEC.json [--images DIR]] --out NEW.slides.json
 reading-companion slides enrich DECK.slides.json --study INPUT.study.md --map MAP.json [--images DIR] --out NEW.slides.json
+reading-companion slides compose CONTENT.json --study INPUT.study.md --view VIEW.json --layout LAYOUT.json [--images DIR] [--base BASE.slides.json --edited EDIT.slides.json] --out NEW.slides.json
+reading-companion slides check CONTENT.json --study INPUT.study.md --view VIEW.json --layout LAYOUT.json [--images DIR] [--base BASE.slides.json [--edited EDIT.slides.json]]
 reading-companion slides edit DECK.slides.json --patch PATCH.json --out NEW.slides.json
 reading-companion slides validate DECK.slides.json
 reading-companion slides export DECK.slides.json --out NEW.pdf|NEW.pptx|NEW.tex
@@ -34,6 +36,16 @@ pub fn run<'a>(
         option("evidence"),
     );
     let (study, map) = (option("study"), option("map"));
+    if matches!(command, "compose" | "check") {
+        ensure!(
+            patch.is_none() && evidence.is_none() && map.is_none(),
+            "compose/check take no --patch, --evidence or --map"
+        );
+        return compose(command, input, option);
+    }
+    for key in ["view", "layout", "base", "edited"] {
+        ensure!(option(key).is_none(), "--{key} requires compose or check");
+    }
     ensure!(
         command == "enrich" || (study.is_none() && map.is_none()),
         "--study and --map require enrich"
@@ -105,6 +117,61 @@ pub fn run<'a>(
         files::write(out, json.as_bytes())?;
     }
     println!("wrote private slides to {}", out.display());
+    Ok(true)
+}
+
+fn compose<'a>(
+    command: &str,
+    input: &Path,
+    option: impl Fn(&str) -> Option<&'a Path>,
+) -> Result<bool> {
+    use deck::harness;
+    let required = |key: &str| option(key).with_context(|| format!("--{key} is required"));
+    let out = if command == "compose" {
+        let path = required("out")?;
+        ensure!(
+            suffix(path, ".slides.json"),
+            "expected --out NEW.slides.json"
+        );
+        Some(path)
+    } else {
+        ensure!(option("out").is_none(), "check takes no --out");
+        None
+    };
+    let spec = |path: &Path| {
+        ensure!(suffix(path, ".json"), "expected a JSON specification");
+        files::local_text(path, harness::MAX_SPEC)
+    };
+    let load_deck = |path: &Path| {
+        ensure!(suffix(path, ".slides.json"), "expected DECK.slides.json");
+        deck::parse(&files::local_text(path, deck::MAX_JSON)?)
+    };
+    let study = required("study")?;
+    ensure!(suffix(study, ".study.md"), "expected INPUT.study.md");
+    let mut deck = harness::compose(
+        &spec(input)?,
+        &files::local_text(study, 1024 * 1024)?,
+        &spec(required("view")?)?,
+        &spec(required("layout")?)?,
+        |name| files::figure(required("images")?, name),
+    )?;
+    match (option("base"), option("edited")) {
+        (None, None) => (),
+        (Some(base), Some(edited)) => {
+            deck = harness::refresh(deck, &load_deck(base)?, &load_deck(edited)?)?;
+        }
+        (Some(base), None) if out.is_none() => ensure!(
+            load_deck(base)? == deck,
+            "stale or edited baseline; compare with a fresh composition"
+        ),
+        _ => bail!("refresh requires both --base and --edited"),
+    }
+    if let Some(out) = out {
+        files::write(out, deck::to_json(&deck)?.as_bytes())?;
+        println!("wrote private slides to {}", out.display());
+    } else {
+        println!("valid slide composition: {} slides", deck.slides.len());
+    }
     Ok(true)
 }
 

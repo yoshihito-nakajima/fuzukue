@@ -1,5 +1,9 @@
 # Slide harness
 
+For the editable v1 workflow, see [同じ原稿から発表・学習・付録を組み替える](slide-harness-layouts.md). It covers `reading-companion slides compose`, evidence checks, adding a layout, and carrying manual edits into a fresh deck.
+
+## TeX deck workflow
+
 Work on a copy of the sample workspace with the [Slide skill](../skills/slide-harness/SKILL.md). The initial check reports unanchored inputs. Review them before the anchor step. The export destination must be unused and its parent directory must exist.
 
 ```sh

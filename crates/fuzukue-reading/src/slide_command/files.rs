@@ -67,6 +67,11 @@ pub(super) fn text(path: &Path, limit: usize) -> Result<String> {
     String::from_utf8(bytes).with_context(|| format!("expected UTF-8 in {}", path.display()))
 }
 
+pub(super) fn local_text(path: &Path, limit: usize) -> Result<String> {
+    parent(path)?;
+    text(path, limit)
+}
+
 pub(super) fn import_images(tex: &str, dir: &Path) -> Result<Deck> {
     let root = directory(dir)?;
     deck::from_beamer_with_resolver(tex, |name| image(&root, name).map(Some))

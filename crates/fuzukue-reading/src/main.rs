@@ -18,7 +18,7 @@ use fuzukue_reading::{html, prose, review, review::Language};
 const USAGE: &str = "reading-companion build_companion SPEC --out HTML [--template HTML]
 reading-companion study INPUT.study.md --out OUTPUT.html
 reading-companion study-print INPUT.study.md --out OUTPUT.html
-reading-companion slides import|enrich|edit|validate|export ... (see slides --help)
+reading-companion slides compose|check|import|enrich|edit|validate|export ... (see slides --help)
 reading-companion check_companion SPEC HTML [--workspace ROOT] [--max-kb N] [--no-dom] [--allow-pending]
 reading-companion check_outline SPEC
 reading-companion build_section_page RECORD --out DIR [--base DIR] [--original PDF]
@@ -47,7 +47,10 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<bool> {
     let (options, switches, count): (&[&str], &[&str], _) = match command.as_str() {
         "study" | "study_print" => (&["out"], &[], 1),
         "slides" => (
-            &["out", "patch", "images", "evidence", "study", "map"],
+            &[
+                "out", "patch", "images", "evidence", "study", "map", "view", "layout", "base",
+                "edited",
+            ],
             &[],
             2,
         ),

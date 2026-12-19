@@ -8,7 +8,7 @@ description: Author editable presentations and lessons, or check and export exis
 For a scoped slide item, question or Study reference, open [the source reference guide](references/source-reference.md) or run `fuzukue-server research-harness guide slide references/source-reference.md`.
 For evidence traversal and revision recheck, run `fuzukue-server research-harness guide slide references/source-impact.md`.
 
-For an editable presentation and its detailed companion, open the [native-slide authoring guide](references/native-slides.md) or run `fuzukue-server research-harness guide slide references/native-slides.md`.
+For an editable presentation and its detailed companion, open the [native-slide authoring guide](references/native-slides.md) or run `fuzukue-server research-harness guide slide references/native-slides.md`. For multiple layouts or source refresh, use `reading-companion slides check` and `slides compose`. Keep content, ordered view, layout, reviewed Study and permitted images separate. Retain the pristine generated deck and edited copy. Reconcile conflicts by stable ID before export.
 
 ## Check and export a TeX deck
 

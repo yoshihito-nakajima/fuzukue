@@ -10,6 +10,7 @@ use serde_json::Value;
 mod assets;
 mod beamer;
 mod edit;
+pub mod harness;
 #[cfg(test)]
 mod tests;
 mod unique;
