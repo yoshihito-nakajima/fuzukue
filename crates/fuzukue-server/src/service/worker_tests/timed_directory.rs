@@ -785,3 +785,185 @@ async fn timed_work_directory_approval_survives_restart_only_for_the_reviewed_di
     }
     Ok(())
 }
+
+fn user_turn(server: &Server, thread: &str, request: &str, text: &str) -> Result<crate::store::Turn> {
+    assert!(matches!(
+        server.dispatch(Request::PostMessage {
+            thread_id: thread.into(),
+            client_request_id: request.into(),
+            text: text.into(),
+            attachment_ids: Vec::new(),
+            queue_if_busy: false,
+        })?,
+        Response::Accepted { .. }
+    ));
+    Ok(server.store.active_turn(thread)?.unwrap())
+}
+
+fn close_desk(server: &Server, turn: &crate::store::Turn) -> Result<()> {
+    server.store.checkpoint(
+        turn,
+        None,
+        None,
+        &[EventBody::TurnFinished {
+            outcome: "completed".into(),
+        }],
+    )
+}
+
+fn allocation(fixture: &Fixture, cursor: i64, minutes: i64, todo: i64) -> Value {
+    let mut request = fixture.grant();
+    request["origin"] = json!(cursor);
+    request["minutes"] = json!(minutes);
+    request["stages"] = json!([{"todo_id":todo}]);
+    request
+}
+
+#[tokio::test]
+async fn timed_work_japanese_desk_selects_stages_without_default_project_and_reports() -> Result<()> {
+    for message in [
+        "Book Harnessを1時間進めて",
+        "1時間渡すから、また改善しながら進めて欲しい",
+    ] {
+        let fixture = Fixture::new()?;
+        let server = fixture.server(CAPS, "")?;
+        let db = &server.store;
+        let thread = db.create_with_permission("Synthetic", PermissionMode::AcceptEdits)?.id;
+        let first = db.todo_add(&thread, "Book Harness の合成テスト")?;
+        let named = message.starts_with("Book");
+        if named {
+            db.todo_add(&thread, "Book Harness の検証")?;
+            db.todo_add(&thread, "Other project")?;
+            fixture.flag("changed", "")?;
+        }
+        let turn = user_turn(&server, &thread, "jp", message)?;
+        let context = db.timed_authorization(&turn)?.unwrap();
+        assert_eq!(context["origin"], turn.cursor);
+        assert_eq!(context["max_minutes"], 60);
+        let call = |name, args| jobs::tools::call(&server, &thread, name, args, None);
+        let mut request = allocation(&fixture, turn.cursor, 60, first);
+        for (key, invalid) in [
+            ("origin", json!(turn.cursor + 1)),
+            ("minutes", json!(61)),
+            ("minutes", json!(0)),
+            ("stages", json!([{"todo_id":3}])),
+            ("stages", json!([{"todo_id":1},{"todo_id":1}])),
+            ("test", json!({"argv":[],"timeout_ms":10})),
+            ("working_directory", json!("relative")),
+            ("deadline_ms", json!(42)),
+            ("workspace", json!("unknown")),
+        ] {
+            let mut forged = request.clone();
+            forged[key] = invalid;
+            assert!(call("start_timed_work", forged).is_err(), "{key}");
+        }
+        assert!(call("todo_add", json!({"text":"Extra work"})).is_err());
+        assert!(
+            db.delegate(&thread, "developer", &json!({"instruction":"Fallback"}), 2)
+                .is_err()
+        );
+        if named {
+            request["stages"] = json!([{"todo_id":2,"partial":true},{"todo_id":first}]);
+        }
+        let result = call("start_timed_work", request.clone())?;
+        assert!(call("start_timed_work", request).is_err());
+        assert_eq!(result["active"], true);
+        assert_eq!(db.worker_origin(&next(&server)?)?.text, message);
+        close_desk(&server, &turn)?;
+        let end = deadline(&server, &thread)?;
+        assert_eq!(next(&server)?.origin, turn.cursor);
+        if named {
+            assert_eq!(result["pending_todo_ids"], json!([2, 1]));
+            dispatch(&server).await?;
+        }
+        dispatch(&server).await?;
+        assert_eq!(db.timed_work_status(&thread)?.unwrap()["released"], true);
+        assert_eq!(db.todo_list(&thread, true)?.len(), if named { 3 } else { 1 });
+        for sent in fixture.calls("develop_directory")? {
+            assert_eq!(sent["path"], json!(fixture.path));
+            assert_eq!(sent["test"], test_spec());
+            assert_eq!(sent["input"]["start_before_ms"], end);
+        }
+        assert!(!db.tick_timed_work(end - 1)?);
+        assert!(report_once(&server, &thread, end)?.contains("#1 "));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_work_previously_authorized_book_waits_for_scheduler_then_gets_its_own_clock() -> Result<()> {
+    for minutes in [60, 20] {
+        let fixture = Fixture::new()?;
+        let server = fixture.server(CAPS, "")?;
+        let db = &server.store;
+        let thread = db.create_with_permission("Synthetic", PermissionMode::AcceptEdits)?.id;
+        let book = db.todo_add(&thread, "Book Harness の改善（合成）")?;
+        let scheduler = db.todo_add(&thread, "Scheduler fixture")?;
+        let original = user_turn(&server, &thread, "budget", "Book Harnessを1時間進めて")?;
+        let grant = allocation(&fixture, original.cursor, 60, book);
+        jobs::tools::call(&server, &thread, "reserve_timed_work", grant, None)?;
+        close_desk(&server, &original)?;
+        assert!(db.active_workers()?.is_empty());
+        drop(server);
+        let server = fixture.server(CAPS, "")?;
+        let db = &server.store;
+        let turn = user_turn(
+            &server,
+            &thread,
+            "order",
+            "まずスケジューラを直して、それが終わったら Book Harness に取りかかれ",
+        )?;
+        let context = db.timed_authorization(&turn)?.unwrap();
+        assert_eq!(context["authorization_origin"], original.cursor);
+        let (parent, _) = db.delegate(
+            &thread,
+            "developer",
+            &json!({"instruction":"Fix scheduler fixture","closes":[scheduler]}),
+            1,
+        )?;
+        let mut request = allocation(&fixture, turn.cursor, minutes, book);
+        request["authorization_origin"] = json!(original.cursor);
+        request["after_job_id"] = json!(parent);
+        let start = |args| jobs::tools::call(&server, &thread, "start_timed_work", args, None);
+        for (key, value) in [
+            ("minutes", json!(61)),
+            ("working_directory", json!("/tmp/another")),
+            ("test", json!({"argv":["wrong"],"timeout_ms":1234})),
+            ("after_job_id", json!("unknown")),
+            ("stages", json!([{"todo_id":scheduler}])),
+        ] {
+            let mut bad = request.clone();
+            bad[key] = value;
+            assert!(start(bad).is_err(), "{key}");
+        }
+        let waiting = start(request.clone())?;
+        assert!(waiting["deadline_ms"].is_null());
+        assert_eq!(waiting["after_job_id"], parent);
+        assert!(start(request).is_err());
+        close_desk(&server, &turn)?;
+        let ready = jobs::overview::now_ms() + 64 * 60_000;
+        let job = next(&server)?;
+        assert_eq!(job.id, parent);
+        let mut saved = json!({"reported_outcome":"succeeded","integration":{"status":"pending"}});
+        db.checkpoint_worker(&job, Some(&saved.to_string()), &[])?;
+        assert!(!db.tick_timed_work(ready - 1)?);
+        saved["integration"] = json!({"status":"integrated","tests":"passed"});
+        db.checkpoint_worker(&job, Some(&saved.to_string()), &[])?;
+        db.finish_worker(&job, "completed", "Synthetic fix", None, None, None)?;
+        drop(server);
+        let server = fixture.server(CAPS, "")?;
+        let db = &server.store;
+        assert!(db.tick_timed_work(ready)?);
+        assert!(!db.tick_timed_work(ready + 1)?);
+        assert_eq!(deadline(&server, &thread)?, ready + minutes * 60_000);
+        assert!(db.active_turn(&thread)?.is_none());
+        let next_job = next(&server)?;
+        assert_eq!(next_job.origin, original.cursor);
+        assert_eq!(db.worker_origin(&next_job)?.text, original.text);
+        dispatch(&server).await?;
+        assert_eq!(fixture.calls("develop_directory")?.len(), 1);
+        assert!(report_once(&server, &thread, ready + minutes * 60_000)?.contains("#1 "));
+        assert!(db.active_workers()?.is_empty());
+    }
+    Ok(())
+}

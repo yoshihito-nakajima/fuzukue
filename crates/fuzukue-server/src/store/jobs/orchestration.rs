@@ -88,6 +88,7 @@ pub(super) fn refresh(tx: &Transaction<'_>, thread: &str) -> Result<()> {
             {
                 failed.push(parent);
             } else if !matches!(integration.as_deref(), Some("integrated" | "not_applicable") | None)
+                || (integration.as_deref() == Some("integrated") && !timed_work::verified_parent(tx, thread, &parent)?)
                 || (integration.is_none() && legacy_result(tx, thread, &parent)?.is_some())
             {
                 blocked.push(parent);

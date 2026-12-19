@@ -18,16 +18,64 @@ fn route() -> Result<Toryo> {
 }
 
 fn admit(db: &Store, thread: &str, text: &str) -> Result<i64> {
-    let Admission::New(cursor) = db.admit(thread, "start", text)? else { panic!("new turn") };
+    admit_at(db, thread, "start", text, START)
+}
+
+fn admit_at(db: &Store, thread: &str, request: &str, text: &str, now: i64) -> Result<i64> {
+    let Admission::New(cursor) = db.admit(thread, request, text)? else { panic!("new turn") };
     let cursor = i64::try_from(cursor)?;
     db.write(|tx| {
         tx.execute(
             "UPDATE turns SET started_at_ms=?3 WHERE thread_id=?1 AND cursor=?2",
-            params![thread, cursor, START],
+            params![thread, cursor, now],
         )?;
         Ok(())
     })?;
     Ok(cursor)
+}
+
+fn integrated(db: &Store, job: &WorkerJob) -> Result<()> {
+    let checkpoint = json!({"reported_outcome":"succeeded",
+        "integration":{"status":"integrated","tests":"passed"}});
+    db.checkpoint_worker(job, Some(&checkpoint.to_string()), &[])?;
+    assert!(db.finish_worker(job, "completed", "Synthetic integration", None, None, None)?);
+    Ok(())
+}
+
+#[test]
+fn timed_work_120_minutes_integrated_at_64_accepts_60_and_preserves_both_reports() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let thread = db.create("Early finish")?.id;
+    for title in ["First", "Second", "Separate request"] {
+        db.todo_add(&thread, title)?;
+    }
+    let first = admit(&db, &thread, "/timed-work 120 #1 #2")?;
+    db.start_timed_work(&thread, first, &route()?, 1, START)?;
+    finish_turn(&db, &thread)?;
+    for _ in 0..2 {
+        integrated(&db, &db.active_workers()?.pop().unwrap())?;
+    }
+    let now = START + 64 * 60_000;
+    let second = admit_at(&db, &thread, "second", "/timed-work 60 #3", now)?;
+    let status = db.start_timed_work(&thread, second, &route()?, 1, now)?;
+    assert_eq!(status["origin"], second);
+    assert_eq!(status["deadline_ms"], START + 124 * 60_000);
+    finish_turn(&db, &thread)?;
+    let job = db.active_workers()?.pop().unwrap();
+    assert!(!db.tick_timed_work(START + 120 * 60_000 - 1)?);
+    assert!(db.tick_timed_work(START + 120 * 60_000)?);
+    assert_eq!(db.timed_work_status(&thread)?.unwrap()["origin"], second);
+    assert_eq!(db.active_workers()?.pop().unwrap().id, job.id);
+    assert_eq!(reports(&db, &thread)?.len(), 1);
+    integrated(&db, &job)?;
+    assert!(db.tick_timed_work(START + 124 * 60_000)?);
+    let sent = reports(&db, &thread)?;
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].contains("#1 ") && sent[0].contains("#2 ") && !sent[0].contains("#3 "));
+    assert!(sent[1].contains("#3 ") && !sent[1].contains("#1 "));
+    assert!(!db.tick_timed_work(START + 125 * 60_000)?);
+    Ok(())
 }
 
 fn plan(db: &Store) -> Result<String> {
@@ -478,5 +526,412 @@ fn timed_work_partial_refs_own_notice_rejected_even_with_new_instruction() -> Re
     assert_eq!(db.todo_list(&thread, false)?[0].state, "todo");
     assert!(db.active_workers()?.is_empty());
     assert!(!db.admit_external_events()?);
+    Ok(())
+}
+
+#[test]
+fn timed_work_no_change_later_deadlines_drain_in_order_after_busy_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    let db = Store::open(&path)?;
+    let thread = db.create("Independent deadlines")?.id;
+    let mut origins = Vec::new();
+    // Three requests, with the last two deadlines tied ahead of the first.
+    for (id, minutes) in [(1, 120), (2, 30), (3, 30)] {
+        db.todo_add(&thread, &format!("Synthetic {id}"))?;
+        let cursor = admit_at(
+            &db,
+            &thread,
+            &format!("d{id}"),
+            &format!("/timed-work {minutes} #{id}"),
+            START,
+        )?;
+        origins.push(cursor);
+        let status = db.start_timed_work(&thread, cursor, &route()?, 1, START)?;
+        assert_eq!(status["origin"], cursor);
+        assert_eq!(status["active"], true);
+        finish_turn(&db, &thread)?;
+        let job = db.active_workers()?.pop().unwrap();
+        db.checkpoint_worker(&job, Some(r#"{"reported_outcome":"no_change"}"#), &[])?;
+        db.finish_worker(&job, "completed", "Synthetic", None, None, None)?;
+    }
+    let idle = db.open_work(&thread)?["timed_work"].clone();
+    assert_eq!(idle["active"], false);
+    assert_eq!(idle["queued_reports"].as_array().unwrap().len(), 3);
+    assert!(timed_work::render(&idle, false).contains("次の依頼"));
+    db.admit(&thread, "busy", "Discussion")?;
+    assert!(db.tick_timed_work(START + 30 * 60_000)?);
+    assert!(!db.tick_timed_work(START + 31 * 60_000)?);
+    assert!(reports(&db, &thread)?.is_empty());
+    drop(db);
+    let db = Store::open(&path)?;
+    finish_turn(&db, &thread)?;
+    let sent = reports(&db, &thread)?;
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].contains("#2 ") && sent[1].contains("#3 "));
+    assert_eq!(db.timed_work_status(&thread)?.unwrap()["origin"], origins[0]);
+    db.admit(&thread, "idle-stop", "/timed-work stop")?;
+    finish_turn(&db, &thread)?;
+    assert_eq!(db.timed_work_status(&thread)?.unwrap()["stopped"], false);
+    assert!(db.tick_timed_work(START + 120 * 60_000)?);
+    drop(db);
+    let db = Store::open(&path)?;
+    assert!(!db.tick_timed_work(START + 121 * 60_000)?);
+    assert_eq!(reports(&db, &thread)?.len(), 3);
+    assert!(reports(&db, &thread)?[2].contains("#1 "));
+    assert!(db.timed_work_status(&thread)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn timed_work_v28_finished_and_unreported_migrates_once_with_index() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    let db = Store::open(&path)?;
+    let thread = plan(&db)?;
+    for _ in 0..2 {
+        integrated(&db, &db.active_workers()?.pop().unwrap())?;
+    }
+    db.write(|tx| {
+        Ok(tx.execute_batch(
+            "DROP TABLE timed_authorizations;
+         DROP INDEX timed_work_open;
+         ALTER TABLE timed_work DROP COLUMN released;
+         CREATE UNIQUE INDEX timed_work_open ON timed_work(thread_id) WHERE reported_cursor IS NULL;
+         PRAGMA user_version=28;",
+        )?)
+    })?;
+    drop(db);
+    let db = Store::open(&path)?;
+    assert_eq!(db.timed_work_status(&thread)?.unwrap()["released"], true);
+    let cursor = admit_at(&db, &thread, "again", "/timed-work 3 ref:#1", START)?;
+    db.start_timed_work(&thread, cursor, &route()?, 1, START)?;
+    finish_turn(&db, &thread)?;
+    db.write(|tx| {
+        timed_work::migrate(tx)?;
+        timed_work::migrate(tx)?;
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM timed_work WHERE thread_id=?1 AND released=0 AND reported_cursor IS NULL",
+            [&thread],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 1);
+        let old: String = tx.query_row(
+            "SELECT job_id FROM timed_stages WHERE thread_id=?1 AND origin<>?2 AND todo_id=1",
+            params![thread, cursor],
+            |r| r.get(0),
+        )?;
+        timed_work::stop_job(tx, &thread, &old, "Late stop")?;
+        Ok(())
+    })?;
+    assert_eq!(db.timed_work_status(&thread)?.unwrap()["active"], true);
+    db.admit(&thread, "stop-latest", "/timed-work stop")?;
+    finish_turn(&db, &thread)?;
+    assert!(db.tick_timed_work(END)?);
+    let status = db.timed_work_status(&thread)?.unwrap();
+    assert_eq!(status["origin"], cursor);
+    assert_eq!(status["stopped"], true);
+    assert!(db.tick_timed_work(START + 180_000)?);
+    assert_eq!(reports(&db, &thread)?.len(), 2);
+    assert!(!reports(&db, &thread)?[0].contains("停止した"));
+    assert_eq!(
+        dir.path()
+            .read_dir()?
+            .filter(|item| item
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("db.pre-schema-28-"))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn timed_work_rejects_overlap_until_terminal_tested_integration() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let thread = db.create("Integration gate")?.id;
+    db.todo_add(&thread, "A")?;
+    db.todo_add(&thread, "B")?;
+    let origin = admit(&db, &thread, "/timed-work 120 #1")?;
+    db.start_timed_work(&thread, origin, &route()?, 3, START)?;
+    finish_turn(&db, &thread)?;
+    let job = db.active_workers()?.pop().unwrap();
+    let request = admit_at(&db, &thread, "again", "/timed-work 60 #2", START)?;
+    let start = || db.start_timed_work(&thread, request, &route()?, 3, START);
+    assert!(start().is_err());
+    let remote = json!({"reported_outcome":"succeeded","integration":{"status":"not_started","after":0}});
+    db.checkpoint_worker(&job, Some(&remote.to_string()), &[])?;
+    db.finish_worker(&job, "completed", "Not yet integrated", None, None, None)?;
+    assert!(start().is_err());
+    assert!(matches!(
+        db.queue_integration_retry(&thread, &job.id, Some(0))?,
+        Action::Accepted(_)
+    ));
+    assert!(start().is_err());
+    let retry = db.active_workers()?.pop().unwrap();
+    let mut checkpoint: Value = serde_json::from_str(retry.remote.as_ref().unwrap())?;
+    checkpoint["integration"] = json!({"status":"integrated","reason":"Tested","tests":"passed"});
+    checkpoint["integration_retry"] = false.into();
+    db.finish_integration_retry(&retry, &checkpoint, None, false)?;
+    assert_eq!(start()?["origin"], request);
+    assert_eq!(db.active_workers()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn timed_work_competing_direct_starts_and_clocks_have_one_winner() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    let db = Store::open(&path)?;
+    let thread = db.create("Atomic grants")?.id;
+    db.todo_add(&thread, "A")?;
+    db.todo_add(&thread, "B")?;
+    let other = Store::open(&path)?;
+    let barrier = std::sync::Barrier::new(2);
+    let compete = |db: &Store, id| -> Result<bool> {
+        barrier.wait();
+        let Admission::New(cursor) = db.admit(&thread, &format!("race{id}"), &format!("/timed-work 1 #{id}"))?
+        else {
+            return Ok(false);
+        };
+        let accepted = db
+            .start_timed_work(
+                &thread,
+                cursor.try_into()?,
+                &route()?,
+                2,
+                crate::jobs::overview::now_ms(),
+            )
+            .is_ok();
+        finish_turn(db, &thread)?;
+        Ok(accepted)
+    };
+    std::thread::scope(|s| -> Result<()> {
+        let one = s.spawn(|| compete(&db, 1));
+        let two = s.spawn(|| compete(&other, 2));
+        assert_ne!(one.join().unwrap()?, two.join().unwrap()?);
+        Ok(())
+    })?;
+    assert_eq!(db.active_workers()?.len(), 1);
+    std::thread::scope(|s| -> Result<()> {
+        let one = s.spawn(|| db.tick_timed_work(END));
+        let two = s.spawn(|| other.tick_timed_work(END));
+        assert_ne!(one.join().unwrap()?, two.join().unwrap()?);
+        Ok(())
+    })?;
+    assert_eq!(reports(&db, &thread)?.len(), 1);
+    Ok(())
+}
+
+fn allocate(db: &Store, thread: &str, args: Value, reserve: bool) -> Result<Value> {
+    db.allocate_timed_work(thread, serde_json::from_value(args)?, &route()?, 3, START, reserve)
+}
+
+#[test]
+fn timed_work_no_budget_from_estimates_quotes_plan_replay_or_untrusted_turns() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let thread = db.create("Direct only")?.id;
+    db.todo_add(&thread, "Book Harness")?;
+    let args = |origin| json!({"origin":origin,"minutes":60,"stages":[{"todo_id":1}]});
+    for (n, text) in [
+        "Book Harnessは1時間でできる？",
+        "Book Harnessを1時間進めて？",
+        "例：「Book Harnessを1時間進めて」",
+        "Book Harnessを1時間で進める計画だけ",
+        "Book Harnessを1時間くらい進めて",
+        "Book Harnessを1時間または2時間進めて",
+        "Book Harnessを1時間半進めて",
+        "Book Harnessを進めて",
+        "Otherを1時間進めて",
+        "Book Harnessを1.5時間進めて",
+        "Book Harnessを1時間後に開始して",
+        "Book Harnessを1時間進めないで",
+        "Book Harnessを0分進めて",
+        "Book Harnessを25時間進めて",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let origin = admit_at(&db, &thread, &format!("case{n}"), text, START)?;
+        assert!(
+            db.timed_authorization(&db.active_turn(&thread)?.unwrap())?.is_none(),
+            "{text}"
+        );
+        assert!(allocate(&db, &thread, args(origin), false).is_err(), "{text}");
+        finish_turn(&db, &thread)?;
+    }
+    let text = "Book Harnessを1時間進めて";
+    for id in [
+        "scheduled:copy",
+        "worker:copy",
+        "external:copy",
+        "regenerate:copy",
+        "followups:copy",
+    ] {
+        let origin = admit_at(&db, &thread, id, text, START)?;
+        assert!(allocate(&db, &thread, args(origin), true).is_err());
+        finish_turn(&db, &thread)?;
+    }
+    db.admit_post(&thread, "nonchat", text, &[], None)?;
+    let cursor = db.active_turn(&thread)?.unwrap().cursor;
+    assert!(allocate(&db, &thread, args(cursor), true).is_err());
+    finish_turn(&db, &thread)?;
+    db.set_permission_mode(&thread, PermissionMode::Plan)?;
+    let origin = admit_at(&db, &thread, "planning", text, START)?;
+    assert!(allocate(&db, &thread, args(origin), false).is_err());
+    finish_turn(&db, &thread)?;
+    db.set_permission_mode(&thread, PermissionMode::AcceptEdits)?;
+    let origin = admit_at(&db, &thread, "allowed", text, START)?;
+    allocate(&db, &thread, args(origin), false)?;
+    finish_turn(&db, &thread)?;
+    assert!(matches!(db.admit(&thread, "allowed", text)?, Admission::Replay(_)));
+    assert!(allocate(&db, &thread, args(origin), false).is_err());
+    assert_eq!(db.worker_status(&thread, None)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn timed_work_deferred_never_starts_on_failure_hold_cancel_permission_change_or_unverified_promotion() -> Result<()>
+{
+    for action in ["failure", "hold", "stop", "mode", "cancel", "integration", "unreported"] {
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(&dir.path().join("db"))?;
+        let thread = db.create("Wait")?.id;
+        db.todo_add(&thread, "Book Harness")?;
+        db.admit(&thread, "parent", "Fix scheduler")?;
+        db.delegate(&thread, "local", &json!({"instruction":"Synthetic scheduler"}), 2)?;
+        let parent = db.active_workers()?.pop().unwrap();
+        finish_turn(&db, &thread)?;
+        let origin = admit(&db, &thread, "Book Harnessを1時間進めて")?;
+        let args = json!({"origin":origin,"minutes":30,"stages":[{"todo_id":1}],"after_job_id":parent.id});
+        allocate(&db, &thread, args.clone(), false)?;
+        if action == "cancel" {
+            db.cancel_turn(&thread, None)?;
+        }
+        finish_turn(&db, &thread)?;
+        match action {
+            "hold" => {
+                db.todo_spec(&thread, 1, "", true)?;
+                db.todo_spec(&thread, 1, "", false)?;
+            }
+            "stop" => {
+                db.admit(&thread, "stop", "/timed-work stop")?;
+                finish_turn(&db, &thread)?;
+            }
+            "mode" => {
+                db.set_permission_mode(&thread, PermissionMode::Plan)?;
+            }
+            "integration" => {
+                db.checkpoint_worker(&parent,Some(r#"{"reported_outcome":"succeeded","integration":{"status":"integrated","tests":"failed"}}"#),&[])?;
+            }
+            _ => {}
+        }
+        match action {
+            "failure" => {
+                db.finish_worker(&parent, "failed", "Failure", None, None, None)?;
+            }
+            "unreported" | "integration" => {
+                db.finish_worker(&parent, "completed", "Result", None, None, None)?;
+            }
+            _ => succeed(&db, &parent)?,
+        }
+        db.tick_timed_work(START)?;
+        assert!(!db.tick_timed_work(END)?);
+        assert!(db.active_workers()?.is_empty(), "{action}");
+        assert_eq!(db.worker_status(&thread, None)?.len(), 1);
+        assert!(db.timed_work_status(&thread)?.is_none(), "{action}");
+        assert!(reports(&db, &thread)?.is_empty());
+        assert!(allocate(&db, &thread, args, false).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn timed_work_saved_budget_is_single_use_scoped_and_does_not_require_a_new_time_phrase() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let thread = db.create("Budget")?.id;
+    db.todo_add(&thread, "Book Harness の編集")?;
+    db.todo_add(&thread, "Book Harness の検証")?;
+    let original = admit(&db, &thread, "Book Harnessを１時間進めて")?;
+    let mut grant = json!({"origin":original,"minutes":60,"stages":[{"todo_id":1,"partial":true}]});
+    allocate(&db, &thread, grant.clone(), true)?;
+    finish_turn(&db, &thread)?;
+    for (key, text) in [
+        ("worker:fake", "Book Harness"),
+        ("scheduled:test", "Book Harness"),
+        ("external:test", "Book Harness"),
+        ("question", "Book Harnessの件は？"),
+        ("other", "Otherを進めて"),
+    ] {
+        let cursor = admit_at(&db, &thread, key, text, START)?;
+        grant["authorization_origin"] = json!(original);
+        grant["origin"] = json!(cursor);
+        assert!(db.timed_authorization(&db.active_turn(&thread)?.unwrap())?.is_none());
+        assert!(allocate(&db, &thread, grant.clone(), false).is_err());
+        finish_turn(&db, &thread)?;
+    }
+    let cursor = admit_at(&db, &thread, "continue", "Book Harness の配分はそっちに一任する", START)?;
+    grant["origin"] = json!(cursor);
+    grant["minutes"] = json!(15);
+    for forbidden in [json!([{"todo_id":1}]), json!([{"todo_id":2}])] {
+        let mut extended = grant.clone();
+        extended["stages"] = forbidden;
+        assert!(allocate(&db, &thread, extended, false).is_err());
+    }
+    let status = allocate(&db, &thread, grant.clone(), false)?;
+    assert_eq!(status["deadline_ms"], START + 15 * 60_000);
+    assert_eq!(status["origin"], original);
+    succeed(&db, &db.active_workers()?.pop().unwrap())?;
+    assert!(allocate(&db, &thread, grant.clone(), false).is_err());
+    finish_turn(&db, &thread)?;
+    grant["origin"] = json!(admit_at(&db, &thread, "again", "Book Harness の続きも任せた", START)?);
+    assert!(allocate(&db, &thread, grant, false).is_err());
+    assert_eq!(db.worker_status(&thread, None)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn timed_work_released_slot_still_checks_prompts_and_rejects_wrong_job_origin() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(&dir.path().join("db"))?;
+    let thread = plan(&db)?;
+    for _ in 0..2 {
+        succeed(&db, &db.active_workers()?.pop().unwrap())?;
+    }
+    db.admit(&thread, "other", "Other job")?;
+    db.delegate(&thread, "local", &json!({"instruction":"Unrelated"}), 3)?;
+    let other = db.active_workers()?.pop().unwrap();
+    db.checkpoint_worker(
+        &other,
+        Some(r#"{"job":"other","started":true}"#),
+        &[EventBody::WorkerPrompt {
+            job_id: other.id.clone(),
+            prompt_id: "approval".into(),
+            kind: PromptKind::Approval,
+            text: "Other prompt".into(),
+            approval_choices: None,
+        }],
+    )?;
+    finish_turn(&db, &thread)?;
+    let origin = admit_at(&db, &thread, "fresh", "/timed-work 1 ref:#1", START)?;
+    assert!(db.start_timed_work(&thread, origin, &route()?, 3, START).is_err());
+    assert!(matches!(db.approve(&thread, "approval", true)?, Action::Accepted(_)));
+    db.start_timed_work(&thread, origin, &route()?, 3, START)?;
+    let mut next = db
+        .active_workers()?
+        .into_iter()
+        .find(|job| job.origin == origin)
+        .unwrap();
+    db.checkpoint_worker(&next, Some(&json!({"input":{"start_before_ms":END}}).to_string()), &[])?;
+    next.origin = other.origin;
+    assert!(db.timed_start_deadline(&next, &route()?, START).is_err());
+    assert!(!db.claim_timed_submission(&next, END)?);
+    assert_eq!(db.timed_attempt(&next.id)?, Some(false));
     Ok(())
 }

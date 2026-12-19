@@ -365,17 +365,31 @@ pub(crate) fn call(
     completion: Option<&CompletionNotice>,
 ) -> Result<Value> {
     let store = &server.store;
+    if matches!(name,"todo_add" | "todo_edit" | "todo_set_spec" | "todo_set_state" | "todo_remove") {
+        if let Some(turn) = store.active_turn(thread)? {
+            ensure!(turn.source() != "user" || !crate::store::timed_work::timed_message(&turn.text),
+                "時間指定作業には登録済みの TODO だけを使う");
+        }
+    }
     match name {
-        "start_timed_work" => {
+        "start_timed_work" | "reserve_timed_work" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Start { origin: i64 }
-            let Start { origin } = serde_json::from_value(args)?;
             let turn = store.active_turn(thread)?.context("直接の開始指示が必要")?;
-            let workspace = crate::store::timed_work::requested_workspace(&turn.text)?;
-            let route = server.settings.workspace(workspace.as_deref())?;
-            let status = store.start_timed_work(thread, origin, &route,
-                server.settings.chat_defaults().max_active_jobs_per_thread, super::overview::now_ms())?;
+            let limit = server.settings.chat_defaults().max_active_jobs_per_thread;
+            let now = super::overview::now_ms();
+            let status = if crate::store::timed_work::is_start(&turn.text) {
+                ensure!(name == "start_timed_work", "直接のコマンドは予約に変更できない");
+                let Start { origin } = serde_json::from_value(args)?;
+                let workspace = crate::store::timed_work::requested_workspace(&turn.text)?;
+                let route = server.settings.workspace(workspace.as_deref())?;
+                store.start_timed_work(thread, origin, &route, limit, now)?
+            } else {
+                let request: crate::store::timed_work::Allocation = serde_json::from_value(args)?;
+                let route = server.settings.workspace(request.workspace.as_deref())?;
+                store.allocate_timed_work(thread, request, &route, limit, now, name == "reserve_timed_work")?
+            };
             server.announce_changes();
             Ok(status)
         }
@@ -616,9 +630,21 @@ pub(crate) fn definitions() -> Vec<Value> {
             "annotations":{"readOnlyHint":read_only,"destructiveHint":matches!(name, "cancel_job" | "push"),"openWorldHint":name == "push"}
         })
     };
+    let allocation = json!({
+        "origin":{"type":"integer","minimum":1,"description":"Current direct post cursor from timed_authorization."},
+        "authorization_origin":{"type":"integer","minimum":1,"description":"Original server-bound time grant."},
+        "minutes":{"type":"integer","minimum":1,"maximum":1440,"description":"One allocation within max_minutes."},
+        "stages":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object",
+            "properties":{"todo_id":{"type":"integer","minimum":1},"partial":{"type":"boolean"}},
+            "required":["todo_id"],"additionalProperties":false}},
+        "workspace":string,"working_directory":string,"test":test
+    });
+    let mut start = allocation.clone();
+    start["after_job_id"] = json!({"type":"string","description":"Wait for this in-flight job in this thread. Time starts on verified success."});
     let mut tools = vec![
-        tool("start_timed_work", "Register the exact direct /timed-work command on its initial turn only. The server binds the deadline, ordered TODOs and report to the original chat post.", json!({"origin":{"type":"integer","minimum":1}}), &["origin"], false),
-        tool("timed_work_status", "Read this thread's time remaining, pending stages, next runnable job, holds and report state.", json!({}), &[], true),
+        tool("start_timed_work", "Use timed_authorization to allocate minutes and ordered existing stages once. Supply the project directory and test together when needed. For a literal /timed-work command pass only origin.", start, &["origin"], false),
+        tool("reserve_timed_work", "Pin a direct user's budget, eligible stages and destination for later allocation. No job or clock starts. Use start_timed_work with after_job_id to schedule a dependency.", allocation, &["origin","minutes","stages"], false),
+        tool("timed_work_status", "Read the active grant, prerequisite, remaining time, stages, holds and queued deadline reports.", json!({}), &[], true),
         tool("retry_integration", "For needs_rebase set rebase=true to start or locate the single follow-up job that reapplies the retained patch to the latest promotion tip. Otherwise start integration of a saved not_started result, supplying test when the job and matching project have no test. Retry a stopped integration without changing its test. Already integrated results are a no-op. If the desk integrated a heavily edited result by hand, record its commit with git update-ref refs/toryo/manual-integrations/<Toryo-job-id> <commit> in the original repository. Use the Toryo job ID from the result link or the final agent-* component of the job result ref. The recorded commit must be on the configured promotion branch.", json!({"job_id":string,"test":test,"rebase":{"type":"boolean","default":false}}), &["job_id"], false),
         tool("consult", "Request read-only advice on consequential choices or when asked. Include relevant decisions and code facts. Advice cannot authorize actions.", json!({"question":string,"fast":fast,"effort":effort}), &["question"], true),
         tool("running_work_status", "Only when the user asks what running work is doing, summarize commands, results, errors and waits since the last status request. Covers all running Toryo jobs unless job_id is supplied. Set language to the conversation's language.", json!({"job_id":string,"language":string,"fast":fast,"effort":effort}), &["language"], true),

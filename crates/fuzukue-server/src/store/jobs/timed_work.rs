@@ -7,6 +7,11 @@ use crate::store::{self, PermissionMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod authorization;
+mod reservations;
+pub(crate) use authorization::{Allocation, capture_budget, timed_message};
+pub(crate) use reservations::{cancel_allocation, check_ordinary};
+
 pub(crate) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS timed_work (
@@ -16,8 +21,6 @@ pub(crate) fn migrate(tx: &Transaction<'_>) -> Result<()> {
             PRIMARY KEY(thread_id, origin),
             FOREIGN KEY(thread_id, origin) REFERENCES turns(thread_id, cursor)
          );
-         CREATE UNIQUE INDEX IF NOT EXISTS timed_work_open ON timed_work(thread_id)
-            WHERE reported_cursor IS NULL;
          CREATE INDEX IF NOT EXISTS timed_work_due ON timed_work(deadline_ms)
             WHERE reported_cursor IS NULL;
          CREATE TABLE IF NOT EXISTS timed_stages (
@@ -26,8 +29,35 @@ pub(crate) fn migrate(tx: &Transaction<'_>) -> Result<()> {
             attempted INTEGER NOT NULL DEFAULT 0,
             UNIQUE(thread_id, origin, todo_id),
             FOREIGN KEY(thread_id, origin) REFERENCES timed_work(thread_id, origin)
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS timed_authorizations (
+            thread_id TEXT NOT NULL, origin INTEGER NOT NULL,
+            minutes INTEGER NOT NULL CHECK(minutes BETWEEN 1 AND 1440),
+            targets TEXT NOT NULL, plan TEXT, state TEXT NOT NULL, eligible_cursor INTEGER,
+            PRIMARY KEY(thread_id,origin),
+            FOREIGN KEY(thread_id,origin) REFERENCES turns(thread_id,cursor)
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS timed_reservation ON timed_authorizations(thread_id)
+            WHERE state IN ('reserved','waiting');
+         CREATE INDEX IF NOT EXISTS timed_waiting ON timed_authorizations(thread_id)
+            WHERE state='waiting';",
     )?;
+    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('timed_work') WHERE name='released')",
+        [], |r| r.get::<_,bool>(0))? {
+        tx.execute_batch("ALTER TABLE timed_work ADD COLUMN released INTEGER NOT NULL DEFAULT 0
+                          CHECK(released IN (0,1));")?;
+    }
+    // Schema 28 used the report receipt as the sole lock. Retain every
+    // original row, including frozen reports that still await a free desk.
+    let open = tx.prepare("SELECT thread_id,origin FROM timed_work WHERE reported_cursor IS NULL AND released=0")?
+        .query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (thread, origin) in open {
+        release_if_done(tx, &thread, origin)?;
+    }
+    tx.execute_batch("DROP INDEX IF EXISTS timed_work_open;
+        CREATE UNIQUE INDEX timed_work_open ON timed_work(thread_id)
+            WHERE reported_cursor IS NULL AND released=0;")?;
     Ok(())
 }
 
@@ -70,15 +100,20 @@ pub(crate) fn requested_workspace(text: &str) -> Result<Option<String>> {
     Ok(parse(text)?.directory.and_then(|grant| grant.workspace))
 }
 
+fn validate_directory(grant: &DirectoryGrant) -> Result<()> {
+    ensure!(fuzukue_server_protocol::is_environment_path(&grant.working_directory)
+            && grant.working_directory.len() <= 4096
+            && !grant.working_directory.chars().any(char::is_control), DIRECTORY_USAGE);
+    ensure!(grant.workspace.as_ref().is_none_or(|name| !name.trim().is_empty()), DIRECTORY_USAGE);
+    crate::jobs::tools::check_test(&grant.test()).with_context(|| DIRECTORY_USAGE)?;
+    Ok(())
+}
+
 fn parse(text: &str) -> Result<Request> {
     ensure!(!text.contains(['\n', '\r']), USAGE);
     let (command, directory) = if let Some((command, suffix)) = text.split_once(" -- ") {
         let grant: DirectoryGrant = serde_json::from_str(suffix).context(DIRECTORY_USAGE)?;
-        ensure!(fuzukue_server_protocol::is_environment_path(&grant.working_directory)
-            && grant.working_directory.len() <= 4096
-            && !grant.working_directory.chars().any(char::is_control), DIRECTORY_USAGE);
-        ensure!(grant.workspace.as_ref().is_none_or(|name| !name.trim().is_empty()), DIRECTORY_USAGE);
-        crate::jobs::tools::check_test(&grant.test()).with_context(|| DIRECTORY_USAGE)?;
+        validate_directory(&grant)?;
         (command, Some(grant))
     } else {
         (text, None)
@@ -165,11 +200,33 @@ fn matches_scope(scope: &Value, expected: Value) -> bool {
 }
 
 fn binding(conn: &Connection, job: &WorkerJob) -> Result<Option<Value>> {
-    let scope: Option<String> = conn.query_row(
-        "SELECT w.route FROM timed_stages s JOIN timed_work w USING(thread_id,origin) WHERE s.job_id=?1",
-        [&job.id], |row| row.get(0),
+    let scope = conn.query_row(
+        "SELECT w.route,w.thread_id=?2 AND w.origin=?3 FROM timed_stages s
+         JOIN timed_work w USING(thread_id,origin) WHERE s.job_id=?1",
+        params![job.id,job.thread_id,job.origin], |row| Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?)),
     ).optional()?;
-    Ok(scope.as_deref().map(serde_json::from_str).transpose()?)
+    let Some((scope, matches)) = scope else { return Ok(None) };
+    ensure!(matches, "Timed job origin changed");
+    Ok(Some(serde_json::from_str(&scope)?))
+}
+
+fn original_directory(conn: &Connection, job: &WorkerJob, text: &str, scope: &Value) -> Result<Option<DirectoryGrant>> {
+    if is_start(text) {
+        return Ok(parse(text)?.directory);
+    }
+    // The original prose stays in the event. Validate the stored allocation
+    // independently of the mutable dispatch and receipt checkpoints.
+    let saved: String = conn.query_row(
+        "SELECT plan FROM timed_authorizations WHERE thread_id=?1 AND origin=?2 AND state='used'",
+        params![job.thread_id,job.origin], |r| r.get(0),
+    )?;
+    let plan: Value = serde_json::from_str(&saved)?;
+    for (key, value) in plan.as_object().context("Missing timed allocation")? {
+        if !matches!(key.as_str(), "submissions" | "receipts") {
+            ensure!(scope.get(key) == Some(value), "The timed allocation changed");
+        }
+    }
+    Ok(serde_json::from_value(plan["directory"].clone())?)
 }
 
 fn submission_key(job: &WorkerJob) -> String {
@@ -181,15 +238,15 @@ fn submission_digest(submission: &Value) -> String {
 }
 
 pub(super) fn stop_job(tx: &Transaction<'_>, thread: &str, job: &str, reason: &str) -> Result<()> {
-    if let Some(todo) = tx
+    if let Some((origin, todo)) = tx
         .prepare_cached(
-            "SELECT s.todo_id FROM timed_stages s JOIN timed_work w USING(thread_id,origin)
-         WHERE s.thread_id=?1 AND s.job_id=?2 AND w.reported_cursor IS NULL",
+            "SELECT s.origin,s.todo_id FROM timed_stages s JOIN timed_work w USING(thread_id,origin)
+         WHERE s.thread_id=?1 AND s.job_id=?2 AND w.reported_cursor IS NULL AND w.released=0",
         )?
-        .query_row(params![thread, job], |r| r.get::<_, i64>(0))
+        .query_row(params![thread, job], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
         .optional()?
     {
-        stop(tx, thread, Some(todo), &format!("#{todo} {reason}"), false)?;
+        stop_origin(tx, thread, origin, &format!("#{todo} {reason}"), false)?;
     }
     Ok(())
 }
@@ -198,7 +255,7 @@ pub(super) fn expired(conn: &Connection, id: &str, now: i64) -> Result<bool> {
     Ok(conn
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM timed_stages s JOIN timed_work w USING(thread_id,origin)
-         WHERE s.job_id=?1 AND (w.deadline_ms<=?2 OR w.stopped IS NOT NULL OR w.report IS NOT NULL))",
+         WHERE s.job_id=?1 AND (w.deadline_ms<=?2 OR w.stopped IS NOT NULL OR w.report IS NOT NULL OR w.released))",
         )?
         .query_row(params![id, now], |r| r.get(0))?)
 }
@@ -217,9 +274,10 @@ impl Store {
         self.write(|tx| Ok(tx.execute(
             "UPDATE worker_jobs SET remote=?2 WHERE id=?1 AND remote IS NULL AND outcome IS NULL AND NOT cancelled
              AND EXISTS(SELECT 1 FROM timed_stages s JOIN timed_work w USING(thread_id,origin)
-               WHERE s.job_id=?1 AND NOT s.attempted AND w.stopped IS NULL AND w.report IS NULL
-               AND w.deadline_ms>?3)",
-            params![job.id, checkpoint, crate::jobs::overview::now_ms()],
+               WHERE s.job_id=?1 AND NOT s.attempted AND w.stopped IS NULL AND w.report IS NULL AND NOT w.released
+               AND w.deadline_ms>?3 AND w.thread_id=?4 AND w.origin=?5)
+             AND thread_id=?4 AND origin=?5",
+            params![job.id, checkpoint, crate::jobs::overview::now_ms(), job.thread_id, job.origin],
         )? == 1))
     }
 
@@ -229,11 +287,13 @@ impl Store {
         self.write(|tx| {
             Ok(tx.execute(
                 "UPDATE timed_stages AS stage SET attempted=1 WHERE job_id=?1 AND NOT attempted
+             AND stage.thread_id=?4 AND stage.origin=?5
              AND EXISTS(SELECT 1 FROM timed_work w JOIN worker_jobs j USING(thread_id,origin)
-               WHERE j.id=stage.job_id AND j.outcome IS NULL AND NOT j.cancelled
+               WHERE j.id=stage.job_id AND stage.thread_id=w.thread_id AND stage.origin=w.origin
+               AND j.outcome IS NULL AND NOT j.cancelled AND NOT w.released
                AND w.deadline_ms=?2 AND w.deadline_ms>?3 AND w.stopped IS NULL AND w.report IS NULL
                AND json_extract(j.remote,'$.input.start_before_ms')=w.deadline_ms)",
-                params![job.id, deadline, crate::jobs::overview::now_ms()],
+                params![job.id, deadline, crate::jobs::overview::now_ms(), job.thread_id, job.origin],
             )? == 1)
         })
     }
@@ -244,13 +304,15 @@ impl Store {
         self.write(|tx| {
             if tx.execute(
                 "UPDATE timed_stages AS s SET attempted=1 WHERE s.job_id=?1 AND NOT s.attempted
+                 AND s.thread_id=?6 AND s.origin=?7
                  AND EXISTS(SELECT 1 FROM timed_work w JOIN worker_jobs j USING(thread_id,origin)
-                   WHERE j.id=s.job_id AND j.outcome IS NULL AND NOT j.cancelled
+                   WHERE j.id=s.job_id AND s.thread_id=w.thread_id AND s.origin=w.origin
+                   AND j.outcome IS NULL AND NOT j.cancelled AND NOT w.released
                    AND w.deadline_ms=?2 AND w.deadline_ms>?3 AND w.stopped IS NULL AND w.report IS NULL
                    AND j.remote=?4 AND j.spec=?5
                    AND json_extract(w.route,'$.selected_workspace')=json_extract(j.remote,'$.input.workspace')
                    AND json_extract(j.remote,'$.input.start_before_ms')=w.deadline_ms)",
-                params![job.id, deadline, crate::jobs::overview::now_ms(), checkpoint, job.spec],
+                params![job.id, deadline, crate::jobs::overview::now_ms(), checkpoint, job.spec, job.thread_id, job.origin],
             )? == 0 {
                 return Ok(false);
             }
@@ -266,8 +328,8 @@ impl Store {
         self.read(|conn| {
             let digest: Option<String> = conn.query_row(
                 "SELECT json_extract(w.route,?2) FROM timed_stages s JOIN timed_work w USING(thread_id,origin)
-                 WHERE s.job_id=?1 AND s.attempted",
-                params![job.id, submission_key(job)], |row| row.get(0),
+                 WHERE s.job_id=?1 AND s.attempted AND s.thread_id=?3 AND s.origin=?4",
+                params![job.id, submission_key(job),job.thread_id,job.origin], |row| row.get(0),
             )?;
             ensure!(digest.as_deref() == Some(&submission_digest(submission)),
                 "Saved timed directory submission changed. Original receipt cannot be reconciled safely.");
@@ -320,7 +382,7 @@ impl Store {
                 "SELECT json_extract(body,'$.text') FROM events WHERE thread_id=?1 AND cursor=?2",
                 params![job.thread_id, job.origin], |row| row.get(0),
             )?;
-            let Some(grant) = parse(&text)?.directory else { return Ok(None); };
+            let Some(grant) = original_directory(conn, job, &text, &scope)? else { return Ok(None); };
             ensure!(matches_scope(&scope, directory_route_scope(route, &grant)), "The original timed directory environment changed");
             let test = grant.test();
             Ok(Some((grant.working_directory, test,
@@ -331,7 +393,7 @@ impl Store {
     pub(crate) fn note_timed_recovery_blocker(&self, job: &WorkerJob, reason: &str) -> Result<()> {
         self.write(|tx| {
             tx.execute("UPDATE timed_work SET stopped=coalesce(stopped,?3)
-                WHERE thread_id=?1 AND origin=?2 AND report IS NULL",
+                WHERE thread_id=?1 AND origin=?2 AND report IS NULL AND NOT released",
                 params![job.thread_id, job.origin, reason])?;
             Ok(())
         })
@@ -374,7 +436,8 @@ impl Store {
             let Some((deadline, scope, ready, text, spec, parent, todo)) = conn
                 .prepare_cached(
                     "SELECT w.deadline_ms,w.route,
-                   w.stopped IS NULL AND w.report IS NULL AND t.cancel_cursor IS NULL
+                   w.stopped IS NULL AND w.report IS NULL AND NOT w.released AND t.cancel_cursor IS NULL
+                   AND s.thread_id=?2 AND s.origin=?3 AND j.thread_id=s.thread_id AND j.origin=s.origin
                    AND t.permission_mode=th.permission_mode AND NOT j.cancelled AND j.outcome IS NULL
                    AND json_extract(j.remote,'$.dependency_state') IS NULL
                    AND EXISTS(SELECT 1 FROM todo_worker_jobs l JOIN thread_todos d ON l.todo_id=d.id
@@ -390,7 +453,7 @@ impl Store {
                  JOIN events e ON e.thread_id=s.thread_id AND e.cursor=s.origin
                  WHERE s.job_id=?1",
                 )?
-                .query_row([&job.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?,
+                .query_row(params![job.id,job.thread_id,job.origin], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?,
                     r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?,
                     r.get::<_, i64>(6)?)))
                 .optional()?
@@ -402,7 +465,7 @@ impl Store {
                 "Timed stage stopped or its job specification or permissions changed");
             let spec: Value = serde_json::from_str(&spec)?;
             let scope: Value = serde_json::from_str(&scope)?;
-            let directory = parse(&text)?.directory;
+            let directory = original_directory(conn, job, &text, &scope)?;
             if let Some(targets) = scope["targets"].as_array() {
                 let item = targets.iter().find(|item| item["id"] == todo).context("The timed TODO changed")?;
                 ensure!(spec == stage_spec(item, directory.as_ref(), parent.as_deref())?,
@@ -460,8 +523,59 @@ pub(super) fn check_dispatch(tx: &Transaction<'_>, turn: &Turn) -> Result<()> {
                 "Timed worker notifications cannot authorize another job"
             );
         }
+    }
+    Ok(())
+}
+
+fn bind_route(route: &Toryo, directory: Option<&DirectoryGrant>) -> Result<Value> {
+    let mut binding = route_scope(route);
+    if let Some(directory) = directory {
+        ensure!(directory.workspace.as_deref().is_none_or(|name| name == route.name()),
+            "指定した環境と作業先が一致しない");
+        ensure!(route.writable, "書き込み可能な作業環境が必要。{DIRECTORY_USAGE}");
+        binding = directory_route_scope(route, directory);
+        binding["submissions"] = json!({});
+        binding["receipts"] = json!({});
     } else {
-        ensure!(!is_start(&turn.text), "Use start_timed_work for a direct timed request");
+        ensure!(!route.project_workspace.is_empty(), "既定のプロジェクトが必要。{DIRECTORY_USAGE}");
+    }
+    Ok(binding)
+}
+
+fn check_target(tx: &Transaction<'_>, thread: &str, id: i64) -> Result<()> {
+    // Reserve refs as strictly as closes, including drafts.
+    todos::check_ready_to_close(tx, thread, &json!({"closes":[id]}), true)?;
+    ensure!(!tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM todo_worker_jobs l JOIN worker_jobs j ON j.id=l.job_id
+         WHERE j.thread_id=?1 AND l.todo_id=?2 AND l.eligible AND json_extract(j.remote,'$.integration.status')
+         IN ('pending','stopped','not_started'))", params![thread,id], |r| r.get::<_,bool>(0))?,
+        "#{id} の統合が未解決");
+    Ok(())
+}
+
+fn register(tx: &Transaction<'_>, thread: &str, origin: i64, binding: &Value, limit: u32, deadline: i64) -> Result<()> {
+    let workspace = binding["workspace"].as_str().context("作業環境が未指定")?;
+    let directory: Option<DirectoryGrant> = serde_json::from_value(binding["directory"].clone())?;
+    ensure!(!tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM timed_work WHERE thread_id=?1 AND reported_cursor IS NULL AND released=0)
+         OR EXISTS(SELECT 1 FROM timed_authorizations WHERE thread_id=?1 AND state='waiting' AND origin!=?2)
+         OR EXISTS(SELECT 1 FROM worker_jobs j JOIN worker_prompts p ON p.job_id=j.id
+                   WHERE j.thread_id=?1 AND NOT p.closed)
+         OR EXISTS(SELECT 1 FROM worker_jobs WHERE thread_id=?1 AND origin=?2)",
+        params![thread, origin], |r| r.get::<_,bool>(0))?,
+        "この会話には時間指定作業、未回答の確認、または同じターンのジョブがある");
+    tx.execute("INSERT INTO timed_work(thread_id,origin,deadline_ms,route) VALUES(?1,?2,?3,?4)",
+        params![thread,origin,deadline,binding.to_string()])?;
+    let mut previous = None;
+    for item in binding["targets"].as_array().context(USAGE)? {
+        let id = item["id"].as_i64().context(USAGE)?;
+        check_target(tx, thread, id)?;
+        let spec = stage_spec(item, directory.as_ref(), previous.as_deref())?;
+        let (job, created) = delegate_at(tx, thread, origin, workspace, &spec, limit, true, None)?;
+        ensure!(created, "ジョブが重複している");
+        tx.execute("INSERT INTO timed_stages(job_id,thread_id,origin,todo_id) VALUES(?1,?2,?3,?4)",
+            params![job,thread,origin,id])?;
+        previous = Some(job);
     }
     Ok(())
 }
@@ -491,17 +605,7 @@ impl Store {
             ensure!(crate::service::valid_request_id(&request), "直接の開始指示が必要");
             ensure!(store::permission_mode(tx, thread)? != PermissionMode::Plan, "計画モードでは開始できない");
             let request = parse(&text)?;
-            let mut binding = route_scope(route);
-            if let Some(directory) = &request.directory {
-                ensure!(directory.workspace.as_deref().is_none_or(|name| name == route.name()),
-                    "指定した環境と作業先が一致しない");
-                ensure!(route.writable, "書き込み可能な作業環境が必要。{DIRECTORY_USAGE}");
-                binding = directory_route_scope(route, directory);
-                binding["submissions"] = json!({});
-                binding["receipts"] = json!({});
-            } else {
-                ensure!(!route.project_workspace.is_empty(), "既定のプロジェクトが必要。{DIRECTORY_USAGE}");
-            }
+            let mut binding = bind_route(route, request.directory.as_ref())?;
             let deadline = started.checked_add(request.duration).context(USAGE)?;
             ensure!(started <= now && now < deadline, "開始できる時間を過ぎた");
             if !is_origin(tx, thread, origin)? {
@@ -510,35 +614,12 @@ impl Store {
                     anyhow::bail!("{error}");
                 }
                 ensure!(scope == targets(tx, thread, &request.ids)?, "依頼後に TODO が変更された");
-                binding["targets"] = scope.clone();
-                ensure!(!tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM timed_work WHERE thread_id=?1 AND reported_cursor IS NULL)
-                     OR EXISTS(SELECT 1 FROM worker_jobs j JOIN worker_prompts p ON p.job_id=j.id
-                               WHERE j.thread_id=?1 AND NOT p.closed)
-                     OR EXISTS(SELECT 1 FROM worker_jobs WHERE thread_id=?1 AND origin=?2)",
-                    params![thread, origin], |r| r.get::<_,bool>(0))?,
-                    "この会話には時間指定作業、未回答の確認、または同じターンのジョブがある");
-                tx.execute("INSERT INTO timed_work(thread_id,origin,deadline_ms,route) VALUES(?1,?2,?3,?4)",
-                    params![thread,origin,deadline,binding.to_string()])?;
-                let mut previous = None;
-                for item in scope.as_array().context(USAGE)? {
-                    let id = item["id"].as_i64().context(USAGE)?;
-                    // Reserve refs as strictly as closes, including drafts.
-                    todos::check_ready_to_close(tx, thread, &json!({"closes":[id]}), true)?;
-                    ensure!(!tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM todo_worker_jobs l JOIN worker_jobs j ON j.id=l.job_id
-                         WHERE l.todo_id=?1 AND l.eligible AND json_extract(j.remote,'$.integration.status')
-                         IN ('pending','stopped','not_started'))", [id], |r| r.get::<_,bool>(0))?,
-                        "#{id} の統合が未解決");
-                    let spec = stage_spec(item, request.directory.as_ref(), previous.as_deref())?;
-                    let (job, created) = delegate_tx(tx, thread, route.name(), &spec, limit, true, None)?;
-                    ensure!(created, "ジョブが重複している");
-                    tx.execute("INSERT INTO timed_stages(job_id,thread_id,origin,todo_id) VALUES(?1,?2,?3,?4)",
-                        params![job,thread,origin,id])?;
-                    previous = Some(job);
-                }
+                binding["targets"] = scope;
+                register(tx, thread, origin, &binding, limit, deadline)?;
             }
-            snapshot(tx, thread, now)?.context("時間指定作業は報告済み")
+            let mut status = origin_snapshot(tx, thread, origin, now)?.context("時間指定作業は報告済み")?;
+            add_reports(tx, thread, now, &mut status)?;
+            Ok(status)
         })
     }
 
@@ -564,19 +645,35 @@ pub(crate) fn stop(
              WHERE type='object' AND json_extract(value,'$.id')=?2))",
         params![thread, todo],
     )?;
-    let Some(origin) = tx
-        .query_row(
-            "UPDATE timed_work SET stopped=coalesce(stopped, ?3)
-         WHERE thread_id=?1 AND reported_cursor IS NULL AND report IS NULL
+    let origin = tx.query_row(
+        "SELECT origin FROM timed_work WHERE thread_id=?1 AND reported_cursor IS NULL AND released=0
          AND (?2 IS NULL OR EXISTS(SELECT 1 FROM timed_stages s WHERE s.thread_id=?1
-              AND s.origin=timed_work.origin AND s.todo_id=?2)) RETURNING origin",
-            params![thread, todo, reason],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-    else {
+              AND s.origin=timed_work.origin AND s.todo_id=?2))",
+        params![thread, todo], |r| r.get::<_,i64>(0),
+    ).optional()?;
+    // A direct stop addresses the current grant first. A mode or TODO
+    // change also invalidates any reservation affected by that change.
+    if origin.is_none() || !cancel_running {
+        reservations::revoke(tx, thread, todo)?;
+    }
+    match origin {
+        Some(origin) => stop_origin(tx, thread, origin, reason, cancel_running),
+        None => Ok(Vec::new()),
+    }
+}
+
+// A late result for an older job must never invalidate a later request,
+// even when both requests use the same partial TODO.
+pub(crate) fn stop_origin(
+    tx: &Transaction<'_>, thread: &str, origin: i64, reason: &str, cancel_running: bool,
+) -> Result<Vec<String>> {
+    if tx.execute(
+        "UPDATE timed_work SET stopped=coalesce(stopped,?3)
+         WHERE thread_id=?1 AND origin=?2 AND released=0 AND reported_cursor IS NULL AND report IS NULL",
+        params![thread, origin, reason],
+    )? == 0 {
         return Ok(Vec::new());
-    };
+    }
     retire_queued(tx, thread, origin, reason)?;
     let jobs = tx
         .prepare(
@@ -632,25 +729,19 @@ fn retire_queued(tx: &Transaction<'_>, thread: &str, origin: i64, reason: &str) 
     Ok(())
 }
 
-pub(crate) fn snapshot(conn: &Connection, thread: &str, now: i64) -> Result<Option<Value>> {
-    let Some((origin, deadline, stopped, reporting)) = conn
-        .prepare_cached(
-            "SELECT origin, deadline_ms, stopped, report IS NOT NULL FROM timed_work
-         WHERE thread_id=?1 AND reported_cursor IS NULL",
-        )?
-        .query_row([thread], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, bool>(3)?))
-        })
-        .optional()?
-    else {
-        return Ok(None);
-    };
-    let stages = conn
+fn stages(conn: &Connection, thread: &str, origin: i64) -> Result<Vec<Value>> {
+    Ok(conn
         .prepare_cached(&format!(
             "SELECT s.todo_id, job.id, {JOB_STATE}, json_extract(job.remote,'$.integration.status'),
             json_extract(job.remote,'$.reported_outcome'), json_extract(job.spec,'$.refs') IS NOT NULL,
-            json_extract(job.remote,'$.job') IS NOT NULL, s.attempted
-         FROM timed_stages s JOIN worker_jobs job ON job.id=s.job_id
+            json_extract(job.remote,'$.job') IS NOT NULL, s.attempted,
+            json_extract(job.remote,'$.integration.tests'),
+            job.cancelled OR json_extract(job.remote,'$.integration_retry') IS 1
+                OR EXISTS(SELECT 1 FROM worker_prompts p WHERE p.job_id=job.id AND NOT p.closed),
+            json_extract(job.spec,'$.working_directory') IS NULL OR
+                (json_extract(job.remote,'$.integration.promoted_commit') IS NOT NULL
+                 AND json_extract(job.remote,'$.integration.promoted_commit') IS json_extract(job.remote,'$.integration.tested_commit'))
+         FROM timed_stages s JOIN worker_jobs job ON job.id=s.job_id AND job.thread_id=s.thread_id AND job.origin=s.origin
          LEFT JOIN worker_job_drafts draft ON draft.job_id=job.id
          WHERE s.thread_id=?1 AND s.origin=?2 ORDER BY job.rowid"
         ))?
@@ -658,12 +749,95 @@ pub(crate) fn snapshot(conn: &Connection, thread: &str, now: i64) -> Result<Opti
             Ok(json!({"todo_id":r.get::<_,i64>(0)?, "job_id":r.get::<_,String>(1)?,
             "state":r.get::<_,String>(2)?, "integration":r.get::<_,Option<String>>(3)?,
             "outcome":r.get::<_,Option<String>>(4)?, "partial":r.get::<_,bool>(5)?,
-            "submitted":r.get::<_,bool>(6)?, "attempted":r.get::<_,bool>(7)?}))
+            "submitted":r.get::<_,bool>(6)?, "attempted":r.get::<_,bool>(7)?,
+            "tests":r.get::<_,Option<String>>(8)?, "blocked":r.get::<_,bool>(9)?,
+            "promotion_verified":r.get::<_,bool>(10)?}))
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub(super) fn verified_parent(conn: &Connection, thread: &str, job: &str) -> Result<bool> {
+    let origin = conn.query_row("SELECT origin FROM timed_stages WHERE thread_id=?1 AND job_id=?2",
+        params![thread,job], |r| r.get::<_,i64>(0)).optional()?;
+    let Some(origin) = origin else { return Ok(true) };
+    Ok(stages(conn, thread, origin)?.iter().any(|s| s["job_id"] == job && successful(s)))
+}
+
+pub(super) fn release_for_job(tx: &Transaction<'_>, thread: &str, job: &str) -> Result<()> {
+    if let Some(origin) = tx.query_row("SELECT origin FROM timed_stages WHERE thread_id=?1 AND job_id=?2",
+        params![thread,job], |r| r.get::<_,i64>(0)).optional()? {
+        release_if_done(tx, thread, origin)?;
+    }
+    Ok(())
+}
+
+pub(super) fn release_if_done(tx: &Transaction<'_>, thread: &str, origin: i64) -> Result<()> {
+    let count = tx.query_row(
+        "SELECT coalesce(json_array_length(route,'$.targets'),
+            (SELECT count(*) FROM timed_stages WHERE thread_id=?1 AND origin=?2))
+         FROM timed_work WHERE thread_id=?1 AND origin=?2 AND released=0
+         AND reported_cursor IS NULL AND ((stopped IS NULL AND report IS NULL)
+              OR (stopped='期限に到達' AND report IS NOT NULL))",
+        params![thread, origin], |r| r.get::<_,i64>(0),
+    ).optional()?;
+    if let Some(count) = count {
+        let rows = stages(tx, thread, origin)?;
+        if !rows.is_empty() && i64::try_from(rows.len())? == count && rows.iter().all(successful) {
+            tx.execute("UPDATE timed_work SET released=1,stopped=NULL WHERE thread_id=?1 AND origin=?2",
+                params![thread,origin])?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn snapshot(conn: &Connection, thread: &str, now: i64) -> Result<Option<Value>> {
+    let origin = conn.prepare_cached(
+        "SELECT origin FROM timed_work WHERE thread_id=?1 AND reported_cursor IS NULL
+         ORDER BY released, deadline_ms, origin LIMIT 1",
+    )?.query_row([thread], |r| r.get::<_,i64>(0)).optional()?;
+    let mut status = match origin {
+        Some(origin) => origin_snapshot(conn, thread, origin, now)?,
+        None => None,
+    };
+    let waiting = reservations::waiting(conn, thread)?;
+    if let Some(waiting) = waiting {
+        if status.as_ref().is_none_or(|s| s["released"] == true) {
+            status = Some(waiting);
+        } else if let Some(status) = &mut status {
+            status["waiting"] = waiting;
+        }
+    }
+    if let Some(status) = &mut status {
+        add_reports(conn, thread, now, status)?;
+    }
+    Ok(status)
+}
+
+fn add_reports(conn: &Connection, thread: &str, now: i64, status: &mut Value) -> Result<()> {
+    let reports = conn.prepare_cached(
+        "SELECT origin,deadline_ms,report IS NOT NULL FROM timed_work
+         WHERE thread_id=?1 AND reported_cursor IS NULL AND (released OR report IS NOT NULL)
+         ORDER BY deadline_ms,origin",
+    )?.query_map([thread], |r| {
+        let deadline = r.get::<_,i64>(1)?;
+        Ok(json!({"origin":r.get::<_,i64>(0)?, "deadline_ms":deadline,
+            "remaining_ms":deadline.saturating_sub(now).max(0), "frozen":r.get::<_,bool>(2)?}))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    status["queued_reports"] = json!(reports);
+    Ok(())
+}
+
+fn origin_snapshot(conn: &Connection, thread: &str, origin: i64, now: i64) -> Result<Option<Value>> {
+    let Some((deadline, stopped, reporting, released)) = conn.prepare_cached(
+        "SELECT deadline_ms, stopped, report IS NOT NULL, released FROM timed_work
+         WHERE thread_id=?1 AND origin=?2 AND reported_cursor IS NULL",
+    )?.query_row(params![thread,origin], |r| {
+        Ok((r.get::<_,i64>(0)?, r.get::<_,Option<String>>(1)?, r.get::<_,bool>(2)?, r.get::<_,bool>(3)?))
+    }).optional()? else { return Ok(None) };
+    let stages = stages(conn, thread, origin)?;
     let pending = stages.iter().filter(|s| !successful(s)).collect::<Vec<_>>();
     let next = pending.first().filter(|s| {
-        stopped.is_none()
+        !released && !reporting && stopped.is_none()
             && now < deadline
             && s["state"] == "queued"
             && s["submitted"] == false
@@ -681,13 +855,17 @@ pub(crate) fn snapshot(conn: &Connection, thread: &str, now: i64) -> Result<Opti
         "remaining_ms":deadline.saturating_sub(now).max(0),
         "pending_todo_ids":pending.iter().map(|s| &s["todo_id"]).collect::<Vec<_>>(),
         "next_runnable":next.map(|s| &s["job_id"]), "reason":reason, "stopped":stopped.is_some(),
-        "report_pending":reporting,"stages":stages})))
+        "active":!released && !reporting && stopped.is_none() && now < deadline,
+        "released":released, "report_pending":reporting,"stages":stages})))
 }
 
 fn successful(stage: &Value) -> bool {
     stage["state"] == "completed"
         && matches!(stage["outcome"].as_str(), Some("succeeded" | "no_change"))
-        && matches!(stage["integration"].as_str(), None | Some("integrated" | "not_applicable"))
+        && stage["blocked"] == false
+        && (matches!(stage["integration"].as_str(), None | Some("not_applicable"))
+            || (stage["integration"] == "integrated" && stage["tests"] == "passed"
+                && stage["promotion_verified"] == true))
 }
 
 fn label(stage: &Value) -> &'static str {
@@ -699,6 +877,7 @@ fn label(stage: &Value) -> &'static str {
         _ if stage["integration"] == "stopped" => "統合停止",
         _ if stage["integration"] == "not_started" => "統合未開始",
         _ if stage["integration"] == "pending" => "統合待ち",
+        _ if stage["integration"] == "integrated" && !successful(stage) => "統合のテスト結果または完了を確認中",
         Some("queued") if stage["submitted"] == true => "ホスト開始待ち",
         Some("queued") if stage["attempted"] == true => "ホストの受理を確認中",
         Some("queued") => "開始待ち",
@@ -717,13 +896,18 @@ fn label(stage: &Value) -> &'static str {
 
 pub(crate) fn render(status: &Value, final_report: bool) -> String {
     let heading = if final_report { "時間指定作業の最終報告" } else { "時間指定作業" };
-    let seconds = (status["remaining_ms"].as_i64().unwrap_or_default() + 999) / 1000;
-    let mut text = format!(
-        "{heading}（残り {} 分 {} 秒）\n{}",
-        seconds / 60,
-        seconds % 60,
-        status["reason"].as_str().unwrap_or_default()
-    );
+    let seconds = status["remaining_ms"].as_i64().unwrap_or_default().saturating_add(999) / 1000;
+    let mut text = if !final_report && status["released"] == true {
+        "実行中の時間指定作業はない。全段階が成功したので、次の依頼を受け付けられる。".into()
+    } else if status["reserved"] == true && status["after_job_id"].is_null() {
+        format!("時間指定作業は未開始。{} 分の許可を保存中。", status["minutes"])
+    } else if status["after_job_id"].is_string() {
+        format!("時間指定作業は先行ジョブ {} の成功待ち。時間の計測はまだ始まっていない。",
+            status["after_job_id"].as_str().unwrap_or_default())
+    } else {
+        format!("{heading}（依頼 {}・残り {} 分 {} 秒）\n{}",
+            status["origin"], seconds / 60, seconds % 60, status["reason"].as_str().unwrap_or_default())
+    };
     for stage in status["stages"].as_array().into_iter().flatten() {
         text.push_str(&format!(
             "\n- #{} {} ({})",
@@ -735,10 +919,18 @@ pub(crate) fn render(status: &Value, final_report: bool) -> String {
     if final_report {
         text.push_str("\n期限に到達したため、未着手の段階は開始しない。実行中の結果は別途届く。");
     } else {
-        if status["next_runnable"].is_null() {
-            text.push_str("\n現在、新たに開始できる段階はない。");
+        if status["stopped"] == true {
+            text.push_str("\n停止中。次の時間指定作業は期限の報告後に受け付ける。");
         }
-        text.push_str("\n期限の報告はこの会話に一度だけ届く。");
+        if let Some(waiting) = status["waiting"]["after_job_id"].as_str() {
+            text.push_str(&format!("\n次の依頼は {waiting} の成功待ち。"));
+        }
+        for report in status["queued_reports"].as_array().into_iter().flatten() {
+            let minutes = report["remaining_ms"].as_i64().unwrap_or_default().saturating_add(59_999) / 60_000;
+            let when = if minutes == 0 { "配信待ち".into() } else { format!("あと約 {minutes} 分") };
+            text.push_str(&format!("\n報告待ち（依頼 {}・{when}）", report["origin"]));
+        }
+        text.push_str("\n各依頼の期限に、この会話に一度ずつ報告する。");
     }
     text
 }
@@ -747,34 +939,34 @@ pub(crate) fn render(status: &Value, final_report: bool) -> String {
 // completed local turn, committed with its cursor. It never asks a model to
 // repeat the report or opens an authorization-bearing user turn.
 pub(crate) fn deliver(tx: &Transaction<'_>, thread: &str) -> Result<bool> {
-    let Some((origin, report, job)) = tx
-        .prepare_cached(
-            "SELECT w.origin,w.report,s.job_id FROM timed_work w JOIN timed_stages s USING(thread_id,origin)
-         WHERE w.thread_id=?1 AND w.report IS NOT NULL AND w.reported_cursor IS NULL LIMIT 1",
-        )?
-        .query_row([thread], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
-        .optional()?
-    else {
-        return Ok(false);
-    };
-    if store::desk_busy(tx, thread)? {
+    let ready = tx.prepare_cached(
+        "SELECT w.origin,w.report,
+                (SELECT s.job_id FROM timed_stages s WHERE s.thread_id=w.thread_id AND s.origin=w.origin
+                 ORDER BY s.rowid LIMIT 1)
+         FROM timed_work w WHERE w.thread_id=?1 AND w.report IS NOT NULL AND w.reported_cursor IS NULL
+         ORDER BY w.deadline_ms,w.origin",
+    )?.query_map([thread], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if ready.is_empty() || store::desk_busy(tx, thread)? {
         return Ok(false);
     }
-    let body = EventBody::WorkerEvent {
-        job_id: job,
-        status: "timed_work_report".into(),
-        text: String::new(),
-        prompt_id: None,
-    };
-    let cursor = append(tx, thread, &body)?;
-    store::record_turn(tx, thread, cursor, &format!("worker:timed-work-{origin}"), &serde_json::to_string(&body)?)?;
-    tx.execute("UPDATE turns SET finished=1 WHERE thread_id=?1 AND cursor=?2", params![thread, cursor])?;
-    let sent = append(tx, thread, &EventBody::ReplyDelta { text: report, document_edit: None })?;
-    append(tx, thread, &EventBody::TurnFinished { outcome: "completed".into() })?;
-    tx.execute(
-        "UPDATE timed_work SET reported_cursor=?3 WHERE thread_id=?1 AND origin=?2",
-        params![thread, origin, sent],
-    )?;
+    for (origin, report, job) in ready {
+        let body = EventBody::WorkerEvent {
+            job_id: job,
+            status: "timed_work_report".into(),
+            text: String::new(),
+            prompt_id: None,
+        };
+        let cursor = append(tx, thread, &body)?;
+        store::record_turn(tx, thread, cursor, &format!("worker:timed-work-{origin}"), &serde_json::to_string(&body)?)?;
+        tx.execute("UPDATE turns SET finished=1 WHERE thread_id=?1 AND cursor=?2", params![thread, cursor])?;
+        let sent = append(tx, thread, &EventBody::ReplyDelta { text: report, document_edit: None })?;
+        append(tx, thread, &EventBody::TurnFinished { outcome: "completed".into() })?;
+        tx.execute(
+            "UPDATE timed_work SET reported_cursor=?3 WHERE thread_id=?1 AND origin=?2",
+            params![thread, origin, sent],
+        )?;
+    }
     Ok(true)
 }
 
@@ -783,35 +975,44 @@ impl Store {
         // The service already has a periodic clock. A busy desk with a frozen
         // report does not trigger writes or wake itself.
         let due = self.read(|conn| Ok(conn.prepare_cached(
-            "SELECT thread_id FROM timed_work WHERE deadline_ms<=?1 AND reported_cursor IS NULL
+            "SELECT thread_id,origin FROM timed_work WHERE deadline_ms<=?1 AND reported_cursor IS NULL
              AND (report IS NULL OR (NOT EXISTS(SELECT 1 FROM turns t WHERE t.thread_id=timed_work.thread_id AND NOT t.finished)
              AND NOT EXISTS(SELECT 1 FROM desk_compactions c WHERE c.thread_id=timed_work.thread_id AND c.state='running')))"
-        )?.query_map([now], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?))?;
+        )?.query_map([now], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?))?;
+        let mut changed = self.advance_timed_reservations(now)?;
         if due.is_empty() {
-            return Ok(false);
+            return Ok(changed);
         }
         self.write(|tx| {
-            for thread in due {
-                if let Some(status) = snapshot(tx, &thread, now)? {
-                    if status["deadline_ms"].as_i64().is_some_and(|d| d <= now) && status["report_pending"] == false {
-                        let report = render(&status, true);
-                        retire_queued(
-                            tx,
-                            &thread,
-                            status["origin"].as_i64().context("Missing timed origin")?,
-                            "期限に到達",
-                        )?;
-                        tx.execute(
-                            "UPDATE timed_work SET report=?2, stopped=coalesce(stopped,'期限に到達')
-                             WHERE thread_id=?1 AND reported_cursor IS NULL",
-                            params![thread, report],
-                        )?;
+            let mut threads = std::collections::BTreeSet::new();
+            for (thread, origin) in due {
+                let Some(status) = origin_snapshot(tx, &thread, origin, now)? else { continue };
+                if status["deadline_ms"].as_i64().is_none_or(|d| d > now) {
+                    continue;
+                }
+                if status["report_pending"] == false {
+                    let report = render(&status, true);
+                    if status["released"] == false {
+                        retire_queued(tx, &thread, origin, "期限に到達")?;
+                    }
+                    tx.execute(
+                        "UPDATE timed_work SET report=?3,
+                         stopped=CASE WHEN released THEN stopped ELSE coalesce(stopped,'期限に到達') END
+                         WHERE thread_id=?1 AND origin=?2 AND reported_cursor IS NULL AND report IS NULL",
+                        params![thread, origin, report],
+                    )?;
+                    if status["released"] == false {
                         orchestration::refresh(tx, &thread)?;
                     }
-                    deliver(tx, &thread)?;
+                    changed = true;
                 }
+                threads.insert(thread);
             }
-            Ok(true)
+            for thread in threads {
+                changed |= deliver(tx, &thread)?;
+            }
+            Ok(changed)
         })
     }
 }

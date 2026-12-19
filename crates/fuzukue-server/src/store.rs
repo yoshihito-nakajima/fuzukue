@@ -32,7 +32,7 @@ mod steering;
 mod turn_tasks;
 mod worker_control;
 
-const SCHEMA_VERSION: u32 = 28;
+const SCHEMA_VERSION: u32 = 29;
 
 mod selection_context;
 pub(crate) use selection_context::FrozenSelection;
@@ -407,7 +407,7 @@ impl Store {
         if version < 27 {
             selection_context::migrate(&tx)?;
         }
-        if version < 28 {
+        if version < 29 {
             timed_work::migrate(&tx)?;
         }
         // The legacy, idempotent tab/rename initializers also write version 14.
@@ -1375,8 +1375,9 @@ impl Store {
             if let Some(cursor) = previous {
                 return Ok(Action::Accepted(cursor as u64));
             }
+            timed_work::cancel_allocation(tx, id, turn)?;
             if timed_work::is_origin(tx, id, turn)? {
-                timed_work::stop(tx, id, None, "開始の依頼が取り消された", true)?;
+                timed_work::stop_origin(tx, id, turn, "開始の依頼が取り消された", true)?;
             }
             let cursor = append(
                 tx,
@@ -1535,7 +1536,7 @@ fn admit_message(
         None => None,
     };
     // Never convert an activation into steering or a delayed grant.
-    if queued.is_some() && direct_post.is_some() && timed_work::is_start(text) {
+    if queued.is_some() && direct_post.is_some() && (timed_work::is_start(text) || timed_work::timed_message(text)) {
         return Ok(Admission::Busy);
     }
     let mut attachments = Vec::with_capacity(attachment_ids.len());
@@ -1572,6 +1573,8 @@ fn admit_message(
     let cursor = create_turn(tx, id, request, request, text, attachments, selection)?;
     if direct && timed_work::is_start(text) {
         timed_work::capture(tx, id, cursor, text)?;
+    } else if direct && selection.is_none() {
+        timed_work::capture_budget(tx, id, cursor, text)?;
     }
     if let Some(target) = selection {
         target.save(tx, id, cursor)?;

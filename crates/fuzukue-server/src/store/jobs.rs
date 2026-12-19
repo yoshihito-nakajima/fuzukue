@@ -398,6 +398,7 @@ impl Store {
         self.write(|tx| {
             let origin = live_origin(tx, thread)?;
             ensure!(origin == turn.cursor, "The desk turn changed before the job could be queued");
+            timed_work::check_ordinary(tx, thread, origin, &spec)?;
             // Keep title, specification, link and job in this one transaction.
             // Queue limits or failed validation roll back only this entry.
             let mut todo_id = None;
@@ -571,6 +572,7 @@ impl Store {
             if changed == 0 {
                 return Ok(false);
             }
+            timed_work::release_for_job(tx, thread, job)?;
             orchestration::refresh(tx, thread)?;
             append_worker(tx, thread, job, &EventBody::Progress {
                 text: event.summary.clone(),
@@ -762,6 +764,7 @@ impl Store {
             if changed == 0 {
                 return Ok(());
             }
+            timed_work::release_for_job(tx, &job.thread_id, &job.id)?;
             orchestration::refresh(tx, &job.thread_id)?;
             let status = checkpoint["integration"]["status"].as_str().context("Missing integration status")?;
             let reason = checkpoint["integration"]["reason"].as_str().context("Missing integration reason")?;
@@ -795,7 +798,7 @@ impl Store {
                    AND json_extract(job.remote, '$.dependency_state') IS NULL
                    AND (job.remote IS NOT NULL OR NOT EXISTS (
                        SELECT 1 FROM timed_stages s JOIN timed_work w USING(thread_id,origin)
-                       WHERE s.job_id=job.id AND (w.deadline_ms<=?1 OR w.stopped IS NOT NULL)))
+                       WHERE s.job_id=job.id AND (w.deadline_ms<=?1 OR w.stopped IS NOT NULL OR w.released)))
                  ORDER BY job.remote IS NULL, job.rowid",
             )?;
             let rows = stmt.query_map([crate::jobs::overview::now_ms()], |row| Ok(WorkerJob {
@@ -839,6 +842,7 @@ impl Store {
         self.write(|tx| {
             ensure!(live_origin(tx, thread)? == origin, "The desk turn changed before the draft could start");
             let (workspace, encoded, stale) = active_draft(tx, thread, id)?;
+            timed_work::check_ordinary(tx, thread, origin, &serde_json::from_str(&encoded)?)?;
             if let Some(todo) = stale {
                 anyhow::bail!("TODO {todo} changed after this draft was saved. Cancel it and delegate updated work.");
             }
@@ -1108,6 +1112,10 @@ impl Store {
             let Some(user_cancelled) = tx.query_row(
                 "UPDATE worker_jobs SET outcome = ?2, completed_duration_ms = ?3,
                  remote = CASE WHEN json_extract(remote, '$.integration.status') IN ('integrated', 'stopped', 'not_started')
+                     OR (json_extract(remote,'$.integration.status')='pending' AND
+                         (EXISTS(SELECT 1 FROM timed_stages WHERE job_id=worker_jobs.id)
+                          OR EXISTS(SELECT 1 FROM timed_authorizations WHERE state='waiting'
+                             AND thread_id=worker_jobs.thread_id AND json_extract(plan,'$.after_job_id')=worker_jobs.id)))
                      THEN json_object('host', json_extract(remote, '$.host'),
                          'job', json_extract(remote, '$.job'),
                          'workspace', json_extract(remote, '$.input.workspace'),
@@ -1190,6 +1198,8 @@ impl Store {
                         "先行作業が失敗・停止または成功未確認".into()
                     };
                     timed_work::stop_job(tx, &job.thread_id, &job.id, &reason)?;
+                } else {
+                    timed_work::release_if_done(tx, &job.thread_id, job.origin)?;
                 }
             }
             orchestration::refresh(tx, &job.thread_id)?;
@@ -2906,6 +2916,12 @@ fn worker_and_event_turn_use_current_permission_selection() -> Result<()> {
 
 pub(super) fn delegate_tx(tx: &Transaction<'_>, thread: &str, workspace: &str, spec: &Value, limit: u32, start: bool, model: Option<String>) -> Result<(String, bool)> {
     let origin = live_origin(tx, thread)?;
+    delegate_at(tx, thread, origin, workspace, spec, limit, start, model)
+}
+
+// Only a persisted, single-use timed authorization may supply an earlier
+// origin. Ordinary callers always take the current live turn above.
+fn delegate_at(tx: &Transaction<'_>, thread: &str, origin: i64, workspace: &str, spec: &Value, limit: u32, start: bool, model: Option<String>) -> Result<(String, bool)> {
     let encoded_spec = serde_json::to_string(spec)?;
     if let Some((id, is_draft)) = tx.query_row(
         "SELECT id, EXISTS(SELECT 1 FROM worker_job_drafts d WHERE d.job_id = worker_jobs.id) FROM worker_jobs WHERE thread_id = ?1 AND origin = ?2 AND workspace = ?3 AND spec = ?4",

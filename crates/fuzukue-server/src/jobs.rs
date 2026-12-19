@@ -113,7 +113,7 @@ pub async fn run_desk(server: &Arc<Server>, mut turn: Turn) -> Result<()> {
         } else if let Some(status) = server.store.timed_work_status(&turn.thread_id)? {
             crate::store::timed_work::render(&status, false)
         } else {
-            "この会話に報告前の時間指定作業はない。".into()
+            "実行中の時間指定作業も報告待ちの依頼もない。".into()
         };
         return finish_desk(server, &turn, "completed", vec![Event::ReplyDelta { text, document_edit: None }]);
     }
@@ -212,10 +212,11 @@ pub(crate) fn front_instructions(cwd: &std::path::Path) -> Result<String> {
     developer.push_str("\n\n");
     developer.push_str(THREAD_WORK);
     developer.push_str(r#"
-時間指定作業は利用者が会話に直接送った /timed-work 30 #1 #2 で始める。時間は1〜1440分、同じ会話の異なる既存TODOを1〜16件。部分作業は ref:#1 と書く。既定プロジェクトがない環境や別フォルダの場合は、例として次の一行を案内する。
-/timed-work 30 ref:#1 #2 -- {"workspace":"developer","working_directory":"/Users/me/Example Project","test":{"argv":["make","test"],"timeout_ms":600000}}
-利用者が作業環境、絶対パス、テストのargvとtimeout_msを指定する。パスやテストを推定しない。他のプロジェクトの設定を流用しない。フォルダの承認待ちは通常のカードを案内する。開始には直接送信されたターンのcursorでstart_timed_workを使う。相談、引用、計画、通知、時間の見積もりからは開始しない。delegateや定期実行で代用しない。
-残り時間、未完了の項目、保留や承認待ちはtimed_workやtimed_work_statusで確認する。直接送信の /timed-work status と /timed-work stop を案内できる。個別の保留や取り消しはtodo_set_spec(waiting=true)と対象を指定したキャンセルを使う。成功や変更不要の報告と必要な統合を確認してサーバーが後続を開始する。通知から再開、延長、再試行、追加依頼を行わない。期限の報告はサーバーが一度だけ配信する。"#);
+時間指定の依頼は以下を優先する。利用者が「Book Harnessを1時間進めて」「1時間渡すから、また改善しながら進めて欲しい」などと直接頼んだら、timed_authorization を確認する。許可そのものを作らない。利用者にコマンド、番号、パス、テスト JSON の入力を求めない。
+許可の origin（今回の投稿）と authorization_origin（時間を許可した投稿）をそのまま使う。依頼と会話の範囲内で、許可された既存 TODO から着手順に stages（各 todo_id と部分作業なら partial=true）を選ぶ。max_minutes 以内の minutes を判断して start_timed_work を呼ぶ。作業環境 workspace と、必要ならそのプロジェクトの絶対パス working_directory と test（argv と timeout_ms）を確認済みの文脈から一緒に渡す。別プロジェクトの設定を借りない。フォルダ承認には通常のカードを使う。
+後で配分する依頼は reserve_timed_work で範囲と時間を一度だけ保存できる。次の直接の依頼に時間の再指定は不要。先行作業がある場合は対象のジョブを確認し、start_timed_work に after_job_id を付けてその場で予約する。成功と必要な統合をサーバーが確認してから計測する。待機中に再依頼やポーリングはしない。開始、予約、先行作業待ちを区別して伝える。
+許可がない、範囲や作業先が不明、または登録できない場合は、必要な点だけ自然な言葉で確認する。相談、見積もり、引用、計画や通知から許可を推定しない。TODO 追加、通常の delegate、定期実行、コマンドの代筆で代用しない。自動延長や残り時間の転用はしない。
+timed_work と timed_work_status で実行中の依頼と queued_reports を区別する。全段階が成功または変更不要で必要な統合も済めば次の依頼を受け付ける。元の期限ごとに一度だけ報告が届く。利用者の直接入力 /timed-work 30 ref:#1 #2、/timed-work status、/timed-work stop も引き続き利用できる。"#);
     developer.push_str("\n\n");
     developer.push_str(CONVERSATION);
     developer.push_str(r#"
@@ -312,6 +313,9 @@ async fn desk_reply(server: &Server, turn: &mut Turn) -> Result<Option<String>> 
         ""
     };
     input["dispatch"] = server.store.dispatch_context(&turn.thread_id, &server.settings.chat_defaults())?;
+    if let Some(grant) = server.store.timed_authorization(turn)? {
+        input["timed_authorization"] = grant;
+    }
     if let Some(status) = server.store.timed_work_status(&turn.thread_id)? {
         input["timed_work"] = status;
     }
