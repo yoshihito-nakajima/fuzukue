@@ -51,7 +51,7 @@ struct Preferences {
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { layout: Layout::Original, restore: Layout::Below, height: 244., input_only: false }
+        Self { layout: Layout::Original, restore: Layout::Below, height: 264., input_only: false }
     }
 }
 
@@ -477,8 +477,11 @@ impl Client {
         let measured = self.dock.height;
         let height =
             if measured > px(0.) { measured } else { window.viewport_size().height - CONTROL_HEIGHT * 2. };
-        // The narrow slide editor needs room for its horizontal thumbnail rail.
-        let min_document = if width < px(560.) { MIN_DOCUMENT_NARROW } else { MIN_DOCUMENT };
+        // A reader above history doesn't need the slide editor's extra
+        // thumbnail rail. Leave the other layouts' height limits alone.
+        let stacked_reader = self.dock.full_width && !self.dock.input_only
+            && surface.as_ref().is_some_and(|s| s.pane.is_none());
+        let min_document = if width < px(560.) && !stacked_reader { MIN_DOCUMENT_NARROW } else { MIN_DOCUMENT };
         self.dock.min_document = min_document;
         let chat = chat_height(height, px(self.dock.prefs.height), min_document);
         let input_height = (height - min_document).max(INPUT);
@@ -655,7 +658,7 @@ mod tests {
         assert_eq!(chat_height(px(700.), px(2000.), MIN_DOCUMENT), px(700.) - GRIP - MIN_DOCUMENT);
         for h in 0..900 {
             let height = px(h as f32);
-            let lower = chat_height(height, px(244.), MIN_DOCUMENT);
+            let lower = chat_height(height, px(Preferences::default().height), MIN_DOCUMENT);
             assert!(lower >= px(0.) && lower <= height);
             if height >= INPUT + GRIP {
                 assert!(lower >= INPUT);

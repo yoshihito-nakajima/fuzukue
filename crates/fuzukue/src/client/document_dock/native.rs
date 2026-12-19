@@ -6,7 +6,7 @@ use crate::{
     transcript::{Line, Role, Transcript},
 };
 use fuzukue_i18n::Locale;
-use fuzukue_server_protocol::{Document, DocumentLocator, EditorTab, EditorTabTarget};
+use fuzukue_server_protocol::{Document, DocumentLocator, EditorTab, EditorTabTarget, Event, EventBody};
 use gpui_kit::size;
 
 const THREAD: &str = "garden";
@@ -43,16 +43,18 @@ fn fixture(profile: &Path, scene: &str, locale: Locale, window: &mut Window, cx:
         )
     };
     let mut transcript = Transcript::default();
-    for (role, text) in [(Role::User, question), (Role::Reply, answer)] {
-        transcript.lines.push(Line {
-            cursor: transcript.lines.len() as u64 + 1,
-            role,
-            text: text.into(),
-            result_id: None,
-            attachments: Vec::new(),
-        });
-    }
-    client.scroll.reset(transcript.lines.len());
+    transcript.lines.push(Line {
+        cursor: 1,
+        role: Role::User,
+        text: question.into(),
+        result_id: None,
+        attachments: Vec::new(),
+    });
+    transcript.apply(Event {
+        cursor: 2,
+        body: EventBody::ReplyDelta { text: answer.into(), document_edit: None },
+    });
+    client.reset_history_scroll(transcript.lines.len());
     client.transcript = Some(transcript);
     client.drafts[THREAD].input.update(cx, |input, cx| input.set_value(draft, window, cx));
     let name = match scene {
@@ -142,12 +144,17 @@ pub(crate) fn capture(png: PathBuf, scene: String) -> anyhow::Result<()> {
                 return Ok(Frame::Wait);
             }
             if client.dock.full_width && !client.dock.input_only {
-                let history = client.scroll.viewport_bounds().size;
+                let viewport = client.scroll.viewport_bounds();
+                let history = viewport.size;
+                let reply = client.scroll.bounds_for_item(1).context("Missing reply")?;
                 ensure!(
-                    history.width > px(if narrow { 380. } else { 620. }) && history.height > px(0.),
-                    "Invalid history bounds {history:?}"
+                    history.width > px(if narrow { 380. } else { 620. })
+                        && reply.size.height > px(0.)
+                        && reply.top() >= viewport.top()
+                        && reply.bottom() <= viewport.bottom(),
+                    "Reply {reply:?} clipped in {viewport:?}"
                 );
-                println!("History {history:?}, workspace height {:?}", client.dock.height);
+                println!("History {history:?}, reply {reply:?}, workspace height {:?}", client.dock.height);
             }
             Ok(Frame::Here)
         },
@@ -189,6 +196,102 @@ mod interaction {
         let mut ui = VisualTestContext::from_window(handle, &app);
         settle(&mut ui);
         Ok((app, view, ui))
+    }
+
+    #[test]
+    fn pdf_reply_fits_above_composer_across_layouts() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (app, view, mut ui) = open("pdf", dir.path())?;
+        let scroll = app.read(|cx| view.read(cx).scroll.clone());
+        let check = |ui: &mut VisualTestContext, height: f32| {
+            let history = scroll.viewport_bounds();
+            let reply = ui.debug_bounds("reply-body-1").expect("missing reply");
+            let composer = ui.debug_bounds("chat-composer").unwrap();
+            assert!(
+                reply.size.height > px(0.) && reply.size.width > px(0.) && history.intersect(&reply) == reply,
+                "{reply:?} in {history:?}"
+            );
+            assert!(
+                history.bottom() <= composer.top() && composer.bottom() <= px(height),
+                "{history:?} {composer:?}"
+            );
+        };
+        click(&mut ui, "document-dock-below");
+        check(&mut ui, 780.);
+        // Existing profiles can still have the old 244 px preference.
+        view.update(&mut ui, |client, cx| {
+            client.dock.prefs.height = 244.;
+            cx.notify();
+        });
+        settle(&mut ui);
+        check(&mut ui, 780.);
+        click(&mut ui, "selection-add");
+        for (width, height) in [(420., 780.), (420., 720.), (1200., 780.)] {
+            ui.simulate_resize(size(px(width), px(height)));
+            settle(&mut ui);
+            check(&mut ui, height);
+            let work = ui.debug_bounds("document-dock-work").unwrap();
+            assert!(work.size.height >= MIN_DOCUMENT && work.bottom() < scroll.viewport_bounds().top());
+            let remove = ui.debug_bounds("selection-remove").unwrap();
+            assert!(remove.right() <= px(width) && remove.bottom() <= px(height));
+        }
+        click(&mut ui, "document-dock-side");
+        check(&mut ui, 780.);
+        Ok(())
+    }
+
+    #[test]
+    fn pdf_long_reply_follows_the_end_until_the_reader_scrolls_up() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (app, view, mut ui) = open("pdf", dir.path())?;
+        click(&mut ui, "document-dock-below");
+        let scroll = app.read(|cx| view.read(cx).scroll.clone());
+        let append = |ui: &mut VisualTestContext, cursor, text| {
+            view.update(ui, |client, cx| {
+                client.apply_transcript_event(Event {
+                    cursor,
+                    body: EventBody::ReplyDelta { text, document_edit: None },
+                });
+                cx.notify();
+            });
+            settle(ui);
+        };
+        let wheel = |ui: &mut VisualTestContext, delta| {
+            ui.simulate_event(gpui_kit::ScrollEvent {
+                position: scroll.viewport_bounds().center(),
+                delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(delta))),
+                ..Default::default()
+            });
+            settle(ui);
+        };
+        let check_end = |ui: &mut VisualTestContext| {
+            let history = scroll.viewport_bounds();
+            let reply = ui.debug_bounds("reply-body-1").unwrap();
+            assert!(scroll.is_following_tail() && reply.top() < history.top());
+            assert!(
+                reply.bottom() <= history.bottom() && reply.bottom() > history.top() + px(24.),
+                "{reply:?} in {history:?}"
+            );
+            assert!(history.bottom() <= ui.debug_bounds("chat-composer").unwrap().top());
+        };
+        append(&mut ui, 3, "\n\n霧が晴れたあとの庭園の記録。".repeat(30));
+        check_end(&mut ui);
+        ui.simulate_resize(size(px(420.), px(780.)));
+        settle(&mut ui);
+        check_end(&mut ui);
+
+        wheel(&mut ui, 160.);
+        let reading = scroll.logical_scroll_top();
+        assert!(!scroll.is_following_tail());
+        assert!(ui.debug_bounds("reply-body-1").unwrap().bottom() > scroll.viewport_bounds().bottom());
+        ui.simulate_resize(size(px(420.), px(720.)));
+        settle(&mut ui);
+        assert_eq!(scroll.logical_scroll_top(), reading);
+        append(&mut ui, 4, "\n\n観察記録の末尾。".into());
+        assert_eq!(scroll.logical_scroll_top(), reading);
+        wheel(&mut ui, -10000.);
+        check_end(&mut ui);
+        Ok(())
     }
 
     #[test]

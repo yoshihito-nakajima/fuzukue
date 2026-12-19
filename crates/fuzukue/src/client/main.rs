@@ -966,6 +966,11 @@ impl Client {
         }));
     }
 
+    fn reset_history_scroll(&self, rows: usize) {
+        self.scroll.reset_with_uniform_height(rows, px(72.));
+        self.scroll.set_follow_mode(FollowMode::Tail);
+    }
+
     fn display_snapshot(
         &mut self, opening: &EditorTab, thread: &Thread, context: &[Event],
         window: &mut Window, cx: &mut Context<Self>,
@@ -984,8 +989,7 @@ impl Client {
         self.remember_chat_position();
         self.transcript = Some(Transcript::from_history_with_context(thread, context, self.locale));
         self.open_queued_documents(window, cx);
-        self.scroll.reset_with_uniform_height(self.transcript.as_ref().unwrap().lines.len(), px(72.));
-        self.scroll.set_follow_mode(FollowMode::Tail);
+        self.reset_history_scroll(self.transcript.as_ref().unwrap().lines.len());
         if self.research.jump.is_some() {
             // A specific question takes precedence over the last reading position.
             if let Some(draft) = self.drafts.get_mut(&thread.id) {
@@ -1457,15 +1461,21 @@ impl Client {
             Role::Reply => {
                 let copy_code = self.locale.text("chat-copy-code");
                 let reply = chat_reply::render(index, &text, copy_code, cx);
+                let proposal = transcript.document_edits.get(&index);
+                // In a shallow dock a separate copy row can fill the entire
+                // viewport at the tail. Keep the hit target beside the last line.
+                let inline_copy = self.dock.full_width && proposal.is_none();
                 div()
                     .w_full()
                     .min_w_0()
+                    .when(inline_copy, |row| row.flex().items_end().gap_2())
                     .child(div().id(format!("conversation-reply-{index}"))
-                        .w_full().min_w_0().child(reply))
-                    .children(self.transcript.as_ref()
-                        .and_then(|transcript| transcript.document_edits.get(&index))
-                        .map(|reference| self.proposal_controls(index, reference, cx)))
+                        .debug_selector(|| format!("reply-body-{index}"))
+                        .when_else(inline_copy, |body| body.flex_1(), |body| body.w_full())
+                        .min_w_0().child(reply))
+                    .children(proposal.map(|reference| self.proposal_controls(index, reference, cx)))
                     .child(h_flex().gap_2()
+                        .when(inline_copy, |actions| actions.flex_none())
                         .child(touch_button(format!("copy-reply-{index}"))
                             .icon(gpui_kit::component::Icon::default().data(include_bytes!("../../assets/icons/copy.svg")))
                             .tooltip(self.locale.text("chat-copy-message"))
@@ -1557,7 +1567,10 @@ impl Client {
         };
         div().id(format!("conversation-row-{index}")).w_full().min_w_0()
             .child(v_flex().w_full().min_w_0().when(!self.dock.full_width, |column| column.max_w(px(CHAT_COLUMN_WIDTH))).mx_auto().px(self.chat_column_padding(window))
-                .pb_5().child(row))
+                .when_else(self.dock.full_width,
+                    |column| column.when(index > 0, |column| column.pt_2()),
+                    |column| column.pb_5())
+                .child(row))
             .into_any_element()
     }
 
