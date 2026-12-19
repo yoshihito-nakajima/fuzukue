@@ -2,6 +2,34 @@
 
 Use this guide when the user asks for a short deck and a detailed lesson that answers the same questions. Keep two editable UTF-8 v1 `.slides.json` masters and the source `.study.md` together in the authorized workspace. Use synthetic material in shared examples and tests. The commands here use the existing `reading-companion` executable. Check it is available with `reading-companion slides --help`. Use paths in existing directories and fresh output filenames.
 
+## Compose several layouts from one source
+
+Use this workflow when the layout may change. Keep four separate inputs under the authorized root. The content JSON owns stable slide and field IDs, notes, figure identities, panel crops, annotations and evidence locators. A fenced Study v1 owns the source passages, translations, commentary and rights. A view JSON chooses the ordered slide IDs for a presentation, lesson or appendix. A layout JSON maps roles to geometry and style. Keep subject-specific labels and the sequence of questions in the content. Never fetch source URLs or substitute a real experiment for a placeholder.
+
+Try the fictional template from a repository checkout with the updated CLI on PATH.
+
+```sh
+examples=crates/fuzukue-reading/examples
+h="$examples/harness"
+out=$(mktemp -d ./harness.XXXXXX)
+for layout in figure-left stacked; do
+  reading-companion slides compose "$h/atlas.json" --study "$h/atlas.study.md" \
+    --view "$h/presentation.json" --layout "$h/$layout.json" \
+    --images "$examples/beamer-columns" --out "$out/$layout.slides.json"
+  reading-companion slides check "$h/atlas.json" --study "$h/atlas.study.md" \
+    --view "$h/presentation.json" --layout "$h/$layout.json" \
+    --images "$examples/beamer-columns" --base "$out/$layout.slides.json"
+  for ext in pdf pptx; do
+    reading-companion slides export "$out/$layout.slides.json" --out "$out/$layout.$ext"
+  done
+done
+```
+
+- Replace `presentation.json` with `study.json` or `appendix.json` and choose fresh output names. Keep the same IDs. To add a layout, copy a layout v1, give it a new ID and change `slots.ROLE.rect` (top-left x, y, width, height in 960 × 540 points), `style`, `background` and `annotations`. Pass that path to `--layout` without changing the manuscript. Use `check` without a base for a dry run. Resolve missing roles, overflow and collisions at the reported IDs.
+- Leave an unknown field blank with `state: unknown`. Record observations as `observed`, predictions or interpretations as `inferred`. Both need `refs` with a Study section and, when applicable, figure and panel IDs. Use separate fields with `read` set to `original`, `translation` or `commentary` for approved Study text. Never copy restricted excerpts into authored text. Keep private Study notes out of presenter notes.
+- Review source rights and image-specific permission before adding a figure. Verify `study_sha256` and each figure's `sha256` against reviewed bytes. Stop on a stale pin and recheck affected claims and permissions. Never refresh hashes automatically. Use one full image, named panels with left/top/right/bottom crop fractions and marks with normalized x/y/width/height in the **original** image. Select marks explicitly for each visual. Review the actual exported crop and placement.
+- Keep the generated baseline unchanged. For a refresh, add `--base ORIGINAL.slides.json --edited WORKING.slides.json` to the new compose command and use a fresh destination. Also generate the pristine new baseline without those flags for future refreshes. Reconcile structural edits and conflicting changes in the sources. PPTX edits do not round-trip. Inspect PDF pages and PowerPoint objects, notes, media and attributions before sharing. The Japanese walkthrough in `docs/slide-harness-layouts.md` includes a third layout and an edit example.
+
 ## Plan the pair
 
 1. List the requested items in order and assign stable IDs such as `q01` and `q02`. Record the question, short answer, evidence section IDs, limits and the next check. For each open question name the exact missing source or comparison and what it would establish.

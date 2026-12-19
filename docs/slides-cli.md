@@ -1,5 +1,7 @@
 # reading-companion でスライドを編集する
 
+同じ原稿から発表・学習・付録を選び、図と注釈を保って配置を替えるには [Slide Harness の組み替え手順](slide-harness-layouts.md) を参照。`slides compose` で編集用 v1 を生成し、`slides check` で根拠とレイアウトを照合できる。
+
 個人用の正本は UTF-8 の [`*.slides.json` v1](slide-format.md)。元の TeX や study も手元に残す。出力先には既存のディレクトリ内の新しい名前を指定する。上書きはしない。
 
 ```sh

@@ -58,6 +58,7 @@ impl Editor {
     pub fn change(&mut self, edit: impl FnOnce(&mut Deck) -> Result<()>) -> Result<()> {
         let mut next = self.deck.clone();
         edit(&mut next)?;
+        harness::follow_figures(&self.deck, &mut next)?;
         checked_json(&next, Some(&self.deck))?;
         if next != self.deck {
             self.future.clear();

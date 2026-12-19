@@ -212,7 +212,7 @@ fn authorize(section: &Section, permitted: bool, rights: &str) -> Result<()> {
 
 // Reject obvious local references in captions, locators and free text as well
 // as removing the structured paths. HTTP(S) citations and ratios remain text.
-fn check_text(value: &Value) -> Result<()> {
+pub(crate) fn check_text(value: &Value) -> Result<()> {
     static PATH: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r#"(?i)\bfile:[\\/]|(?:^|[\s"'(（=,、\[{])(?:[a-z]:[\\/]|\\\\|(?:~|\.{1,2})[\\/]"#,

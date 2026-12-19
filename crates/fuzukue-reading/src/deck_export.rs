@@ -353,6 +353,22 @@ pub(crate) fn normalize_text(text: &str) -> String {
         .replace('\t', "    ")
 }
 
+/// Check the two actual line breakers before placing editable plain text.
+pub(crate) fn check_fit(item: &crate::deck::Item) -> Result<()> {
+    let size = (item.font_size * 100.).round() / 100.;
+    let width = item.w / size;
+    for measure in [advance as fn(char) -> f64, pdf::advance] {
+        let lines = wrap(&item.text, width, MAX_LINES, measure)?;
+        ensure!(
+            lines.len() as f64 * size * 1.2 <= item.h + 1e-6
+                && item.text.chars().all(|c| c.is_control() || measure(c) <= width),
+            "text overflow ({} lines at {size} pt in {} × {} pt); enlarge the slot or shorten the text",
+            lines.len(), item.w, item.h
+        );
+    }
+    Ok(())
+}
+
 // Both writers use the same explicit breaks and allow overflow at the bottom.
 fn wrap(text: &str, width: f64, remaining: usize, advance: fn(char) -> f64) -> Result<Vec<String>> {
     if text.is_empty() {
