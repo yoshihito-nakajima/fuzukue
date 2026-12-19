@@ -34,6 +34,7 @@ fn normalized(cell: &str) -> String {
         r"\neg" | r"\lnot" => "¬",
         r"\land" | r"\wedge" => "∧",
         r"\lor" | r"\vee" => "∨",
+        r"\oplus" => "⊕",
         r"\to" | r"\rightarrow" => "→",
         r"\leftrightarrow" => "↔",
         r"\left" | r"\right" => "",
@@ -81,7 +82,7 @@ impl Expr {
         }
         fn expr(it: &mut Tokens<'_>, inputs: &[String], depth: usize) -> Result<Expr> {
             let left = term(it, inputs, depth)?;
-            if let Some(op) = it.next_if(|c| "∧∨→↔".contains(*c)) {
+            if let Some(op) = it.next_if(|c| "∧∨⊕→↔".contains(*c)) {
                 Ok(Expr::Binary(
                     op,
                     Box::new(left),
@@ -109,6 +110,7 @@ impl Expr {
                 match op {
                     '∧' => a && b,
                     '∨' => a || b,
+                    '⊕' => a != b,
                     '→' => !a || b,
                     '↔' => a == b,
                     _ => unreachable!(),
@@ -131,7 +133,16 @@ fn verify(
         .next()
         .context("missing header")?
         .split('&')
-        .map(normalized)
+        .map(|cell| {
+            let value = normalized(cell);
+            // An unknown command must not collapse distinct alias keys such as
+            // x\in C and x\notin C into the same placeholder.
+            if value.contains('?') {
+                cell.trim().to_owned()
+            } else {
+                value
+            }
+        })
         .collect();
     ensure!(
         (1..=10).contains(&n) && n < head.len() && head.len() == columns.replace('|', "").len(),
