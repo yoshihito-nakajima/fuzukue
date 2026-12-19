@@ -105,6 +105,18 @@ fn validate_scope(server: &Server, scope: &str) -> Result<()> {
     Ok(())
 }
 
+// Exercise the same authenticated JSON-RPC handler in offline tests whose
+// sandbox does not permit binding a loopback socket.
+#[cfg(test)]
+pub(crate) async fn test_request(server: &Arc<Server>, thread: &str, method: &str, params: Value) -> Result<Value> {
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {}", server.memory_mcp.bearer).parse()?);
+    let input = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+    let response = handle(State(server.clone()), Path(thread.into()), headers, Json(input)).await;
+    ensure!(response.status() == StatusCode::OK, "MCP request failed");
+    Ok(serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1024 * 1024).await?)?)
+}
+
 async fn handle(
     State(server): State<Arc<Server>>,
     Path(thread): Path<String>,

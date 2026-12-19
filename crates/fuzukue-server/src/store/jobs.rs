@@ -1185,8 +1185,8 @@ impl Store {
                     "SELECT EXISTS(SELECT 1 FROM worker_prompts WHERE job_id=?1 AND NOT closed)",
                     [&job.id], |row| row.get(0),
                 )?;
-                may_close_todos &= !unresolved && reported_outcome.is_some();
-                if !may_close_todos || status != "completed" {
+                may_close_todos &= status == "completed" && !unresolved && reported_outcome.is_some();
+                if !may_close_todos {
                     let reason = if unresolved {
                         "未回答の確認がある".into()
                     } else if remote.as_ref().is_some_and(|value| value["timed_directory"].is_object())
@@ -2916,11 +2916,16 @@ fn worker_and_event_turn_use_current_permission_selection() -> Result<()> {
 
 pub(super) fn delegate_tx(tx: &Transaction<'_>, thread: &str, workspace: &str, spec: &Value, limit: u32, start: bool, model: Option<String>) -> Result<(String, bool)> {
     let origin = live_origin(tx, thread)?;
-    delegate_at(tx, thread, origin, workspace, spec, limit, start, model)
+    let result = delegate_at(tx, thread, origin, workspace, spec, limit, start, model)?;
+    if result.1 && start && spec["after"].as_array().is_some_and(|ids| !ids.is_empty()) {
+        orchestration::refresh(tx, thread)?;
+    }
+    Ok(result)
 }
 
 // Only a persisted, single-use timed authorization may supply an earlier
-// origin. Ordinary callers always take the current live turn above.
+// origin. Ordinary callers always take the current live turn above. Callers
+// refresh dependency readiness after linking their entire batch.
 fn delegate_at(tx: &Transaction<'_>, thread: &str, origin: i64, workspace: &str, spec: &Value, limit: u32, start: bool, model: Option<String>) -> Result<(String, bool)> {
     let encoded_spec = serde_json::to_string(spec)?;
     if let Some((id, is_draft)) = tx.query_row(
@@ -2947,7 +2952,7 @@ fn delegate_at(tx: &Transaction<'_>, thread: &str, origin: i64, workspace: &str,
         params![thread, origin, workspace, encoded_spec], |row| row.get(0),
     )?;
     if start {
-        orchestration::enqueue(tx, thread, &id, spec)?;
+        orchestration::link(tx, thread, &id, spec)?;
     } else {
         tx.execute("INSERT INTO worker_job_drafts(job_id) VALUES (?1)", [&id])?;
     }

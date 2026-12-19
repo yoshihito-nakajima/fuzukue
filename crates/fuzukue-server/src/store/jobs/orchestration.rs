@@ -37,13 +37,21 @@ pub(super) fn validate(tx: &Transaction<'_>, thread: &str, spec: &Value) -> Resu
 }
 
 pub(super) fn enqueue(tx: &Transaction<'_>, thread: &str, id: &str, spec: &Value) -> Result<()> {
+    link(tx, thread, id, spec)?;
+    if spec["after"].as_array().is_some_and(|ids| !ids.is_empty()) {
+        refresh(tx, thread)?;
+    }
+    Ok(())
+}
+
+// Timed chains call refresh once, after all stages and their grants exist.
+pub(super) fn link(tx: &Transaction<'_>, thread: &str, id: &str, spec: &Value) -> Result<()> {
     todos::link_worker(tx, thread, id, spec)?;
     if spec["after"].as_array().is_some_and(|ids| !ids.is_empty()) {
         tx.execute(
             "UPDATE worker_jobs SET remote = json_object('dependency_state', 'waiting_dependency') WHERE id = ?1",
             [id],
         )?;
-        refresh(tx, thread)?;
     }
     Ok(())
 }

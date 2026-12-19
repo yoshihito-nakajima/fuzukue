@@ -43,7 +43,7 @@ fn directive(text: &str) -> bool {
     static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(進めて|進めろ|進めよう|任せる|取りかかれ|取り掛かれ|とりかかれ|取りかかって|着手して|",
-            r"始めて|開始して|やって|改善して|実装して|直して|作業して|やれ|使って|確保して|渡す)",
+            r"始めて|開始して|巻まで(?:順に)?再開して|やって|改善して|実装して|直して|作業して|やれ|使って|確保して|渡す)",
             r"(欲しい|ほしい|ください|ね)?[。.!！ ]*$|^(please )?(work on|spend|continue|fix|start|reserve) "
         ))
         .unwrap()
@@ -97,6 +97,83 @@ fn compact(text: &str) -> String {
     normalize(text).split_whitespace().collect()
 }
 
+// A fresh, explicitly bounded book request can name a pair of volumes
+// without listing every chapter. Only exact numbered titles participate.
+// Freeze all remaining chapters in reading order, never a truncated prefix.
+fn volume_route(tx: &Transaction<'_>, thread: &str, text: &str) -> Result<Value> {
+    static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(.+?)を[0-9０-９]+(?:分|時間)[、, ]*第([1-9][0-9]*)巻から",
+            r"(?:次の?巻|第([1-9][0-9]*)巻)まで(?:順に)?(?:進めて|再開して)(?:ね|ください)?[。！]?$"
+        ))
+        .unwrap()
+    });
+    static CHAPTER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^([1-9][0-9]*)巻の?第([1-9][0-9]*)章$").unwrap());
+    let Some(request) = REQUEST.captures(text.trim()) else {
+        return Ok(Value::Null);
+    };
+    let Some(first) = request[2].parse::<u32>().ok() else {
+        return Ok(Value::Null);
+    };
+    let Some(last) = first.checked_add(1) else {
+        return Ok(Value::Null);
+    };
+    if request
+        .get(3)
+        .is_some_and(|m| m.as_str().parse::<u32>().ok() != Some(last))
+    {
+        return Ok(Value::Null);
+    }
+    let prefix = format!("{}：第", request[1].trim());
+    let mut chapters = std::collections::BTreeMap::new();
+    let mut query = tx.prepare(
+        "SELECT id,text,state,waiting FROM thread_todos
+         WHERE thread_id=?1 AND substr(text,1,length(?2))=?2",
+    )?;
+    let mut rows = query.query(params![thread, prefix])?;
+    while let Some(row) = rows.next()? {
+        let title: String = row.get(1)?;
+        let Some(chapter) = CHAPTER.captures(&title[prefix.len()..]) else {
+            continue;
+        };
+        let Ok(volume) = chapter[1].parse::<u32>() else {
+            continue;
+        };
+        if volume != first && volume != last {
+            continue;
+        }
+        let Ok(number) = chapter[2].parse::<usize>() else {
+            return Ok(Value::Null);
+        };
+        let id: i64 = row.get(0)?;
+        let done = row.get::<_, String>(2)? == "done";
+        if row.get::<_, bool>(3)?
+            || chapters.insert((volume, number), (id, done)).is_some()
+            || chapters.len() > continuation::MAX_STAGES
+        {
+            return Ok(Value::Null);
+        }
+    }
+    let mut ids = Vec::new();
+    for volume in [first, last] {
+        let mut expected = 1;
+        for (&(_, number), &(id, done)) in chapters.range((volume, 1)..=(volume, usize::MAX)) {
+            if number != expected {
+                return Ok(Value::Null);
+            }
+            expected += 1;
+            if !done {
+                ids.push((id, false));
+            }
+        }
+        if expected == 1 {
+            return Ok(Value::Null);
+        }
+    }
+    targets(tx, thread, &ids)
+}
+
 // Match project labels against existing tasks. Unqualified continuation
 // stays within the last successful timed scope or a single clear task.
 fn candidates(tx: &Transaction<'_>, thread: &str, topic: &str) -> Result<Value> {
@@ -109,7 +186,7 @@ fn candidates(tx: &Transaction<'_>, thread: &str, topic: &str) -> Result<Value> 
         let prior = tx
             .prepare(
                 "SELECT todo_id FROM timed_stages WHERE thread_id=?1 AND origin=(
-                SELECT max(origin) FROM timed_work WHERE thread_id=?1 AND released=1)",
+                SELECT max(origin) FROM timed_work WHERE thread_id=?1 AND released=1 AND stopped IS NULL)",
             )?
             .query_map([thread], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -129,7 +206,10 @@ fn candidates(tx: &Transaction<'_>, thread: &str, topic: &str) -> Result<Value> 
         }
     } else {
         for (id, title, spec) in &open {
-            if topic == format!("#{id}") || compact(title).starts_with(topic) || compact(spec).starts_with(topic) {
+            if topic == format!("#{id}")
+                || compact(title).starts_with(topic)
+                || compact(spec).starts_with(topic)
+            {
                 ids.push((*id, false));
             }
         }
@@ -145,12 +225,25 @@ pub(crate) fn capture_budget(tx: &Transaction<'_>, thread: &str, cursor: i64, te
         if store::permission_mode(tx, thread)? == PermissionMode::Plan {
             return Ok(());
         }
-        let scope = candidates(tx, thread, &topic)?;
+        let ordered = ["巻まで", "次の巻", "次巻", "巻から"]
+            .iter()
+            .any(|phrase| text.contains(phrase));
+        let scope = if ordered {
+            volume_route(tx, thread, text)?
+        } else {
+            candidates(tx, thread, &topic)?
+        };
         if scope.as_array().is_some_and(|items| !items.is_empty()) {
             tx.execute(
                 "INSERT INTO timed_authorizations(thread_id,origin,minutes,targets,state,eligible_cursor)
-                 VALUES(?1,?2,?3,?4,'offered',?2)",
-                params![thread, cursor, minutes, scope.to_string()],
+                 VALUES(?1,?2,?3,?4,?5,?2)",
+                params![
+                    thread,
+                    cursor,
+                    minutes,
+                    scope.to_string(),
+                    if ordered { "ordered" } else { "offered" }
+                ],
             )?;
         }
     } else if !timed_message(text) && !ambiguous(&normalize(text)) {
@@ -192,7 +285,10 @@ pub(crate) struct Allocation {
     origin: i64,
     authorization_origin: Option<i64>,
     minutes: i64,
+    #[serde(default)]
     stages: Vec<Stage>,
+    #[serde(default)]
+    use_authorized_route: bool,
     pub(crate) workspace: Option<String>,
     working_directory: Option<String>,
     test: Option<DirectoryTest>,
@@ -217,7 +313,8 @@ pub(super) fn direct(conn: &Connection, thread: &str, cursor: i64) -> Result<(St
         .optional()?
         .context("直接の依頼または有効な許可が必要")?;
     ensure!(
-        crate::service::valid_request_id(&id) && store::permission_mode(conn, thread)? != PermissionMode::Plan,
+        crate::service::valid_request_id(&id)
+            && store::permission_mode(conn, thread)? != PermissionMode::Plan,
         "このターンでは時間指定作業を開始できない"
     );
     Ok((text, started))
@@ -257,8 +354,8 @@ impl Store {
         self.read(|conn| {
             let row = conn
                 .query_row(
-                    "SELECT origin,minutes,targets,plan FROM timed_authorizations
-                 WHERE thread_id=?1 AND eligible_cursor=?2 AND state IN ('offered','reserved')",
+                    "SELECT origin,minutes,targets,plan,state='ordered' FROM timed_authorizations
+                 WHERE thread_id=?1 AND eligible_cursor=?2 AND state IN ('offered','ordered','reserved')",
                     params![turn.thread_id, turn.cursor],
                     |r| {
                         Ok((
@@ -266,17 +363,21 @@ impl Store {
                             r.get::<_, i64>(1)?,
                             r.get::<_, String>(2)?,
                             r.get::<_, Option<String>>(3)?,
+                            r.get::<_, bool>(4)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((origin, minutes, items, plan)) = row else {
+            let Some((origin, minutes, items, plan, ordered)) = row else {
                 return Ok(None);
             };
             let items: Value = serde_json::from_str(&items)?;
             let mut context = json!({"origin":turn.cursor, "authorization_origin":origin,"max_minutes":minutes,
                 "stages":items.as_array().context(USAGE)?.iter()
                     .map(|i| json!({"todo_id":i["id"], "partial":i["partial"]})).collect::<Vec<_>>()});
+            if ordered {
+                context["use_authorized_route"] = true.into();
+            }
             if let Some(plan) = plan {
                 let saved: Value = serde_json::from_str(&plan)?;
                 context["workspace"] = saved["workspace"].clone();
@@ -296,17 +397,18 @@ impl Store {
         reserve: bool,
     ) -> Result<Value> {
         self.write(|tx| {
+            let now = now.max(crate::jobs::overview::now_ms());
             let cursor = request.origin;
             let origin = request.authorization_origin.unwrap_or(cursor);
             ensure!(live_origin(tx, thread)? == cursor, "依頼のターンが終了した");
             let (_, started) = direct(tx, thread, cursor)?;
             let (original, _) = direct(tx, thread, origin)?;
-            let (minutes, items, saved): (i64, String, Option<String>) = tx
+            let (minutes, items, saved, ordered): (i64, String, Option<String>, bool) = tx
                 .query_row(
-                    "SELECT minutes,targets,plan FROM timed_authorizations WHERE thread_id=?1 AND origin=?2
-                 AND eligible_cursor=?3 AND ((state='offered' AND origin=?3) OR state='reserved')",
+                    "SELECT minutes,targets,plan,state='ordered' FROM timed_authorizations WHERE thread_id=?1 AND origin=?2
+                 AND eligible_cursor=?3 AND ((state IN ('offered','ordered') AND origin=?3) OR state='reserved')",
                     params![thread, origin, cursor],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?
                 .context("この依頼に使用できる時間指定の許可がない")?;
@@ -320,7 +422,16 @@ impl Store {
                 started <= now && now < started.saturating_add(duration),
                 "開始できる時間を過ぎた"
             );
-            let scope = selected(tx, thread, &request.stages, &serde_json::from_str(&items)?)?;
+            let allowed: Value = serde_json::from_str(&items)?;
+            ensure!(ordered == request.use_authorized_route, "今回許可された経路を使う");
+            let scope = if ordered {
+                ensure!(!reserve && request.after_job_id.is_none() && request.stages.is_empty()
+                    && origin == cursor && allowed.is_array() && volume_route(tx, thread, &original)? == allowed,
+                    "許可された章の順序・仕様を変更できない");
+                allowed
+            } else {
+                selected(tx, thread, &request.stages, &allowed)?
+            };
             let directory = match (request.working_directory, request.test) {
                 (Some(working_directory), Some(test)) => {
                     let grant = DirectoryGrant {
@@ -394,6 +505,10 @@ impl Store {
             )?;
             if reserve {
                 return Ok(json!({"reserved":true,"authorization_origin":origin,"max_minutes":request.minutes}));
+            }
+            if state == "used" {
+                ensure!(crate::jobs::overview::now_ms() < started.saturating_add(duration),
+                    "開始できる時間を過ぎた");
             }
             snapshot(tx, thread, now)?.context("時間指定の登録に失敗")
         })
