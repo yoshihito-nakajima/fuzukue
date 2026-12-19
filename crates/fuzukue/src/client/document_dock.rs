@@ -451,10 +451,9 @@ impl Client {
 impl Client {
     pub(super) fn render_workspace(
         &mut self,
-        sidebar: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (AnyElement, bool, Option<AnyElement>) {
+    ) -> (AnyElement, bool, Option<(Pixels, AnyElement)>) {
         let surface = self
             .displayed_document(cx)
             .filter(|_| self.selected_opening.is_some() && self.selected_opening != self.closing_tab);
@@ -465,11 +464,10 @@ impl Client {
         if opted_in && surface.as_ref().is_some_and(|s| s.pane == Some(Pane::Right)) {
             self.dock.prefer_right = true;
         }
-        let right = if promoted { None } else { self.right_area_content(sidebar, window, cx) };
+        let right = if promoted { None } else { self.right_area_content(window, cx) };
         let frame = gpui_kit::component::window_paddings(window);
         let panel = right.as_ref().map_or(px(0.), |(width, _)| *width);
-        let right = right.map(|(_, panel)| panel);
-        let inset = sidebar + frame.left + frame.right + panel;
+        let inset = self.sidebar.inset(window) + frame.left + frame.right + panel;
         let width = window.viewport_size().width - inset;
         let layout = if opted_in { self.dock.prefs.effective(width, right.is_some()) } else { Layout::Original };
         self.dock.chat_visible = matches!(layout, Layout::Side | Layout::Below);
@@ -547,7 +545,7 @@ impl Client {
             Layout::Only => v_flex().size_full().child(document).into_any_element(),
             Layout::Side => h_flex()
                 .size_full()
-                .child(div().flex_1().min_w_0().h_full().child(self.conversation(window, cx)))
+                .child(div().flex_1().min_w_0().h_full().child(self.conversation(width - side, window, cx)))
                 .child(
                     v_flex()
                         .relative()
@@ -588,7 +586,7 @@ impl Client {
                                 area.max_h(input_height).border_t_1().border_color(cx.theme().border)
                             })
                             .overflow_y_scroll()
-                            .child(self.conversation(window, cx)),
+                            .child(self.conversation(width, window, cx)),
                     )
                     .into_any_element()
             }

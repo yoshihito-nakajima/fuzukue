@@ -293,6 +293,23 @@ impl Client {
         }
     }
 
+    // Switching from Saved folders reuses an open tab, including its preview
+    // and scroll position. Explicit new-tab actions still always open a tab.
+    pub(super) fn switch_folder(
+        &mut self, root: DocumentRoot, path: String, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let existing = self.files_panes.main().into_iter().chain(&self.files_panes.tabs).find(|tab| {
+            tab.read(cx).history.current.as_ref().is_some_and(|folder|
+                folder.root.toryo_id == root.toryo_id && folder.root.root_id == root.root_id
+                    && folder.path == path)
+        });
+        if let Some(tab) = existing {
+            self.activate_files(tab.entity_id(), window, cx);
+        } else {
+            self.open_folder_overview(root, path, window, cx);
+        }
+    }
+
     pub(super) fn open_folder_overview(
         &mut self,
         root: DocumentRoot,
@@ -382,6 +399,7 @@ impl Client {
         self.reading_active = false;
         self.flush_desk_position(cx);
         self.activating = None;
+        self.sidebar.dismiss_overlay(window);
         self.leave_research(window, cx);
         self.files_panes.active = Some(id);
         self.work_history.visit(crate::navigation::Place::Files(id));
@@ -580,6 +598,10 @@ impl FilesTab {
         let focus = self.slide_view.as_ref().and_then(|v| v.read(cx).tab_focus(cx))
             .unwrap_or_else(|| self.focus.clone());
         focus.focus(window, cx);
+    }
+
+    pub(super) fn folder_location(&self) -> Option<(&DocumentRoot, &str)> {
+        self.history.current.as_ref().map(|f| (&f.root, f.path.as_str()))
     }
 
     pub(super) fn sidebar_title(&self) -> String {

@@ -1,5 +1,6 @@
 use std::{cell::Cell, rc::Rc};
 
+use crate::desk_ui;
 use crate::sizes::{TOUCH_TARGET, touch_button};
 
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -16,9 +17,9 @@ use gpui_kit::{
     },
     canvas, div, fill,
     prelude::*,
-    px, Anchor, AnyElement, Context, CursorStyle, ElementId, Entity, Focusable as _, HitboxBehavior,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, StyleRefinement,
-    TouchDragEvent, TouchPhase, Window,
+    px, Anchor, AnyElement, Context, CursorStyle, Div, ElementId, Entity, Focusable as _, HitboxBehavior,
+    Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Stateful,
+    StyleRefinement, TouchDragEvent, TouchPhase, Window,
 };
 
 use super::{
@@ -27,7 +28,7 @@ use super::{
     unexpected, wire, Client,
 };
 
-const CHAT: &[u8] = include_bytes!("../../assets/icons/message-square.svg");
+use desk_ui::CHAT;
 const PAPER: &[u8] = include_bytes!("../../assets/icons/file-text.svg");
 const FILE: &[u8] = include_bytes!("../../assets/icons/file-pen-line.svg");
 const PIN: &[u8] = include_bytes!("../../assets/icons/pin.svg");
@@ -37,6 +38,8 @@ const MORE: &[u8] = include_bytes!("../../assets/icons/ellipsis.svg");
 const MIN_WIDTH: f32 = 180.;
 const MAX_WIDTH: f32 = 480.;
 const NARROW_WINDOW: Pixels = px(700.);
+const TAB_INSET: Pixels = px(6.);
+const TAB_ROW_GROUP: &str = "sidebar-tab-row";
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -111,6 +114,27 @@ impl Sidebar {
 
     pub(super) fn visible(&self) -> bool {
         !self.preferences.hidden && (!self.narrow || self.opened_on_narrow)
+    }
+
+    // With less room than a sidebar and a composer, a manually opened
+    // sidebar floats over the work. Keep the user's saved width unchanged.
+    pub(super) fn overlays_work(&self, window: &Window) -> bool {
+        self.visible() && window.viewport_size().width < px(MIN_WIDTH + 340.)
+    }
+
+    pub(super) fn inset(&self, window: &Window) -> Pixels {
+        if self.overlays_work(window) {
+            px(0.)
+        } else {
+            self.width(window)
+        }
+    }
+
+    pub(super) fn dismiss_overlay(&mut self, window: &Window) {
+        if self.overlays_work(window) {
+            self.opened_on_narrow = false;
+            self.drag = None;
+        }
     }
 
     pub(super) fn width(&self, window: &Window) -> Pixels {
@@ -281,6 +305,9 @@ impl Client {
 pub(super) struct Search {
     pub(super) visible: bool,
     pub(super) input: Entity<InputState>,
+    previous_focus: Option<gpui_kit::FocusHandle>,
+    selected: usize,
+    scroll: gpui_kit::ScrollHandle,
     pub(super) loading: bool,
     pub(super) documents: Vec<DocumentSummary>,
     memos: Vec<Memo>,
@@ -297,9 +324,12 @@ impl Search {
             &input,
             window,
             |client, input, event, window, cx| match event {
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    client.sidebar_search.reset_selection();
+                    cx.notify();
+                }
                 InputEvent::PressEnter { .. } if !composing(&input, window, cx) => {
-                    if let Some(result) = client.search_results(cx).into_iter().next() {
+                    if let Some(result) = client.search_results(cx).into_iter().nth(client.sidebar_search.selected) {
                         client.open_search_result(result.target, window, cx);
                     }
                 }
@@ -310,11 +340,19 @@ impl Search {
         Self {
             visible: false,
             input,
+            previous_focus: None,
+            selected: 0,
+            scroll: gpui_kit::ScrollHandle::new(),
             loading: false,
             documents: Vec::new(),
             memos: Vec::new(),
             error: None,
         }
+    }
+
+    fn reset_selection(&mut self) {
+        self.selected = 0;
+        self.scroll.set_offset(Point::default());
     }
 }
 
@@ -356,43 +394,63 @@ fn icon_button(
         .accessibility_label(name.to_owned())
 }
 
-fn tab_menu_item(id: &'static str, label: &'static str, name: &str) -> Button {
-    touch_button(id)
-        .ghost()
-        .h(crate::sizes::CONTROL_HEIGHT)
-        .w_full()
-        .justify_start()
-        .label(label)
-        .accessibility_label(name.to_owned())
-}
-
+// Reserve the icon and the touch targets. Only the title may shrink. A dot
+// beside the icon stays visible even if the entire title is ellipsized.
 fn tab_content(
-    index: impl std::fmt::Display, label: String, detail: Option<String>,
-    data: &'static [u8], foreground: gpui_kit::Hsla,
+    index: impl std::fmt::Display,
+    label: String,
+    data: &'static [u8],
+    foreground: Hsla,
+    marked: bool,
 ) -> impl IntoElement {
     h_flex()
         .id(format!("tab-content-{index}"))
         .w_full()
         .min_w_0()
-        .gap_2()
+        .gap(px(6.))
+        .text_left()
         .child(
-            div().id(format!("tab-icon-{index}"))
+            div()
+                .id(format!("tab-icon-{index}"))
+                .relative()
                 .flex_none()
-                .child(icon(data)
-                    .with_size(crate::sizes::ICON_SIZE)
-                    .text_color(foreground.opacity(0.7))),
+                .text_color(foreground.opacity(0.8))
+                .child(icon(data).with_size(crate::sizes::ICON_SIZE))
+                .when(marked, |icon| {
+                    icon.child(
+                        div()
+                            .id(format!("tab-mark-{index}"))
+                            .absolute()
+                            .top(-px(3.))
+                            .right(-px(3.))
+                            .size(crate::sizes::STATUS_DOT_SIZE)
+                            .rounded_full()
+                            .bg(foreground),
+                    )
+                }),
         )
         .child(
-            v_flex()
+            div()
+                .id(format!("tab-title-{index}"))
                 .flex_1()
                 .min_w_0()
+                .text_sm()
                 .line_height(px(19.))
-                .text_left()
-                .child(div().id(format!("tab-title-{index}")).truncate().child(label))
-                .when_some(detail, |col, hint| col.child(
-                    div().truncate().text_xs().text_color(foreground.opacity(0.8)).child(hint)
-                )),
+                .truncate()
+                .child(label),
         )
+}
+
+fn tab_hint(title: &str, kind: &str, mark: Option<&str>, detail: &str) -> String {
+    let mut parts = vec![title];
+    if title != kind {
+        parts.push(kind);
+    }
+    parts.extend(mark);
+    if !detail.is_empty() && !title.contains(detail) {
+        parts.push(detail);
+    }
+    parts.join(" · ")
 }
 
 fn sidebar_tab_button(id: impl Into<ElementId>, foreground: gpui_kit::Hsla, cx: &Context<Client>) -> Button {
@@ -404,8 +462,37 @@ fn sidebar_tab_button(id: impl Into<ElementId>, foreground: gpui_kit::Hsla, cx: 
             .hover(transparent)
             .active(transparent))
         .h(crate::sizes::ROW_HEIGHT)
+        .px(px(6.))
         .min_w_0()
         .flex_1()
+}
+
+fn sidebar_tab_row() -> Div {
+    h_flex()
+        .relative()
+        .group(TAB_ROW_GROUP)
+        .w_full()
+        .flex_none()
+        .gap(px(4.))
+        .pl(TAB_INSET)
+        // Keep the full divider grip clear of the controls.
+        .pr(TOUCH_TARGET / 2.)
+}
+
+fn sidebar_tab_background(selected: bool, foreground: Hsla, cx: &Context<Client>) -> Stateful<Div> {
+    // Inset the paint while keeping the row's hover and drop region full width.
+    div()
+        .id("tab-background")
+        .rounded(px(4.))
+        .when(selected, |background| desk_ui::selected(background, cx))
+        .when(!selected, |background| {
+            background.group_hover(TAB_ROW_GROUP, move |style| style.bg(foreground.opacity(0.06)))
+        })
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(TAB_INSET)
+        .right(TAB_INSET)
 }
 
 impl Client {
@@ -414,17 +501,28 @@ impl Client {
     }
 
     pub(super) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_marked_text(cx) {
+            return;
+        }
+        self.sidebar.dismiss_overlay(window);
         self.sidebar_search.visible = !self.sidebar_search.visible;
         cx.notify();
         if !self.sidebar_search.visible {
-            self.tab_focus.focus(window, cx);
+            let previous = self.sidebar_search.previous_focus.take();
+            previous.as_ref().unwrap_or(&self.tab_focus).focus(window, cx);
             return;
         }
+        self.sidebar_search.previous_focus = window.focused(cx);
+        self.sidebar_search.reset_selection();
         self.sidebar_search
             .input
             .read(cx)
             .focus_handle(cx)
             .focus(window, cx);
+        self.reload_search(window, cx);
+    }
+
+    fn reload_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.load_threads(None, window, cx);
         self.load_sidebar_items(cx);
     }
@@ -470,17 +568,17 @@ impl Client {
         let search = &self.sidebar_search;
         let query = search.input.read(cx).value().trim().to_lowercase();
         let matches = |value: &str| value.to_lowercase().contains(&query);
-        let threads = self
-            .threads
-            .iter()
-            .filter(|thread| matches(&thread.title))
-            .map(|thread| SearchResult {
+        let mut labels = self.desk_chats();
+        let threads = self.threads.iter().filter_map(|thread| {
+            let title = labels.remove(&thread.id)?;
+            matches(&title).then(|| SearchResult {
                 target: EditorTabTarget::Conversation {
                     thread_id: thread.id.clone(),
                 },
-                title: thread.title.clone(),
-                path: None,
-            });
+                title,
+                path: thread.active.then(|| self.locale.text("research-working").to_owned()),
+            })
+        });
         let documents = search
             .documents
             .iter()
@@ -507,111 +605,137 @@ impl Client {
         threads.chain(documents).chain(memos).collect()
     }
 
+    fn search_key(&mut self, event: &gpui_kit::KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.number_of_modifiers() != 0
+            || w.has_marked_text(cx) || self.main_menu_open || self.folder_picker.is_some()
+        {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => self.toggle_search(w, cx),
+            key @ ("up" | "down") if self.sidebar_search.input.read(cx).focus_handle(cx).is_focused(w) => {
+                let count = self.search_results(cx).len();
+                if count == 0 { return; }
+                let search = &mut self.sidebar_search;
+                search.selected = if key == "up" {
+                    (search.selected + count - 1) % count
+                } else {
+                    (search.selected + 1) % count
+                };
+                search.scroll.scroll_to_item(search.selected);
+                cx.notify();
+            }
+            _ => return,
+        }
+        w.prevent_default();
+        cx.stop_propagation();
+    }
+
     pub(super) fn search_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let search = &self.sidebar_search;
         if !search.visible {
             return None;
         }
-        let muted = cx.theme().muted_foreground;
-        let name = self.locale.text("fuzukue-client-search");
+        let locale = self.locale;
+        let name = locale.text("fuzukue-client-search");
         let results = self.search_results(cx);
         let anchor = super::title_bar::FolderAnchor::default();
         let record = anchor.clone();
-        let status = if let Some(error) = &search.error {
-            Some(error.as_str())
-        } else if search.loading || self.fetching {
-            Some(self.locale.text("fuzukue-client-search-loading"))
+        let failed = search.error.is_some() || self.list_error.is_some();
+        let busy = search.loading || self.fetching;
+        let status = if failed {
+            Some("desktop-search-failed")
+        } else if busy {
+            Some("fuzukue-client-search-loading")
         } else if results.is_empty() {
-            Some(self.locale.text("fuzukue-client-search-empty"))
+            Some("fuzukue-client-search-empty")
         } else {
             None
         };
-        Some(
-            v_flex()
-                .size_full()
-                .max_w(px(700.))
-                .mx_auto()
-                .gap_3()
-                .p_4()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&search.input).h(crate::sizes::CONTROL_HEIGHT).aria_label(name)),
-                        )
-                        .child(
-                            div().flex_none().on_prepaint(move |bounds, _, _| record.set(bounds))
-                                .child(touch_button("open-document")
-                                    .label(self.locale.text("fuzukue-client-open-file"))
-                                    .disabled(!self.tabs_available())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.pick_folder(FolderAction::OpenFile, anchor.get(), window, cx)
-                                    }))),
-                        ),
-                )
-                .children(
-                    status.map(|status| div().text_sm().text_color(muted).child(status.to_owned())),
-                )
-                .child(
-                    v_flex()
-                        .id("sidebar-search-results")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar().id("sidebar-search-results")
-                        .gap(crate::sizes::TARGET_GAP)
-                        .children(results.into_iter().map(|result| {
-                            let target = result.target;
-                            let id = match &target {
-                                EditorTabTarget::Conversation { thread_id } => {
-                                    format!("thread-{thread_id}")
-                                }
-                                EditorTabTarget::Document { document_id } => {
-                                    format!("document-{document_id}")
-                                }
-                                EditorTabTarget::Memo { memo_id } => {
-                                    format!("memo-result-{memo_id}")
-                                }
-                            };
-                            let label = result.path.as_ref().map_or_else(
-                                || result.title.clone(),
-                                |path| format!("{}, {path}", result.title),
-                            );
-                            touch_button(id)
-                                .ghost()
-                                .w_full()
-                                .flex_none()
-                                .icon(icon(icon_for(&target)))
-                                .accessibility_label(label.clone())
-                                .tooltip(label)
-                                .disabled(!self.tabs_available())
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .gap_2()
-                                        .child(div().truncate().child(result.title))
-                                        .children(result.path.map(|path| {
-                                            div().truncate().text_sm().text_color(muted).child(path)
-                                        })),
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_search_result(target.clone(), window, cx);
-                                }))
-                        })),
-                )
-                .into_any_element(),
-        )
+        Some(v_flex()
+            .size_full().max_w(px(700.)).mx_auto().gap_2().p_3()
+            .capture_key_down(cx.listener(Self::search_key))
+            .child(h_flex().w_full().flex_none().flex_wrap().justify_between()
+                .child(desk_ui::back("search-back", locale, cx)
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_search(w, cx))))
+                .child(div().flex_none().on_prepaint(move |bounds, _, _| record.set(bounds))
+                    .child(desk_ui::action("open-document", FILE, locale.text("fuzukue-client-open-file"), cx)
+                        .disabled(!self.tabs_available())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.pick_folder(FolderAction::OpenFile, anchor.get(), window, cx)
+                        })))))
+            .child(Input::new(&search.input).id("search-query")
+                .h(crate::sizes::CONTROL_HEIGHT).aria_label(name))
+            .when_some(status, |panel, key| panel.child(
+                desk_ui::group(cx).flex_none().p_2()
+                    .child(desk_ui::status(locale.text(key), failed, cx))
+                    .when(failed, |notice| notice.child(desk_ui::actions().child(
+                        touch_button("search-retry").outline().label(locale.text("fuzukue-client-refresh"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, w, cx| this.reload_search(w, cx))))))
+                    .when(!failed && !busy && !search.input.read(cx).value().is_empty(), |notice| {
+                        notice.child(desk_ui::actions().child(touch_button("search-clear").ghost()
+                            .label(locale.text("desktop-clear-query"))
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                let input = &this.sidebar_search.input;
+                                input.update(cx, |field, cx| field.set_value("", w, cx));
+                                input.read(cx).focus_handle(cx).focus(w, cx);
+                            }))))
+                    })))
+            .when(!results.is_empty(), |panel| panel.child(
+                desk_ui::group(cx).id("sidebar-search-results").min_h_0()
+                    .overflow_y_scroll().track_scroll(&search.scroll)
+                    .children(results.into_iter().enumerate().map(|(index, result)| {
+                        let target = result.target;
+                        let (id, kind) = match &target {
+                            EditorTabTarget::Conversation { thread_id } => (format!("thread-{thread_id}"), "research-chat"),
+                            EditorTabTarget::Document { document_id } => (format!("document-{document_id}"), "desk-file"),
+                            EditorTabTarget::Memo { memo_id } => (format!("memo-result-{memo_id}"), "desk-memo"),
+                        };
+                        let open = self.tab_index(&target);
+                        let status = open.map(|i| locale.text(if self.active_tab == Some(i) && !self.local_tab_active() {
+                            "workspace-current"
+                        } else {
+                            "desk-opened"
+                        }));
+                        let mut detail = vec![locale.text(kind)];
+                        if let Some(i) = open {
+                            if let Some(state) = self.tab_mark(&self.tabs[i], cx) {
+                                detail.push(state);
+                            }
+                        }
+                        if let Some(path) = result.path.as_deref() {
+                            detail.push(path);
+                        }
+                        let detail = detail.join(" · ");
+                        let label = [result.title.as_str(), status.unwrap_or_default(), &detail]
+                            .into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                        desk_ui::choice(id, index == search.selected, label)
+                            .disabled(!self.tabs_available())
+                            .child(desk_ui::context(icon_for(&target), result.title, status, detail, cx))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_search_result(target.clone(), window, cx);
+                            }))
+                    }))))
+            .into_any_element())
+    }
+
+    pub(super) fn tab_mark(&self, tab: &Tab, cx: &Context<Self>) -> Option<&'static str> {
+        if let EditorTabTarget::Conversation { thread_id } = &tab.opening.target {
+            self.drafts.get(thread_id).filter(|draft| {
+                !draft.input.read(cx).value().is_empty() || !draft.attachments.pending.is_empty()
+            }).map(|_| self.locale.text("desktop-unsent"))
+        } else {
+            tab.has_unsaved_changes(cx).then(|| self.locale.text("editor-unsaved"))
+        }
     }
 
     pub(super) fn sidebar(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         // Keep the desk's distinguishing numbers on clipped chat tabs. Rename
         // still starts with the original title, and activation uses the target.
-        let chats = (self.research.open && self.tabs.iter().any(|tab| {
+        let chats = self.tabs.iter().any(|tab| {
             matches!(tab.opening.target, EditorTabTarget::Conversation { .. })
-        })).then(|| self.desk_chats());
+        }).then(|| self.desk_chats());
         // Resolve ambiguous filenames once without changing row heights or order.
         let mut names = std::collections::HashSet::new();
         let duplicates: std::collections::HashSet<_> = self.tabs.iter()
@@ -625,7 +749,8 @@ impl Client {
             .h_full()
             .bg(cx.theme().sidebar)
             .overflow_y_scrollbar().id("open-tabs")
-            .gap(crate::sizes::TARGET_GAP)
+            .pt(px(8.))
+            .gap(px(10.))
             .children(
                 [true, false].into_iter().flat_map(|pinned| {
                     self.tabs.iter().enumerate().filter(move |(_, tab)| tab.pinned == pinned)
@@ -647,78 +772,57 @@ impl Client {
                 let active = self.reading_active && self.files_panes.active.is_none() && !self.sidebar_search.visible;
                 let theme = cx.theme();
                 let foreground = if active { theme.sidebar_accent_foreground } else { theme.sidebar_foreground };
-                h_flex().w_full().gap(crate::sizes::TARGET_GAP).pr(TOUCH_TARGET / 2.)
-                    .when(active, |row| row.bg(theme.sidebar_accent))
+                let label = self.locale.text("literature-reading");
+                let mut args = fuzukue_i18n::FluentArgs::new();
+                args.set("title", label);
+                let close = self.locale.format("fuzukue-client-close-tab", &args);
+                sidebar_tab_row()
+                    .child(sidebar_tab_background(active, foreground, cx))
                     .child(sidebar_tab_button("literature-reading-sidebar", foreground, cx)
-                        .justify_start()
-                        .label(self.locale.text("literature-reading"))
+                        .accessibility_label(label)
+                        .child(tab_content("reading", label.to_owned(), desk_ui::BOOK, foreground, false))
                         .on_click(cx.listener(|this, _, window, cx| this.show_reading(window, cx))))
-                    .child(touch_button("literature-reading-close").ghost().icon(icon(CLOSE))
-                        .accessibility_label(self.locale.text("fuzukue-client-close"))
+                    .child(icon_button("literature-reading-close", &close, CLOSE, foreground, theme.ring)
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.reading_tab = None;
-                            this.reading_active = false;
-                            if let Some(index) = this.active_tab {
-                                this.focus_tab(index, window, cx);
+                            if let Some(reading) = this.reading_tab.take() {
+                                this.work_history.forget(&crate::navigation::Place::Reading(reading.entity_id()));
+                                if std::mem::take(&mut this.reading_active) {
+                                    if let Some(index) = this.active_tab {
+                                        this.focus_tab(index, window, cx);
+                                    }
+                                }
                             }
                             cx.notify();
                         })))
             }))
-            .when(self.research.open, |tabs| {
-                let theme = cx.theme();
-                let selected = self.research.active && !self.sidebar_search.visible;
-                let fg = if selected { theme.sidebar_accent_foreground } else { theme.sidebar_foreground };
-                let label = self.locale.text("research-title");
-                let mut args = fuzukue_i18n::FluentArgs::new();
-                args.set("title", label);
-                let close = self.locale.format("fuzukue-client-close-tab", &args);
-                tabs.child(h_flex().w_full().flex_none().gap(crate::sizes::TARGET_GAP).pr(TOUCH_TARGET / 2.)
-                    .drag_over::<crate::research::DeskDrag>(|s, _, _, cx| s.bg(cx.theme().sidebar_accent).border_b_2().border_color(cx.theme().ring))
-                    .on_drop(cx.listener(|this, drag: &crate::research::DeskDrag, w, cx| this.drop_on_desk(drag, w, cx)))
-                    .when(selected, |row| row.bg(theme.sidebar_accent))
-                    .when(!selected, |row| row.hover(move |style| style.bg(fg.opacity(0.06))))
-                    .child(sidebar_tab_button("research-tab".to_owned(), fg, cx)
-                        .accessibility_label(label)
-                        .child(h_flex().w_full().gap_2()
-                            .child(icon(include_bytes!("../../assets/icons/book-open.svg"))
-                                .with_size(crate::sizes::ICON_SIZE).text_color(fg.opacity(0.7)))
-                            .child(div().truncate().child(label)))
-                        .on_click(cx.listener(|this, _, window, cx| this.open_research(false, window, cx))))
-                    .child(icon_button("research-close".to_owned(), &close, CLOSE, fg, theme.ring)
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                        .on_click(cx.listener(|this, _, window, cx| this.close_research(window, cx)))))
-            })
             .children(self.files_panes.tabs.iter().zip(self.files_panes.labels(cx))
-                .map(|(tab, label)| self.files_sidebar_tab(tab.entity_id(), label, cx)))
+                .map(|(tab, label)| self.files_sidebar_tab(tab, label, cx)))
     }
 
-    fn files_sidebar_tab(&self, id: gpui_kit::EntityId, label: super::files_tab::TabLabel, cx: &Context<Self>) -> impl IntoElement {
+    fn files_sidebar_tab(
+        &self, tab: &Entity<super::files_tab::FilesTab>, label: super::files_tab::TabLabel, cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let id = tab.entity_id();
         let mut args = fuzukue_i18n::FluentArgs::new();
         args.set("title", label.tooltip.clone());
         let close = self.locale.format("fuzukue-client-close-tab", &args);
+        let kind = if tab.read(cx).folder_location().is_none() {
+            "fuzukue-client-files-environment"
+        } else {
+            "desk-folder"
+        };
+        let tooltip = tab_hint(&label.tooltip, self.locale.text(kind), None, &label.detail);
         let selected = self.files_panes.active == Some(id) && !self.sidebar_search.visible;
         let theme = cx.theme();
         let foreground = if selected { theme.sidebar_accent_foreground } else { theme.sidebar_foreground };
-        let hover = foreground.opacity(0.06);
-        h_flex()
+        sidebar_tab_row()
             .id(format!("files-sidebar-row-{id}"))
-            .w_full()
-            .flex_none()
-            .gap(crate::sizes::TARGET_GAP)
-            .pr(TOUCH_TARGET / 2.)
-            .when(selected, |row| row.bg(theme.sidebar_accent))
-            .when(!selected, |row| row.hover(move |style| style.bg(hover)))
+            .child(sidebar_tab_background(selected, foreground, cx))
             .child(sidebar_tab_button(format!("files-sidebar-tab-{id}"), foreground, cx)
-                .accessibility_label(label.tooltip.clone())
-                .tooltip(label.tooltip)
-                .child(h_flex().w_full().min_w_0().gap_2()
-                    .child(icon(include_bytes!("../../assets/icons/folder.svg"))
-                        .with_size(crate::sizes::ICON_SIZE).text_color(foreground.opacity(0.7)).flex_none())
-                    .child(v_flex().flex_1().min_w_0().text_left().line_height(px(19.))
-                        .child(div().id(format!("tab-title-files-{id}")).truncate().child(label.title))
-                        .when(!label.detail.is_empty(), |content| content.child(
-                            div().truncate().text_xs().text_color(foreground.opacity(0.8)).child(label.detail)
-                        ))))
+                .accessibility_label(tooltip.clone())
+                .tooltip(tooltip)
+                .child(tab_content(format!("files-{id}"), label.title, desk_ui::FOLDER, foreground, false))
                 .on_click(cx.listener(move |this, _, window, cx| this.activate_files(id, window, cx))))
             .child(icon_button(format!("files-sidebar-close-{id}"), &close, CLOSE, foreground, theme.ring)
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -729,26 +833,17 @@ impl Client {
         let opening = tab.opening.clone();
         let target = opening.target.clone();
         let label = title.unwrap_or_else(|| self.tab_label(tab, cx));
-        // At the default width even "Means.tex" and "Means.pdf" clip
-        // to the same prefix. Keep the extension visible on a second line.
-        let detail = tab.document.as_ref().and_then(|doc| {
-            let (_, ext) = doc.display_name.rsplit_once('.')?;
-            let parent = doc.locator.relative_path.rsplit(['/', '\\']).nth(1);
-            Some(match parent.filter(|p| !p.is_empty() && label == doc.display_name) {
-                Some(folder) => format!("{ext} · {folder}"),
-                None if label != doc.display_name => doc.display_name.clone(),
-                _ => ext.to_owned(),
-            })
+        let mark = self.tab_mark(tab, cx);
+        let kind = self.locale.text(match &target {
+            EditorTabTarget::Conversation { .. } => "research-chat",
+            EditorTabTarget::Memo { .. } => "desk-memo",
+            EditorTabTarget::Document { .. } => "desk-file",
         });
-        let tooltip = tab.document.as_ref().map_or_else(
-            || label.clone(),
-            |document| document.locator.relative_path.clone(),
-        );
+        let path = tab.document.as_ref().map_or("", |d| d.locator.relative_path.as_str());
+        let tooltip = tab_hint(&label, kind, mark, path);
         let active = !self.sidebar_search.visible && !self.local_tab_active() && self.active_tab == Some(index);
         let theme = cx.theme();
         let foreground = if active { theme.sidebar_accent_foreground } else { theme.sidebar_foreground };
-        let selected = theme.sidebar_accent;
-        let hover = foreground.opacity(0.06);
         let ring = theme.ring;
         let pinned = tab.pinned;
         let available = self.tabs_available();
@@ -797,11 +892,12 @@ impl Client {
                 let pin_view = view.clone();
                 let close_view = view.clone();
                 let desk = view.clone();
-                v_flex()
-                    .min_w(px(168.))
+                desk_ui::group(cx)
+                    .min_w(px(186.))
                     .gap(crate::sizes::TARGET_GAP)
                     .child(
-                        tab_menu_item("tab-menu-rename", locale.text("fuzukue-client-rename"), &rename_name)
+                        desk_ui::action("tab-menu-rename", FILE, locale.text("fuzukue-client-rename"), cx)
+                            .w_full().accessibility_label(rename_name.clone())
                             .disabled(!available)
                             .on_click(cx.listener(move |menu, _, window, cx| {
                                 menu.dismiss(window, cx);
@@ -811,22 +907,20 @@ impl Client {
                             })),
                     )
                     .child(
-                        tab_menu_item(
-                            "tab-menu-pin",
-                            locale.text(if pinned { "fuzukue-client-unpin" } else { "fuzukue-client-pin" }),
-                            &pin_name,
-                        )
-                        .disabled(!available)
-                        .on_click(cx.listener(move |menu, _, window, cx| {
-                            menu.dismiss(window, cx);
-                            let _ = pin_view.update(cx, |this, cx| {
-                                this.set_tab_pinned(pin.clone(), !pinned, window, cx);
-                            });
-                        })),
+                        desk_ui::action("tab-menu-pin", PIN,
+                            locale.text(if pinned { "fuzukue-client-unpin" } else { "fuzukue-client-pin" }), cx)
+                            .w_full().accessibility_label(pin_name.clone())
+                            .disabled(!available)
+                            .on_click(cx.listener(move |menu, _, window, cx| {
+                                menu.dismiss(window, cx);
+                                let _ = pin_view.update(cx, |this, cx| {
+                                    this.set_tab_pinned(pin.clone(), !pinned, window, cx);
+                                });
+                            })),
                     )
                     .children(resource.clone().map(|resource| {
                         let add = locale.text("desk-add");
-                        tab_menu_item("tab-menu-desk", add, add)
+                        desk_ui::action("tab-menu-desk", desk_ui::BOOK, add, cx).w_full()
                             .on_click(cx.listener(move |menu, _, window, cx| {
                                 menu.dismiss(window, cx);
                                 let _ = desk.update(cx, |this, cx| {
@@ -835,7 +929,8 @@ impl Client {
                             }))
                     }))
                     .child(
-                        tab_menu_item("tab-menu-close", locale.text("fuzukue-client-close"), &close_name)
+                        desk_ui::action("tab-menu-close", CLOSE, locale.text("fuzukue-client-close"), cx)
+                            .w_full().accessibility_label(close_name.clone())
                             .disabled(!can_close)
                             .on_click(cx.listener(move |menu, _, window, cx| {
                                 menu.dismiss(window, cx);
@@ -845,19 +940,14 @@ impl Client {
                             })),
                     )
             });
-        h_flex()
+        sidebar_tab_row()
             .id(format!("tab-row-{index}"))
-            .gap(crate::sizes::TARGET_GAP)
-            .w_full()
-            .flex_none()
-            .pr(TOUCH_TARGET / 2.)
-            .when(active, |row| row.bg(selected))
-            .when(!active, |row| row.hover(move |style| style.bg(hover)))
+            .child(sidebar_tab_background(active, foreground, cx))
             .child(
                 sidebar_tab_button(format!("tab-{index}"), foreground, cx)
-                    .accessibility_label(label.clone())
+                    .accessibility_label(tooltip.clone())
                     .tooltip(tooltip)
-                    .child(tab_content(index, label, detail, icon_for(&target), foreground))
+                    .child(tab_content(index, label, icon_for(&target), foreground, mark.is_some()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(index) = this.tab_index(&target) {
                             this.activate_tab(index, window, cx);
@@ -911,12 +1001,12 @@ impl Client {
         }).detach();
         let view = cx.weak_entity();
         let dialog_input = input.clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, w, cx| {
             let input = dialog_input.clone();
             let opening = opening.clone();
             let view = view.clone();
-            dialog.title(heading)
-                .close_button(false)
+            dialog.title(desk_ui::dialog_title(icon_for(&opening.target), heading, locale, cx))
+                .w(desk_ui::dialog_width(w, 460.)).close_button(false)
                 .on_ok(|_, _, _| false)
                 .child(
                     Input::new(&input).h(crate::sizes::CONTROL_HEIGHT)
@@ -925,14 +1015,14 @@ impl Client {
                         .aria_label(locale.text("fuzukue-client-tab-name")),
                 )
                 .footer(
-                    h_flex().justify_end().gap_2()
+                    desk_ui::actions()
                         .child(
                             touch_button("tab-rename-cancel").ghost().h(crate::sizes::CONTROL_HEIGHT)
                                 .label(locale.text("fuzukue-client-cancel"))
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                         .child(
-                            touch_button("tab-rename-submit").h(crate::sizes::CONTROL_HEIGHT)
+                            touch_button("tab-rename-submit").primary().h(crate::sizes::CONTROL_HEIGHT)
                                 .label(locale.text("fuzukue-client-rename-confirm"))
                                 .disabled(input.read(cx).value().trim().is_empty())
                                 .on_click(move |_, window, cx| {
@@ -1025,8 +1115,25 @@ impl Client {
 }
 
 #[cfg(test)]
-mod icon_tests {
-    use super::{FILE, PAPER};
+mod tests {
+    use super::{tab_hint, FILE, PAPER};
+
+    #[test]
+    fn tab_hints_keep_context_off_the_title_line() {
+        assert_eq!(
+            tab_hint("調査", "会話", Some("未送信"), ""),
+            "調査 · 会話 · 未送信"
+        );
+        assert_eq!(
+            tab_hint("章.md", "文書", Some("未保存"), "本/章.md"),
+            "章.md · 文書 · 未保存 · 本/章.md"
+        );
+        assert_eq!(
+            tab_hint("Notes / Drafts", "Folder", None, "Notes"),
+            "Notes / Drafts · Folder"
+        );
+        assert_eq!(tab_hint("Notes", "Folder", None, "#2"), "Notes · Folder · #2");
+    }
 
     #[test]
     fn memo_and_document_icons_are_distinct() {

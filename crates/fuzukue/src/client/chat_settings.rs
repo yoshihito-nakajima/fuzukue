@@ -1,3 +1,4 @@
+use crate::desk_ui;
 use crate::sizes::{touch_button, ROW_HEIGHT};
 
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -279,6 +280,8 @@ impl Render for ChatDefaultsPanel {
         let mut panel = v_flex().gap_2().text_sm().min_w_0();
         if let Some(settings) = self.settings {
             let help = |key| div().text_xs().whitespace_normal().child(locale.text(key));
+            panel = panel.child(div().text_xs().text_color(cx.theme().muted_foreground)
+                .child(locale.text("desktop-settings-hint")));
             panel = panel
                 .child(
                     v_flex()
@@ -313,12 +316,14 @@ impl Render for ChatDefaultsPanel {
                     "fuzukue-client-job-limits-server-update"
                 }));
         }
-        panel.children(self.error.map(|key| {
-            div()
-                .id("chat-defaults-error")
-                .text_color(cx.theme().danger)
-                .child(locale.text(key))
-        }))
+        panel.when(self.pending && self.settings.is_none(), |body| {
+            body.child(desk_ui::status(locale.text("fuzukue-client-search-loading"), false, cx))
+        }).when_some(self.error, |body, key| {
+            body.child(div().id("chat-defaults-error").child(desk_ui::status(locale.text(key), true, cx)))
+                .when(self.settings.is_none(), |body| body.child(desk_ui::actions().child(
+                    touch_button("defaults-retry").outline().label(locale.text("fuzukue-client-refresh"))
+                        .on_click(cx.listener(|panel, _, _, cx| panel.request(Request::GetChatDefaults, cx))))))
+        })
     }
 }
 
@@ -925,7 +930,7 @@ impl Render for RoleModels {
             .children(
                 self.error
                     .as_ref()
-                    .map(|error| div().text_color(cx.theme().danger).child(error.clone())),
+                    .map(|error| desk_ui::status(error.clone(), true, cx)),
             )
     }
 }
@@ -1094,32 +1099,33 @@ pub(super) fn image_limit(response: Response) -> Result<Option<u64>> {
 }
 
 impl Client {
-    pub(super) fn chat_settings_panel(&self, height: gpui_kit::Pixels, cx: &Context<Self>) -> Option<impl IntoElement> {
+    pub(super) fn chat_settings_panel(
+        &self, height: gpui_kit::Pixels, popup: WeakEntity<gpui_kit::component::popover::PopoverState>,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
         let id = self.selected.as_ref()?;
-        Some(
-            v_flex()
-                .max_h(height)
-                .min_h_0()
-                .child(
-                    div()
-                        .px_3().pt_3()
-                        .font_semibold()
-                        .child(self.locale.text("chat-settings-title")),
-                )
-                .child(v_flex()
-                .id("chat-settings-content")
+        let locale = self.locale;
+        let title = self.desk_chats().remove(id)
+            .unwrap_or_else(|| locale.text("desk-untitled").into());
+        Some(v_flex().max_h(height).min_h_0().min_w_0()
+            .child(h_flex().w_full().justify_between().flex_none().px_2()
+                .child(desk_ui::heading(desk_ui::SETTINGS,
+                    div().min_w_0().font_semibold().child(locale.text("chat-settings-title")), cx))
+                .child(desk_ui::back("chat-settings-back", locale, cx)
+                    .on_click(move |_, w, cx| {
+                        let _ = popup.update(cx, |menu, cx| menu.dismiss(w, cx));
+                    })))
+            .child(v_flex().id("chat-settings-content")
                 .flex_1().min_h_0()
                 .overflow_y_scrollbar().id("chat-settings-content")
-                .p_3().gap_3()
-                .children(self.permission_menu(id, cx))
-                .children(self.chat_role_models.clone())
-                .children(
-                    self.drafts[id]
-                        .error
-                        .as_ref()
-                        .map(|error| div().text_color(cx.theme().danger).child(error.clone())),
-                )),
-        )
+                .p_2().gap_2()
+                .child(desk_ui::context(desk_ui::CHAT, title, None, locale.text("desktop-chat-scope").into(), cx))
+                .child(desk_ui::section(locale.text("desktop-permissions"), cx)
+                    .children(self.permission_menu(id, cx)))
+                .child(desk_ui::section(locale.text("desktop-models"), cx)
+                    .children(self.chat_role_models.clone()))
+                .children(self.drafts[id].error.as_ref()
+                    .map(|error| desk_ui::status(error.clone(), true, cx)))))
     }
 
     pub(super) fn load_chat_image_limit(&mut self, cx: &mut Context<Self>) {

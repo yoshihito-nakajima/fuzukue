@@ -8,6 +8,23 @@ use gpui_kit::{px, size, AppContext as _, AsyncApp, Focusable as _};
 
 use super::{posted_messages, Runner};
 use crate::appearance::{select, Appearance};
+use crate::sizes::TOUCH_TARGET;
+
+pub(super) async fn resize_window(
+    handle: gpui_kit::AnyWindowHandle, cx: &mut AsyncApp, width: f32, height: f32,
+) -> Result<()> {
+    let target = size(px(width), px(height));
+    cx.update_window(handle, |_, window, _| window.resize(target))?;
+    let start = Instant::now();
+    while cx.update_window(handle, |_, window, _| window.viewport_size())? != target {
+        ensure!(
+            start.elapsed() < Duration::from_secs(5),
+            "Waiting for {target:?}"
+        );
+        smol::Timer::after(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
 
 impl Runner {
     pub(super) async fn verify_scenario(
@@ -26,7 +43,7 @@ impl Runner {
                 self.resize_scenario(cx, 1280., 960.).await?;
                 self.verify_file_tree(cx, true).await
             }
-            "sidebar" => self.verify_chat_sidebar(cx).await,
+            "sidebar" => self.verify_chat_sidebar(address, cx).await,
             _ => bail!("Unknown client scenario: {suite}"),
         }
     }
@@ -37,17 +54,7 @@ impl Runner {
         width: f32,
         height: f32,
     ) -> Result<()> {
-        let target = size(px(width), px(height));
-        self.update(cx, |_, window, _| window.resize(target))?;
-        let start = Instant::now();
-        while self.update(cx, |_, window, _| window.viewport_size())? != target {
-            ensure!(
-                start.elapsed() < Duration::from_secs(5),
-                "Waiting for {target:?}"
-            );
-            smol::Timer::after(Duration::from_millis(20)).await;
-        }
-        Ok(())
+        resize_window(self.handle, cx, width, height).await
     }
 
     async fn verify_chat(&self, address: SocketAddr, cx: &mut AsyncApp) -> Result<()> {
@@ -77,6 +84,10 @@ impl Runner {
             })
         };
         draft(cx, REQUEST)?;
+        self.capture_composer_button(cx, "composer-send-wide.png")?;
+        self.resize_scenario(cx, 420., 860.).await?;
+        self.capture_composer_button(cx, "composer-send-narrow.png")?;
+        self.resize_scenario(cx, 1360., 860.).await?;
         self.click(cx, "send")?;
         self.wait_visible(cx, "decline").await?;
         ensure!(posted_messages(address, &id).await? == [REQUEST]);
@@ -117,6 +128,9 @@ impl Runner {
             v.transcript.as_ref().is_some_and(|t| t.active && t.pending.is_some())
                 && v.drafts[&id].post.is_none()
         }).await?;
+        self.capture_composer_button(cx, "composer-stop-wide.png")?;
+        self.resize_scenario(cx, 420., 860.).await?;
+        self.capture_composer_button(cx, "composer-stop-narrow.png")?;
         self.key(cx, "ctrl-enter")?;
         draft(cx, "An unsent answer")?;
         cx.update_window(self.handle, |_, window, cx| {
@@ -152,15 +166,33 @@ impl Runner {
         }).await
     }
 
-    async fn verify_chat_sidebar(&self, cx: &mut AsyncApp) -> Result<()> {
+    fn capture_composer_button(&self, cx: &mut AsyncApp, file: &str) -> Result<()> {
+        cx.update_window(self.handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let bounds = window.shot_element_bounds("send").context("Missing composer button")?;
+            ensure!(
+                bounds.size == size(TOUCH_TARGET, TOUCH_TARGET),
+                "Expected a square composer touch target in {file}, got {:?}",
+                bounds.size
+            );
+            Ok::<_, anyhow::Error>(())
+        })??;
+        self.capture(cx, file)
+    }
+
+    async fn verify_chat_sidebar(&self, address: SocketAddr, cx: &mut AsyncApp) -> Result<()> {
         self.resize_scenario(cx, 1440., 900.).await?;
-        for (index, title) in ["Field notes", "Review the observations"]
-            .into_iter()
-            .enumerate()
-        {
-            self.update(cx, |v, window, cx| {
-                v.load_threads(Some(title.into()), window, cx)
-            })?;
+        self.key(cx, "ctrl-shift-h")?;
+        self.wait_visible(cx, "desk-heading").await?;
+        self.check_lounge_tabs(cx, 0).await?;
+        let ja = self.update(cx, |v, _, _| v.locale.tag() == "ja")?;
+        let title = if ja {
+            "観測地点別の気温と開花日の関係を調べる"
+        } else {
+            "Review the observations by site and date"
+        };
+        for (index, title) in ["Field notes", title].into_iter().enumerate() {
+            self.update(cx, |v, window, cx| v.load_threads(Some(title.into()), window, cx))?;
             self.wait(cx, title, |v| {
                 v.active_tab == Some(index) && v.transcript.is_some() && !v.tab_busy
             })
@@ -183,7 +215,134 @@ impl Runner {
             .await?;
         // The grip checks require the reply to reach the edge of the chat pane.
         self.resize_scenario(cx, 980., 690.).await?;
-        self.verify_sidebar_resize(cx).await
+        self.verify_sidebar_resize(cx).await?;
+        self.verify_lounge_navigation(address, cx).await
+    }
+
+    pub(super) async fn check_lounge_tabs(&self, cx: &mut AsyncApp, count: usize) -> Result<()> {
+        ensure!(self.update(cx, |v, _, _| v.research.active && v.work_tab_count() == count)?);
+        for id in ["research-sidebar-row", "research-tab", "research-close"] {
+            self.assert_visible(cx, id, false)?;
+        }
+        self.key(cx, "ctrl-shift-o")?;
+        self.wait_visible(cx, "workspace-query").await?;
+        if count > 0 {
+            self.assert_visible(cx, &format!("workspace-result-{}", count - 1), true)?;
+        }
+        self.assert_visible(cx, &format!("workspace-result-{count}"), false)?;
+        self.key(cx, "escape")?;
+        self.assert_visible(cx, "workspace-switcher", false)
+    }
+
+    async fn verify_lounge_navigation(&self, address: SocketAddr, cx: &mut AsyncApp) -> Result<()> {
+        const DRAFT: &str = "Compare the two sites";
+        const FILE: &str = "開花記録と気象データの比較方法.md";
+        const FOLDER: &str = "Field notes and supporting observations";
+        let root = std::path::PathBuf::from(std::env::var("FUZUKUE_SHOT_DOCUMENT_ROOT")?);
+        std::fs::write(root.join(FILE), "# Field notes\n")?;
+        std::fs::create_dir(root.join(FOLDER))?;
+        self.resize_scenario(cx, 1280., 900.).await?;
+        self.update(cx, |_, w, cx| select(Appearance::Light, w, cx))?;
+        let (chat, input) = self.update(cx, |v, w, cx| {
+            let chat = v.selected.clone().unwrap();
+            let input = v.drafts[&chat].input.clone();
+            input.update(cx, |i, cx| i.set_value(DRAFT, w, cx));
+            (chat, input)
+        })?;
+        super::restart::new_memo(address, "sidebar-memo", "観測ノート · 次の調査で確かめること").await?;
+        self.pick_file(cx, FILE).await?;
+        self.wait(cx, "mixed editor tabs", |v| {
+            v.tabs_available()
+                && v.tabs.len() == 4
+                && v.tabs[2].memo.is_some()
+                && v.tabs[3].document.is_some()
+        })
+        .await?;
+        self.update(cx, |v, w, cx| v.open_files(crate::files_tab::Pane::Main, w, cx))?;
+        self.wait_visible(cx, "files-main-root-0").await?;
+        self.click(cx, "files-main-root-0")?;
+        let folder = format!("files-main-row-{FOLDER}");
+        self.wait_visible(cx, &folder).await?;
+        self.click(cx, &folder)?;
+        let id = self.update(cx, |v, _, _| v.files_panes.active.unwrap())?;
+        self.click(cx, "tab-1")?;
+        self.wait(cx, "return to chat", |v| {
+            v.selected.as_ref() == Some(&chat) && v.transcript.is_some() && v.tabs_available()
+        })
+        .await?;
+        for (width, suffix) in [(1280., ""), (420., "-narrow")] {
+            self.resize_scenario(cx, width, 900.).await?;
+            if width < 700. {
+                self.key(cx, "ctrl-b")?;
+            }
+            self.assert_visible(cx, "tab-mark-1", true)?;
+            self.update(cx, |v, w, _| -> Result<()> {
+                ensure!(v.work_tab_count() == 5);
+                let bounds = |key: &str| {
+                    w.shot_element_bounds(key)
+                        .with_context(|| format!("Missing {key}"))
+                };
+                for key in (0..4).map(|i| i.to_string()).chain([format!("files-{id}")]) {
+                    let icon = bounds(&format!("tab-icon-{key}"))?;
+                    let title = bounds(&format!("tab-title-{key}"))?;
+                    let end = if key.starts_with("files-") {
+                        bounds(&format!("files-sidebar-close-{id}"))?
+                    } else {
+                        bounds(&format!("tab-menu-{key}"))?
+                    };
+                    ensure!(icon.size.width >= crate::sizes::ICON_SIZE);
+                    ensure!(icon.right() <= title.left() && title.right() <= end.left());
+                    ensure!(f32::from(icon.center().y - title.center().y).abs() <= 1.);
+                    ensure!(title.size.width > px(0.) && end.size.width >= TOUCH_TARGET);
+                }
+                Ok(())
+            })??;
+            self.capture(cx, &format!("sidebar-mixed{suffix}.png"))?;
+            if width < 700. {
+                self.assert_visible(cx, "sidebar-backdrop", true)?;
+                self.key(cx, "escape")?;
+                self.assert_visible(cx, "open-tabs", false)?;
+                self.key(cx, "ctrl-b")?;
+                self.tap(cx, "sidebar-backdrop")?;
+                self.assert_visible(cx, "open-tabs", false)?;
+                self.key(cx, "ctrl-b")?;
+                self.tap(cx, "tab-1")?;
+                self.assert_visible(cx, "open-tabs", false)?;
+                self.key(cx, "ctrl-b")?;
+            }
+            self.click(cx, "workspace-home")?;
+            self.assert_visible(cx, "sidebar-backdrop", false)?;
+            self.wait_visible(cx, "desk-heading").await?;
+            self.check_lounge_tabs(cx, 5).await?;
+            self.capture(cx, &format!("sidebar-lounge{suffix}.png"))?;
+            self.key(cx, "ctrl-tab")?;
+            self.wait(cx, "chat draft after Lounge", |v| {
+                v.selected.as_ref() == Some(&chat) && v.transcript.is_some() && v.tabs_available()
+            })
+            .await?;
+            ensure!(self.update(cx, |_, w, cx| input.read(cx).value() == DRAFT
+                && input.read(cx).focus_handle(cx).is_focused(w))?);
+        }
+        self.resize_scenario(cx, 1280., 900.).await?;
+        if !self.update(cx, |v, _, _| v.sidebar.visible())? {
+            self.key(cx, "ctrl-b")?;
+        }
+        self.key(cx, "ctrl-shift-h")?;
+        self.click(cx, &format!("files-sidebar-close-{id}"))?;
+        for index in (0..4).rev() {
+            self.click(cx, &format!("close-tab-{index}"))?;
+            self.wait(cx, "closed behind Lounge", |v| {
+                v.tabs_available() && v.tabs.len() == index && v.research.active
+            })
+            .await?;
+        }
+        self.check_lounge_tabs(cx, 0).await?;
+        ensure!(self.update(cx, |v, _, _| v.previous_place().is_none())?);
+        self.key(cx, "ctrl-shift-t")?;
+        self.wait(cx, "restore last closed chat", |v| {
+            v.tabs_available() && v.work_tab_count() == 1 && v.selected.is_some() && !v.research.active
+        })
+        .await
     }
 
     pub(super) async fn verify_file_tree(

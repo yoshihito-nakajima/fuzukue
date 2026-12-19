@@ -23,6 +23,7 @@ mod alerts;
 mod appearance;
 mod client_push;
 mod developer;
+mod desk_ui;
 mod attachments;
 mod bulk_approval;
 mod chat_message;
@@ -136,6 +137,7 @@ async fn read_thread(
 struct Draft {
     // Local view preference only. Never consulted by send, queue or retry.
     progress: Option<inline_progress::Peek>,
+    reading: Option<history_pages::ChatPosition>,
     input: Entity<TextareaState>,
     input_rows: usize,
     post: Option<Post>,
@@ -541,6 +543,7 @@ impl Client {
 
     fn clear_conversation(&mut self) {
         self.dock.prefer_right = false;
+        self.remember_chat_position();
         self.chat_link_task = None;
         self.reset_history_pages();
         self.watch = None;
@@ -574,6 +577,7 @@ impl Client {
             cx.observe(&input, |_, _, cx| cx.notify()).detach();
             Draft {
                 progress: None,
+                reading: None,
                 input,
                 input_rows: document_dock::MAX_ROWS,
                 post: None,
@@ -596,6 +600,7 @@ impl Client {
         if self.selected_opening.as_ref() == Some(&opening) {
             return;
         }
+        self.remember_chat_position();
         self.reset_history_pages();
         self.method_conversation = Some(opening.clone());
         self.selected_opening = Some(opening.clone());
@@ -916,6 +921,7 @@ impl Client {
             self.set_open_work(serde_json::Value::Null);
             self.reset_history_pages();
             self.display_snapshot(opening, thread, &[], window, cx);
+            self.restore_chat_position(cx);
         }
     }
 
@@ -973,11 +979,18 @@ impl Client {
                 id: thread.id.clone(), title: thread.title.clone(), active: thread.active,
             });
         }
+        self.remember_chat_position();
         self.transcript = Some(Transcript::from_history_with_context(thread, context, self.locale));
         self.open_queued_documents(window, cx);
         self.scroll.reset_with_uniform_height(self.transcript.as_ref().unwrap().lines.len(), px(72.));
         self.scroll.set_follow_mode(FollowMode::Tail);
-        self.locate_research_post();
+        if self.research.jump.is_some() {
+            // A specific question takes precedence over the last reading position.
+            if let Some(draft) = self.drafts.get_mut(&thread.id) {
+                draft.reading = None;
+            }
+            self.locate_research_post();
+        }
         self.stream_error = None;
         cx.notify();
     }
@@ -1546,7 +1559,7 @@ impl Client {
             .into_any_element()
     }
 
-    fn conversation(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn conversation(&self, width: gpui_kit::Pixels, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let padding = self.chat_column_padding(window);
         let theme = cx.theme();
         let send_tint = theme.button_primary.opacity(0.22);
@@ -1623,10 +1636,41 @@ impl Client {
                 })).size_full()
             )
             .vertical_scrollbar(&self.scroll)
-            .when(self.selected.is_none() && !self.fetching && self.list_error.is_none(), |view| {
-                view.relative().child(div().absolute().inset_0().p_6()
-                    .text_sm().text_color(muted)
-                    .child(self.locale.text("chat-create-thread-prompt")))
+            .when(self.transcript.as_ref().is_some_and(|t| t.lines.is_empty() && !t.active && t.pending.is_none())
+                && self.selected.is_some() && self.stream_error.is_none(), |view| {
+                let l = self.locale;
+                let title = self.selected.as_ref().and_then(|id| self.desk_chats().remove(id))
+                    .unwrap_or_else(|| l.text("desk-untitled").into());
+                view.relative().child(div().id("empty-chat").absolute().inset_0()
+                    .overflow_y_scroll().p_3()
+                    .child(desk_ui::group(cx).p_3().gap_2().max_w(px(480.)).mx_auto()
+                        .child(desk_ui::context(desk_ui::CHAT, title, None,
+                            l.text("desktop-write-here").into(), cx))
+                        .child(h_flex().flex_wrap().gap_2()
+                            .child(desk_ui::action("chat-files", desk_ui::FOLDER, l.text("menu-files-tab"), cx)
+                                .on_click(cx.listener(|this, _, w, cx| this.open_files(files_tab::Pane::Main, w, cx))))
+                            .child(desk_ui::action("chat-desk", desk_ui::BOOK, l.text("research-open"), cx)
+                                .on_click(cx.listener(|this, _, w, cx| this.workspace_home(w, cx)))))))
+            })
+            .when(self.selected.is_none(), |view| {
+                let l = self.locale;
+                view.relative().child(div().id("chat-start").absolute().inset_0()
+                    .overflow_y_scroll().p_3()
+                    .child(desk_ui::section(l.text("desktop-start"), cx).max_w(px(420.)).mx_auto()
+                        .when(self.fetching, |panel| panel.child(
+                            desk_ui::status(l.text("fuzukue-client-search-loading"), false, cx)))
+                        .when(self.list_error.is_some(), |panel| panel
+                            .child(desk_ui::status(l.text("desktop-search-failed"), true, cx))
+                            .child(touch_button("chat-refresh").outline().disabled(self.fetching)
+                                .label(l.text("fuzukue-client-refresh"))
+                                .on_click(cx.listener(|this, _, w, cx| this.load_threads(None, w, cx)))))
+                        .child(desk_ui::action("start-chat", desk_ui::CHAT, l.text("fuzukue-client-new-thread"), cx)
+                            .disabled(!self.tabs_available())
+                            .on_click(cx.listener(|this, _, w, cx| this.create_thread(w, cx))))
+                        .child(desk_ui::action("start-search", desk_ui::SEARCH, l.text("fuzukue-client-search"), cx)
+                            .on_click(cx.listener(|this, _, w, cx| this.toggle_search(w, cx))))
+                        .child(desk_ui::action("start-desk", desk_ui::BOOK, l.text("research-open"), cx)
+                            .on_click(cx.listener(|this, _, w, cx| this.workspace_home(w, cx))))))
             });
 
         v_flex()
@@ -1665,28 +1709,17 @@ impl Client {
                     .as_ref()
                     .is_some_and(|p| p.kind == PromptKind::Approval);
                 approval.then(|| {
-                    h_flex()
-                        .gap_2()
+                    desk_ui::actions().justify_start()
                         .px(padding)
                         .pb_2()
-                        .when(approval, |row| {
-                            row.child(
-                                touch_button("approve")
-                                    .label(self.locale.text("chat-approve"))
-                                    .disabled(!enabled)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.decide(true, window, cx)
-                                    })),
-                            )
-                            .child(
-                                touch_button("decline")
-                                    .label(self.locale.text("chat-decline"))
-                                    .disabled(!enabled)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.decide(false, window, cx)
-                                    })),
-                            )
-                        })
+                        .child(touch_button("approve").outline()
+                            .label(self.locale.text("chat-approve"))
+                            .disabled(!enabled)
+                            .on_click(cx.listener(|this, _, window, cx| this.decide(true, window, cx))))
+                        .child(touch_button("decline").ghost()
+                            .label(self.locale.text("chat-decline"))
+                            .disabled(!enabled)
+                            .on_click(cx.listener(|this, _, window, cx| this.decide(false, window, cx))))
                 })
             }))
             .children(self.selected.as_ref().map(|id| {
@@ -1754,21 +1787,21 @@ impl Client {
                                 .text_color(muted)
                                 .child(self.locale.text("chat-answering-worker"))
                                 .child(
-                                    touch_button("leave-worker-answer")
-                                        .label(self.locale.text("chat-back-to-chat"))
-                                        .ghost()
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    desk_ui::action("leave-worker-answer", desk_ui::BACK,
+                                        self.locale.text("chat-back-to-chat"), cx)
+                                        .on_click(cx.listener(|this, _, window, cx| {
                                             if let Some(thread) = &this.selected {
-                                                this.drafts
-                                                    .get_mut(thread)
-                                                    .expect("selected draft")
-                                                    .worker_answer = None;
+                                                let draft = this.drafts.get_mut(thread).expect("selected draft");
+                                                draft.worker_answer = None;
+                                                draft.input.read(cx).focus_handle(cx).focus(window, cx);
                                                 cx.notify();
                                             }
                                         })),
                                 ),
                         )
                     })
+                    .when(draft.post.as_ref().is_some_and(|post| !post.sending) && draft.error.is_some(),
+                        |body| body.child(desk_ui::status(self.locale.text("desktop-send-error"), true, cx)))
                     .when(!self.dock.input_only, |composer| composer
                         .children(chat_message::queue(&self.open_work, self.locale, muted))
                         .children(self.bulk_approval(id, cx))
@@ -1777,7 +1810,7 @@ impl Client {
                     .when(!self.dock.input_only, |composer| composer
                         .children(turn_tasks::render(current_tasks, self.locale, muted))
                         .children(draft.progress.as_ref().map(|peek| self.inline_progress(id, peek, cx)))
-                        .child(self.chat_status_row(id, status, window.viewport_size().width < px(540.), cx)))
+                        .child(self.chat_status_row(id, status, width < px(540.), cx)))
                     .children(self.selection_row(id, sending, cx))
                     .child(
                         h_flex()
@@ -1840,7 +1873,7 @@ impl Client {
                                     .icon(if stopping { IconName::Square } else { IconName::ArrowUp })
                                     .tooltip(label)
                                     .accessibility_label(label)
-                                    .primary()
+                                    .when_else(stopping, |button| button.outline(), |button| button.primary())
                                     .disabled(!enabled)
                                     .when(!enabled, |button| button.bg(send_tint))
                                     .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
@@ -1974,7 +2007,7 @@ impl Client {
                 Some(Err(message)) => (div().p_4().child(message).into_any_element(), false),
                 None => {
                     self.dock.chat_visible = true;
-                    (self.conversation(window, cx).into_any_element(), false)
+                    (self.conversation(window.viewport_size().width - inset, window, cx).into_any_element(), false)
                 }
             }
         }
@@ -1987,8 +2020,13 @@ impl Render for Client {
         let sidebar_visible = self.sidebar.visible();
         let sidebar_width = self.sidebar.width(window);
         let foreground = cx.theme().foreground;
-        let (content, protect_sidebar_edge, right_area) = self.render_workspace(sidebar_width, window, cx);
-        let (sidebar_grip, sidebar_line) = sidebar_visible
+        let overlay = self.sidebar.overlays_work(window);
+        let (content, protect_sidebar_edge, panels) = self.render_workspace(window, cx);
+        let (right_area, below) = match panels {
+            Some((width, panel)) if width == px(0.) => (None, Some(panel)),
+            side => (side.map(|(_, panel)| panel), None),
+        };
+        let (sidebar_grip, sidebar_line) = (sidebar_visible && !overlay)
             .then(|| self.sidebar_divider(sidebar_width, protect_sidebar_edge, cx))
             .unzip();
         let minor_notice = self.minor_notice(window, cx);
@@ -2012,7 +2050,7 @@ impl Render for Client {
                     .w_full()
                     // The tab scrollbar handles presses before the grip.
                     .children(sidebar_grip)
-                    .children(sidebar_visible.then(|| self.sidebar(sidebar_width, cx)))
+                    .children((sidebar_visible && !overlay).then(|| self.sidebar(sidebar_width, cx)))
                     .child(
                         v_flex().flex_1().size_full().min_w_0().child(
                             div().flex_1().min_h_0().w_full()
@@ -2025,10 +2063,23 @@ impl Render for Client {
                                     this.record_active_tab_use(cx);
                                 }))
                                 .child(content),
-                        ),
+                        ).children(below),
                     )
                     .children(right_area)
-                    .children(sidebar_line),
+                    .children(sidebar_line)
+                    .when(overlay, |body| {
+                        let (grip, line) = self.sidebar_divider(sidebar_width, false, cx);
+                        body.child(div().absolute().inset_0().occlude()
+                            .child(div().id("sidebar-backdrop").absolute().inset_0().left(sidebar_width)
+                                .bg(gpui_kit::black().opacity(0.25))
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.sidebar.dismiss_overlay(w);
+                                    cx.notify();
+                                })))
+                            .child(grip)
+                            .child(self.sidebar(sidebar_width, cx))
+                            .child(line))
+                    }),
             )
             .children(self.tab_notice(cx))
             .children(minor_notice)

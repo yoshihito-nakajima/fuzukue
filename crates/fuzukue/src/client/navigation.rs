@@ -17,9 +17,9 @@ use gpui_kit::{
 };
 
 use crate::{
-    composing,
+    composing, desk_ui,
     sidebar::icon_for,
-    sizes::{dialog_title, touch_button, CONTROL_HEIGHT},
+    sizes::{touch_button, CONTROL_HEIGHT},
     tabs::Tab,
     Client, RightArea,
 };
@@ -27,7 +27,7 @@ use crate::{
 const BOOK: &[u8] = include_bytes!("../../assets/icons/book-open.svg");
 const BACK: &[u8] = include_bytes!("../../assets/icons/arrow-left.svg");
 const LIST: &[u8] = include_bytes!("../../assets/icons/layout-list.svg");
-const FOLDER: &[u8] = include_bytes!("../../assets/icons/folder.svg");
+use crate::desk_ui::FOLDER;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Controls {
@@ -40,6 +40,7 @@ pub(super) enum Controls {
 pub(super) enum Place {
     Editor(EditorTab),
     Files(EntityId),
+    Reading(EntityId),
     Desk,
 }
 
@@ -78,6 +79,8 @@ impl Client {
             Some(Place::Desk)
         } else if let Some(id) = self.files_panes.active {
             Some(Place::Files(id))
+        } else if self.reading_active {
+            self.reading_tab.as_ref().map(|tab| Place::Reading(tab.entity_id()))
         } else {
             self.active_tab
                 .map(|i| Place::Editor(self.tabs[i].opening.clone()))
@@ -88,7 +91,7 @@ impl Client {
         self.work_history.previous(self.current_place().as_ref())
     }
 
-    fn is_open(&self, place: &Place) -> bool {
+    fn is_open_work_tab(&self, place: &Place) -> bool {
         match place {
             Place::Editor(opening) => self.tabs.iter().any(|t| t.opening == *opening),
             Place::Files(id) => self
@@ -96,7 +99,8 @@ impl Client {
                 .tabs
                 .iter()
                 .any(|tab| tab.entity_id() == *id),
-            Place::Desk => self.research.open,
+            Place::Reading(id) => self.reading_tab.as_ref().is_some_and(|tab| tab.entity_id() == *id),
+            Place::Desk => false,
         }
     }
 
@@ -122,8 +126,9 @@ impl Client {
                 self.activate_tab(index, window, cx);
             }
             Place::Files(id) => self.activate_files(*id, window, cx),
-            Place::Desk if self.research.open => self.open_research(false, window, cx),
-            _ => {}
+            Place::Reading(_) if self.is_open_work_tab(place) => self.show_reading(window, cx),
+            Place::Reading(_) => {}
+            Place::Desk => self.open_research(false, window, cx),
         }
     }
 
@@ -146,6 +151,7 @@ impl Client {
         let action: fn(&mut Client, &mut Window, &mut Context<Client>) =
             match (mods.shift, key.key.as_str()) {
                 (false, "tab") if self.previous_place().is_some() => Self::previous_work,
+                (true, "f" | "F") => Self::pick_reference_folder,
                 (true, "h" | "H") => Self::workspace_home,
                 (true, "o" | "O") => Self::switch_work,
                 _ => return false,
@@ -166,7 +172,7 @@ impl Client {
 
     // Keep the current file identifiable when the sidebar is hidden or
     // scrolled away. Don't construct every switcher row on each keystroke.
-    fn work_caption(&self, cx: &Context<Self>) -> Option<String> {
+    pub(super) fn work_caption(&self, cx: &Context<Self>) -> Option<String> {
         if self.sidebar_search.visible
             || self.research.active
             || self.right_area == Some(RightArea::History)
@@ -175,6 +181,9 @@ impl Client {
         }
         if let Some(tab) = self.files_panes.main() {
             return Some(tab.read(cx).sidebar_title());
+        }
+        if self.reading_active {
+            return Some(self.locale.text("literature-reading").to_owned());
         }
         let tab = &self.tabs[self.active_tab?];
         Some(self.contextual_tab_label(tab, cx))
@@ -226,10 +235,11 @@ impl Client {
                 .iter()
                 .find(|t| t.entity_id() == *id)
                 .map(|t| t.read(cx).sidebar_title()),
+            Some(Place::Reading(_)) => Some(self.locale.text("literature-reading").to_owned()),
             Some(Place::Desk) => Some(self.locale.text("research-title").to_owned()),
             None => None,
         };
-        let count = self.tabs.len() + self.files_panes.tabs.len() + usize::from(self.research.open);
+        let count = self.work_tab_count();
         let control = |id, icon, label: Option<&'static str>, hint: String| {
             touch_button(id)
                 .ghost()
@@ -255,14 +265,32 @@ impl Client {
             .flex_none()
             .gap_1()
             .child(
-                control(
-                    "workspace-home",
-                    BOOK,
-                    Some(l.text("workspace-home")),
-                    l.text("workspace-home-hint").into(),
-                )
-                .selected(self.current_place() == Some(Place::Desk))
-                .on_click(cx.listener(|this, _, w, cx| this.workspace_home(w, cx))),
+                div()
+                    .flex_none()
+                    .rounded(px(4.))
+                    .drag_over::<crate::research::DeskDrag>(|s, _, _, cx| {
+                        s.bg(cx.theme().sidebar_accent).border_b_2().border_color(cx.theme().ring)
+                    })
+                    .on_drop(cx.listener(|this, drag: &crate::research::DeskDrag, w, cx| {
+                        this.drop_on_desk(drag, w, cx)
+                    }))
+                    .child(
+                        control(
+                            "workspace-home",
+                            BOOK,
+                            Some(l.text("workspace-home")),
+                            l.text("workspace-home-hint").into(),
+                        )
+                        .selected(self.current_place() == Some(Place::Desk))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            // Return to the last Lounge view. Press again for the overview.
+                            if this.research.active {
+                                this.workspace_home(w, cx);
+                            } else {
+                                this.navigate(&Place::Desk, w, cx);
+                            }
+                        })),
+                    ),
             )
             .child(
                 control(
@@ -305,23 +333,26 @@ impl Client {
             )
     }
 
+    pub(super) fn work_tab_count(&self) -> usize {
+        self.tabs.len() + self.files_panes.tabs.len() + usize::from(self.reading_tab.is_some())
+    }
+
     fn open_items(&self, cx: &Context<Self>) -> Vec<Item> {
         let current = self.current_place();
         let chats = self.desk_chats();
         let mut hints = self.open_tab_hints(cx);
-        let mut items = Vec::new();
-        let mut push = |place: Place, icon, title: String, detail: String, path: String, dirty| {
+        let mut items = Vec::with_capacity(self.work_tab_count());
+        let mut push = |place: Place, icon, title: String, detail: String, path: String, mark: Option<&'static str>| {
             let mut notes = Vec::new();
-            if Some(&place) == current.as_ref() {
-                notes.push(self.locale.text("workspace-current"));
-            }
-            if dirty {
-                notes.push(self.locale.text("editor-unsaved"));
+            let active = (Some(&place) == current.as_ref()).then(|| self.locale.text("workspace-current"));
+            if let Some(mark) = mark {
+                notes.push(mark);
             }
             if !detail.is_empty() && detail != title {
                 notes.push(&detail);
             }
             items.push(Item {
+                active,
                 place,
                 icon,
                 title,
@@ -351,18 +382,18 @@ impl Client {
                     label.unwrap_or_else(|| self.tab_label(tab, cx)),
                     hints.remove(&index).unwrap_or_default(),
                     path.unwrap_or_default(),
-                    tab.has_unsaved_changes(cx),
+                    self.tab_mark(tab, cx),
                 );
             }
         }
-        if self.research.open {
+        if let Some(reading) = &self.reading_tab {
             push(
-                Place::Desk,
+                Place::Reading(reading.entity_id()),
                 BOOK,
-                self.locale.text("research-title").to_owned(),
+                self.locale.text("literature-reading").to_owned(),
                 String::new(),
                 String::new(),
-                false,
+                None,
             );
         }
         for (tab, label) in self
@@ -375,9 +406,11 @@ impl Client {
                 Place::Files(tab.entity_id()),
                 FOLDER,
                 label.title,
-                label.detail,
+                if label.detail.is_empty() {
+                    tab.read(cx).folder_location().map_or_else(String::new, |(root, _)| root.toryo_id.clone())
+                } else { label.detail },
                 label.tooltip,
-                false,
+                None,
             );
         }
         items
@@ -423,14 +456,11 @@ impl Client {
                 error: None,
             }
         });
-        window.open_dialog(cx, move |dialog, w, _| {
+        window.open_dialog(cx, move |dialog, w, cx| {
             dialog
                 .close_button(false)
-                .title(dialog_title(
-                    locale.text("workspace-tabs-title"),
-                    locale.text("fuzukue-client-close"),
-                ))
-                .w(px(560.).min(w.viewport_size().width - px(24.)))
+                .title(desk_ui::dialog_title(LIST, locale.text("workspace-tabs-title"), locale, cx))
+                .w(desk_ui::dialog_width(w, 560.))
                 .on_ok(|_, _, _| false)
                 .child(picker.clone())
         });
@@ -439,6 +469,7 @@ impl Client {
 }
 
 struct Item {
+    active: Option<&'static str>,
     place: Place,
     icon: &'static [u8],
     title: String,
@@ -449,6 +480,7 @@ struct Item {
 impl Item {
     fn matches(&self, query: &str) -> bool {
         query.is_empty()
+            || self.active.is_some_and(|s| s.to_lowercase().contains(query))
             || self.title.to_lowercase().contains(query)
             || self.detail.to_lowercase().contains(query)
             || self.path.to_lowercase().contains(query)
@@ -489,7 +521,7 @@ impl Switcher {
         let _ = self.owner.update(cx, |client, cx| {
             if client.tab_busy || client.close_request.is_some() {
                 self.error = Some("fuzukue-client-updating-tabs");
-            } else if !client.is_open(&item.place) {
+            } else if !client.is_open_work_tab(&item.place) {
                 self.error = Some("workspace-missing");
             } else {
                 w.close_dialog(cx);
@@ -534,7 +566,6 @@ impl Switcher {
 impl Render for Switcher {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let height = (w.viewport_size().height - px(280.)).clamp(px(88.), px(420.));
-        let muted = cx.theme().muted_foreground;
         let status = self.error.or_else(|| {
             self.matches
                 .is_empty()
@@ -556,49 +587,26 @@ impl Render for Switcher {
                     .aria_label(self.locale.text("workspace-filter")),
             )
             .when_some(status, |body, key| {
-                body.child(div().text_sm().child(self.locale.text(key)))
+                body.child(desk_ui::status(self.locale.text(key), self.error.is_some(), cx))
             })
             .child(
-                v_flex()
+                desk_ui::group(cx)
                     .id("workspace-results")
                     .max_h(height)
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(self.matches.iter().enumerate().map(|(row, &index)| {
                         let item = &self.items[index];
-                        let name = [&item.title, &item.detail, &item.path]
+                        let active = item.active;
+                        let name = [item.title.as_str(), active.unwrap_or_default(), &item.detail, &item.path]
                             .into_iter()
                             .filter(|s| !s.is_empty())
-                            .map(String::as_str)
                             .collect::<Vec<_>>()
                             .join(" · ");
-                        touch_button(format!("workspace-result-{row}"))
-                            .ghost()
-                            .w_full()
-                            .flex_none()
-                            .h(px(52.))
-                            .justify_start()
-                            .icon(Icon::default().data(item.icon))
-                            .selected(row == self.selected)
-                            .accessibility_label(name.clone())
-                            .tooltip(name)
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_left()
-                                    .line_height(px(19.))
-                                    .child(div().truncate().child(item.title.clone()))
-                                    .when(!item.detail.is_empty(), |col| {
-                                        col.child(
-                                            div()
-                                                .truncate()
-                                                .text_xs()
-                                                .when(row != self.selected, |d| d.text_color(muted))
-                                                .child(item.detail.clone()),
-                                        )
-                                    }),
-                            )
+                        desk_ui::choice(format!("workspace-result-{row}"), row == self.selected, name)
+                            .child(desk_ui::context(
+                                item.icon, item.title.clone(), active, item.detail.clone(), cx,
+                            ))
                             .on_click(cx.listener(move |this, _, w, cx| this.accept(index, w, cx)))
                     })),
             )
@@ -625,7 +633,26 @@ mod tests {
     }
 
     #[test]
-    fn previous_is_local_to_the_window_and_skips_the_desk() {
+    fn lounge_labels_agree_across_navigation_and_content() {
+        for (language, name) in [("ja", "ラウンジ"), ("en", "Lounge")] {
+            let locale = Locale::supported(language).unwrap();
+            for key in ["workspace-home", "research-title"] {
+                assert_eq!(locale.text(key), name);
+            }
+            for key in [
+                "workspace-home-hint",
+                "research-open",
+                "desk-add",
+                "desk-empty-pins",
+            ] {
+                assert!(locale.text(key).contains(name), "{language} {key}");
+            }
+            assert!(locale.text("workspace-home-hint").contains("Ctrl+Shift+H"));
+        }
+    }
+
+    #[test]
+    fn previous_is_local_to_the_window_and_skips_the_lounge() {
         let mut left = WorkHistory::default();
         let mut right = WorkHistory::default();
         let source = document("resolve", 1);
@@ -695,6 +722,7 @@ mod tests {
     fn filter_uses_paths_for_same_named_chapters_without_changing_order() {
         let items = (1..=40)
             .map(|part| Item {
+                active: None,
                 place: document(&part.to_string(), part),
                 icon: BOOK,
                 title: "Chapter.md".into(),

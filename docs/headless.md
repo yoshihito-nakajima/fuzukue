@@ -29,7 +29,7 @@ scripts/shot.sh --all /tmp/lab-shots
 
 通常の会話では下記の `--development-chat` で、作業中の小さな発見、カップからの引用、完了通知、同じ会話での次の依頼を再現します。`chat-break-{light,dark,narrow-light,narrow-dark}.png` は引用を含む下書き、`chat-result*.png` は報告後、`chat-resumed*.png` は依頼後の画面です。
 
-`bash scripts/test-take-a-break.sh <出力先>` は研究机、会話、翻訳の回帰テストに続けて日本語と英語で撮影します。撮影だけなら `FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --take-a-break <出力先>/ja` と、言語と出力先を en にしたコマンドを使います。
+`bash scripts/test-take-a-break.sh <出力先>` はラウンジ、会話、翻訳の回帰テストに続けて日本語と英語で撮影します。撮影だけなら `FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --take-a-break <出力先>/ja` と、言語と出力先を en にしたコマンドを使います。
 
 架空の Yulang で検証途中の報告を開き、抜粋を編集し、受付直前の切断と受付直後の応答消失を再現します。mm-CLT には気づきだけを送ります。会話を切り替えて下書きと続きの送信を確認します。返信は撮影用の固定文です。各言語で `break-{yulang,insight}-{light,dark,narrow-light,narrow-dark}.png` の進捗、抜粋、返信、送信先を見比べます。
 
@@ -48,7 +48,41 @@ scripts/shot.sh --all /tmp/lab-shots
 - 文献の根拠記録に不正な変更を加えても旧版を保つこと、修正して新版を生成すると旧版の選択からは TODO を登録できないことを検査します。再読込後に未査読の候補を選択解除し、選んだ要再査読の一件だけが会話の TODO に残ることをサーバーで確かめます。画像は `literature-review-preserved.png`、`literature-review-outdated.png`、`literature-review-selected.png`、`literature-review-created.png` です。
 `FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --development-chat <出力先>` は通常の開発チャットだけを使います。英語版は `en` を指定し、別の出力先を使います。架空の名前解決の例で、修正前に失敗し修正後に成功するテストを実行してから、窓口と作業役の応答を再現します。出力した `resolver-before.log`、`resolver.log`、`resolve.rs` と、各幅の `chat-ready`、`chat-discussion`、`chat-result`、`chat-continued` を照合できます。意図の判断と委任の選択は台本です。[検査の範囲](thread-todos-acceptance.md)も参照してください。
 
-`bash scripts/test-workspace-navigation.sh <出力先>` でタブ、机、ファイル一覧、翻訳の回帰テストと英日両方の撮影を実行します。撮影だけなら `FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --workspace-navigation <出力先>` を使います。英語版は `en` を指定します。別々の出力先を使ってください。
+### ラウンジとデスクトップの往復
+
+共有ビルドで `bash scripts/test-desk-surfaces.sh after <出力先>` を実行します。日英の画面を撮影し、続けてタブ・会話履歴・設定・ファイル一覧・翻訳のテストと、原稿や PDF を開く `--workspace-navigation` を実行します。データは撮影用の会話、文書、設定に限定します。接続先は使い捨てのループバックサーバーです。
+
+画面だけを比較するときは、変更前のソースに撮影用の `crates/fuzukue/src/client/shot.rs` と `shot/desktop.rs` だけを重ね、次のコマンドの `after` を 2 か所とも `before` に変更します。変更後はそのまま実行します。
+
+```sh
+for lang in ja en; do
+    FUZUKUE_HARNESS_LANG=$lang FUZUKUE_SHOT_FILES=1 FUZUKUE_SHOT_DESKTOP=after \
+        bash scripts/shot.sh --fuzukue-client "target/desktop/after/$lang"
+done
+```
+
+各言語の `workspace-{menu,chat,scope,settings,search,empty,error,roots,listing}[-narrow]-{light,dark}.png` で、1280 px と 420 px の表示を見比べます。［＋］と会話設定はタップ、検索は Ctrl+K、ファイル選択は矢印と Enter を使います。エラー画面は検索の取得失敗をメモリ上で再現したものです。変更後は［更新］、Esc、［戻る］で入力先と未送信の文章を照合します。ラウンジを経由したファイル一覧への復帰では、同じタブの選択・並べ替え・スクロール位置を照合します。
+
+変更後の `workspace-folder-{empty,error}[-narrow]-{light,dark}.png` は、空のフォルダーと存在しないパスを使います。［戻る］で元の一覧に戻れることも検査します。`workspace-chats.png` で同名の会話を区別し、↑／↓ と Enter で元の会話を開きます。`workspace-reading.png` は読み位置の検査開始時です。撮影用にメモリ上で会話履歴を作り、設定を閉じた後と、先頭に20件多い履歴で同じタブを選び直した後で、画面上端のメッセージと行内の位置を照合します。実際のタブ移動と原稿・PDF の検査には別途 `--workspace-navigation` を使います。
+
+### ワークスペースのフォルダーと接続先
+
+`bash scripts/test-workspace-entry.sh <出力先>` はフォルダー選択、接続先、タブ、翻訳、参考資料の保存の回帰テストと日英の撮影を行います。撮影だけなら次の 2 本を使います。英語では両方の `ja` を `en` に変えます。比較前と比較後で出力先を分けてください。
+
+```sh
+FUZUKUE_HARNESS_LANG=ja FUZUKUE_SHOT_WORKSPACE_ENTRY=1 bash scripts/shot.sh --fuzukue-client-folder-actions target/entry-shots/ja
+FUZUKUE_HARNESS_LANG=ja FUZUKUE_SHOT_CONNECTION_PICKER=1 bash scripts/shot.sh --fuzukue-client target/entry-shots/ja
+```
+
+一時的な Toryo に 2 件のプロジェクトを登録し、別々の `Notes` と書きかけのチャットを行き来します。［＋］、ファイルメニュー、参考資料、キーボード、タップから追加し、中止、誤ったパス、重複、保存結果、タブの再利用、フォーカスの復帰を確認します。接続先の入力エラーと中止で設定が変わらず、同じアドレスの再保存で名前だけが変わることを確認します。切り替えには一時プロファイルとループバック中継だけを使い、下書きの注意表示、接続失敗、元のサーバーへの復帰を検査します。
+
+各言語の `workspace-{plus,add,target,error,duplicate,saved,folders,open,switch,server,connections,desk}[-narrow]-{light,dark}.png` は 1280 px と 420 px（`-narrow`）です。表示中の作業、環境名、保存するパス、ボタンが重ならないことを見比べます。
+
+### タブとラウンジの切り替え
+
+`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh tests/shots/sidebar.json <出力先>` で、長い名前の会話・メモ・文書・フォルダーを並べます。`sidebar-mixed.png` と `sidebar-mixed-narrow.png` でアイコン、名前、未送信の印、操作ボタンを、`sidebar-lounge.png` と `sidebar-lounge-narrow.png` で画面上部の選択とタブ数を比較します。幅は 1280 px と 420 px です。狭い画面では Ctrl+B で縦タブを重ねて表示し、Esc、外側のタップ、タブやラウンジの選択で閉じることを確認します。タブが 0 件のとき、ラウンジから下書きに戻るとき、最後のタブを閉じて復元するときの動作も検査します。
+
+`bash scripts/test-workspace-navigation.sh <出力先>` でタブ、ラウンジ、ファイル一覧、翻訳の回帰テストと英日両方の撮影を実行します。撮影だけなら `FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --workspace-navigation <出力先>` を使います。英語版は `en` を指定します。別々の出力先を使ってください。
 
 撮影後、同じ一時ディレクトリの架空の Yulang プロジェクトで `cargo test --offline` を実行します。名前解決のテスト 1 本で深さ 0〜17 の 18 通りを確かめます。画面上の作業報告には固定データを使い、テストはそれとは別に実行します。
 
@@ -56,11 +90,11 @@ scripts/shot.sh --all /tmp/lab-shots
 
 同じ `--workspace-navigation` で、依存関係のある教科書の 2 節を書きます。第 2 節を編集中に Ctrl+Tab で未保存の章へ移り、2 件の報告を受けてから入力に戻ります。`nav-writing`、`nav-evidence-{0,1}`、`nav-source-{0,1}` で下書き、根拠、保存版の選択範囲を照合します。章を保存してクライアントを終了し、同じ一時サーバーとプロファイルで新しいプロセスを起動します。`nav-revise` で差し戻し理由、`nav-corrected` で修正文と 2 件の引用、`nav-finished` で 2 節の合格を確認します。各画面に通常幅と `-narrow` があります。寸法は `navigation.tsv`、操作数と復帰を検査した件数は `routes.tsv`、完了時のフォーカスとダイアログの検査結果は `interruptions.tsv` に出力します。[比較条件と結果](workspace-navigation.md)も参照してください。
 
-`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --research-desk-home <出力先>` は、会話のない研究机で、撮影用に作った Yulang のリポジトリ、mm-CLT の資料、書籍の原稿を使います。4 回の起動で、Rust と TeX の未保存の編集、ピンの順序と解除、参照先の消失、メモとスライドへの復帰を検査します。Rust、Markdown の仕様書、Lean の証明、別フォルダーにある同名のテスト記録と研究ノートを行き来し、各ファイルの行位置、ノートの閲覧位置、TeX のカーソル、PDF のページとスクロール位置を照合します。Rust を開いている間に PDF を 2 回差し替え、履歴が変わらず、再度開いた PDF に旧版の位置が適用されないことも検査します。書籍では、別々のフォルダーにある同名の章を編集し、参考 PDF を開いても未保存の原稿が残ること、両方を保存して閉じた後、再起動して各章の 5 行目と 9 行目、PDF の 2 ページ目に戻れることを検査します。`desk-empty`、`desk-home`、`desk-projects`、`desk-book` のライト・ダーク各 2 枚（1280 px、420 px）と `desk-rebuilt-pdf.png`、`desk-missing.png` を確認してください。英語版は `FUZUKUE_HARNESS_LANG=en` で撮影します。
+`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --research-desk-home <出力先>` は、会話のないラウンジで、撮影用に作った Yulang のリポジトリ、mm-CLT の資料、書籍の原稿を使います。4 回の起動で、Rust と TeX の未保存の編集、ピンの順序と解除、参照先の消失、メモとスライドへの復帰を検査します。Rust、Markdown の仕様書、Lean の証明、別フォルダーにある同名のテスト記録と研究ノートを行き来し、各ファイルの行位置、ノートの閲覧位置、TeX のカーソル、PDF のページとスクロール位置を照合します。Rust を開いている間に PDF を 2 回差し替え、履歴が変わらず、再度開いた PDF に旧版の位置が適用されないことも検査します。書籍では、別々のフォルダーにある同名の章を編集し、参考 PDF を開いても未保存の原稿が残ること、両方を保存して閉じた後、再起動して各章の 5 行目と 9 行目、PDF の 2 ページ目に戻れることを検査します。`desk-empty`、`desk-home`、`desk-projects`、`desk-book` のライト・ダーク各 2 枚（1280 px、420 px）と `desk-rebuilt-pdf.png`、`desk-missing.png` を確認してください。英語版は `FUZUKUE_HARNESS_LANG=en` で撮影します。
 
-`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --research-desk-groups <出力先>` は、架空の資料だけを使い、空の机で Yulang と mm-CLT を作ります。ファイル一覧からの配置、2 会話の進捗と成果、グループ切り替え、タッチとキーボードでの移動を検査します。新着前後の `desk-active` と `desk-updated`、再起動前後の `desk-day` と `desk-return` を比較します。各組にライトとダークがあり、1280 px は両方、420 px は `-narrow` が Yulang、`-narrow-research` が mm-CLT です。ソース、Lean、仕様書、テスト、原稿、別のノート、PDF の再開位置と、問い、成果、グループ解散後のメモを検査します。英語版は `FUZUKUE_HARNESS_LANG=en` を指定します。
+`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --research-desk-groups <出力先>` は、架空の資料だけを使い、空のラウンジで Yulang と mm-CLT を作ります。ファイル一覧からの配置、2 会話の進捗と成果、グループ切り替え、タッチとキーボードでの移動を検査します。新着前後の `desk-active` と `desk-updated`、再起動前後の `desk-day` と `desk-return` を比較します。各組にライトとダークがあり、1280 px は両方、420 px は `-narrow` が Yulang、`-narrow-research` が mm-CLT です。ソース、Lean、仕様書、テスト、原稿、別のノート、PDF の再開位置と、問い、成果、グループ解散後のメモを検査します。英語版は `FUZUKUE_HARNESS_LANG=en` を指定します。
 
-`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --research-desk-book <出力先>` は、他のシナリオとは別の空の机で、架空の本の目次案、同名の章原稿 2 件、共通の参考 PDF と観測記録、未送信の問いを一つのグループに並べます。全ファイルを閉じて再起動し、グループの順序、第 2 章の 9 行目、PDF の 2 ページ目（130%）、第 1 章の 5 行目、目次案と記録の位置、問いの本文を照合します。会話は作りません。`book-day` と `book-return` のライト・ダーク（1280 px と 420 px）、および `-outline`、`-first`、`-second`、`-reference`、`-readings` の各画像を比較します。英語版は `FUZUKUE_HARNESS_LANG=en` を指定します。
+`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --research-desk-book <出力先>` は、他のシナリオとは別の空のラウンジで、架空の本の目次案、同名の章原稿 2 件、共通の参考 PDF と観測記録、未送信の問いを一つのグループに並べます。全ファイルを閉じて再起動し、グループの順序、第 2 章の 9 行目、PDF の 2 ページ目（130%）、第 1 章の 5 行目、目次案と記録の位置、問いの本文を照合します。会話は作りません。`book-day` と `book-return` のライト・ダーク（1280 px と 420 px）、および `-outline`、`-first`、`-second`、`-reference`、`-readings` の各画像を比較します。英語版は `FUZUKUE_HARNESS_LANG=en` を指定します。
 
 `FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --research-desk-plan <出力先>` は同じ架空の本で、会話なしでの計画作成、テキストと PDF の版、工程の編集と依存、レビュー待ちでの再起動と合格後の再開を検査します。英語版は `FUZUKUE_HARNESS_LANG=en` を指定します。`plan-day.png` と `plan-return.png`（1280 px）、`plan-day-narrow.png` と `plan-return-narrow.png`（420 px）を比較します。`plan-edit.png` と `plan-review.png` は工程と判定の入力欄です。
 
@@ -74,7 +108,7 @@ scripts/shot.sh --all /tmp/lab-shots
 
 `plan-progress.png` と `plan-idle.png` は、進捗が変わらないときの自動照合の前後です。照合中にも操作できること、計画の版と［工程を中止］［送信を再開］の位置が変わらないことを検査します。
 
-`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --research-desk-proof <出力先>` で証明中の式 (10) から、`--research-desk-explore` で原稿のない調査から研究机を検証します。送信確認、切断と復帰、別の仕事の完了、参照先、翌朝の再起動、執筆の再開、版の変更を比較できます。[研究机の試用手順](research-desk.md#phase-6) に英日両方の撮影方法と検証範囲をまとめました。
+`FUZUKUE_HARNESS_LANG=ja bash scripts/shot.sh --research-desk-proof <出力先>` で証明中の式 (10) から、`--research-desk-explore` で原稿のない調査からラウンジを検証します。送信確認、切断と復帰、別の仕事の完了、参照先、翌朝の再起動、執筆の再開、版の変更を比較できます。[ラウンジの試用手順](research-desk.md#phase-6) に英日両方の撮影方法と検証範囲をまとめました。
 
 `bash scripts/test-manuscript-handoff.sh <出力先>` は関連するテストに続いて、原稿コメントと上の 2 経路を日本語と英語で撮影します。各言語の `editor/comment-unsaved-light.png` は未保存の引用を許可する前、`editor/comment-consent-narrow-dark.png` は許可した後、`editor/comment-send-light.png` は保存版からの送信確認です。`proof/proof-preview-light.png`、`proof/proof-offline-light.png`、`proof/proof-return-light.png` で、原稿からの送信、受け付け直後の切断、翌朝の同じ式と結果を比較できます。各段階に通常幅と 420 px、ライトとダークがあります。
 
@@ -227,7 +261,7 @@ HTTP と HTTPS は隔離した PATH の `xdg-open` に渡った引数を検査�
 
 Toryo の Linux テストで出力先を省略した場合、エディタのシナリオは終了後も画像を確認できるよう、共有ビルド領域の `/build/target/editor-shots.XXXXXXXX/` に撮影します。同じ条件で `--fuzukue-client` のフィクスチャは `/build/target/client-shots.XXXXXXXX/` に保存します。実際のディレクトリ名は実行ごとに標準出力に表示されます。
 
-「フォルダーを開く…」と「新しいファイル…」は、`FUZUKUE_HARNESS_LANG=ja scripts/shot.sh tests/shots/folder-actions.json` で確認できます。画像名は `dev-folder-*.png` です。メインメニュー（`menu`）からフォルダーをたどって「このフォルダーを開く」を選び（`open`）、［＋］メニュー（`add`）から「新しいファイル…」を開きます。作成先だけを並べた最初の列（`root`）、ホバーで子と孫の列を表示した状態（`new`）、作成先のパスと名前入力（`name`）、同名エラー（`error`）、名前を直して開いたファイル（`created`）を確認できます。
+「フォルダーを開く…」と「新しいファイル…」は、`FUZUKUE_HARNESS_LANG=ja scripts/shot.sh tests/shots/folder-actions.json` で確認できます。画像名は `dev-folder-*.png` です。メインメニュー（`menu`）からフォルダーをたどって「保存して開く」を選び（`open`）、［＋］メニュー（`add`）から「新しいファイル…」を開きます。作成先だけを並べた最初の列（`root`）、ホバーで子と孫の列を表示した状態（`new`）、作成先のパスと名前入力（`name`）、同名エラー（`error`）、名前を直して開いたファイル（`created`）を確認できます。
 
 同じシナリオで、一覧を開く前のサイドバーを `dev-sidebar-empty.png`、編集中の文書から「Notes」タブに戻った状態を `dev-sidebar-folder.png`、チャットの下書きを残して一覧を閉じた状態を `dev-sidebar-closed.png` に保存します。一覧を閉じた後に未保存のソースを保存して内容を照合し、チャットの下書きも検査します。
 

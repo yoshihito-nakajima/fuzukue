@@ -1,4 +1,4 @@
-use crate::sizes::touch_button;
+use crate::{desk_ui, sizes::touch_button};
 
 use gpui_kit::component::scroll::ScrollableElement as _;
 use std::{io::Write as _, path::Path};
@@ -10,7 +10,7 @@ use fuzukue_i18n::FluentArgs;
 use fuzukue_server_protocol::{DocumentRoot, DocumentSummary, EditorTabTarget, Request, Response};
 use gpui_kit::{
     assets::IconName,
-    base::{Button as BaseButton, Disableable as _, StyledExt as _},
+    base::{Button as BaseButton, Disableable as _, Selectable as _, StyledExt as _},
     component::{
         button::ButtonVariants as _,
         h_flex,
@@ -18,7 +18,7 @@ use gpui_kit::{
     },
     canvas, div,
     prelude::*,
-    px, AnyElement, Context, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Window,
+    px, relative, AnyElement, Context, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Window,
 };
 
 use super::Client;
@@ -319,6 +319,8 @@ impl Client {
             .child(touch_button("work-toggle").ghost()
                 .debug_selector(|| "work-toggle".into())
                 .capture_any_mouse_down(|_, window, _| window.prevent_default())
+                .selected(self.right_area == Some(RightArea::Progress))
+                .accessibility_label(todo.clone())
                 .child(div().text_sm().text_color(cx.theme().muted_foreground).child(todo))
                 .text_color(cx.theme().muted_foreground)
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -328,7 +330,8 @@ impl Client {
             .child(gpui_kit::component::popover::Popover::new(format!("chat-settings-popover-{thread}"))
                 .anchor(gpui_kit::Anchor::BottomRight)
                 .trigger(touch_button("chat-settings").ghost()
-                    .icon(Icon::new(IconName::Menu).data(include_bytes!("../../assets/icons/settings.svg")))
+                    .selected(self.chat_role_models.is_some())
+                    .icon(Icon::new(IconName::Menu).data(desk_ui::SETTINGS))
                     .tooltip(self.locale.text("chat-settings-title"))
                     .accessibility_label(self.locale.text("chat-settings-title")))
                 .on_open_change({
@@ -346,11 +349,12 @@ impl Client {
                 .content({
                     let view = cx.weak_entity();
                     move |_, window, cx| {
-                        let width = (window.viewport_size().width - px(32.)).clamp(px(180.), px(380.));
+                        let width = desk_ui::dialog_width(window, 380.).max(px(180.)) - px(12.);
                         let height = window.viewport_size().height * 0.65;
+                        let popup = cx.weak_entity();
                         view.update(cx, |this, cx| {
                             div().w(width).max_h(height)
-                                .children(this.chat_settings_panel(height, cx)).into_any_element()
+                                .children(this.chat_settings_panel(height, popup, cx)).into_any_element()
                         }).unwrap_or_else(|_| div().into_any_element())
                     }
                 }))
@@ -453,15 +457,29 @@ impl Client {
         cx.notify();
     }
 
+    pub(super) fn right_pane_widths(&self, area: RightArea, window: &Window) -> (Pixels, Pixels) {
+        let available = window.viewport_size().width - self.sidebar.inset(window);
+        // Saving a folder opens References alongside the current work. Keep room
+        // for the composer and its actions, or use the full width below them.
+        let maximum = if area == RightArea::References {
+            let frame = gpui_kit::component::window_paddings(window);
+            available - frame.left - frame.right - px(320.)
+        } else {
+            (available - px(240.)).max(available * 0.45)
+        }.min(px(MAX_WIDTH));
+        let stacked = area == RightArea::References && maximum < px(MIN_WIDTH);
+        let width = if stacked { px(0.) } else { px(self.right_pane.preferred).min(maximum) };
+        (width, maximum)
+    }
+
     pub(super) fn right_area_content(
         &mut self,
-        sidebar_width: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(Pixels, AnyElement)> {
         let area = self.right_area?;
-        let available = window.viewport_size().width - sidebar_width;
-        let (width, maximum) = self.right_pane.dimensions(available);
+        let (width, maximum) = self.right_pane_widths(area, window);
+        let stacked = width == px(0.);
         let background = cx.theme().background;
         let panel = match area {
             RightArea::Progress => self.render_work_pane(window, cx).into_any_element(),
@@ -476,17 +494,17 @@ impl Client {
                 .id("right-area-content")
                 .relative()
                 .flex_none()
-                .w(width)
-                .h_full()
                 .min_h_0()
                 .bg(background)
-                .pl(HANDLE_WIDTH)
+                .when_else(stacked,
+                    |pane| pane.w_full().h(relative(0.44)).border_t_1().border_color(cx.theme().border),
+                    |pane| pane.w(width).h_full().pl(HANDLE_WIDTH))
                 .children((!matches!(area, RightArea::Progress | RightArea::Files)).then(|| {
                     h_flex().justify_end()
                         .child(self.close_right_area_button("right-pane-close", cx))
                 }))
                 .child(div().flex_1().min_h_0().child(panel))
-                .child(self.right_pane_divider(width, maximum, cx))
+                .when(!stacked, |pane| pane.child(self.right_pane_divider(width, maximum, cx)))
                 .into_any_element(),
         ))
     }
@@ -522,7 +540,7 @@ impl Client {
             .flex_1().min_h_0()
             .overflow_y_scrollbar().id("reference-materials-content")
             .gap_2().p_3().pt_2()
-            .child(h_flex().justify_between().gap(crate::sizes::TARGET_GAP)
+            .child(h_flex().flex_wrap().justify_between().gap(crate::sizes::TARGET_GAP)
                 .child(div().text_xs().text_color(muted).child(locale.text("fuzukue-client-reference-folders")))
                 .child(touch_button("reference-add-folder")
                     .ghost()
@@ -534,15 +552,13 @@ impl Client {
                     .enumerate()
                     .map(|(index, folder)| {
                         let folder = folder.clone();
-                        let name = if folder.path.is_empty() {
-                            folder.toryo_id.clone()
-                        } else {
-                            format!("{} / {}", folder.toryo_id, folder.path)
-                        };
+                        let name = crate::document_browser::workspace::folder_location(&folder);
+                        let title = crate::document_browser::workspace::folder_name(&folder);
                         touch_button(format!("reference-folder-{index}"))
-                            .ghost()
+                            .ghost().h(px(58.)).w_full().min_w_0().flex_none()
                             .justify_start()
-                            .label(name)
+                            .accessibility_label(name.clone()).tooltip(name.clone())
+                            .child(desk_ui::context(desk_ui::FOLDER, title, None, name, cx))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let view = cx.weak_entity();
                                 super::document_browser::DocumentBrowser::open_saved_folder(
@@ -610,7 +626,10 @@ impl Client {
         for (message, seen) in current.into_iter().zip(&mut self.seen_notices) {
             if message != seen.as_ref() {
                 *seen = message.cloned();
-                if message.is_some() {
+                // Search has a persistent local error with a refresh action.
+                let in_search = self.sidebar_search.visible && message.is_some()
+                    && (message == self.sidebar_search.error.as_ref() || message == self.list_error.as_ref());
+                if message.is_some() && !in_search {
                     latest = message;
                 }
             }
