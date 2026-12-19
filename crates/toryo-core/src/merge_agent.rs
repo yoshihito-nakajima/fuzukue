@@ -64,6 +64,7 @@ impl ToryoCore {
             Some((id, &trial.git.commit)),
             None,
             None,
+            None,
         )?;
         Ok(self.inner.lock()?.state.queue[id].clone())
     }

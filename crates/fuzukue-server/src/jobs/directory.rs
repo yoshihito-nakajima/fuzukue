@@ -110,6 +110,7 @@ pub(super) async fn select_working_directory(
     route: &Toryo,
     path: &str,
     ordinary_submission: bool,
+    timed: bool,
     mut pause: watch::Receiver<bool>,
 ) -> Result<Selection> {
     let writable = worker_writable(route.writable, turn.permission_mode);
@@ -125,7 +126,21 @@ pub(super) async fn select_working_directory(
     let Some((permission, _)) = server.store.directory_permission(job)? else {
         return Ok(Selection::Declined);
     };
-    let call = open_request(route, path, turn.permission_mode);
+    let mut call = open_request(route, path, turn.permission_mode);
+    if timed {
+        call["approval_workspace"] = Value::Null;
+    }
+    let open_selected = || async {
+        if timed {
+            server.store.timed_start_deadline(job, route, super::overview::now_ms())?;
+            let workspace = retry_busy(|| route.timed_directory_open(call.clone())).await?;
+            let id = text_field(&workspace, "id")?;
+            server.store.bind_timed_directory(job, id)?;
+            Ok(id.to_owned())
+        } else {
+            open(route, &call).await
+        }
+    };
     // A develop request can run a configured test again during integration,
     // after the agent job ends. That still needs the workspace review.
     let for_job = ordinary_submission && permission == PermissionMode::AllowAll && local_user_job(turn, route);
@@ -137,7 +152,7 @@ pub(super) async fn select_working_directory(
             result => result.and_then(|workspace| Ok(text_field(&workspace, "id")?.to_owned())),
         }
     } else {
-        open(route, &call).await
+        open_selected().await
     };
     let id = match selected {
         Ok(workspace) => return ready(server, job, workspace, writable),
@@ -160,6 +175,9 @@ pub(super) async fn select_working_directory(
         return Ok(Selection::Invalid(
             "Invalid workspace ID in directory review",
         ));
+    }
+    if timed {
+        server.store.bind_timed_directory(job, &id)?;
     }
     let workspace: Workspace = serde_json::from_value(
         route
@@ -221,6 +239,9 @@ pub(super) async fn select_working_directory(
             let Some((current, generation)) = server.store.directory_permission(job)? else {
                 return Ok(Selection::Declined);
             };
+            if timed {
+                server.store.timed_start_deadline(job, route, super::overview::now_ms())?;
+            }
             if writable && current == PermissionMode::Plan {
                 return Ok(Selection::Declined);
             }
@@ -230,7 +251,7 @@ pub(super) async fn select_working_directory(
             // permanent approval for this folder.
             let local_seatbelt = policy.runner == "macos-seatbelt"
                 && matches!(route.connection, Some(EnvironmentConnection::ThisPc { .. }));
-            let automatic = current == PermissionMode::AllowAll && !local_seatbelt;
+            let automatic = !timed && current == PermissionMode::AllowAll && !local_seatbelt;
             if let Some(decision) = server.store.prompt_decision(turn, &card)? {
                 // A disconnect can leave the decision saved before Toryo confirms
                 // the grant. Automatic decisions have no open worker prompt.
@@ -337,6 +358,16 @@ pub(super) async fn select_working_directory(
             server.notify_jobs();
             return Ok(Selection::Paused);
         }
+        if timed {
+            // Check the original path again before using a delayed decision.
+            match open_selected().await {
+                Ok(opened) if opened == id => return ready(server, job, opened, writable),
+                Err(error) if error.downcast_ref::<RemoteError>()
+                    .is_some_and(|error| error.0["WorkspaceApprovalRequired"] == id) => {}
+                _ => return Ok(Selection::Invalid("The selected timed directory changed during approval")),
+            }
+            server.store.timed_start_deadline(job, route, super::overview::now_ms())?;
+        }
         // Toryo rechecks the pinned directory, exact reviewed policy and owner.
         if let Err(error) = route.command(json!({
             "op":"approve_weak_isolation", "request":request, "workspace":id, "reviewed":policy,
@@ -355,7 +386,7 @@ pub(super) async fn select_working_directory(
         }
     }
     // Re-resolve the original path, including symlinks, before taking the snapshot.
-    let opened = open(route, &call).await?;
+    let opened = open_selected().await?;
     if opened != id {
         return Ok(Selection::Invalid(
             "The selected directory changed during approval",

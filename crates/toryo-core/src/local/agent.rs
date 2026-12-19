@@ -168,6 +168,13 @@ pub enum AgentCall {
         #[serde(default)]
         skills: SkillSnapshot,
     },
+    DevelopDirectory {
+        request: RequestId,
+        input: AgentRequest,
+        test: crate::TestSpec,
+        path: String,
+        parent: Option<JobId>,
+    },
     SubmitScoped {
         request: RequestId,
         input: AgentRequest,
@@ -259,7 +266,7 @@ pub(super) async fn serve(
             }).await.map(|(version, _)| Response::Version(version)),
         AgentCall::SubmitDirectoryJob { request, input, directory } => session
             .call(move |core, actor| core.submit_configured_agent(
-                actor, &request, input, Default::default(), None, None, None, None, Some(directory),
+                actor, &request, input, Default::default(), None, None, None, None, Some(directory), None,
             )).await.map(Response::Accepted),
         AgentCall::StartDirectoryJob { job, directory } => session
             .call(move |core, actor| core.start_directory_job(actor, &job, &directory))
@@ -469,7 +476,13 @@ pub(super) async fn serve(
             .await
             .map(Response::Accepted),
         AgentCall::Develop { request, input, test, skills } => session.call(move |core, actor| {
-            core.submit_configured_agent(actor, &request, input, skills, None, Some(test), None, None, None)
+            core.submit_configured_agent(actor, &request, input, skills, None, Some(test), None, None, None, None)
+        }).await.map(Response::Accepted),
+        AgentCall::DevelopDirectory { request, input, test, path, parent } => session.call(move |core, actor| {
+            core.submit_configured_agent(
+                actor, &request, input, Default::default(), None, Some(test), None, None, None,
+                Some(crate::agent::TimedDirectory { path, parent }),
+            )
         }).await.map(Response::Accepted),
         AgentCall::SubmitScoped { request, input, connection } => session
             .submit_agent_scoped(request, input, connection)

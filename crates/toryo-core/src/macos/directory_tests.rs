@@ -14,6 +14,54 @@ fn offline_directory_job_dispatches_only_after_release() -> anyhow::Result<()> {
     exercise_directory_job(true)
 }
 
+#[test]
+fn timed_work_directory_host_checks_identity_and_never_dispatches_expired_input() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let project = temp.path().join("Synthetic Project");
+    let other = temp.path().join("Other Project");
+    fs::create_dir(&project)?;
+    fs::create_dir(&other)?;
+    let alias = temp.path().join("Selected Project");
+    symlink(&project, &alias)?;
+    let core = ToryoCore::with_runtime(
+        temp.path().join("state"), Arc::new(CopyBackend),
+        Arc::new(MacosSeatbeltRunner { unavailable: None, cargo: Default::default() }),
+        Retention::default(), CodexAdapter::default(),
+        ClaudeAdapter::new(temp.path().join("unused-fixture-agent")), false,
+    )?;
+    let owner = ActorId::from("owner");
+    let Err(Error::WorkspaceApprovalRequired(id)) =
+        core.open_directory_for_mode(&owner, &alias, false, None, Some(Mode::Writable), false)
+    else { panic!("expected directory approval") };
+    let policy = core.workspace_execution(&owner, &id, Mode::Writable)?.policy;
+    core.approve_weak_isolation(&owner, &"fixture-review".into(), &id, &policy)?;
+    core.reopen_directory(&owner, &id)?;
+    let version = core.observe_workspace(&owner, &id)?;
+    let input: AgentRequest = serde_json::from_value(serde_json::json!({
+        "workspace":id, "snapshot":version.id, "adapter":"claude", "model":"ordinary",
+        "instruction":"synthetic test", "permissions":{"mode":"Writable","allow_network":false},
+        "start_before_ms":1,
+    }))?;
+    let submit = || core.submit_configured_agent(
+        &owner, &"fixture-timed".into(), input.clone(), Default::default(), None,
+        Some(TestSpec { argv: vec!["fixture-check".into()], timeout: 1234 }),
+        None, None, None,
+        Some(crate::agent::TimedDirectory { path: alias.to_str().unwrap().into(), parent: None }),
+    );
+    fs::remove_file(&alias)?;
+    symlink(&other, &alias)?;
+    assert_eq!(submit(), Err(Error::InvalidRoot));
+    fs::remove_file(&alias)?;
+    symlink(&project, &alias)?;
+    let job = submit()?.accepted;
+    let mut runtime = core.inner.lock()?;
+    assert_eq!(runtime.state.jobs[&job.id].agent.as_ref().unwrap().request.start_before_ms, Some(1));
+    core.inner.dispatch(&mut runtime);
+    assert_eq!(runtime.state.jobs[&job.id].result.as_ref().unwrap().end, JobEnd::ConditionsChanged);
+    assert!(!runtime.active.contains_key(&job.id));
+    Ok(())
+}
+
 fn exercise_directory_job(dispatch: bool) -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let project = temp.path().join("fresh");
@@ -80,6 +128,7 @@ fn exercise_directory_job(dispatch: bool) -> anyhow::Result<()> {
             None,
             None,
             Some(scope.clone()),
+            None,
         )
     };
     assert_eq!(submit(&"other".into()), Err(Error::InvalidInput));

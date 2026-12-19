@@ -11,6 +11,30 @@ use std::path::{Path, PathBuf};
 
 const MAIN: &str = "refs/heads/main";
 
+pub(crate) fn verify_timed_parent(
+    state: &crate::store::State, actor: &ActorId, parent: &JobId,
+    workspace: &WorkspaceEntry, version: &Version, test: &TestSpec,
+) -> Result<(), Error> {
+    let job = state.job(actor, parent)?;
+    let receipt = state.integrations.values()
+        .find(|item| item.job == *parent && item.report.state == IntegrationState::Promoted)
+        .ok_or(Error::StaleVersion)?;
+    let promoted = receipt.report.events.last()
+        .filter(|event| event.outcome.as_deref() == Some("promoted"))
+        .and_then(|event| event.result.as_deref()).ok_or(Error::StaleVersion)?;
+    if job.job.ws != workspace.workspace.id || receipt.workspace != workspace.workspace.id
+        || receipt.config.test.as_ref() != Some(test)
+        || version.ws != workspace.workspace.id || version.source != Source::GitCommit
+        || version.base_commit.as_ref().map(|commit| commit.0.as_str()) != Some(promoted)
+        || tip(&workspace.workspace.root, &integration_target(&receipt.config))?.0 != promoted
+        || !receipt.report.events.iter().any(|event|
+            event.outcome.as_deref() == Some("tests_passed") && event.result.as_deref() == Some(promoted))
+    {
+        return Err(Error::StaleVersion);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IntegrationConfig {

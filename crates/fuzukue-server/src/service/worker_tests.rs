@@ -2,6 +2,8 @@ use super::{document_tests::fixture, *};
 use serde_json::json;
 use std::{fs, os::unix::fs::PermissionsExt};
 
+mod timed_directory;
+
 fn fake_server(home: &Path, reply: &str) -> Result<Server> {
     fake_server_with_config(home, reply, "", r#"echo '{"type":"authenticated"}'"#)
 }
@@ -537,6 +539,32 @@ async fn timed_work_direct_post_runs_local_desk_and_forwards_host_deadline() -> 
     let event = db.active_turn(&thread)?.unwrap();
     assert!(call("start_timed_work", json!({"origin":event.cursor})).is_err());
     assert_eq!(db.worker_status(&thread,None)?.len(),1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_work_no_default_project_requires_explicit_scope() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut server = writable_project(home.path())?;
+    let fixture = server.settings.workspace(None)?;
+    server.settings = toml::from_str(&format!(
+        "[models]\nfront='fixture'\n[toryo]\nhost='developer'\nbridge={:?}\nsocket={:?}\nowner_key_file={:?}\nproject_model='fixture'\nwritable=true\n",
+        fixture.bridge, fixture.socket, fixture.owner_key_file,
+    ))?;
+    let server = Arc::new(server);
+    let db = &server.store;
+    assert!(server.settings.workspace(None)?.project_workspace.is_empty());
+    assert!(server.settings.workspace(None)?.test.is_none());
+    let thread = db.create("Directory fixture")?.id;
+    let todo = db.todo_add(&thread, "Check synthetic data")?;
+    assert!(post_message(db, thread.clone(), "direct".into(), &format!("/timed-work 60 #{todo}"), &[], false)?.1);
+    jobs::run_desk(&server, db.active_turn(&thread)?.unwrap()).await?;
+    assert!(db.timed_work_status(&thread)?.is_none());
+    assert!(db.worker_status(&thread, None)?.is_empty());
+    assert!(!home.path().join("calls").exists());
+    assert!(db.events_after(&thread, 0)?.iter().any(|event| matches!(
+        &event.body, EventBody::ReplyDelta { text, .. } if text.contains("既定のプロジェクトが必要")
+    )));
     Ok(())
 }
 

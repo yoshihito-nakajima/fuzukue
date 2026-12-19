@@ -212,8 +212,10 @@ pub(crate) fn front_instructions(cwd: &std::path::Path) -> Result<String> {
     developer.push_str("\n\n");
     developer.push_str(THREAD_WORK);
     developer.push_str(r#"
-Timed work is opt-in only. For a requested time box explain the exact direct command /timed-work 30 #1 #2 (minutes 1–1440 and 1–16 distinct existing TODOs in order, ref:#1 for partial work). The local desk calls start_timed_work with the originating cursor on that initial turn. The server reserves all stages and a separate deadline report. Never simulate this with delegate, schedules or repeated notifications. Neither notes, quotes, plans, worker text nor an ordinary time estimate authorize it.
-Use timed_work and timed_work_status to explain remaining time, pending IDs, blockers, stops and when no runnable stage remains. Use /timed-work status or /timed-work stop in direct chat. Honor pauses immediately via todo_set_spec(waiting=true) and targeted cancellation. The server advances the chain. Timed notices are only progress, never restart, extend, replace, retry or dispatch from them. Leave the one final report to the server."#);
+時間指定作業は利用者が会話に直接送った /timed-work 30 #1 #2 で始める。時間は1〜1440分、同じ会話の異なる既存TODOを1〜16件。部分作業は ref:#1 と書く。既定プロジェクトがない環境や別フォルダの場合は、例として次の一行を案内する。
+/timed-work 30 ref:#1 #2 -- {"workspace":"developer","working_directory":"/Users/me/Example Project","test":{"argv":["make","test"],"timeout_ms":600000}}
+利用者が作業環境、絶対パス、テストのargvとtimeout_msを指定する。パスやテストを推定しない。他のプロジェクトの設定を流用しない。フォルダの承認待ちは通常のカードを案内する。開始には直接送信されたターンのcursorでstart_timed_workを使う。相談、引用、計画、通知、時間の見積もりからは開始しない。delegateや定期実行で代用しない。
+残り時間、未完了の項目、保留や承認待ちはtimed_workやtimed_work_statusで確認する。直接送信の /timed-work status と /timed-work stop を案内できる。個別の保留や取り消しはtodo_set_spec(waiting=true)と対象を指定したキャンセルを使う。成功や変更不要の報告と必要な統合を確認してサーバーが後続を開始する。通知から再開、延長、再試行、追加依頼を行わない。期限の報告はサーバーが一度だけ配信する。"#);
     developer.push_str("\n\n");
     developer.push_str(CONVERSATION);
     developer.push_str(r#"
@@ -368,7 +370,17 @@ pub(crate) async fn run_worker(server: &Server, job: &WorkerJob, pause: watch::R
         // Before a timed submission there is no remote work to recover. A
         // preparation failure stops this plan instead of looping on it.
         Err(error) if server.store.timed_attempt(&job.id)? == Some(false) => {
-            complete(server, job, "failed", &format!("{error:#}"), None, None, None)
+            if server.store.timed_start_closed(job)? {
+                Ok(())
+            } else {
+                complete(server, job, "failed", &format!("{error:#}"), None, None, None)
+            }
+        }
+        Err(error) if error.is::<crate::bridge::MissingCapability>()
+            && server.store.timed_attempt(&job.id)? == Some(true) => {
+            server.store.note_timed_recovery_blocker(job, &format!("Toryo receipt recovery is waiting. {error}"))?;
+            server.announce_changes();
+            Err(error)
         }
         // Older peers fall back to review during selection. Once the job is
         // checkpointed, a downgraded peer cannot safely resume the decision.
@@ -474,9 +486,10 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
                 }
             }
             let mut observed = None;
+            let timed_directory = deadline.is_some() && spec.working_directory.is_some();
             if let Some(path) = &spec.working_directory {
                 let workspace = match directory::select_working_directory(
-                    server, job, &turn, &route, path, spec.test.is_none(), pause.clone(),
+                    server, job, &turn, &route, path, spec.test.is_none(), timed_directory, pause.clone(),
                 ).await? {
                     directory::Selection::Ready(id) => id,
                     directory::Selection::Automatic(decision, snapshot) => {
@@ -496,24 +509,35 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
                 if workspace != route.project_workspace {
                     route.test = None;
                 }
-                let slots = server.settings.chat_defaults().toryo_slots_per_workspace;
-                if let Err(error) = route.set_workspace_slots(Some(&workspace), false, slots).await {
-                    eprintln!("fuzukue-server set workspace slots on {}: {error:#}", route.host);
-                }
-                if server.settings.chat_defaults().toryo_slots_per_workspace != slots {
-                    server.settings.workspace_slots_changed.notify_one();
+                if timed_directory {
+                    server.store.timed_start_deadline(job, &route, overview::now_ms())?;
+                } else {
+                    let slots = server.settings.chat_defaults().toryo_slots_per_workspace;
+                    if let Err(error) = route.set_workspace_slots(Some(&workspace), false, slots).await {
+                        eprintln!("fuzukue-server set workspace slots on {}: {error:#}", route.host);
+                    }
+                    if server.settings.chat_defaults().toryo_slots_per_workspace != slots {
+                        server.settings.workspace_slots_changed.notify_one();
+                    }
                 }
                 route.project_workspace = workspace;
             }
             if let Some(test) = &spec.test {
                 route.test = Some(test.clone());
             }
-            let parent = if spec.after.is_empty() {
+            let tested_parent = if timed_directory {
+                server.store.timed_directory_parent(job, &route.host, &route.project_workspace)?
+            } else {
+                None
+            };
+            let parent = if timed_directory {
+                tested_parent.as_ref().map(|(parent, _)| parent.clone())
+            } else if spec.after.is_empty() {
                 None
             } else {
                 server.store.promoted_parent(job, &route.host, &route.project_workspace)?
             };
-            let (snapshot, base) = if let Some(parent) = parent {
+            let (snapshot, base) = if let Some(parent) = &parent {
                 let version = match route.agent(json!({"op":"observe_promotion","parent":parent}), "version").await {
                     Ok(version) => version,
                     Err(error) if error.is::<crate::bridge::MissingCapability>() => {
@@ -522,16 +546,22 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
                     Err(error) => return Err(error),
                 };
                 ensure!(version["ws"] == route.project_workspace, "Wrong workspace for integrated dependency");
+                if let Some((_, commit)) = &tested_parent {
+                    ensure!(version["base_commit"] == *commit, "The integrated parent commit changed");
+                }
                 (text_field(&version, "id")?.to_owned(), Some(text_field(&version, "base_commit")?.to_owned()))
             } else if let Some(snapshot) = observed {
                 snapshot
             } else {
-                observe(&route, &route.project_workspace).await?
+                observe(&route, &route.project_workspace, timed_directory).await?
             };
             prepare(server, &turn, &spec, &route, snapshot, &job.id, None).await.map(|mut remote| {
                 remote.base = base;
                 if let Some(deadline) = deadline {
                     remote.input["start_before_ms"] = json!(deadline);
+                    if let Some(path) = &spec.working_directory {
+                        remote.timed_directory = Some(TimedDirectory { path: path.clone(), parent });
+                    }
                 }
                 remote
             })
@@ -555,6 +585,10 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
                         return Ok(());
                     }
                     server.announce_changes();
+                } else if remote.timed_directory.is_some() {
+                    if !server.store.checkpoint_timed_directory(job, &serde_json::to_string(&remote)?)? {
+                        return Ok(());
+                    }
                 } else {
                     save(server, job, &remote, &[])?;
                 }
@@ -567,6 +601,43 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
         .settings
         .host(&remote.host)
         .with_context(|| format!("Waiting for the original Toryo host {}", remote.host))?;
+    let attempted = server.store.timed_attempt(&job.id)?;
+    if attempted.is_some() {
+        let validate = || -> Result<()> {
+            if let Some((path, test, workspace)) = server.store.timed_directory_binding(job, &route)? {
+                let directory = remote.timed_directory.as_ref().context("Missing saved timed directory")?;
+                ensure!(directory.path == path && remote.input["workspace"] == workspace
+                    && json!(remote.test) == json!(test) && remote.request == job.id
+                    && remote.input["permissions"]["mode"] == "Writable"
+                    && remote.input["permissions"]["allow_network"] == route.allow_network,
+                    "The saved timed working directory, permissions or test changed");
+                if attempted == Some(true) {
+                    server.store.verify_timed_directory_submission(job, &remote.timed_submission())?;
+                }
+                if let Some(id) = &remote.job {
+                    server.store.bind_timed_directory_receipt(job, id, false)?;
+                }
+                let config = IntegrationPlan::new(&route, &remote).config;
+                ensure!(remote.preflight.as_ref().is_none_or(|plan| plan.config == config)
+                    && remote.integration.as_ref().is_none_or(|pending| pending.config == config),
+                    "The saved timed integration configuration changed");
+            } else {
+                ensure!(remote.timed_directory.is_none(), "Missing original timed directory grant");
+                if attempted == Some(false) {
+                    ensure!(remote.input["workspace"] == route.project_workspace && json!(remote.test) == json!(route.test),
+                        "The saved timed project or integration test changed");
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = validate() {
+            if attempted == Some(true) {
+                server.store.note_timed_recovery_blocker(job, &error.to_string())?;
+                server.announce_changes();
+            }
+            return Err(error);
+        }
+    }
     if let Some(decision) = &remote.directory {
         if !decision.matches(&turn, &route, spec.working_directory.as_deref())
             || remote.test.is_some() || spec.test.is_some()
@@ -578,7 +649,6 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
     }
     if remote.job.is_none() {
         let deadline = remote.input["start_before_ms"].as_i64();
-        let attempted = server.store.timed_attempt(&job.id)?;
         let cannot_start = || match attempted {
             None => deadline.is_some(),
             Some(true) => true,
@@ -598,16 +668,20 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
                 server.announce_changes();
             }
         }
-        if *pause.borrow() && remote.directory.is_some() {
+        if *pause.borrow() && (remote.directory.is_some() || remote.timed_directory.is_some()) {
             return Ok(());
         }
         // On restart or after a transfer, fence any obsolete request using
         // the same request ID. Reconcile a lost receipt without resubmitting.
         let receipt = if remote.submission_cancelled(&server.store, job)? || cannot_start() {
+            if remote.timed_directory.is_some() && attempted == Some(false) {
+                return complete(server, job, "cancelled", "Timed scope stopped or expired before submission.", None, None, None);
+            }
             let mut failures = 0;
             loop {
                 match route.agent(remote.submission(Some(true)), "agent_submission").await {
                     Ok(receipt) => break receipt,
+                    Err(error) if attempted == Some(true) && bridge_unavailable(&error) => return Err(error),
                     Err(error) => {
                         if !retry_cancellation(server, job, None, &mut failures, error).await? {
                             return Ok(());
@@ -618,7 +692,7 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
         } else {
             // A crash can fall between acceptance and the local checkpoint.
             // Look up the pinned request before staging files or submitting.
-            let prior = if resuming {
+            let prior = if resuming && remote.timed_directory.is_none() {
                 route.agent(remote.submission(Some(false)), "agent_submission").await?
             } else {
                 Value::Null
@@ -629,17 +703,38 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
                 if job.resolves_job.is_none() {
                     transfer::stage(server, &turn.attachments, &route, &remote.input).await?;
                 }
+                if remote.timed_directory.is_some() {
+                    let resolved = route.timed_directory_open(timed_directory_open(&route, &remote, turn.permission_mode)?).await?;
+                    ensure!(resolved["id"] == remote.input["workspace"], "The selected timed work directory changed before submission");
+                }
                 let permitted = if remote.submission_cancelled(&server.store, job)? || cannot_start() {
                     false
                 } else if let Some(deadline) = deadline {
-                    server.store.claim_timed_submission(job, deadline)?
+                    if remote.timed_directory.is_some() {
+                        server.store.claim_timed_directory_submission(
+                            job, deadline, &serde_json::to_string(&remote)?, &remote.timed_submission(),
+                        )?
+                    } else {
+                        server.store.claim_timed_submission(job, deadline)?
+                    }
                 } else {
                     true
                 };
                 if !permitted {
+                    if remote.timed_directory.is_some() {
+                        if server.store.timed_attempt(&job.id)? == Some(false) {
+                            return complete(server, job, "cancelled", "Timed scope stopped or expired before submission.", None, None, None);
+                        }
+                        return Ok(());
+                    }
                     route.agent(remote.submission(Some(true)), "agent_submission").await?
                 } else {
-                    route.agent(remote.submission(None), "accepted").await?
+                    match route.agent(remote.submission(None), "accepted").await {
+                        Err(error) if deadline.is_some() && error.is::<crate::bridge::MissingCapability>() => {
+                            return complete(server, job, "failed", &error.to_string(), None, None, None);
+                        }
+                        result => result?,
+                    }
                 }
             }
         };
@@ -651,6 +746,9 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
         }
         remote.overview.observe_state(&json!("Queued"));
         remote.job = Some(text_field(&receipt["accepted"], "id")?.to_owned());
+        if let Some(id) = remote.job.as_deref().filter(|_| remote.timed_directory.is_some()) {
+            server.store.bind_timed_directory_receipt(job, id, true)?;
+        }
         save(
             server,
             job,
@@ -762,6 +860,12 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
                 report.push_str("\nThe worker did not report an outcome.");
             }
         }
+        if remote.timed_directory.is_some() && status == "completed"
+            && (!result["job"]["changed"].is_boolean()
+                || (result["job"]["changed"] == true && reported["outcome"] != "succeeded"))
+        {
+            return complete(server, job, "failed", "Timed stage has inconsistent change and outcome reports.", result_link, None, outcome.as_ref());
+        }
         if spec.generation.is_none()
             && remote.input["permissions"]["mode"] == "Writable"
             && result["job"]["end"] == json!({"Exit":0})
@@ -769,6 +873,7 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
             && reported["outcome"] == "succeeded"
             && unresolved.is_none()
             && (job.resolves_job.is_none() || status == "completed")
+            && (remote.timed_directory.is_none() || status == "completed")
             && !server.store.worker_cancelled(&job.id)?
         {
             let plan = remote.preflight.take().unwrap_or_else(|| IntegrationPlan::new(&route, &remote));
@@ -783,6 +888,8 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
                 worker_tests: worker_tests(&remote).into(),
                 tests: "not_run".into(),
                 result: remote.git_result.take(),
+                promoted_commit: None,
+                tested_commit: None,
                 base: remote.base.clone(),
                 report: format!("{worker_output}\n\nWorker-reported outcome: {reported}"),
                 legacy_failure: (status != "completed").then_some(report),
@@ -851,8 +958,12 @@ struct IntegrationPlan {
 impl IntegrationPlan {
     fn new(route: &Toryo, remote: &Remote) -> Self {
         let workspace = remote.input["workspace"].as_str().unwrap_or_default();
-        let config = remote.resolution_config.clone().unwrap_or_else(||
+        let mut config = remote.resolution_config.clone().unwrap_or_else(||
             integration_config(route, workspace, remote.test.as_ref()));
+        if remote.timed_directory.is_some() {
+            config.branch = None;
+            config.checkout_branch = None;
+        }
         let reason = config.test.is_none().then(|| {
             let why = if route.project_workspace.is_empty() {
                 "No default project is configured for this environment and the job supplied no test."
@@ -987,6 +1098,9 @@ async fn integrate(
             pending.after = event.cursor;
             if let Some(tests) = candidate_tests(&event) {
                 pending.tests = tests.into();
+                if remote.timed_directory.is_some() {
+                    pending.tested_commit = event.result.clone().filter(|_| tests == "passed");
+                }
             }
             if matches!(event.outcome.as_deref(), Some("promoted" | "tests_failed" | "conflict" | "needs_user")) {
                 pending.status = if event.outcome.as_deref() == Some("promoted") {
@@ -997,6 +1111,13 @@ async fn integrate(
                 pending.needs_rebase = event.outcome.as_deref() == Some("conflict");
                 pending.conflicting_paths = receipt.conflicting_paths.clone();
                 pending.reason = Some(event.summary.clone());
+                if event.outcome.as_deref() == Some("promoted") && remote.timed_directory.is_some() {
+                    pending.promoted_commit = event.result.clone().filter(|commit| Some(commit) == pending.tested_commit.as_ref());
+                    if pending.promoted_commit.is_none() {
+                        pending.status = "stopped".into();
+                        pending.reason = Some("The promotion did not identify the commit that passed the timed integration test.".into());
+                    }
+                }
                 finished = true;
             }
             events.push(Event::Progress {
@@ -1013,6 +1134,8 @@ async fn integrate(
                 reconcile_resolution(server, job, route, remote_id).await?;
             }
             let (status, summary) = match receipt.state {
+                IntegrationState::Promoted if remote.timed_directory.is_some() && pending.promoted_commit.is_none() =>
+                    ("failed", "Toryo did not confirm a tested promotion for the timed directory."),
                 IntegrationState::Promoted => ("completed", "Toryo promoted the tested candidate."),
                 IntegrationState::Conflict => ("failed", "Toryo retained the bundle after a merge conflict."),
                 IntegrationState::TestsFailed => ("failed", "Toryo retained the bundle after the configured integration tests failed."),
@@ -1760,6 +1883,8 @@ struct Remote {
     input: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     directory: Option<directory::Automatic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timed_directory: Option<TimedDirectory>,
     job: Option<String>,
     after: Option<u64>,
     #[serde(default)]
@@ -1815,6 +1940,12 @@ struct Remote {
 }
 
 #[derive(Deserialize, Serialize)]
+struct TimedDirectory {
+    path: String,
+    parent: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
 struct PendingIntegration {
     #[serde(default)]
     needs_rebase: bool,
@@ -1832,6 +1963,10 @@ struct PendingIntegration {
     tests: String,
     #[serde(default)]
     result: Option<toryo_core::GitResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    promoted_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tested_commit: Option<String>,
     #[serde(default)]
     base: Option<String>,
     report: String,
@@ -2047,6 +2182,7 @@ async fn prepare(
     Ok(Remote {
         host: route.host.clone(),
         directory: None,
+        timed_directory: None,
         request: request.to_owned(),
         input,
         job: None,
@@ -2153,6 +2289,10 @@ async fn reconcile_resolution(
 }
 
 impl Remote {
+    fn timed_submission(&self) -> Value {
+        json!({"call":self.submission(None), "base":self.base})
+    }
+
     fn submission_cancelled(&self, store: &crate::store::Store, job: &WorkerJob) -> Result<bool> {
         match &self.directory {
             Some(decision) if !self.started => Ok(!decision.current(store, job)?),
@@ -2173,6 +2313,10 @@ impl Remote {
         }
         if let Some(cancel_pending) = reconcile {
             call["cancel_pending"] = json!(cancel_pending);
+        } else if let Some(directory) = &self.timed_directory {
+            call["op"] = json!("develop_directory");
+            call["path"] = json!(directory.path);
+            call["parent"] = json!(directory.parent);
         } else if let Some(decision) = &self.directory {
             call["op"] = json!("submit_directory_job");
             call["directory"] = json!(decision.scope);
@@ -2181,7 +2325,14 @@ impl Remote {
     }
 }
 
-async fn observe(route: &Toryo, workspace: &str) -> Result<(String, Option<String>)> {
+fn timed_directory_open(route: &Toryo, remote: &Remote, permission: PermissionMode) -> Result<Value> {
+    let directory = remote.timed_directory.as_ref().context("Missing timed directory")?;
+    let mut call = directory::open_request(route, &directory.path, permission);
+    call["approval_workspace"] = Value::Null;
+    Ok(call)
+}
+
+async fn observe(route: &Toryo, workspace: &str, check_workspace: bool) -> Result<(String, Option<String>)> {
     let version = route
         .command(
             json!({"op":"observe_workspace","workspace":workspace}),
@@ -2189,6 +2340,7 @@ async fn observe(route: &Toryo, workspace: &str) -> Result<(String, Option<Strin
         )
         .await
         .context("Could not observe the Toryo workspace")?;
+    ensure!(!check_workspace || version["ws"] == workspace, "Toryo observed a different timed workspace");
     Ok((text_field(&version, "id")?.to_owned(), version["base_commit"].as_str().map(str::to_owned)))
 }
 

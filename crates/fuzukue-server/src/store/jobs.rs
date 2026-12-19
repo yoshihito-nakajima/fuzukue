@@ -1179,8 +1179,17 @@ impl Store {
                 )?;
                 may_close_todos &= !unresolved && reported_outcome.is_some();
                 if !may_close_todos || status != "completed" {
-                    timed_work::stop_job(tx, &job.thread_id, &job.id,
-                        if unresolved { "未回答の確認がある" } else { "先行作業が失敗・停止または成功未確認" })?;
+                    let reason = if unresolved {
+                        "未回答の確認がある".into()
+                    } else if remote.as_ref().is_some_and(|value| value["timed_directory"].is_object())
+                        || serde_json::from_str::<Value>(&job.spec)?["working_directory"].is_string()
+                    {
+                        let detail = report.lines().find(|line| !line.trim().is_empty()).unwrap_or_default();
+                        format!("作業が失敗・停止または成功未確認。{}", &detail[..detail.floor_char_boundary(300)])
+                    } else {
+                        "先行作業が失敗・停止または成功未確認".into()
+                    };
+                    timed_work::stop_job(tx, &job.thread_id, &job.id, &reason)?;
                 }
             }
             orchestration::refresh(tx, &job.thread_id)?;
@@ -1447,6 +1456,18 @@ pub(super) fn decide(
     wake: &mut Option<String>,
 ) -> Result<Action> {
     if let EventBody::ApprovalDecided { approved, .. } = event {
+        if prompt.starts_with("directory-") {
+            let job: Option<String> = tx.query_row(
+                "SELECT p.job_id FROM worker_prompts p JOIN worker_jobs j ON j.id=p.job_id
+                 WHERE p.id=?1 AND j.thread_id=?2 AND NOT p.closed",
+                params![prompt, thread], |row| row.get(0),
+            ).optional()?;
+            if let Some(job) = job {
+                if timed_work::expired(tx, &job, crate::jobs::overview::now_ms())? {
+                    return Ok(Action::Conflict);
+                }
+            }
+        }
         // Plan may review the read-only folder policy. It can never grant
         // writes or answer a worker command approval in the affirmative.
         if *approved && super::permission_mode(tx, thread)? == fuzukue_server_protocol::PermissionMode::Plan {

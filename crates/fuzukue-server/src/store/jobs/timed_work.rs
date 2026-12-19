@@ -2,8 +2,10 @@
 //! grant. Jobs and their edges exist before the first worker can run. Neither
 //! notifications nor the deadline need a model to decide what to do next.
 use super::*;
-use crate::settings::Toryo;
+use crate::settings::{ProjectTest, Toryo};
 use crate::store::{self, PermissionMode};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub(crate) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
@@ -35,10 +37,53 @@ pub(crate) fn is_start(text: &str) -> bool {
 }
 
 const USAGE: &str = "形式は /timed-work 30 #1 #2（1〜1440 分、異なる TODO を 1〜16 件。部分作業は ref:#1）";
+const DIRECTORY_USAGE: &str = r#"作業先とテストは一行で指定する。例 /timed-work 30 #1 #2 -- {"working_directory":"/tmp/Example Project","test":{"argv":["make","test"],"timeout_ms":600000}}"#;
 
-fn parse(text: &str) -> Result<(i64, Vec<(i64, bool)>)> {
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DirectoryGrant {
+    workspace: Option<String>,
+    working_directory: String,
+    test: DirectoryTest,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DirectoryTest {
+    argv: Vec<String>,
+    timeout_ms: u64,
+}
+
+impl DirectoryGrant {
+    fn test(&self) -> ProjectTest {
+        ProjectTest { argv: self.test.argv.clone(), timeout: self.test.timeout_ms }
+    }
+}
+
+struct Request {
+    duration: i64,
+    ids: Vec<(i64, bool)>,
+    directory: Option<DirectoryGrant>,
+}
+
+pub(crate) fn requested_workspace(text: &str) -> Result<Option<String>> {
+    Ok(parse(text)?.directory.and_then(|grant| grant.workspace))
+}
+
+fn parse(text: &str) -> Result<Request> {
     ensure!(!text.contains(['\n', '\r']), USAGE);
-    let mut words = text.split_ascii_whitespace();
+    let (command, directory) = if let Some((command, suffix)) = text.split_once(" -- ") {
+        let grant: DirectoryGrant = serde_json::from_str(suffix).context(DIRECTORY_USAGE)?;
+        ensure!(fuzukue_server_protocol::is_environment_path(&grant.working_directory)
+            && grant.working_directory.len() <= 4096
+            && !grant.working_directory.chars().any(char::is_control), DIRECTORY_USAGE);
+        ensure!(grant.workspace.as_ref().is_none_or(|name| !name.trim().is_empty()), DIRECTORY_USAGE);
+        crate::jobs::tools::check_test(&grant.test()).with_context(|| DIRECTORY_USAGE)?;
+        (command, Some(grant))
+    } else {
+        (text, None)
+    };
+    let mut words = command.split_ascii_whitespace();
     ensure!(words.next() == Some("/timed-work"), USAGE);
     let number = |s: &str| {
         ensure!(s.bytes().all(|b| b.is_ascii_digit()), USAGE);
@@ -54,7 +99,7 @@ fn parse(text: &str) -> Result<(i64, Vec<(i64, bool)>)> {
         ids.push((id, partial));
     }
     ensure!(!ids.is_empty(), USAGE);
-    Ok((minutes * 60_000, ids))
+    Ok(Request { duration: minutes * 60_000, ids, directory })
 }
 
 fn targets(conn: &Connection, thread: &str, ids: &[(i64, bool)]) -> Result<Value> {
@@ -72,10 +117,26 @@ fn targets(conn: &Connection, thread: &str, ids: &[(i64, bool)]) -> Result<Value
     Ok(Value::Array(targets))
 }
 
+fn stage_spec(item: &Value, directory: Option<&DirectoryGrant>, parent: Option<&str>) -> Result<Value> {
+    let id = item["id"].as_i64().context(USAGE)?;
+    let link = if item["partial"] == true { "refs" } else { "closes" };
+    let instruction = format!("Work only on TODO #{id}. Verify the result and report any limits. Do not start other stages or schedule work.\n{}\n{}",
+        item["title"].as_str().context(USAGE)?, item["spec"].as_str().context(USAGE)?);
+    let mut spec = json!({"instruction":instruction,"role":fuzukue_server_protocol::WorkRole::default(),(link):[id]});
+    if let Some(directory) = directory {
+        spec["working_directory"] = json!(directory.working_directory);
+        spec["test"] = json!(directory.test());
+    }
+    if let Some(parent) = parent {
+        spec["after"] = json!([parent]);
+    }
+    Ok(spec)
+}
+
 // Capture at fresh chat admission only. A regenerate, queued steer, external
 // event or research post can have identical text but never this checkpoint.
 pub(crate) fn capture(tx: &Transaction<'_>, thread: &str, origin: i64, text: &str) -> Result<()> {
-    let grant = match parse(text).and_then(|(_, ids)| targets(tx, thread, &ids)) {
+    let grant = match parse(text).and_then(|request| targets(tx, thread, &request.ids)) {
         Ok(grant) => grant,
         Err(err) => json!({"error":err.to_string()}),
     };
@@ -89,6 +150,34 @@ pub(crate) fn capture(tx: &Transaction<'_>, thread: &str, origin: i64, text: &st
 fn route_scope(route: &Toryo) -> Value {
     json!({"workspace":route.name(), "host":route.host, "project":route.project_workspace,
         "writable":route.writable, "network":route.allow_network, "test":route.test})
+}
+
+fn directory_route_scope(route: &Toryo, grant: &DirectoryGrant) -> Value {
+    json!({"workspace":route.name(), "host":route.host, "writable":route.writable,
+        "network":route.allow_network, "directory":grant,
+        "connection":route.connection, "distro":route.distro, "user":route.user,
+        "bridge":route.bridge, "socket":route.socket, "protected_paths":route.protected_paths})
+}
+
+fn matches_scope(scope: &Value, expected: Value) -> bool {
+    expected.as_object().unwrap().iter()
+        .all(|(key, value)| scope.get(key) == Some(value))
+}
+
+fn binding(conn: &Connection, job: &WorkerJob) -> Result<Option<Value>> {
+    let scope: Option<String> = conn.query_row(
+        "SELECT w.route FROM timed_stages s JOIN timed_work w USING(thread_id,origin) WHERE s.job_id=?1",
+        [&job.id], |row| row.get(0),
+    ).optional()?;
+    Ok(scope.as_deref().map(serde_json::from_str).transpose()?)
+}
+
+fn submission_key(job: &WorkerJob) -> String {
+    format!("$.submissions.\"{}\"", job.id)
+}
+
+fn submission_digest(submission: &Value) -> String {
+    format!("{:x}", Sha256::digest(submission.to_string()))
 }
 
 pub(super) fn stop_job(tx: &Transaction<'_>, thread: &str, job: &str, reason: &str) -> Result<()> {
@@ -124,6 +213,16 @@ impl Store {
         })
     }
 
+    pub(crate) fn checkpoint_timed_directory(&self, job: &WorkerJob, checkpoint: &str) -> Result<bool> {
+        self.write(|tx| Ok(tx.execute(
+            "UPDATE worker_jobs SET remote=?2 WHERE id=?1 AND remote IS NULL AND outcome IS NULL AND NOT cancelled
+             AND EXISTS(SELECT 1 FROM timed_stages s JOIN timed_work w USING(thread_id,origin)
+               WHERE s.job_id=?1 AND NOT s.attempted AND w.stopped IS NULL AND w.report IS NULL
+               AND w.deadline_ms>?3)",
+            params![job.id, checkpoint, crate::jobs::overview::now_ms()],
+        )? == 1))
+    }
+
     // The remote input has already been checkpointed. Once this bit commits,
     // recovery can only reconcile the pinned request, never submit it again.
     pub(crate) fn claim_timed_submission(&self, job: &WorkerJob, deadline: i64) -> Result<bool> {
@@ -139,11 +238,140 @@ impl Store {
         })
     }
 
+    pub(crate) fn claim_timed_directory_submission(
+        &self, job: &WorkerJob, deadline: i64, checkpoint: &str, submission: &Value,
+    ) -> Result<bool> {
+        self.write(|tx| {
+            if tx.execute(
+                "UPDATE timed_stages AS s SET attempted=1 WHERE s.job_id=?1 AND NOT s.attempted
+                 AND EXISTS(SELECT 1 FROM timed_work w JOIN worker_jobs j USING(thread_id,origin)
+                   WHERE j.id=s.job_id AND j.outcome IS NULL AND NOT j.cancelled
+                   AND w.deadline_ms=?2 AND w.deadline_ms>?3 AND w.stopped IS NULL AND w.report IS NULL
+                   AND j.remote=?4 AND j.spec=?5
+                   AND json_extract(w.route,'$.selected_workspace')=json_extract(j.remote,'$.input.workspace')
+                   AND json_extract(j.remote,'$.input.start_before_ms')=w.deadline_ms)",
+                params![job.id, deadline, crate::jobs::overview::now_ms(), checkpoint, job.spec],
+            )? == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE timed_work SET route=json_set(route,?3,?4) WHERE thread_id=?1 AND origin=?2",
+                params![job.thread_id, job.origin, submission_key(job), submission_digest(submission)],
+            )?;
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn verify_timed_directory_submission(&self, job: &WorkerJob, submission: &Value) -> Result<()> {
+        self.read(|conn| {
+            let digest: Option<String> = conn.query_row(
+                "SELECT json_extract(w.route,?2) FROM timed_stages s JOIN timed_work w USING(thread_id,origin)
+                 WHERE s.job_id=?1 AND s.attempted",
+                params![job.id, submission_key(job)], |row| row.get(0),
+            )?;
+            ensure!(digest.as_deref() == Some(&submission_digest(submission)),
+                "Saved timed directory submission changed. Original receipt cannot be reconciled safely.");
+            Ok(())
+        })
+    }
+
+    pub(crate) fn bind_timed_directory_receipt(&self, job: &WorkerJob, remote_id: &str, received: bool) -> Result<()> {
+        let key = format!("$.receipts.\"{}\"", job.id);
+        self.write(|tx| {
+            let scope = binding(tx, job)?.context("Missing timed directory scope")?;
+            if let Some(saved) = scope["receipts"][&job.id].as_str() {
+                ensure!(saved == remote_id, "The saved timed directory receipt changed");
+            } else {
+                ensure!(received, "Missing original timed directory receipt");
+                tx.execute("UPDATE timed_work SET route=json_set(route,?3,?4) WHERE thread_id=?1 AND origin=?2",
+                    params![job.thread_id, job.origin, key, remote_id])?;
+            }
+            Ok(())
+        })
+    }
+
+    // Pin the ID while reviewing the first directory, including across a
+    // restart with an open card. Toryo allocates a different ID if the root
+    // or its filesystem identity changes.
+    pub(crate) fn bind_timed_directory(&self, job: &WorkerJob, workspace: &str) -> Result<()> {
+        self.write(|tx| {
+            let scope = binding(tx, job)?.context("Timed directory scope is missing")?;
+            ensure!(scope["directory"].is_object(), "Timed directory grant is missing");
+            if let Some(original) = scope["selected_workspace"].as_str() {
+                ensure!(workspace == original, "The selected timed work directory changed.");
+            } else {
+                tx.execute(
+                    "UPDATE timed_work SET route=json_set(route,'$.selected_workspace',?3) WHERE thread_id=?1 AND origin=?2",
+                    params![job.thread_id, job.origin, workspace],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn timed_directory_binding(
+        &self, job: &WorkerJob, route: &Toryo,
+    ) -> Result<Option<(String, ProjectTest, String)>> {
+        self.read(|conn| {
+            let Some(scope) = binding(conn, job)? else {
+                return Ok(None);
+            };
+            let text: String = conn.query_row(
+                "SELECT json_extract(body,'$.text') FROM events WHERE thread_id=?1 AND cursor=?2",
+                params![job.thread_id, job.origin], |row| row.get(0),
+            )?;
+            let Some(grant) = parse(&text)?.directory else { return Ok(None); };
+            ensure!(matches_scope(&scope, directory_route_scope(route, &grant)), "The original timed directory environment changed");
+            let test = grant.test();
+            Ok(Some((grant.working_directory, test,
+                scope["selected_workspace"].as_str().context("Missing selected timed directory")?.into())))
+        })
+    }
+
+    pub(crate) fn note_timed_recovery_blocker(&self, job: &WorkerJob, reason: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("UPDATE timed_work SET stopped=coalesce(stopped,?3)
+                WHERE thread_id=?1 AND origin=?2 AND report IS NULL",
+                params![job.thread_id, job.origin, reason])?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn timed_start_closed(&self, job: &WorkerJob) -> Result<bool> {
+        self.read(|conn| expired(conn, &job.id, crate::jobs::overview::now_ms()))
+    }
+
+    pub(crate) fn timed_directory_parent(
+        &self, job: &WorkerJob, host: &str, workspace: &str,
+    ) -> Result<Option<(String, String)>> {
+        self.read(|conn| {
+            let parent: Option<String> = conn.query_row(
+                "SELECT p.remote FROM timed_stages s JOIN worker_jobs p ON p.id=s.job_id
+                 WHERE s.thread_id=?1 AND s.origin=?2 AND p.rowid<(SELECT rowid FROM worker_jobs WHERE id=?3)
+                 AND json_extract(p.remote,'$.integration.status')='integrated' ORDER BY p.rowid DESC LIMIT 1",
+                params![job.thread_id, job.origin, job.id], |row| row.get(0),
+            ).optional()?;
+            let Some(parent) = parent else { return Ok(None); };
+            let parent: Value = serde_json::from_str(&parent)?;
+            let scope = binding(conn, job)?.context("Timed directory scope is missing")?;
+            ensure!(parent["host"] == host && parent["workspace"] == workspace
+                && parent["integration"]["tests"] == "passed",
+                "The timed dependency did not pass integration in the selected workspace.");
+            let grant: DirectoryGrant = serde_json::from_value(scope["directory"].clone())?;
+            ensure!(parent["integration"]["config"]["test"] == json!(grant.test()),
+                "The timed dependency used a different integration test.");
+            Ok(Some((
+                parent["job"].as_str().context("Missing timed dependency job")?.into(),
+                parent["integration"]["promoted_commit"].as_str().context("Missing tested promotion commit")?.into(),
+            )))
+        })
+    }
+
     // Revalidate on a fresh claim and again after asynchronous preparation.
     // A saved remote job is followed normally, even after the report.
     pub(crate) fn timed_start_deadline(&self, job: &WorkerJob, route: &Toryo, now: i64) -> Result<Option<i64>> {
         self.read(|conn| {
-            let Some((deadline, scope, ready)) = conn
+            let Some((deadline, scope, ready, text, spec, parent, todo)) = conn
                 .prepare_cached(
                     "SELECT w.deadline_ms,w.route,
                    w.stopped IS NULL AND w.report IS NULL AND t.cancel_cursor IS NULL
@@ -151,22 +379,44 @@ impl Store {
                    AND json_extract(j.remote,'$.dependency_state') IS NULL
                    AND EXISTS(SELECT 1 FROM todo_worker_jobs l JOIN thread_todos d ON l.todo_id=d.id
                         WHERE l.job_id=j.id AND l.eligible AND d.thread_id=j.thread_id
-                        AND d.id=s.todo_id AND d.state='todo' AND NOT d.waiting)
+                        AND d.id=s.todo_id AND d.state='todo' AND NOT d.waiting),
+                   json_extract(e.body,'$.text'), j.spec,
+                   (SELECT p.id FROM timed_stages prior JOIN worker_jobs p ON p.id=prior.job_id
+                    WHERE prior.thread_id=s.thread_id AND prior.origin=s.origin AND p.rowid<j.rowid
+                    ORDER BY p.rowid DESC LIMIT 1), s.todo_id
                  FROM timed_stages s JOIN timed_work w USING(thread_id,origin)
                  JOIN worker_jobs j ON j.id=s.job_id JOIN threads th ON th.id=s.thread_id
                  JOIN turns t ON t.thread_id=s.thread_id AND t.cursor=s.origin
+                 JOIN events e ON e.thread_id=s.thread_id AND e.cursor=s.origin
                  WHERE s.job_id=?1",
                 )?
-                .query_row([&job.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)))
+                .query_row([&job.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?,
+                    r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?,
+                    r.get::<_, i64>(6)?)))
                 .optional()?
             else {
                 return Ok(None);
             };
             ensure!(now < deadline, "The timed work deadline has passed");
-            ensure!(
-                ready && route_scope(route) == serde_json::from_str::<Value>(&scope)?,
-                "Timed stage stopped or scope, project or permissions changed"
-            );
+            ensure!(ready && job.spec == spec && route.name() == job.workspace,
+                "Timed stage stopped or its job specification or permissions changed");
+            let spec: Value = serde_json::from_str(&spec)?;
+            let scope: Value = serde_json::from_str(&scope)?;
+            let directory = parse(&text)?.directory;
+            if let Some(targets) = scope["targets"].as_array() {
+                let item = targets.iter().find(|item| item["id"] == todo).context("The timed TODO changed")?;
+                ensure!(spec == stage_spec(item, directory.as_ref(), parent.as_deref())?,
+                    "The timed stage's TODO, dependency, directory or test changed");
+            } else {
+                ensure!(directory.is_none() && spec["after"] == parent.map_or(Value::Null, |parent| json!([parent])),
+                    "The original timed stage's scope or dependency changed");
+            }
+            if let Some(directory) = directory {
+                ensure!(matches_scope(&scope, directory_route_scope(route, &directory)), "The original timed directory environment changed");
+            } else {
+                ensure!(matches_scope(&scope, route_scope(route)) && spec["working_directory"].is_null() && spec["test"].is_null(),
+                    "The timed project or integration test changed");
+            }
             Ok(Some(deadline))
         })
     }
@@ -240,16 +490,27 @@ impl Store {
             ).optional()?.context("添付なしの直接の開始指示が必要")?;
             ensure!(crate::service::valid_request_id(&request), "直接の開始指示が必要");
             ensure!(store::permission_mode(tx, thread)? != PermissionMode::Plan, "計画モードでは開始できない");
-            ensure!(!route.project_workspace.is_empty(), "既定のプロジェクトが必要");
-            let (duration, ids) = parse(&text)?;
-            let deadline = started.checked_add(duration).context(USAGE)?;
+            let request = parse(&text)?;
+            let mut binding = route_scope(route);
+            if let Some(directory) = &request.directory {
+                ensure!(directory.workspace.as_deref().is_none_or(|name| name == route.name()),
+                    "指定した環境と作業先が一致しない");
+                ensure!(route.writable, "書き込み可能な作業環境が必要。{DIRECTORY_USAGE}");
+                binding = directory_route_scope(route, directory);
+                binding["submissions"] = json!({});
+                binding["receipts"] = json!({});
+            } else {
+                ensure!(!route.project_workspace.is_empty(), "既定のプロジェクトが必要。{DIRECTORY_USAGE}");
+            }
+            let deadline = started.checked_add(request.duration).context(USAGE)?;
             ensure!(started <= now && now < deadline, "開始できる時間を過ぎた");
             if !is_origin(tx, thread, origin)? {
                 let scope: Value = serde_json::from_str(&grant)?;
                 if let Some(error) = scope["error"].as_str() {
                     anyhow::bail!("{error}");
                 }
-                ensure!(scope == targets(tx, thread, &ids)?, "依頼後に TODO が変更された");
+                ensure!(scope == targets(tx, thread, &request.ids)?, "依頼後に TODO が変更された");
+                binding["targets"] = scope.clone();
                 ensure!(!tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM timed_work WHERE thread_id=?1 AND reported_cursor IS NULL)
                      OR EXISTS(SELECT 1 FROM worker_jobs j JOIN worker_prompts p ON p.job_id=j.id
@@ -258,7 +519,7 @@ impl Store {
                     params![thread, origin], |r| r.get::<_,bool>(0))?,
                     "この会話には時間指定作業、未回答の確認、または同じターンのジョブがある");
                 tx.execute("INSERT INTO timed_work(thread_id,origin,deadline_ms,route) VALUES(?1,?2,?3,?4)",
-                    params![thread,origin,deadline,route_scope(route).to_string()])?;
+                    params![thread,origin,deadline,binding.to_string()])?;
                 let mut previous = None;
                 for item in scope.as_array().context(USAGE)? {
                     let id = item["id"].as_i64().context(USAGE)?;
@@ -269,13 +530,7 @@ impl Store {
                          WHERE l.todo_id=?1 AND l.eligible AND json_extract(j.remote,'$.integration.status')
                          IN ('pending','stopped','not_started'))", [id], |r| r.get::<_,bool>(0))?,
                         "#{id} の統合が未解決");
-                    let link = if item["partial"] == true { "refs" } else { "closes" };
-                    let instruction = format!("Work only on TODO #{id}. Verify the result and report any limits. Do not start other stages or schedule work.\n{}\n{}",
-                        item["title"].as_str().context(USAGE)?, item["spec"].as_str().context(USAGE)?);
-                    let mut spec = json!({"instruction":instruction,"role":fuzukue_server_protocol::WorkRole::default(),(link):[id]});
-                    if let Some(parent) = previous {
-                        spec["after"] = json!([parent]);
-                    }
+                    let spec = stage_spec(item, request.directory.as_ref(), previous.as_deref())?;
                     let (job, created) = delegate_tx(tx, thread, route.name(), &spec, limit, true, None)?;
                     ensure!(created, "ジョブが重複している");
                     tx.execute("INSERT INTO timed_stages(job_id,thread_id,origin,todo_id) VALUES(?1,?2,?3,?4)",
@@ -354,6 +609,13 @@ fn retire_queued(tx: &Transaction<'_>, thread: &str, origin: i64, reason: &str) 
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (job, workspace) in cancelled {
         todos::finish_worker_links(tx, &job, false, &format!("{job}: {reason}"))?;
+        let prompts = tx.prepare("UPDATE worker_prompts SET closed=1
+            WHERE job_id=?1 AND NOT closed AND id LIKE 'directory-%' RETURNING id")?
+            .query_map([&job], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for prompt_id in prompts {
+            append_worker(tx, thread, &job, &EventBody::PromptClosed { prompt_id })?;
+        }
         append_worker(
             tx,
             thread,
@@ -434,14 +696,16 @@ fn label(stage: &Value) -> &'static str {
         Some("question") => "回答待ち",
         Some("waiting_dependency") => "先行作業待ち",
         Some("dependency_held") => "先行作業の問題で保留",
+        _ if stage["integration"] == "stopped" => "統合停止",
+        _ if stage["integration"] == "not_started" => "統合未開始",
+        _ if stage["integration"] == "pending" => "統合待ち",
         Some("queued") if stage["submitted"] == true => "ホスト開始待ち",
         Some("queued") if stage["attempted"] == true => "ホストの受理を確認中",
         Some("queued") => "開始待ち",
         Some("running") => "実行中",
         Some("cancelled" | "cancelling") => "停止",
-        _ if stage["integration"] == "stopped" => "統合停止",
-        _ if stage["integration"] == "not_started" => "統合未開始",
-        _ if stage["integration"] == "pending" => "統合待ち",
+        _ if successful(stage) && stage["partial"] == true && stage["integration"] == "integrated" =>
+            "部分作業を統合済み（TODO は未完了）",
         _ if successful(stage) && stage["partial"] == true => "部分作業の結果を受領（TODO は未完了）",
         _ if successful(stage) && stage["outcome"] == "no_change" => "変更不要の報告を受領",
         _ if successful(stage) && stage["integration"] == "integrated" => "成功報告を受領、統合済み",

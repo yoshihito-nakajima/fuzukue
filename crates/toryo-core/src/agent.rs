@@ -330,9 +330,33 @@ impl AgentOutcome {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct TimedDirectory {
+    pub(crate) path: String,
+    pub(crate) parent: Option<JobId>,
+}
+
+impl TimedDirectory {
+    fn verify(
+        &self, state: &State, actor: &ActorId, workspace: &crate::store::WorkspaceEntry,
+        version: &Version, test: &TestSpec,
+    ) -> Result<(), Error> {
+        let (root, identity) = git::identify_directory(Path::new(&self.path))?;
+        if root != workspace.workspace.root || identity != workspace.identity {
+            return Err(Error::InvalidRoot);
+        }
+        if let Some(parent) = &self.parent {
+            crate::integration::verify_timed_parent(state, actor, parent, workspace, version, test)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AgentEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) directory_job: Option<DirectoryJobPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timed_directory: Option<TimedDirectory>,
     /// A queued job needs a fresh server check after a Toryo restart.
     #[serde(skip)]
     pub(crate) directory_ready: bool,
@@ -384,6 +408,7 @@ impl AgentEntry {
             },
             request,
             directory_job: None,
+            timed_directory: None,
             directory_ready: false,
             selection: None,
             model,
@@ -644,7 +669,7 @@ impl ToryoCore {
         skills: SkillSnapshot,
         connection: Option<AgentMcpConnection>,
     ) -> Result<Receipt<Job>, Error> {
-        self.submit_configured_agent(actor, request, input, skills, connection, None, None, None, None)
+        self.submit_configured_agent(actor, request, input, skills, connection, None, None, None, None, None)
     }
 
     /// Replace the embedding host's named model configuration.
@@ -691,7 +716,7 @@ impl ToryoCore {
         };
         input.model = selection.model.clone();
         self.submit_configured_agent(
-            actor, request, input, skills, connection, None, None, Some(selection), None,
+            actor, request, input, skills, connection, None, None, Some(selection), None, None,
         )
     }
 
@@ -706,6 +731,7 @@ impl ToryoCore {
         repair: Option<(&str, &CommitId)>,
         selection: Option<AgentModel>,
         directory_job: Option<DirectoryJobPolicy>,
+        timed_directory: Option<TimedDirectory>,
     ) -> Result<Receipt<Job>, Error> {
         if let Some(scope) = &directory_job {
             if test.is_some() || request != &scope.request || input.permissions.mode != Mode::Writable
@@ -796,6 +822,15 @@ impl ToryoCore {
             return Err(Error::AgentSettings(format!("{runtime} jobs require a separate working tree")));
         }
         self.inner.agent_execution(workspace, input.adapter, input.permissions.mode, directory_job.as_ref())?;
+        if let Some(directory) = &timed_directory {
+            if input.start_before_ms.is_none() || input.permissions.mode != Mode::Writable
+                || !self.inner.workspace_execution(workspace, Mode::Writable).allows()
+            {
+                return Err(Error::InvalidInput);
+            }
+            let version = runtime.state.versions.get(&input.snapshot).ok_or(Error::StaleVersion)?;
+            directory.verify(&runtime.state, actor, workspace, &version.version, test.as_ref().ok_or(Error::InvalidInput)?)?;
+        }
         let (staging, directory, version) = if let Some((id, commit)) = repair {
             let item = runtime.state.queue.get(id).ok_or(Error::NotFound)?;
             if item.workspace != input.workspace
@@ -853,7 +888,7 @@ impl ToryoCore {
                 },
                 skills,
                 mcp: Default::default(),
-                agent: Some(AgentEntry { directory_job, shared_test: test, selection, ..AgentEntry::new(input, model) }),
+                agent: Some(AgentEntry { directory_job, timed_directory, shared_test: test, selection, ..AgentEntry::new(input, model) }),
                 directory,
                 input_policy: git::INPUT_POLICY,
                 runner: None,
@@ -1245,8 +1280,20 @@ impl AgentRun<'_> {
         let entry = state.jobs.get_mut(job).expect("running agent job");
         let saved = entry.agent.as_mut().expect("agent job");
         let mut continue_job = self.stop.reason().is_none();
-        if previous.is_none() && saved.request.start_expired_at(now()) {
-            return Err(Error::RequestExpired);
+        if previous.is_none() {
+            if saved.request.start_expired_at(now()) {
+                return Err(Error::RequestExpired);
+            }
+            if let Some(directory) = &saved.timed_directory {
+                if !self.inner.workspace_execution(&workspace, Mode::Writable).allows() {
+                    return Err(Error::Forbidden);
+                }
+                directory.verify(&runtime.state, &entry.job.actor, &workspace, &entry.job.input,
+                    saved.shared_test.as_ref().ok_or(Error::InvalidInput)?)?;
+                if saved.request.start_expired_at(now()) {
+                    return Err(Error::RequestExpired);
+                }
+            }
         }
         if let Some(result) = previous {
             let reason = result.reason.as_deref().unwrap_or("command ended");

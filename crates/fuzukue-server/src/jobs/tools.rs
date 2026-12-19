@@ -371,7 +371,9 @@ pub(crate) fn call(
             #[serde(deny_unknown_fields)]
             struct Start { origin: i64 }
             let Start { origin } = serde_json::from_value(args)?;
-            let route = server.settings.workspace(None)?;
+            let turn = store.active_turn(thread)?.context("直接の開始指示が必要")?;
+            let workspace = crate::store::timed_work::requested_workspace(&turn.text)?;
+            let route = server.settings.workspace(workspace.as_deref())?;
             let status = store.start_timed_work(thread, origin, &route,
                 server.settings.chat_defaults().max_active_jobs_per_thread, super::overview::now_ms())?;
             server.announce_changes();
@@ -574,7 +576,7 @@ pub(crate) fn call(
     }
 }
 
-fn check_test(test: &super::ProjectTest) -> Result<()> {
+pub(crate) fn check_test(test: &super::ProjectTest) -> Result<()> {
     ensure!(test.argv.first().is_some_and(|arg| !arg.trim().is_empty())
         && test.argv.iter().all(|arg| !arg.contains('\0')) && test.timeout > 0,
         "A job test needs a command and a positive timeout_ms in milliseconds (600000 for 600 seconds)");

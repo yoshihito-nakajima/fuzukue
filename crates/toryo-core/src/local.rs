@@ -323,6 +323,9 @@ impl LocalServer {
     }
 }
 
+/// Support for reviewed directory development with a bound test and deadline.
+pub const TIMED_DIRECTORY_DEVELOPMENT: &str = "timed_directory_development_v1";
+
 async fn serve_connection(
     reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
@@ -337,7 +340,7 @@ async fn serve_connection(
         #[cfg(unix)]
         negotiation::SELECTION_STREAM,
         negotiation::DURABLE_REPLAY, negotiation::INTEGRATION_QUEUE, negotiation::JOB_ORCHESTRATION,
-        negotiation::AGENT_START_DEADLINE,
+        negotiation::AGENT_START_DEADLINE, TIMED_DIRECTORY_DEVELOPMENT,
         negotiation::INTEGRATION_PREFLIGHT, negotiation::INTEGRATION_RETRY, negotiation::CONFLICT_RESOLUTION,
         negotiation::FILE_STREAM, negotiation::DIRECTORY_MODE, negotiation::DIRECTORY_JOB, negotiation::PDF_BATCH,
     ]).with_writing();
