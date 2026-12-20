@@ -10,6 +10,7 @@ const CAPS: &[&str] = &[
     DIRECTORY_JOB,
     DIRECTORY_MODE,
     AGENT_START_DEADLINE,
+    fuzukue_server_protocol::negotiation::AGENT_DEADLINE_EXTENSION,
     toryo_core::local::TIMED_DIRECTORY_DEVELOPMENT,
     INTEGRATION_PREFLIGHT,
     INTEGRATION_QUEUE,
@@ -135,10 +136,12 @@ case "$request" in
         printf '{"type":"accepted","value":{"accepted":{"id":"remote-%s"}}}\n' "$id" ;;
     *'"op":"reconcile_development"'*)
         echo '{"type":"agent_submission","value":{"accepted":{"id":"remote-1"}}}' ;;
+    *'"op":"extend_agent_deadline"'*) echo '{"type":"agent_deadline_extended"}' ;;
     *'"op":"submit_directory_job"'*) echo '{"type":"accepted","value":{}}' ;;
     *'"op":"events"'*) echo '{"type":"end"}' ;;
     *'"op":"status"'*) echo '{"type":"agent_status","value":{}}' ;;
     *'"op":"result"'*)
+        if [ -f "$2.no-change-failed-test" ]; then cat "$2.no-change-failed-test"; exit 0; fi
         case "$request" in
             *'"job":"remote-1"'*)
                 if [ -f "$2.changed" ]; then cat "$2.changed-result"; exit 0; fi
@@ -147,7 +150,7 @@ case "$request" in
                     exit 0
                 fi
                 id=remote-1 ;;
-            *) id=remote-2 ;;
+            *) id=remote-$(wc -l < "$2.submissions" | tr -d ' ') ;;
         esac
         printf '{"type":"agent_result","value":{"job":{"job":"%s","changed":false,"end":{"Exit":0},"worker_reports":{"outcome":{"outcome":"no_change","summary":"Synthetic check"}}}}}\n' "$id" ;;
     *'"op":"git_result"'*) echo '{"type":"error","value":"NotFound"}' ;;
@@ -479,6 +482,14 @@ async fn timed_work_directory_does_not_advance_after_worker_or_integration_failu
         assert_eq!(status["stopped"], true, "{failure}: {status}");
         if failure == "fail-test" {
             assert_eq!(status["stages"][0]["integration"], "stopped");
+            assert_eq!(server.store.todo_list(&thread, false)?.len(), 2);
+            let cancel = user_turn(
+                &server, &thread, "release-failed-test", "失敗した時間枠をキャンセルして",
+            )?;
+            jobs::run_desk(&server, cancel).await?;
+            let released = server.store.timed_work_status(&thread)?.unwrap();
+            assert_eq!(released["cancelled"], true);
+            assert_eq!(released["stages"], status["stages"]);
         }
         report_once(&server, &thread, deadline(&server, &thread)?)?;
     }
@@ -628,6 +639,11 @@ async fn timed_work_directory_requires_both_capabilities_before_sending() -> Res
             )
             .await
             .unwrap_err();
+        assert!(error.is::<crate::bridge::MissingCapability>());
+        let error = route.agent(json!({
+            "op":"extend_agent_deadline","request":"fixture","job":"remote-1",
+            "original_ms":1,"deadline_ms":300001,
+        }), "agent_deadline_extended").await.unwrap_err();
         assert!(error.is::<crate::bridge::MissingCapability>());
         assert!(!fixture.file("frames").exists());
     }
@@ -817,6 +833,470 @@ fn allocation(fixture: &Fixture, cursor: i64, minutes: i64, todo: i64) -> Value 
     request["minutes"] = json!(minutes);
     request["stages"] = json!([{"todo_id":todo}]);
     request
+}
+
+#[tokio::test]
+async fn hourly_report_desk_mcp_and_local_stop_do_not_require_timed_work() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut server = fixture.server(CAPS, "")?;
+    Arc::get_mut(&mut server).unwrap().memory_mcp.bearer = "fixture".into();
+    let db = &server.store;
+    let thread = db.create_with_permission("Synthetic", PermissionMode::AcceptEdits)?.id;
+    let original = user_turn(&server, &thread, "work", "Synthetic job")?;
+    let (job, _) = db.delegate(&thread, "local", &json!({"instruction":"Synthetic"}), 1)?;
+    close_desk(&server, &original)?;
+    let turn = user_turn(&server, &thread, "reports", "Book の進捗を1時間ごとに報告して")?;
+    assert!(db.timed_authorization(&turn)?.is_none());
+    let mcp = |method, params| memory::test_request(&server, &thread, method, params);
+    let list = mcp("tools/list", json!({})).await?;
+    for name in ["set_hourly_report", "hourly_report_status"] {
+        assert!(list["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == name));
+    }
+    let call = |args| mcp("tools/call", json!({"name":"set_hourly_report","arguments":args}));
+    for args in [
+        json!({"origin":original.cursor,"enabled":true,"job_ids":[job]}),
+        json!({"origin":turn.cursor,"enabled":true,"thread_id":"other","job_ids":[job]}),
+        json!({"origin":turn.cursor,"enabled":true}),
+        json!({"origin":turn.cursor,"enabled":true,"job_ids":[job],"minutes":60}),
+    ] {
+        assert_eq!(call(args).await?["result"]["isError"], true);
+    }
+    let reply = call(json!({"origin": turn.cursor,"enabled":true,"job_ids":[job]})).await?;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let due = db.hourly_report_status(&thread)?["next_ms"].as_i64().unwrap();
+    close_desk(&server, &turn)?;
+    let stop = user_turn(&server, &thread, "stop", "/hourly-report stop")?;
+    assert!(!db.tick_timed_work(due)?);
+    assert_eq!(db.hourly_report_status(&thread)?["pending"], true);
+    jobs::run_desk(&server, stop).await?;
+    assert_eq!(db.hourly_report_status(&thread)?["enabled"], false);
+    assert!(!db.tick_timed_work(due + 3_600_000)?);
+    assert_eq!(next(&server)?.id, job);
+    assert!(db.timed_work_status(&thread)?.is_none());
+    assert_eq!(replies(&server, &thread)?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_work_extend_japanese_desk_and_mcp_preserve_directory_grant_and_recover_receipt() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.flag("lose-receipt", "")?;
+    let mut server = fixture.server(CAPS, "")?;
+    Arc::get_mut(&mut server).unwrap().memory_mcp.bearer = "fixture".into();
+    let db = &server.store;
+    let thread = db.create_with_permission("Synthetic book", PermissionMode::AcceptEdits)?.id;
+    db.todo_add(&thread, "Book Harness の編集")?;
+    db.todo_add(&thread, "Book Harness の検証")?;
+    let start = user_turn(&server, &thread, "book", "Book Harnessを5分進めて")?;
+    let mut request = allocation(&fixture, start.cursor, 5, 1);
+    request["stages"] = json!([{"todo_id":1,"partial":true},{"todo_id":2}]);
+    jobs::tools::call(&server, &thread, "start_timed_work", request, None)?;
+    close_desk(&server, &start)?;
+    let old = deadline(&server, &thread)?;
+    let initial = next(&server)?;
+    for (i, text) in ["「今の時間枠を5分延長して」", "別件をあと30分延長して",
+        "今の時間枠を5分延長して？", "/timed-work extend 0"].into_iter().enumerate() {
+        let turn = user_turn(&server, &thread, &format!("invalid{i}"), text)?;
+        jobs::run_desk(&server, turn).await?;
+        assert!(replies(&server, &thread)?.last().unwrap().contains("延長しなかった"));
+        assert_eq!(deadline(&server, &thread)?, old);
+    }
+    let direct = user_turn(&server, &thread, "more", "今の時間枠を5分延長して")?;
+    jobs::run_desk(&server, direct).await?;
+    assert!(replies(&server, &thread)?.last().unwrap().contains("計 5 分延長"));
+    assert_eq!(deadline(&server, &thread)?, old + 300_000);
+    assert_eq!(next(&server)?.spec, initial.spec);
+    assert!(jobs::run_worker(&server, &initial, watch::channel(false).1).await.is_err());
+    let sent = fixture.calls("develop_directory")?.pop().unwrap();
+    assert_eq!(sent["input"]["start_before_ms"], old + 300_000);
+    assert_eq!(sent["test"], test_spec());
+    let grant = user_turn(&server, &thread, "extra", "Book Harnessをあと30分延長して")?;
+    assert!(db.timed_authorization(&grant)?.is_none());
+    let mcp = |method, params| memory::test_request(&server, &thread, method, params);
+    let list = mcp("tools/list", json!({})).await?;
+    let tool = list["result"]["tools"].as_array().unwrap().iter()
+        .find(|tool| tool["name"] == "extend_timed_work").unwrap();
+    assert_eq!(tool["inputSchema"]["required"], json!(["origin"]));
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    let call = |args| mcp("tools/call", json!({"name":"extend_timed_work","arguments":args}));
+    for args in [json!({"origin":start.cursor}), json!({"origin":grant.cursor,"minutes":31}),
+        json!({"origin":grant.cursor,"window_origin":start.cursor}), json!({"origin":grant.cursor,"test":test_spec()}),
+        json!({"origin":grant.cursor,"workspace":"other"}), json!({"origin":grant.cursor,"stages":[3]})] {
+        assert_eq!(call(args).await?["result"]["isError"], true);
+    }
+    let args = json!({"origin":grant.cursor});
+    let reply = call(args.clone()).await?;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let status: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())?;
+    let end = old + 35 * 60_000;
+    assert_eq!(status["origin"], start.cursor);
+    assert_eq!(status["deadline_ms"], end);
+    assert_eq!(status["stages"][0]["host_extension_pending"], true);
+    assert_eq!(status["pending_todo_ids"], json!([1,2]));
+    assert_eq!(call(args).await?["result"]["isError"], true);
+    drop(server);
+    fs::remove_file(fixture.file("lose-receipt"))?;
+    let server = fixture.server(CAPS, "")?;
+    jobs::run_desk(&server, server.store.active_turn(&thread)?.unwrap()).await?;
+    assert!(replies(&server, &thread)?.last().unwrap().contains("30 分延長済み"));
+    assert!(!server.store.tick_timed_work(old + 300_000)?);
+    dispatch(&server).await?;
+    assert_eq!(fixture.calls("develop_directory")?.len(), 1);
+    assert_eq!(fixture.calls("reconcile_development")?[0]["input"], sent["input"]);
+    assert_eq!(fixture.calls("extend_agent_deadline")?, vec![json!({
+        "op":"extend_agent_deadline","job":"remote-1","request":initial.id,
+        "original_ms":old + 300_000,"deadline_ms":end
+    })]);
+    dispatch(&server).await?;
+    let calls = fixture.calls("develop_directory")?;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1]["input"]["start_before_ms"], end);
+    for field in ["path", "test"] {
+        assert_eq!(calls[1][field], sent[field]);
+    }
+    for field in ["permissions", "workspace"] {
+        assert_eq!(calls[1]["input"][field], sent["input"][field]);
+    }
+    let released = server.store.timed_work_status(&thread)?.unwrap();
+    assert_eq!(released["released"], true);
+    assert_eq!(released["queued_reports"][0]["deadline_ms"], end);
+    assert!(report_once(&server, &thread, end)?.contains("計 35 分延長"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_work_cancel_failed_window_and_restart_full_route_through_next_volume() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.flag("changed", "")?;
+    fixture.reply(
+        "changed-result",
+        "agent_result",
+        json!({
+            "job":{"job":"remote-1","end":{"Exit":0},"changed":true,
+                "worker_reports":{"outcome":{"outcome":"succeeded","summary":"Synthetic edit"}}},
+            "configured_test":{"outcome":"Exit(1)","passed":false,"started":1,"finished":2,
+                "log_directory":"synthetic","stdout":"","stderr":""},
+        }),
+    )?;
+    let mut server = fixture.server(CAPS, "")?;
+    Arc::get_mut(&mut server).unwrap().memory_mcp.bearer = "fixture".into();
+    let db = &server.store;
+    let thread = db
+        .create_with_permission("Synthetic volumes", PermissionMode::AcceptEdits)?
+        .id;
+    // IDs deliberately run backwards. Only a bounded direct scope determines the order.
+    let mut route = Vec::new();
+    for volume in [2, 1] {
+        for chapter in (1..=10).rev() {
+            route.push(db.todo_add(&thread, &format!("合成本：第{volume}巻第{chapter}章"))?);
+        }
+    }
+    route.reverse();
+    db.todo_add(&thread, "合成本：第3巻第1章")?;
+    db.todo_add(&thread, "別件：第2巻第1章")?;
+    let mut wrong = fixture.grant();
+    wrong["test"]["argv"] = json!(["incorrect-fixture-test"]);
+    let start = user_turn(
+        &server,
+        &thread,
+        "first",
+        &format!("/timed-work 60 #20 #19 -- {wrong}"),
+    )?;
+    let origin = start.cursor;
+    jobs::run_desk(&server, start).await?;
+    let original_end = deadline(&server, &thread)?;
+    dispatch(&server).await?;
+    let failed = db.timed_work_status(&thread)?.unwrap();
+    assert_eq!(failed["stages"][0]["state"], "failed");
+    assert_eq!(failed["stages"][1]["state"], "cancelled");
+    assert_eq!(failed["released"], false);
+    assert!(db.active_workers()?.is_empty());
+    assert!(fixture.calls("integration")?.is_empty());
+    let cancel = user_turn(&server, &thread, "release", "失敗した時間枠をキャンセルして")?;
+    let request = |args| {
+        memory::test_request(
+            &server,
+            &thread,
+            "tools/call",
+            json!({"name":"cancel_timed_work","arguments":args}),
+        )
+    };
+    for bad in [
+        json!({"origin":cancel.cursor,"window_origin":origin+1}),
+        json!({"origin":cancel.cursor,"window_origin":origin,"minutes":10}),
+    ] {
+        assert_eq!(request(bad).await?["result"]["isError"], true);
+    }
+    jobs::run_desk(&server, cancel).await?;
+    let released = db.timed_work_status(&thread)?.unwrap();
+    assert_eq!(released["cancelled"], true);
+    assert_eq!(released["reason"], failed["reason"]);
+    assert_eq!(released["stages"], failed["stages"]);
+    assert!(replies(&server, &thread)?.last().unwrap().contains("解放済み"));
+    assert_eq!(fixture.calls("develop_directory")?.len(), 1);
+    drop(server);
+
+    let mut server = fixture.server(CAPS, "")?;
+    Arc::get_mut(&mut server).unwrap().memory_mcp.bearer = "fixture".into();
+    let db = &server.store;
+    let no_budget = user_turn(
+        &server, &thread, "no-budget", "合成本を第1巻から次の巻まで順に再開して",
+    )?;
+    assert!(db.timed_authorization(&no_budget)?.is_none());
+    let mut stale = allocation(&fixture, no_budget.cursor, 60, route[0]);
+    stale["authorization_origin"] = json!(origin);
+    assert!(jobs::tools::call(&server, &thread, "start_timed_work", stale, None).is_err());
+    assert!(db.active_workers()?.is_empty());
+    close_desk(&server, &no_budget)?;
+    let restart = user_turn(
+        &server,
+        &thread,
+        "new",
+        "合成本を2時間、第1巻から次の巻まで順に再開して",
+    )?;
+    let grant = db.timed_authorization(&restart)?.context("Missing fresh route")?;
+    assert_eq!(grant["use_authorized_route"], true);
+    assert_eq!(grant["stages"].as_array().unwrap().len(), 20);
+    let mut args = fixture.grant();
+    args["minutes"] = json!(120);
+    args["origin"] = grant["origin"].clone();
+    args["authorization_origin"] = grant["authorization_origin"].clone();
+    args["use_authorized_route"] = true.into();
+    let call = |args| jobs::tools::call(&server, &thread, "start_timed_work", args, None);
+    for (field, value) in [
+        ("minutes", json!(121)),
+        ("authorization_origin", json!(origin)),
+        ("stages", json!([{"todo_id":20}])),
+        ("use_authorized_route", json!(false)),
+    ] {
+        let mut bad = args.clone();
+        bad[field] = value;
+        assert!(call(bad).is_err());
+    }
+    assert!(db.active_workers()?.is_empty());
+    let receipt = memory::test_request(
+        &server,
+        &thread,
+        "tools/call",
+        json!({"name":"start_timed_work","arguments":args.clone()}),
+    )
+    .await?;
+    assert_eq!(receipt["result"]["isError"], false);
+    let status: Value = serde_json::from_str(receipt["result"]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(status["pending_todo_ids"], json!(route));
+    assert!(call(args).is_err());
+    assert_eq!(status["origin"], restart.cursor);
+    assert_eq!(status["queued_reports"][0]["origin"], origin);
+    assert_eq!(status["queued_reports"][0]["cancelled"], true);
+    let end = deadline(&server, &thread)?;
+    assert!(end > original_end);
+    close_desk(&server, &restart)?;
+    for (index, id) in route.iter().enumerate() {
+        let job = next(&server)?;
+        assert!(db.active_turn(&thread)?.is_none());
+        assert_eq!(job.origin, restart.cursor);
+        assert_eq!(serde_json::from_str::<Value>(&job.spec)?["closes"], json!([id]));
+        if index == 10 {
+            assert!(db.tick_timed_work(original_end)?);
+            assert_eq!(db.timed_work_status(&thread)?.unwrap()["origin"], restart.cursor);
+        }
+        dispatch(&server).await?;
+    }
+    assert!(db.active_workers()?.is_empty());
+    assert_eq!(db.todo_list(&thread, false)?.len(), 2);
+    assert_eq!(db.timed_work_status(&thread)?.unwrap()["released"], true);
+    let sent = fixture.calls("develop_directory")?;
+    assert_eq!(sent.len(), 21);
+    assert_eq!(sent[0]["test"]["argv"], wrong["test"]["argv"]);
+    for frame in &sent[1..] {
+        assert_eq!(frame["input"]["start_before_ms"], end);
+        assert_eq!(frame["test"], test_spec());
+        assert_eq!(frame["path"], json!(fixture.path));
+    }
+    assert!(!db.tick_timed_work(end - 1)?);
+    assert!(db.tick_timed_work(end)?);
+    assert!(!db.tick_timed_work(end + 1)?);
+    let reports = db
+        .get(&thread)?
+        .unwrap()
+        .events
+        .into_iter()
+        .filter_map(|event| match event.body {
+            EventBody::ReplyDelta { text, .. } if text.contains("時間指定作業の最終報告") => {
+                Some(text)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reports.len(), 2);
+    assert!(reports[0].contains("失敗") && reports[0].contains("解放済み"));
+    assert!(reports[1].contains("#1 ") && reports[1].contains("#20 ") && !reports[1].contains("#21 "));
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_work_append_local_desk_stops_on_no_change_with_failed_test() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let server = fixture.server(CAPS, "")?;
+    let thread = server
+        .store
+        .create_with_permission("Synthetic", PermissionMode::AcceptEdits)?
+        .id;
+    for title in ["Fixture: Draft", "Fixture: Proof", "Other: Extra"] {
+        server.store.todo_add(&thread, title)?;
+    }
+    let start = user_turn(
+        &server,
+        &thread,
+        "initial",
+        &format!("/timed-work 30 #1 -- {}", fixture.grant()),
+    )?;
+    jobs::run_desk(&server, start).await?;
+    let end = deadline(&server, &thread)?;
+    let invalid = user_turn(&server, &thread, "no", "/timed-work append #2 #3")?;
+    jobs::run_desk(&server, invalid).await?;
+    assert!(
+        replies(&server, &thread)?
+            .last()
+            .unwrap()
+            .contains("追加しなかった")
+    );
+    assert_eq!(server.store.worker_status(&thread, None)?.len(), 1);
+    let valid = user_turn(&server, &thread, "yes", "/timed-work append #2")?;
+    jobs::run_desk(&server, valid).await?;
+    assert_eq!(server.store.worker_status(&thread, None)?.len(), 2);
+    fixture.reply(
+        "no-change-failed-test",
+        "agent_result",
+        json!({
+            "job":{"job":"remote-1","end":{"Exit":0},"changed":false,
+                "worker_reports":{"outcome":{"outcome":"no_change","summary":"Synthetic check"}}},
+            "configured_test":{"outcome":"Exit(1)","passed":false,"started":1,"finished":2,
+                "log_directory":"synthetic","stdout":"","stderr":""},
+        }),
+    )?;
+    dispatch(&server).await?;
+    let status = server.store.timed_work_status(&thread)?.unwrap();
+    assert_eq!(status["stopped"], true);
+    assert_eq!(status["stages"][1]["state"], "cancelled");
+    assert_eq!(fixture.calls("develop_directory")?.len(), 1);
+    assert!(server.store.active_workers()?.is_empty());
+    assert!(report_once(&server, &thread, end)?.contains("#2 追加・停止"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_work_append_next_chapter_through_mcp_survives_restart_and_integrates_in_order() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.flag("changed", "")?;
+    fixture.flag("disconnect-integration", "")?;
+    let mut server = fixture.server(CAPS, "")?;
+    Arc::get_mut(&mut server).unwrap().memory_mcp.bearer = "fixture".into();
+    let thread = server
+        .store
+        .create_with_permission("Synthetic", PermissionMode::AcceptEdits)?
+        .id;
+    for title in [
+        "合成本：第1章",
+        "合成本：第2章",
+        "合成本：第3章",
+        "合成本：第4章",
+        "別件：第3章",
+    ] {
+        server.store.todo_add(&thread, title)?;
+    }
+    let start = user_turn(&server, &thread, "budget", "合成本を2時間進めて")?;
+    let mut allocation = allocation(&fixture, start.cursor, 120, 1);
+    allocation["stages"] = json!([{"todo_id":1,"partial":true},{"todo_id":2}]);
+    jobs::tools::call(&server, &thread, "start_timed_work", allocation, None)?;
+    close_desk(&server, &start)?;
+    let end = deadline(&server, &thread)?;
+    let first = next(&server)?;
+    assert!(
+        jobs::run_worker(&server, &first, watch::channel(false).1)
+            .await
+            .is_err()
+    );
+    let append = user_turn(&server, &thread, "more", "今の時間枠に次の章を追加して")?;
+    let mcp = |method, params| memory::test_request(&server, &thread, method, params);
+    let list = mcp("tools/list", json!({})).await?;
+    let tool = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "append_timed_work")
+        .unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], false);
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(tool["inputSchema"]["required"], json!(["origin"]));
+    let call = |args| mcp("tools/call", json!({"name":"append_timed_work","arguments":args}));
+    for args in [
+        json!({"origin":start.cursor}),
+        json!({"origin":append.cursor,"minutes":120}),
+        json!({"origin":append.cursor,"deadline_ms":end+1}),
+        json!({"origin":append.cursor,"workspace":"other"}),
+        json!({"origin":append.cursor,"stages":[{"todo_id":5}]}),
+        json!({"origin":append.cursor,"test":test_spec()}),
+        json!({"origin":append.cursor,"working_directory":"/tmp"}),
+    ] {
+        assert_eq!(call(args).await?["result"]["isError"], true);
+    }
+    for _ in 0..2 {
+        let reply = call(json!({"origin":append.cursor})).await?;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let status: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())?;
+        assert_eq!(status["origin"], start.cursor);
+        assert_eq!(status["deadline_ms"], end);
+        assert_eq!(status["pending_todo_ids"], json!([1, 2, 3]));
+        assert_eq!(status["stages"][2]["appended_by"], append.cursor);
+        assert_eq!(status["stages"][2]["state"], "waiting_dependency");
+    }
+    // A local desk retry consumes the same receipt. No model, worker event
+    // or separate user turn is needed to run the third chapter.
+    let cursor = append.cursor;
+    jobs::run_desk(&server, append).await?;
+    assert!(replies(&server, &thread)?.last().unwrap().contains("#3 追加"));
+    assert_eq!(call(json!({"origin":cursor})).await?["result"]["isError"], true);
+    drop(server);
+    fs::remove_file(fixture.file("disconnect-integration"))?;
+    let server = fixture.server(CAPS, "")?;
+    assert_eq!(next(&server)?.id, first.id);
+    dispatch(&server).await?;
+    let second = next(&server)?;
+    dispatch(&server).await?;
+    let third = next(&server)?;
+    assert_eq!(third.origin, start.cursor);
+    assert_eq!(
+        serde_json::from_str::<Value>(&third.spec)?["after"],
+        json!([second.id])
+    );
+    assert_eq!(
+        server.store.timed_work_status(&thread)?.unwrap()["released"],
+        false
+    );
+    assert!(server.store.active_turn(&thread)?.is_none());
+    dispatch(&server).await?;
+    let sent = fixture.calls("develop_directory")?;
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[2]["parent"], "remote-1");
+    assert_eq!(sent[2]["input"]["snapshot"], "promoted-snapshot");
+    for frame in sent {
+        assert_eq!(frame["path"], json!(fixture.path));
+        assert_eq!(frame["test"], test_spec());
+        assert_eq!(frame["input"]["workspace"], WORKSPACE);
+        assert_eq!(frame["input"]["start_before_ms"], end);
+    }
+    let status = server.store.timed_work_status(&thread)?.unwrap();
+    assert_eq!(status["released"], true);
+    assert_eq!(status["stages"][0]["integration"], "integrated");
+    assert_eq!(status["stages"][1]["outcome"], "no_change");
+    assert_eq!(status["stages"][2]["outcome"], "no_change");
+    assert!(server.store.active_workers()?.is_empty());
+    assert!(!server.store.tick_timed_work(end - 1)?);
+    let report = report_once(&server, &thread, end)?;
+    assert!(report.contains("#1 ") && report.contains("#2 ") && report.contains("#3 追加"));
+    assert!(!report.contains("#4 ") && !report.contains("#5 "));
+    Ok(())
 }
 
 #[tokio::test]

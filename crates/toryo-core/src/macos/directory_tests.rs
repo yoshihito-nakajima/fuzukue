@@ -54,11 +54,67 @@ fn timed_work_directory_host_checks_identity_and_never_dispatches_expired_input(
     fs::remove_file(&alias)?;
     symlink(&project, &alias)?;
     let job = submit()?.accepted;
+    assert_eq!(core.extend_agent_deadline(&owner, &"fixture-timed".into(), &job.id, 1, 300_001),
+        Err(Error::RequestExpired));
     let mut runtime = core.inner.lock()?;
     assert_eq!(runtime.state.jobs[&job.id].agent.as_ref().unwrap().request.start_before_ms, Some(1));
     core.inner.dispatch(&mut runtime);
     assert_eq!(runtime.state.jobs[&job.id].result.as_ref().unwrap().end, JobEnd::ConditionsChanged);
     assert!(!runtime.active.contains_key(&job.id));
+    Ok(())
+}
+
+#[test]
+fn timed_work_directory_extension_is_durable_and_preserves_the_original_receipt() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let project = temp.path().join("Synthetic Book Harness");
+    fs::create_dir(&project)?;
+    let open = || ToryoCore::with_runtime(
+        temp.path().join("state"), Arc::new(CopyBackend),
+        Arc::new(MacosSeatbeltRunner { unavailable: None, cargo: Default::default() }),
+        Retention::default(), CodexAdapter::default(),
+        ClaudeAdapter::new(temp.path().join("unused-fixture-agent")), false,
+    );
+    let core = open()?;
+    let owner = ActorId::from("owner");
+    let Err(Error::WorkspaceApprovalRequired(id)) =
+        core.open_directory_for_mode(&owner, &project, false, None, Some(Mode::Writable), false)
+    else { panic!("expected directory approval") };
+    let policy = core.workspace_execution(&owner, &id, Mode::Writable)?.policy;
+    core.approve_weak_isolation(&owner, &"fixture-approval".into(), &id, &policy)?;
+    core.reopen_directory(&owner, &id)?;
+    let version = core.observe_workspace(&owner, &id)?;
+    let old = now().0 + 300_000;
+    let new = old + 300_000;
+    let request = RequestId::from("fixture-queued");
+    let input: AgentRequest = serde_json::from_value(serde_json::json!({
+        "workspace":id, "snapshot":version.id, "adapter":"claude", "model":"ordinary",
+        "instruction":"synthetic test", "permissions":{"mode":"Writable","allow_network":false},
+        "start_before_ms":old,
+    }))?;
+    let test = TestSpec { argv: vec!["fixture-check".into()], timeout: 1234 };
+    let receipt = core.submit_configured_agent(
+        &owner, &request, input.clone(), Default::default(), None, Some(test.clone()), None, None, None,
+        Some(crate::agent::TimedDirectory { path: project.to_str().unwrap().into(), parent: None }),
+    )?;
+    let job = &receipt.accepted.id;
+    assert!(core.extend_agent_deadline(&"other".into(), &request, job, old, new).is_err());
+    assert!(core.extend_agent_deadline(&owner, &"fixture-approval".into(), job, old, new).is_err());
+    assert!(core.extend_agent_deadline(&owner, &request, job, old + 1, new).is_err());
+    assert!(core.extend_agent_deadline(&owner, &request, job, old, old).is_err());
+    core.extend_agent_deadline(&owner, &request, job, old, new)?;
+    drop(core);
+    let core = open()?;
+    core.extend_agent_deadline(&owner, &request, job, old, new)?;
+    assert!(core.extend_agent_deadline(&owner, &request, job, old, old + 60_000).is_err());
+    assert_eq!(core.reconcile_configured_submission(&owner, &request, input.clone(),
+        Some((test, Default::default())), false)?, Some(receipt.clone()));
+    let runtime = core.inner.lock()?;
+    let saved = runtime.state.jobs[job].agent.as_ref().unwrap();
+    assert_eq!(saved.request, input);
+    assert!(!saved.start_expired_at(Time(old)));
+    assert!(!saved.start_expired_at(Time(new - 1)));
+    assert!(saved.start_expired_at(Time(new)));
     Ok(())
 }
 

@@ -6,7 +6,7 @@ use fuzukue_cards::legacy_yaml_repr;
 use regex::{Captures, Regex};
 use serde::Deserialize;
 
-use super::{read, resolve, sequence, yaml_text, Card, Root, Yaml, FACT, GLUE, ID, LEDGER, LOCALE, REFERENCES};
+use super::{authoring, read, resolve, sequence, yaml_text, Card, Root, Yaml, FACT, GLUE, ID, LEDGER, LOCALE, REFERENCES};
 
 pub(super) mod claims;
 mod closed_formula;
@@ -65,7 +65,7 @@ fn only_fields(value: &Yaml, fields: &[&str]) -> bool {
 pub(super) enum Level { Err, Warn, Info }
 
 impl Level {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self { Self::Err => "ERR", Self::Warn => "WARN", Self::Info => "INFO" }
     }
 }
@@ -102,7 +102,15 @@ pub(super) fn command(root: &Root, route: Option<&str>, verbose: bool, status: b
             }
         }
     }
-    let issues = diagnostics(root, route)?;
+    let mut issues = diagnostics(root, route)?;
+    if let Some(name) = route.filter(|name| root.routes.get(*name).is_some_and(authoring::enabled)) {
+        if root.errors.is_empty() {
+            match authoring::Graph::load(root, name) {
+                Ok(graph) => issues.extend(graph.warnings().map(|warning| Issue::new(Level::Err, "METHOD", name, warning))),
+                Err(error) => issues.push(Issue::new(Level::Err, "METHOD", name, format!("{error:#}"))),
+            }
+        }
+    }
     let counts = [Level::Err, Level::Warn, Level::Info].map(|level| {
         issues.iter().filter(|issue| issue.level == level).count()
     });
@@ -180,7 +188,11 @@ fn check_card(
     };
     let relative = card.path.strip_prefix(&root.path)?;
     let directories = relative.iter().collect::<Vec<_>>();
-    let correct_place = if FACT.contains(&kind) {
+    let authored = authoring::role(card).is_some();
+    let correct_place = if authored && directories.first().is_some_and(|directory| *directory == "route")
+        && directories.get(2).is_some_and(|directory| *directory == "card") {
+        true
+    } else if FACT.contains(&kind) {
         directories.first().is_some_and(|directory| *directory == "pool")
     } else if kind == "source" {
         directories.first().is_some_and(|directory| *directory == "src")
@@ -213,6 +225,9 @@ fn check_card(
         }
     }
     for field in &spec.required {
+        if authored && (kind == "step" || (kind == "run" && field == "command")) {
+            continue;
+        }
         if !is_present(card.get(field)) {
             add(Err, "NO-FIELD", message("no_field", &[field]));
         }
@@ -276,7 +291,7 @@ fn check_card(
             add(Err, "UNKNOWN-REF", format!("[[{target}]]"));
         }
     }
-    if kind == "step" {
+    if kind == "step" && (!authored || !card.get("code").is_null()) {
         match code_lines(root, card)? {
             Ok(code) => {
                 let (first, last) = (code.first, code.last);
@@ -318,7 +333,7 @@ fn check_card(
             }
         }
     }
-    if matches!(status.as_str(), "reproduced" | "checked") {
+    if !authored && matches!(status.as_str(), "reproduced" | "checked") {
         let evidence = card.refs("evidence");
         if evidence.is_empty() {
             add(Err, "NO-EVIDENCE", message("no_evidence", &[&status]));
@@ -377,7 +392,10 @@ pub(super) fn record_state(root: &Root, id: &str) -> Result<Option<&'static str>
     if !path.exists() {
         return Ok(None);
     }
-    let record: super::Json = serde_json::from_str(&read(&path)?)?;
+    let record: super::Json = match serde_json::from_str(&read(&path)?) {
+        Err(_) if root.card(id).is_some_and(|card| authoring::role(card) == Some("run")) => return Ok(Some("invalid")),
+        other => other?,
+    };
     if let Some(card) = root.card(id) {
         return Ok(Some(root.run_state(card, &record)?));
     }
@@ -416,6 +434,9 @@ pub(super) fn check_route(root: &Root, name: &str, issues: &mut Vec<Issue>) {
         add(Err, "NO-ROUTE", name, message("no_route", &[]));
         return;
     };
+    if let Some(issue) = root.layout_issues.get(name) {
+        add(Warn, "METHOD-ORDER", name, issue.clone());
+    }
     let free = route["order"].as_str() == Some("free");
     let includes = sequence(&route["includes"]).filter_map(Yaml::as_str)
         .flat_map(|route| root.route_ids(route)).collect::<HashSet<_>>();

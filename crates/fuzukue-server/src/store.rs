@@ -22,7 +22,7 @@ pub(crate) mod documents;
 mod jobs;
 pub(crate) mod tabs;
 pub(crate) use jobs::{DocumentPublication, Submission, WorkerJob, WorkerOutcome};
-pub(crate) use jobs::timed_work;
+pub(crate) use jobs::{hourly_report, timed_work};
 
 pub(crate) mod memory;
 pub(crate) mod todos;
@@ -32,7 +32,7 @@ mod steering;
 mod turn_tasks;
 mod worker_control;
 
-const SCHEMA_VERSION: u32 = 29;
+const SCHEMA_VERSION: u32 = 32;
 
 mod selection_context;
 pub(crate) use selection_context::FrozenSelection;
@@ -407,8 +407,11 @@ impl Store {
         if version < 27 {
             selection_context::migrate(&tx)?;
         }
-        if version < 29 {
+        if version < 31 {
             timed_work::migrate(&tx)?;
+        }
+        if version < 32 {
+            hourly_report::migrate(&tx)?;
         }
         // The legacy, idempotent tab/rename initializers also write version 14.
         // Keep the current marker on reopen so older servers cannot skip the queue.
@@ -1217,7 +1220,9 @@ impl Store {
             // The terminal event and the next turn commit together, so no
             // competing post, compaction, or restart can overtake this queue.
             if finished {
+                timed_work::finish_append(tx, &turn.thread_id, turn.cursor)?;
                 timed_work::deliver(tx, &turn.thread_id)?;
+                hourly_report::deliver(tx, &turn.thread_id)?;
             }
             if !batch.is_empty() {
                 followups::deliver(tx, turn, batch)?;
@@ -1536,7 +1541,9 @@ fn admit_message(
         None => None,
     };
     // Never convert an activation into steering or a delayed grant.
-    if queued.is_some() && direct_post.is_some() && (timed_work::is_start(text) || timed_work::timed_message(text)) {
+    if queued.is_some() && direct_post.is_some()
+        && (timed_work::is_start(text) || timed_work::is_append(text) || timed_work::is_extension(text)
+            || timed_work::is_cancel(text) || timed_work::timed_message(text)) {
         return Ok(Admission::Busy);
     }
     let mut attachments = Vec::with_capacity(attachment_ids.len());
@@ -1565,13 +1572,20 @@ fn admit_message(
              VALUES (?1, ?2, ?3, ?4)",
             params![id, request, text, serde_json::to_string(&attachments)?],
         )?;
-        if steerable && attachments.is_empty() && !text.trim().is_empty() {
+        if steerable && attachments.is_empty() && !text.trim().is_empty() && !hourly_report::is_command(text) {
             steering::target(tx, id, request, cursor)?;
         }
         return Ok(Admission::Queued);
     }
     let cursor = create_turn(tx, id, request, request, text, attachments, selection)?;
-    if direct && timed_work::is_start(text) {
+    let direct = direct && !hourly_report::is_command(text);
+    if direct && selection.is_none() && timed_work::is_extension(text) {
+        timed_work::capture_extension(tx, id, cursor, text)?;
+    } else if direct && selection.is_none() && timed_work::is_cancel(text) {
+        timed_work::capture_cancel(tx, id, cursor, text)?;
+    } else if direct && selection.is_none() && timed_work::is_append(text) {
+        timed_work::capture_append(tx, id, cursor, text)?;
+    } else if direct && timed_work::is_start(text) {
         timed_work::capture(tx, id, cursor, text)?;
     } else if direct && selection.is_none() {
         timed_work::capture_budget(tx, id, cursor, text)?;

@@ -12,6 +12,7 @@ use toryo_core::AgentOutcome;
 mod compact;
 pub(super) mod inputs;
 mod orchestration;
+pub(crate) mod hourly_report;
 pub(crate) mod timed_work;
 #[cfg(test)]
 mod timed_work_tests;
@@ -160,6 +161,21 @@ pub(crate) struct WorkerJob {
     pub spec: String,
     pub remote: Option<String>,
     pub resolves_job: Option<String>,
+}
+
+// One finished local reply. The caller commits the receipt in the same transaction.
+fn post_report(
+    tx: &Transaction<'_>, thread: &str, job_id: String, status: &str, request: &str, text: String,
+) -> Result<i64> {
+    let body = EventBody::WorkerEvent {
+        job_id, status: status.into(), text: String::new(), prompt_id: None,
+    };
+    let cursor = append(tx, thread, &body)?;
+    super::record_turn(tx, thread, cursor, request, &serde_json::to_string(&body)?)?;
+    tx.execute("UPDATE turns SET finished=1 WHERE thread_id=?1 AND cursor=?2", params![thread, cursor])?;
+    let sent = append(tx, thread, &EventBody::ReplyDelta { text, document_edit: None })?;
+    append(tx, thread, &EventBody::TurnFinished { outcome: "completed".into() })?;
+    Ok(sent)
 }
 
 fn append_worker(
@@ -918,22 +934,34 @@ impl Store {
         events: &[EventBody],
         generation: Option<i64>,
     ) -> Result<bool> {
-        self.checkpoint_worker_inner(job, remote, events, generation, None)
+        self.checkpoint_worker_inner(job, remote, events, generation, None, None)
     }
 
-    pub(crate) fn checkpoint_preflight(&self, job: &WorkerJob, remote: &str, warning: Option<&str>) -> Result<()> {
+    pub(crate) fn checkpoint_preflight(
+        &self, job: &WorkerJob, remote: &str, warning: Option<&str>, deadline: Option<i64>,
+    ) -> Result<bool> {
         let event = warning.map(|text| EventBody::Progress { text: text.into(), worker_report: None });
-        self.checkpoint_worker_inner(job, Some(remote), event.as_slice(), None, warning)?;
-        Ok(())
+        self.checkpoint_worker_inner(job, Some(remote), event.as_slice(), None, warning, deadline)
     }
 
     fn checkpoint_worker_inner(
         &self, job: &WorkerJob, remote: Option<&str>, events: &[EventBody],
-        generation: Option<i64>, warning: Option<&str>,
+        generation: Option<i64>, warning: Option<&str>, deadline: Option<i64>,
     ) -> Result<bool> {
         self.write(|tx| {
             if let Some(expected) = generation {
                 if permission_generation(tx, &job.thread_id)? != expected {
+                    return Ok(false);
+                }
+            }
+            // Preparation can span an extension. Reload instead of writing an
+            // outdated input over the checkpoint updated by the extension.
+            if let Some(deadline) = deadline {
+                if !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM timed_stages s JOIN timed_work w USING(thread_id,origin)
+                     WHERE s.job_id=?1 AND NOT s.attempted AND w.deadline_ms=?2)",
+                    params![job.id, deadline], |r| r.get::<_, bool>(0),
+                )? {
                     return Ok(false);
                 }
             }
@@ -1185,8 +1213,8 @@ impl Store {
                     "SELECT EXISTS(SELECT 1 FROM worker_prompts WHERE job_id=?1 AND NOT closed)",
                     [&job.id], |row| row.get(0),
                 )?;
-                may_close_todos &= !unresolved && reported_outcome.is_some();
-                if !may_close_todos || status != "completed" {
+                may_close_todos &= status == "completed" && !unresolved && reported_outcome.is_some();
+                if !may_close_todos {
                     let reason = if unresolved {
                         "未回答の確認がある".into()
                     } else if remote.as_ref().is_some_and(|value| value["timed_directory"].is_object())
@@ -2916,11 +2944,16 @@ fn worker_and_event_turn_use_current_permission_selection() -> Result<()> {
 
 pub(super) fn delegate_tx(tx: &Transaction<'_>, thread: &str, workspace: &str, spec: &Value, limit: u32, start: bool, model: Option<String>) -> Result<(String, bool)> {
     let origin = live_origin(tx, thread)?;
-    delegate_at(tx, thread, origin, workspace, spec, limit, start, model)
+    let result = delegate_at(tx, thread, origin, workspace, spec, limit, start, model)?;
+    if result.1 && start && spec["after"].as_array().is_some_and(|ids| !ids.is_empty()) {
+        orchestration::refresh(tx, thread)?;
+    }
+    Ok(result)
 }
 
 // Only a persisted, single-use timed authorization may supply an earlier
-// origin. Ordinary callers always take the current live turn above.
+// origin. Ordinary callers always take the current live turn above. Callers
+// refresh dependency readiness after linking their entire batch.
 fn delegate_at(tx: &Transaction<'_>, thread: &str, origin: i64, workspace: &str, spec: &Value, limit: u32, start: bool, model: Option<String>) -> Result<(String, bool)> {
     let encoded_spec = serde_json::to_string(spec)?;
     if let Some((id, is_draft)) = tx.query_row(
@@ -2947,7 +2980,7 @@ fn delegate_at(tx: &Transaction<'_>, thread: &str, origin: i64, workspace: &str,
         params![thread, origin, workspace, encoded_spec], |row| row.get(0),
     )?;
     if start {
-        orchestration::enqueue(tx, thread, &id, spec)?;
+        orchestration::link(tx, thread, &id, spec)?;
     } else {
         tx.execute("INSERT INTO worker_job_drafts(job_id) VALUES (?1)", [&id])?;
     }

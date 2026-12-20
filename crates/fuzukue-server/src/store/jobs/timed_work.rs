@@ -1,5 +1,5 @@
-//! Explicit, finite chat grants. Only the original direct post can create the
-//! grant. Jobs and their edges exist before the first worker can run. Neither
+//! Explicit, finite chat grants. A fresh direct post can add a bounded tail
+//! under the same grant. All edges are committed before dispatch. Neither
 //! notifications nor the deadline need a model to decide what to do next.
 use super::*;
 use crate::settings::{ProjectTest, Toryo};
@@ -8,8 +8,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod authorization;
+mod cancellation;
+mod continuation;
+mod extension;
 mod reservations;
 pub(crate) use authorization::{Allocation, capture_budget, timed_message};
+pub(crate) use cancellation::{capture_cancel, is_cancel};
+pub(crate) use continuation::{capture_append, finish_append, is_append};
+pub(crate) use extension::{capture_extension, is_extension};
 pub(crate) use reservations::{cancel_allocation, check_ordinary};
 
 pub(crate) fn migrate(tx: &Transaction<'_>) -> Result<()> {
@@ -40,7 +46,37 @@ pub(crate) fn migrate(tx: &Transaction<'_>) -> Result<()> {
          CREATE UNIQUE INDEX IF NOT EXISTS timed_reservation ON timed_authorizations(thread_id)
             WHERE state IN ('reserved','waiting');
          CREATE INDEX IF NOT EXISTS timed_waiting ON timed_authorizations(thread_id)
-            WHERE state='waiting';",
+            WHERE state='waiting';
+         CREATE TABLE IF NOT EXISTS timed_appends (
+            thread_id TEXT NOT NULL, cursor INTEGER NOT NULL, origin INTEGER NOT NULL,
+            deadline_ms INTEGER NOT NULL, after_job_id TEXT NOT NULL REFERENCES worker_jobs(id),
+            targets TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','used','revoked')),
+            PRIMARY KEY(thread_id,cursor),
+            FOREIGN KEY(thread_id,cursor) REFERENCES turns(thread_id,cursor),
+            FOREIGN KEY(thread_id,origin) REFERENCES timed_work(thread_id,origin)
+         );
+         CREATE INDEX IF NOT EXISTS timed_append_window ON timed_appends(thread_id,origin,state);
+         CREATE UNIQUE INDEX IF NOT EXISTS timed_append_pending ON timed_appends(thread_id)
+            WHERE state='pending';
+         CREATE TABLE IF NOT EXISTS timed_cancellations (
+            thread_id TEXT NOT NULL, cursor INTEGER NOT NULL, origin INTEGER NOT NULL,
+            deadline_ms INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0 CHECK(used IN (0,1)),
+            PRIMARY KEY(thread_id,cursor),
+            FOREIGN KEY(thread_id,cursor) REFERENCES turns(thread_id,cursor),
+            FOREIGN KEY(thread_id,origin) REFERENCES timed_work(thread_id,origin)
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS timed_cancel_once ON timed_cancellations(thread_id,origin)
+            WHERE used=1;
+         CREATE TABLE IF NOT EXISTS timed_extensions (
+            thread_id TEXT NOT NULL, cursor INTEGER NOT NULL, origin INTEGER NOT NULL,
+            deadline_ms INTEGER NOT NULL, minutes INTEGER NOT NULL CHECK(minutes BETWEEN 1 AND 1440),
+            used INTEGER NOT NULL DEFAULT 0 CHECK(used IN (0,1)),
+            PRIMARY KEY(thread_id,cursor),
+            FOREIGN KEY(thread_id,cursor) REFERENCES turns(thread_id,cursor),
+            FOREIGN KEY(thread_id,origin) REFERENCES timed_work(thread_id,origin)
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS timed_extension_once
+            ON timed_extensions(thread_id,origin,deadline_ms) WHERE used=1;",
     )?;
     if !tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('timed_work') WHERE name='released')",
         [], |r| r.get::<_,bool>(0))? {
@@ -63,6 +99,7 @@ pub(crate) fn migrate(tx: &Transaction<'_>) -> Result<()> {
 
 pub(crate) fn is_start(text: &str) -> bool {
     text.split_whitespace().next() == Some("/timed-work")
+        && !is_append(text) && !is_cancel(text) && !is_extension(text)
         && !matches!(text.trim(), "/timed-work status" | "/timed-work stop")
 }
 
@@ -93,6 +130,7 @@ impl DirectoryGrant {
 struct Request {
     duration: i64,
     ids: Vec<(i64, bool)>,
+    initial: usize,
     directory: Option<DirectoryGrant>,
 }
 
@@ -126,15 +164,31 @@ fn parse(text: &str) -> Result<Request> {
     };
     let minutes = number(words.next().context(USAGE)?)?;
     ensure!((1..=1440).contains(&minutes), USAGE);
+    let split = words.clone().position(|word| word == "then");
+    let mut ids = parse_ids(words.by_ref().take(split.unwrap_or(usize::MAX)), 16)?;
+    let initial = ids.len();
+    if split.is_some() {
+        words.next();
+        let later = parse_ids(words, continuation::MAX_STAGES - initial)
+            .context("then の後に追加する段階を順に指定する（合計64件まで）")?;
+        ensure!(!later.iter().any(|(id, _)| ids.iter().any(|(other, _)| id == other)), USAGE);
+        ids.extend(later);
+    }
+    Ok(Request { duration: minutes * 60_000, ids, initial, directory })
+}
+
+fn parse_ids<'a>(words: impl Iterator<Item = &'a str>, max: usize) -> Result<Vec<(i64, bool)>> {
     let mut ids = Vec::new();
     for word in words {
         let partial = word.starts_with("ref:");
-        let id = number(word.strip_prefix("ref:").unwrap_or(word).strip_prefix('#').context(USAGE)?)?;
-        ensure!(id > 0 && ids.len() < 16 && !ids.iter().any(|&(other, _)| id == other), USAGE);
+        let digits = word.strip_prefix("ref:").unwrap_or(word).strip_prefix('#').context(USAGE)?;
+        ensure!(digits.bytes().all(|b| b.is_ascii_digit()), USAGE);
+        let id = digits.parse::<i64>().context(USAGE)?;
+        ensure!(id > 0 && ids.len() < max && !ids.iter().any(|&(other, _)| id == other), USAGE);
         ids.push((id, partial));
     }
     ensure!(!ids.is_empty(), USAGE);
-    Ok(Request { duration: minutes * 60_000, ids, directory })
+    Ok(ids)
 }
 
 fn targets(conn: &Connection, thread: &str, ids: &[(i64, bool)]) -> Result<Value> {
@@ -171,7 +225,13 @@ fn stage_spec(item: &Value, directory: Option<&DirectoryGrant>, parent: Option<&
 // Capture at fresh chat admission only. A regenerate, queued steer, external
 // event or research post can have identical text but never this checkpoint.
 pub(crate) fn capture(tx: &Transaction<'_>, thread: &str, origin: i64, text: &str) -> Result<()> {
-    let grant = match parse(text).and_then(|request| targets(tx, thread, &request.ids)) {
+    let grant = match parse(text).and_then(|request| {
+        let items = targets(tx, thread, &request.ids)?;
+        if request.initial < request.ids.len() {
+            continuation::common_label(&items)?;
+        }
+        Ok(items)
+    }) {
         Ok(grant) => grant,
         Err(err) => json!({"error":err.to_string()}),
     };
@@ -184,7 +244,10 @@ pub(crate) fn capture(tx: &Transaction<'_>, thread: &str, origin: i64, text: &st
 
 fn route_scope(route: &Toryo) -> Value {
     json!({"workspace":route.name(), "host":route.host, "project":route.project_workspace,
-        "writable":route.writable, "network":route.allow_network, "test":route.test})
+        "writable":route.writable, "network":route.allow_network, "test":route.test,
+        "project_policy":{"connection":route.connection,"distro":route.distro,"user":route.user,
+            "bridge":route.bridge,"socket":route.socket,"protected_paths":route.protected_paths,
+            "branch":route.integration_branch,"checkout_branch":route.integration_checkout_branch}})
 }
 
 fn directory_route_scope(route: &Toryo, grant: &DirectoryGrant) -> Value {
@@ -196,7 +259,34 @@ fn directory_route_scope(route: &Toryo, grant: &DirectoryGrant) -> Value {
 
 fn matches_scope(scope: &Value, expected: Value) -> bool {
     expected.as_object().unwrap().iter()
-        .all(|(key, value)| scope.get(key) == Some(value))
+        .all(|(key, value)| {
+            // Pre-30 default-project grants pinned workspace, host, project,
+            // access and test. Enforce every field present in those grants.
+            (key == "project_policy" && scope.get(key).is_none()) || scope.get(key) == Some(value)
+        })
+}
+
+// Changing a live grant requires the same environment as its initial allocation.
+fn check_route(
+    tx: &Transaction<'_>, thread: &str, origin: i64, scope: &Value, settings: &crate::settings::Settings,
+) -> Result<String> {
+    let (original, _) = authorization::direct(tx, thread, origin)?;
+    let directory = original_directory(tx, thread, origin, &original, scope)?;
+    let route = settings.workspace(Some(scope["workspace"].as_str().context("作業環境が未指定")?))?;
+    let expected = match directory.as_ref() {
+        Some(grant) => directory_route_scope(&route, grant),
+        None => route_scope(&route),
+    };
+    ensure!(matches_scope(scope, expected), "元の環境・作業先・テストが変更された");
+    if directory.is_none() && scope.get("project_policy").is_none() {
+        // Also fence subsequent changes on a still-active v29 project.
+        tx.execute(
+            "UPDATE timed_work SET route=json_set(route,'$.project_policy',json(?3))
+             WHERE thread_id=?1 AND origin=?2",
+            params![thread, origin, route_scope(&route)["project_policy"].to_string()],
+        )?;
+    }
+    Ok(original)
 }
 
 fn binding(conn: &Connection, job: &WorkerJob) -> Result<Option<Value>> {
@@ -210,7 +300,9 @@ fn binding(conn: &Connection, job: &WorkerJob) -> Result<Option<Value>> {
     Ok(Some(serde_json::from_str(&scope)?))
 }
 
-fn original_directory(conn: &Connection, job: &WorkerJob, text: &str, scope: &Value) -> Result<Option<DirectoryGrant>> {
+fn original_directory(
+    conn: &Connection, thread: &str, origin: i64, text: &str, scope: &Value,
+) -> Result<Option<DirectoryGrant>> {
     if is_start(text) {
         return Ok(parse(text)?.directory);
     }
@@ -218,7 +310,7 @@ fn original_directory(conn: &Connection, job: &WorkerJob, text: &str, scope: &Va
     // independently of the mutable dispatch and receipt checkpoints.
     let saved: String = conn.query_row(
         "SELECT plan FROM timed_authorizations WHERE thread_id=?1 AND origin=?2 AND state='used'",
-        params![job.thread_id,job.origin], |r| r.get(0),
+        params![thread,origin], |r| r.get(0),
     )?;
     let plan: Value = serde_json::from_str(&saved)?;
     for (key, value) in plan.as_object().context("Missing timed allocation")? {
@@ -270,11 +362,12 @@ impl Store {
         })
     }
 
-    pub(crate) fn checkpoint_timed_directory(&self, job: &WorkerJob, checkpoint: &str) -> Result<bool> {
+    pub(crate) fn checkpoint_timed_submission(&self, job: &WorkerJob, checkpoint: &str) -> Result<bool> {
         self.write(|tx| Ok(tx.execute(
             "UPDATE worker_jobs SET remote=?2 WHERE id=?1 AND remote IS NULL AND outcome IS NULL AND NOT cancelled
              AND EXISTS(SELECT 1 FROM timed_stages s JOIN timed_work w USING(thread_id,origin)
                WHERE s.job_id=?1 AND NOT s.attempted AND w.stopped IS NULL AND w.report IS NULL AND NOT w.released
+               AND w.deadline_ms=json_extract(?2,'$.input.start_before_ms')
                AND w.deadline_ms>?3 AND w.thread_id=?4 AND w.origin=?5)
              AND thread_id=?4 AND origin=?5",
             params![job.id, checkpoint, crate::jobs::overview::now_ms(), job.thread_id, job.origin],
@@ -382,7 +475,7 @@ impl Store {
                 "SELECT json_extract(body,'$.text') FROM events WHERE thread_id=?1 AND cursor=?2",
                 params![job.thread_id, job.origin], |row| row.get(0),
             )?;
-            let Some(grant) = original_directory(conn, job, &text, &scope)? else { return Ok(None); };
+            let Some(grant) = original_directory(conn, &job.thread_id, job.origin, &text, &scope)? else { return Ok(None); };
             ensure!(matches_scope(&scope, directory_route_scope(route, &grant)), "The original timed directory environment changed");
             let test = grant.test();
             Ok(Some((grant.working_directory, test,
@@ -465,11 +558,18 @@ impl Store {
                 "Timed stage stopped or its job specification or permissions changed");
             let spec: Value = serde_json::from_str(&spec)?;
             let scope: Value = serde_json::from_str(&scope)?;
-            let directory = original_directory(conn, job, &text, &scope)?;
-            if let Some(targets) = scope["targets"].as_array() {
-                let item = targets.iter().find(|item| item["id"] == todo).context("The timed TODO changed")?;
-                ensure!(spec == stage_spec(item, directory.as_ref(), parent.as_deref())?,
+            let directory = original_directory(conn, &job.thread_id, job.origin, &text, &scope)?;
+            if let Some(initial) = scope["targets"].as_array() {
+                let item = match initial.iter().find(|item| item["id"] == todo) {
+                    Some(item) => item.clone(),
+                    None => continuation::appended_target(conn, job, todo, deadline, parent.as_deref())?,
+                };
+                ensure!(targets(conn, &job.thread_id, &[(todo, item["partial"] == true)])?[0] == item
+                    && spec == stage_spec(&item, directory.as_ref(), parent.as_deref())?,
                     "The timed stage's TODO, dependency, directory or test changed");
+                if let Some(parent) = parent.as_deref() {
+                    ensure!(verified_parent(conn, &job.thread_id, parent)?, "Unverified timed predecessor");
+                }
             } else {
                 ensure!(directory.is_none() && spec["after"] == parent.map_or(Value::Null, |parent| json!([parent])),
                     "The original timed stage's scope or dependency changed");
@@ -490,15 +590,16 @@ impl Store {
 pub(super) fn check_action(tx: &Transaction<'_>, thread: &str, job: &str) -> Result<()> {
     let request = tx
         .prepare_cached(
-            "SELECT t.request_id FROM timed_stages s LEFT JOIN turns t
+            "SELECT t.request_id,t.text FROM timed_stages s LEFT JOIN turns t
          ON t.thread_id=s.thread_id AND NOT t.finished AND t.cancel_cursor IS NULL
          WHERE s.thread_id=?1 AND s.job_id=?2",
         )?
-        .query_row(params![thread, job], |r| r.get::<_, Option<String>>(0))
+        .query_row(params![thread, job], |r| Ok((r.get::<_, Option<String>>(0)?,r.get::<_, Option<String>>(1)?)))
         .optional()?;
-    if let Some(request) = request {
+    if let Some((request, text)) = request {
         ensure!(
-            request.as_deref().is_some_and(crate::service::valid_request_id),
+            request.as_deref().is_some_and(crate::service::valid_request_id)
+                && !text.as_deref().is_some_and(|s| is_append(s) || is_cancel(s) || is_extension(s)),
             "Timed jobs require a direct user turn for additional work"
         );
     }
@@ -554,8 +655,6 @@ fn check_target(tx: &Transaction<'_>, thread: &str, id: i64) -> Result<()> {
 }
 
 fn register(tx: &Transaction<'_>, thread: &str, origin: i64, binding: &Value, limit: u32, deadline: i64) -> Result<()> {
-    let workspace = binding["workspace"].as_str().context("作業環境が未指定")?;
-    let directory: Option<DirectoryGrant> = serde_json::from_value(binding["directory"].clone())?;
     ensure!(!tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM timed_work WHERE thread_id=?1 AND reported_cursor IS NULL AND released=0)
          OR EXISTS(SELECT 1 FROM timed_authorizations WHERE thread_id=?1 AND state='waiting' AND origin!=?2)
@@ -566,8 +665,23 @@ fn register(tx: &Transaction<'_>, thread: &str, origin: i64, binding: &Value, li
         "この会話には時間指定作業、未回答の確認、または同じターンのジョブがある");
     tx.execute("INSERT INTO timed_work(thread_id,origin,deadline_ms,route) VALUES(?1,?2,?3,?4)",
         params![thread,origin,deadline,binding.to_string()])?;
-    let mut previous = None;
-    for item in binding["targets"].as_array().context(USAGE)? {
+    enqueue_stages(tx, thread, origin, binding, &binding["targets"], None, limit)
+}
+
+fn enqueue_stages(
+    tx: &Transaction<'_>, thread: &str, origin: i64, binding: &Value, items: &Value,
+    mut previous: Option<String>, limit: u32,
+) -> Result<()> {
+    let workspace = binding["workspace"].as_str().context("作業環境が未指定")?;
+    let directory: Option<DirectoryGrant> = serde_json::from_value(binding["directory"].clone())?;
+    let has_dependencies = previous.is_some() || items.as_array().is_some_and(|items| items.len() > 1);
+    ensure!(!tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM timed_authorizations a,json_each(a.targets) t
+         WHERE a.thread_id=?1 AND a.origin!=?2 AND a.state IN ('reserved','waiting')
+         AND json_extract(t.value,'$.id') IN (SELECT json_extract(value,'$.id') FROM json_each(?3)))",
+        params![thread,origin,items.to_string()], |r| r.get::<_,bool>(0))?,
+        "別の時間指定の予約と重複している");
+    for item in items.as_array().context(USAGE)? {
         let id = item["id"].as_i64().context(USAGE)?;
         check_target(tx, thread, id)?;
         let spec = stage_spec(item, directory.as_ref(), previous.as_deref())?;
@@ -576,6 +690,9 @@ fn register(tx: &Transaction<'_>, thread: &str, origin: i64, binding: &Value, li
         tx.execute("INSERT INTO timed_stages(job_id,thread_id,origin,todo_id) VALUES(?1,?2,?3,?4)",
             params![job,thread,origin,id])?;
         previous = Some(job);
+    }
+    if has_dependencies {
+        orchestration::refresh(tx, thread)?;
     }
     Ok(())
 }
@@ -614,6 +731,9 @@ impl Store {
                     anyhow::bail!("{error}");
                 }
                 ensure!(scope == targets(tx, thread, &request.ids)?, "依頼後に TODO が変更された");
+                if request.initial < request.ids.len() {
+                    continuation::common_label(&scope)?;
+                }
                 binding["targets"] = scope;
                 register(tx, thread, origin, &binding, limit, deadline)?;
             }
@@ -656,6 +776,7 @@ pub(crate) fn stop(
     if origin.is_none() || !cancel_running {
         reservations::revoke(tx, thread, todo)?;
     }
+    continuation::revoke_pending(tx, thread, todo)?;
     match origin {
         Some(origin) => stop_origin(tx, thread, origin, reason, cancel_running),
         None => Ok(Vec::new()),
@@ -732,7 +853,12 @@ fn retire_queued(tx: &Transaction<'_>, thread: &str, origin: i64, reason: &str) 
 fn stages(conn: &Connection, thread: &str, origin: i64) -> Result<Vec<Value>> {
     Ok(conn
         .prepare_cached(&format!(
-            "SELECT s.todo_id, job.id, {JOB_STATE}, json_extract(job.remote,'$.integration.status'),
+            "WITH appended AS MATERIALIZED (
+                SELECT a.cursor,json_extract(t.value,'$.id') AS todo_id
+                FROM timed_appends a,json_each(a.targets) t
+                WHERE a.thread_id=?1 AND a.origin=?2 AND a.state='used'
+             )
+             SELECT s.todo_id, job.id, {JOB_STATE}, json_extract(job.remote,'$.integration.status'),
             json_extract(job.remote,'$.reported_outcome'), json_extract(job.spec,'$.refs') IS NOT NULL,
             json_extract(job.remote,'$.job') IS NOT NULL, s.attempted,
             json_extract(job.remote,'$.integration.tests'),
@@ -740,8 +866,15 @@ fn stages(conn: &Connection, thread: &str, origin: i64) -> Result<Vec<Value>> {
                 OR EXISTS(SELECT 1 FROM worker_prompts p WHERE p.job_id=job.id AND NOT p.closed),
             json_extract(job.spec,'$.working_directory') IS NULL OR
                 (json_extract(job.remote,'$.integration.promoted_commit') IS NOT NULL
-                 AND json_extract(job.remote,'$.integration.promoted_commit') IS json_extract(job.remote,'$.integration.tested_commit'))
+                 AND json_extract(job.remote,'$.integration.promoted_commit') IS json_extract(job.remote,'$.integration.tested_commit')),
+            appended.cursor,
+            s.attempted AND job.outcome IS NULL AND NOT job.cancelled AND w.stopped IS NULL
+              AND w.report IS NULL AND NOT w.released AND json_extract(job.remote,'$.timed_command_started') IS NOT 1
+              AND coalesce(json_extract(job.remote,'$.confirmed_start_before_ms'),
+                           json_extract(job.remote,'$.input.start_before_ms')) < w.deadline_ms
          FROM timed_stages s JOIN worker_jobs job ON job.id=s.job_id AND job.thread_id=s.thread_id AND job.origin=s.origin
+         JOIN timed_work w ON w.thread_id=s.thread_id AND w.origin=s.origin
+         LEFT JOIN appended ON appended.todo_id=s.todo_id
          LEFT JOIN worker_job_drafts draft ON draft.job_id=job.id
          WHERE s.thread_id=?1 AND s.origin=?2 ORDER BY job.rowid"
         ))?
@@ -751,7 +884,8 @@ fn stages(conn: &Connection, thread: &str, origin: i64) -> Result<Vec<Value>> {
             "outcome":r.get::<_,Option<String>>(4)?, "partial":r.get::<_,bool>(5)?,
             "submitted":r.get::<_,bool>(6)?, "attempted":r.get::<_,bool>(7)?,
             "tests":r.get::<_,Option<String>>(8)?, "blocked":r.get::<_,bool>(9)?,
-            "promotion_verified":r.get::<_,bool>(10)?}))
+            "promotion_verified":r.get::<_,bool>(10)?, "appended_by":r.get::<_,Option<i64>>(11)?,
+            "host_extension_pending":r.get::<_,Option<bool>>(12)?.unwrap_or(false)}))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
@@ -773,9 +907,12 @@ pub(super) fn release_for_job(tx: &Transaction<'_>, thread: &str, job: &str) -> 
 
 pub(super) fn release_if_done(tx: &Transaction<'_>, thread: &str, origin: i64) -> Result<()> {
     let count = tx.query_row(
-        "SELECT coalesce(json_array_length(route,'$.targets'),
+        "SELECT coalesce(json_array_length(route,'$.targets') +
+            (SELECT coalesce(sum(json_array_length(a.targets)),0) FROM timed_appends a
+             WHERE a.thread_id=?1 AND a.origin=?2 AND a.state='used'),
             (SELECT count(*) FROM timed_stages WHERE thread_id=?1 AND origin=?2))
          FROM timed_work WHERE thread_id=?1 AND origin=?2 AND released=0
+         AND NOT EXISTS(SELECT 1 FROM timed_appends WHERE thread_id=?1 AND origin=?2 AND state='pending')
          AND reported_cursor IS NULL AND ((stopped IS NULL AND report IS NULL)
               OR (stopped='期限に到達' AND report IS NOT NULL))",
         params![thread, origin], |r| r.get::<_,i64>(0),
@@ -815,13 +952,14 @@ pub(crate) fn snapshot(conn: &Connection, thread: &str, now: i64) -> Result<Opti
 
 fn add_reports(conn: &Connection, thread: &str, now: i64, status: &mut Value) -> Result<()> {
     let reports = conn.prepare_cached(
-        "SELECT origin,deadline_ms,report IS NOT NULL FROM timed_work
+        "SELECT origin,deadline_ms,report IS NOT NULL,released AND stopped IS NOT NULL FROM timed_work
          WHERE thread_id=?1 AND reported_cursor IS NULL AND (released OR report IS NOT NULL)
          ORDER BY deadline_ms,origin",
     )?.query_map([thread], |r| {
         let deadline = r.get::<_,i64>(1)?;
         Ok(json!({"origin":r.get::<_,i64>(0)?, "deadline_ms":deadline,
-            "remaining_ms":deadline.saturating_sub(now).max(0), "frozen":r.get::<_,bool>(2)?}))
+            "remaining_ms":deadline.saturating_sub(now).max(0), "frozen":r.get::<_,bool>(2)?,
+            "cancelled":r.get::<_,bool>(3)?}))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     status["queued_reports"] = json!(reports);
     Ok(())
@@ -835,6 +973,11 @@ fn origin_snapshot(conn: &Connection, thread: &str, origin: i64, now: i64) -> Re
         Ok((r.get::<_,i64>(0)?, r.get::<_,Option<String>>(1)?, r.get::<_,bool>(2)?, r.get::<_,bool>(3)?))
     }).optional()? else { return Ok(None) };
     let stages = stages(conn, thread, origin)?;
+    let active = !released && !reporting && stopped.is_none() && now < deadline;
+    let append_pending = active && conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM timed_appends WHERE thread_id=?1 AND origin=?2 AND state='pending')",
+        params![thread,origin], |r| r.get::<_,bool>(0),
+    )?;
     let pending = stages.iter().filter(|s| !successful(s)).collect::<Vec<_>>();
     let next = pending.first().filter(|s| {
         !released && !reporting && stopped.is_none()
@@ -848,15 +991,21 @@ fn origin_snapshot(conn: &Connection, thread: &str, origin: i64, now: i64) -> Re
     } else if let Some(s) = pending.first() {
         let state = label(s);
         format!("#{} {state}", s["todo_id"])
+    } else if append_pending {
+        "先行段階を確認済み、追加の登録待ち".into()
     } else {
         "全段階の結果を受領、次の作業なし".into()
     };
+    let (extended, count) = extension::totals(conn, thread, origin)?;
     Ok(Some(json!({"origin":origin,"deadline_ms":deadline,
+        "original_deadline_ms":deadline - extended * 60_000,
+        "extended_minutes":extended, "extension_count":count,
         "remaining_ms":deadline.saturating_sub(now).max(0),
         "pending_todo_ids":pending.iter().map(|s| &s["todo_id"]).collect::<Vec<_>>(),
         "next_runnable":next.map(|s| &s["job_id"]), "reason":reason, "stopped":stopped.is_some(),
-        "active":!released && !reporting && stopped.is_none() && now < deadline,
-        "released":released, "report_pending":reporting,"stages":stages})))
+        "active":active, "append_pending":append_pending,
+        "remaining_stage_slots":if active { continuation::MAX_STAGES.saturating_sub(stages.len()) } else { 0 },
+        "released":released, "cancelled":released && stopped.is_some(), "report_pending":reporting,"stages":stages})))
 }
 
 fn successful(stage: &Value) -> bool {
@@ -878,6 +1027,7 @@ fn label(stage: &Value) -> &'static str {
         _ if stage["integration"] == "not_started" => "統合未開始",
         _ if stage["integration"] == "pending" => "統合待ち",
         _ if stage["integration"] == "integrated" && !successful(stage) => "統合のテスト結果または完了を確認中",
+        Some("queued" | "running") if stage["host_extension_pending"] == true => "ホストの延長確認待ち（確認までは変更前の開始期限）",
         Some("queued") if stage["submitted"] == true => "ホスト開始待ち",
         Some("queued") if stage["attempted"] == true => "ホストの受理を確認中",
         Some("queued") => "開始待ち",
@@ -897,7 +1047,10 @@ fn label(stage: &Value) -> &'static str {
 pub(crate) fn render(status: &Value, final_report: bool) -> String {
     let heading = if final_report { "時間指定作業の最終報告" } else { "時間指定作業" };
     let seconds = status["remaining_ms"].as_i64().unwrap_or_default().saturating_add(999) / 1000;
-    let mut text = if !final_report && status["released"] == true {
+    let mut text = if status["cancelled"] == true {
+        format!("{heading}（依頼 {}）\n停止した時間枠を取り消して解放済み。残り時間は使わない。\n{}",
+            status["origin"], status["reason"].as_str().unwrap_or_default())
+    } else if !final_report && status["released"] == true {
         "実行中の時間指定作業はない。全段階が成功したので、次の依頼を受け付けられる。".into()
     } else if status["reserved"] == true && status["after_job_id"].is_null() {
         format!("時間指定作業は未開始。{} 分の許可を保存中。", status["minutes"])
@@ -908,10 +1061,15 @@ pub(crate) fn render(status: &Value, final_report: bool) -> String {
         format!("{heading}（依頼 {}・残り {} 分 {} 秒）\n{}",
             status["origin"], seconds / 60, seconds % 60, status["reason"].as_str().unwrap_or_default())
     };
+    if status["extended_minutes"].as_i64().unwrap_or(0) > 0 {
+        text.push_str(&format!("\n依頼 {} は計 {} 分延長済み（{} 回）。",
+            status["origin"], status["extended_minutes"], status["extension_count"]));
+    }
     for stage in status["stages"].as_array().into_iter().flatten() {
         text.push_str(&format!(
-            "\n- #{} {} ({})",
+            "\n- #{} {}{} ({})",
             stage["todo_id"],
+            if stage["appended_by"].is_number() { "追加・" } else { "" },
             label(stage),
             stage["job_id"].as_str().unwrap_or_default()
         ));
@@ -919,8 +1077,13 @@ pub(crate) fn render(status: &Value, final_report: bool) -> String {
     if final_report {
         text.push_str("\n期限に到達したため、未着手の段階は開始しない。実行中の結果は別途届く。");
     } else {
-        if status["stopped"] == true {
-            text.push_str("\n停止中。次の時間指定作業は期限の報告後に受け付ける。");
+        if status["active"] == true && status["stages"].as_array().is_some_and(|s| s.iter().any(|v| v["appended_by"].is_number())) {
+            text.push_str(&format!("\n期限まで、確認できた順に後続へ進む。追加可能な段階数の上限はあと {} 件。", status["remaining_stage_slots"]));
+        }
+        if status["cancelled"] == true {
+            text.push_str("\n新しい時間指定の依頼を受け付けられる。");
+        } else if status["stopped"] == true {
+            text.push_str("\n停止中。作業と確認が終了した後に「停止中の時間枠を取り消して」で枠を解放できる。");
         }
         if let Some(waiting) = status["waiting"]["after_job_id"].as_str() {
             text.push_str(&format!("\n次の依頼は {waiting} の成功待ち。"));
@@ -951,17 +1114,8 @@ pub(crate) fn deliver(tx: &Transaction<'_>, thread: &str) -> Result<bool> {
         return Ok(false);
     }
     for (origin, report, job) in ready {
-        let body = EventBody::WorkerEvent {
-            job_id: job,
-            status: "timed_work_report".into(),
-            text: String::new(),
-            prompt_id: None,
-        };
-        let cursor = append(tx, thread, &body)?;
-        store::record_turn(tx, thread, cursor, &format!("worker:timed-work-{origin}"), &serde_json::to_string(&body)?)?;
-        tx.execute("UPDATE turns SET finished=1 WHERE thread_id=?1 AND cursor=?2", params![thread, cursor])?;
-        let sent = append(tx, thread, &EventBody::ReplyDelta { text: report, document_edit: None })?;
-        append(tx, thread, &EventBody::TurnFinished { outcome: "completed".into() })?;
+        let sent = super::post_report(tx, thread, job, "timed_work_report",
+            &format!("worker:timed-work-{origin}"), report)?;
         tx.execute(
             "UPDATE timed_work SET reported_cursor=?3 WHERE thread_id=?1 AND origin=?2",
             params![thread, origin, sent],
@@ -971,7 +1125,18 @@ pub(crate) fn deliver(tx: &Transaction<'_>, thread: &str) -> Result<bool> {
 }
 
 impl Store {
+    #[cfg(test)]
     pub(crate) fn tick_timed_work(&self, now: i64) -> Result<bool> {
+        self.tick_reports(now, &Default::default())
+    }
+
+    pub(crate) fn tick_reports(&self, now: i64, usage: &crate::rate_limits::Usage) -> Result<bool> {
+        // A colliding final report has first claim on the same evidence.
+        let finals = self.tick_deadlines(now, usage)?;
+        Ok(self.tick_hourly_reports(now, usage)? || finals)
+    }
+
+    fn tick_deadlines(&self, now: i64, usage: &crate::rate_limits::Usage) -> Result<bool> {
         // The service already has a periodic clock. A busy desk with a frozen
         // report does not trigger writes or wake itself.
         let due = self.read(|conn| Ok(conn.prepare_cached(
@@ -992,7 +1157,11 @@ impl Store {
                     continue;
                 }
                 if status["report_pending"] == false {
-                    let report = render(&status, true);
+                    let mut report = render(&status, true);
+                    if let Some(hourly) = hourly_report::deadline(tx, &thread, origin, now, usage)? {
+                        report.push_str("\n\n");
+                        report.push_str(&hourly);
+                    }
                     if status["released"] == false {
                         retire_queued(tx, &thread, origin, "期限に到達")?;
                     }

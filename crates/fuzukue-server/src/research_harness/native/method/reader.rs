@@ -3,7 +3,7 @@ mod lecture;
 mod original;
 mod print;
 pub(super) mod paths;
-mod route_only;
+pub(super) mod route_only;
 pub(super) mod textbook;
 mod translation;
 
@@ -216,6 +216,7 @@ struct Renderer<'a> {
     root: &'a Root,
     config: &'a toml::Table,
     preview: Preview<'a>,
+    verification: Option<&'a super::authoring::Graph>,
     books: Books<'a>,
     claims: ClaimReadings,
     labels: HashMap<String, String>,
@@ -408,6 +409,7 @@ fn build(root: &Root, route: &str, config: &toml::Table) -> Result<Artifacts> {
     }
 
     let mut renderer = Renderer {
+        verification: None,
         root,
         config,
         preview: Preview::offline(root, route, &ids),
@@ -647,7 +649,7 @@ fn build(root: &Root, route: &str, config: &toml::Table) -> Result<Artifacts> {
             }
         }
     }
-    let code = renderer.preview.evidence_page(title, &ids)?;
+    let code = renderer.preview.evidence_page(title, &ids, None)?;
     if renderer.preview.used_tex_fallback() {
         renderer
             .warnings

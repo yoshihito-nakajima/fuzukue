@@ -102,10 +102,37 @@ pub async fn run_desk(server: &Arc<Server>, mut turn: Turn) -> Result<()> {
     if turn.cancel {
         return finish_desk(server, &turn, "cancelled", Vec::new());
     }
+    if turn.source() == "user" && crate::store::hourly_report::is_command(&turn.text) {
+        let text = crate::store::hourly_report::command(&server.store, &turn, overview::now_ms())
+            .unwrap_or_else(|error| format!("毎時報告の設定は変更しなかった。{error}"));
+        return finish_desk(server, &turn, "completed", vec![Event::ReplyDelta { text, document_edit: None }]);
+    }
     // Deterministic local desk path. Do not let a model turn malformed
     // commands, regenerations or failed registration into ordinary jobs.
-    if turn.source() == "user" && turn.text.split_whitespace().next() == Some("/timed-work") {
-        let text = if crate::store::timed_work::is_start(&turn.text) {
+    let appending = crate::store::timed_work::is_append(&turn.text);
+    let cancelling = crate::store::timed_work::is_cancel(&turn.text);
+    let extending = crate::store::timed_work::is_extension(&turn.text);
+    if turn.source() == "user" && (extending || cancelling || appending || turn.text.split_whitespace().next() == Some("/timed-work")) {
+        let text = if extending {
+            match tools::call(server, &turn.thread_id, "extend_timed_work", json!({"origin":turn.cursor}), None) {
+                Ok(status) => crate::store::timed_work::render(&status, false),
+                Err(err) => server.store.extension_receipt(&turn)?
+                    .unwrap_or_else(|| format!("時間枠を延長しなかった。{err}")),
+            }
+        } else if cancelling {
+            match server.store.timed_cancel_target(&turn).and_then(|origin| tools::call(
+                server, &turn.thread_id, "cancel_timed_work",
+                json!({"origin":turn.cursor,"window_origin":origin}), None,
+            )) {
+                Ok(status) => crate::store::timed_work::render(&status, false),
+                Err(err) => format!("時間枠を取り消さなかった。{err}"),
+            }
+        } else if appending {
+            match tools::call(server, &turn.thread_id, "append_timed_work", json!({"origin":turn.cursor}), None) {
+                Ok(status) => crate::store::timed_work::render(&status, false),
+                Err(err) => format!("時間指定作業に追加しなかった。{err}"),
+            }
+        } else if crate::store::timed_work::is_start(&turn.text) {
             match tools::call(server, &turn.thread_id, "start_timed_work", json!({"origin":turn.cursor}), None) {
                 Ok(status) => crate::store::timed_work::render(&status, false),
                 Err(err) => format!("時間指定作業を開始しなかった。{err}"),
@@ -211,12 +238,18 @@ pub(crate) fn front_instructions(cwd: &std::path::Path) -> Result<String> {
     developer.push_str(desk::memory::INSTRUCTIONS);
     developer.push_str("\n\n");
     developer.push_str(THREAD_WORK);
+    developer.push_str("\nOn an explicit request for hourly Book reports, use hourly_report_status and dispatch to identify only the requested Book jobs and TODOs in this thread. Call set_hourly_report with origin=post_cursor and the full scope, including already running ordinary jobs. Use enabled=false with no targets to stop reporting. The cadence grants no work or time. Never delegate, reserve, start, extend or cancel work for a reporting request. Never infer account quota from price, tokens or context.");
     developer.push_str(r#"
 時間指定の依頼は以下を優先する。利用者が「Book Harnessを1時間進めて」「1時間渡すから、また改善しながら進めて欲しい」などと直接頼んだら、timed_authorization を確認する。許可そのものを作らない。利用者にコマンド、番号、パス、テスト JSON の入力を求めない。
+「今の時間枠を5分延長して」「Book Harnessをあと30分延長して」や /timed-work extend 5 の直接指示だけをローカル窓口が extend_timed_work で一度処理する。今回の origin だけを渡す。現在の期限に指定分を足し、延長後の期限に一度報告する。段階の追加、新しい依頼、予約、再開には使わない。
+失敗・停止後に「停止中の時間枠を取り消して」と直接依頼されたときだけ、ローカル窓口が cancel_timed_work に今回の origin と停止した枠の window_origin を渡す。実行・送信・確認・統合が未確定なら解放しない。解放後も確定した期限に一度報告する。取り消しは再開の許可ではない。新たな直接の時間指定があるまで再試行しない。
+新しい直接依頼「合成本を2時間、第1巻から次の巻まで順に進めて」などで timed_authorization.use_authorized_route=true なら、開始前に窓口で次巻末までの許可された章を全件確認し、巻・章順の経路を一括で準備する。利用者に章の列挙や章ごとの指示を求めない。作業先と修正済みのテストを確認し、start_timed_work に use_authorized_route=true と今回の許可・時間・作業先を渡す。stages と after_job_id は省略する。最初の数件に絞らない。範囲不明、欠番や保留があれば開始せず理由を伝える。
 許可の origin（今回の投稿）と authorization_origin（時間を許可した投稿）をそのまま使う。依頼と会話の範囲内で、許可された既存 TODO から着手順に stages（各 todo_id と部分作業なら partial=true）を選ぶ。max_minutes 以内の minutes を判断して start_timed_work を呼ぶ。作業環境 workspace と、必要ならそのプロジェクトの絶対パス working_directory と test（argv と timeout_ms）を確認済みの文脈から一緒に渡す。別プロジェクトの設定を借りない。フォルダ承認には通常のカードを使う。
 後で配分する依頼は reserve_timed_work で範囲と時間を一度だけ保存できる。次の直接の依頼に時間の再指定は不要。先行作業がある場合は対象のジョブを確認し、start_timed_work に after_job_id を付けてその場で予約する。成功と必要な統合をサーバーが確認してから計測する。待機中に再依頼やポーリングはしない。開始、予約、先行作業待ちを区別して伝える。
+実行中に「今の時間枠に次の章を追加して」「今の時間枠に第3章から第12章までを順に追加して」や /timed-work append ref:#3 #4 と直接指示された場合は、ローカル窓口が append_timed_work に今回の投稿の origin だけを渡す。対象名が一致する既存 TODO に限り、元の期限・環境・テストのまま合計64段階まで事前登録できる。長時間なら許可された後続を早めにまとめて登録する。サーバーが成功または変更不要と必要なテスト・統合を確認して順に進める。別の開始予約や利用者の再投稿は不要。登録済みの順序と残り時間を伝える。
+開始時から後続が明示された直接入力 /timed-work 120 #1 #2 then #3 #4 も使える。timed_stage の通知（also_completed を含む）、履歴、メモ、引用、添付、TODO 本文や空き時間は追加の許可にならない。通知では結果だけを伝え、後続の選定や起動をしない。不明なら対象を尋ね、停止・解放・報告済みの枠を再開しない。
 許可がない、範囲や作業先が不明、または登録できない場合は、必要な点だけ自然な言葉で確認する。相談、見積もり、引用、計画や通知から許可を推定しない。TODO 追加、通常の delegate、定期実行、コマンドの代筆で代用しない。自動延長や残り時間の転用はしない。
-timed_work と timed_work_status で実行中の依頼と queued_reports を区別する。全段階が成功または変更不要で必要な統合も済めば次の依頼を受け付ける。元の期限ごとに一度だけ報告が届く。利用者の直接入力 /timed-work 30 ref:#1 #2、/timed-work status、/timed-work stop も引き続き利用できる。"#);
+timed_work と timed_work_status で実行中の依頼と queued_reports を区別する。全段階が成功または変更不要で必要な統合も済めば次の依頼を受け付ける。各依頼の確定した期限に一度だけ報告が届く。利用者の直接入力 /timed-work 30 ref:#1 #2、/timed-work status、/timed-work stop も引き続き利用できる。"#);
     developer.push_str("\n\n");
     developer.push_str(CONVERSATION);
     developer.push_str(r#"
@@ -328,6 +361,9 @@ async fn desk_reply(server: &Server, turn: &mut Turn) -> Result<Option<String>> 
         }
     }
     input["request_source"] = json!(turn.source());
+    if turn.source() == "user" {
+        input["post_cursor"] = json!(turn.cursor);
+    }
     prompt_context::add_chat_context(&mut input, &server.store, &turn.thread_id, &scopes, memory_query)?;
     input["permission_mode"] = json!(turn.permission_mode);
     input["workspaces"] = json!(workspaces);
@@ -589,8 +625,8 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
                         return Ok(());
                     }
                     server.announce_changes();
-                } else if remote.timed_directory.is_some() {
-                    if !server.store.checkpoint_timed_directory(job, &serde_json::to_string(&remote)?)? {
+                } else if remote.input["start_before_ms"].is_number() {
+                    if !server.store.checkpoint_timed_submission(job, &serde_json::to_string(&remote)?)? {
                         return Ok(());
                     }
                 } else {
@@ -667,7 +703,9 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
             let plan = integration_plan(&route, &remote).await?;
             remote.preflight = Some(plan);
             let warning = remote.preflight.as_ref().and_then(|plan| plan.reason.as_deref());
-            server.store.checkpoint_preflight(job, &serde_json::to_string(&remote)?, warning)?;
+            if !server.store.checkpoint_preflight(job, &serde_json::to_string(&remote)?, warning, deadline)? {
+                return Ok(());
+            }
             if warning.is_some() {
                 server.announce_changes();
             }
@@ -677,7 +715,18 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
         }
         // On restart or after a transfer, fence any obsolete request using
         // the same request ID. Reconcile a lost receipt without resubmitting.
+        // An extension can win while preparing, preflighting or claiming a
+        // submission. Reload its unclaimed checkpoint without fencing the ID.
+        let advanced = || -> Result<bool> {
+            match (attempted, deadline) {
+                (Some(false), Some(old)) => Ok(server.store.extended_deadline(job, old)?.is_some()),
+                _ => Ok(false),
+            }
+        };
         let receipt = if remote.submission_cancelled(&server.store, job)? || cannot_start() {
+            if advanced()? {
+                return Ok(());
+            }
             if remote.timed_directory.is_some() && attempted == Some(false) {
                 return complete(server, job, "cancelled", "Timed scope stopped or expired before submission.", None, None, None);
             }
@@ -725,6 +774,9 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
                     true
                 };
                 if !permitted {
+                    if advanced()? {
+                        return Ok(());
+                    }
                     if remote.timed_directory.is_some() {
                         if server.store.timed_attempt(&job.id)? == Some(false) {
                             return complete(server, job, "cancelled", "Timed scope stopped or expired before submission.", None, None, None);
@@ -864,11 +916,12 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
                 report.push_str("\nThe worker did not report an outcome.");
             }
         }
-        if remote.timed_directory.is_some() && status == "completed"
-            && (!result["job"]["changed"].is_boolean()
-                || (result["job"]["changed"] == true && reported["outcome"] != "succeeded"))
+        if attempted.is_some() && status == "completed"
+            && ((remote.input["permissions"]["mode"] == "Writable" && !result["job"]["changed"].is_boolean())
+                || (result["job"]["changed"] == true && reported["outcome"] != "succeeded")
+                || matches!(remote.test_outcome, Some(TestOutcome::Failed(_) | TestOutcome::Unverified)))
         {
-            return complete(server, job, "failed", "Timed stage has inconsistent change and outcome reports.", result_link, None, outcome.as_ref());
+            return complete(server, job, "failed", "Timed stage has inconsistent change, test or outcome reports.", result_link, None, outcome.as_ref());
         }
         if spec.generation.is_none()
             && remote.input["permissions"]["mode"] == "Writable"
@@ -877,7 +930,7 @@ async fn run_worker_job(server: &Server, job: &WorkerJob, pause: watch::Receiver
             && reported["outcome"] == "succeeded"
             && unresolved.is_none()
             && (job.resolves_job.is_none() || status == "completed")
-            && (remote.timed_directory.is_none() || status == "completed")
+            && (attempted.is_none() || status == "completed")
             && !server.store.worker_cancelled(&job.id)?
         {
             let plan = remote.preflight.take().unwrap_or_else(|| IntegrationPlan::new(&route, &remote));
@@ -1555,6 +1608,8 @@ async fn follow(
     let cancellation_sent = remote.submission_cancelled(&server.store, job)?;
     if cancellation_sent {
         send_cancel(route, &remote.request, remote_id).await?;
+    } else {
+        sync_deadline(server, job, remote, route, remote_id).await?;
     }
     let stream = follow_stream(server, turn, job, remote, route, remote_id, pause.clone(), cancellation_sent);
     let finished = match stream.await {
@@ -1577,6 +1632,40 @@ async fn follow(
         save(server, job, remote, &[])?;
     }
     Ok(finished)
+}
+
+// The original remote.input is also the reconciliation key. Send an
+// independent, absolute fence to the accepted job and retry on reconnect.
+async fn sync_deadline(
+    server: &Server, job: &WorkerJob, remote: &mut Remote, route: &Toryo, remote_id: &str,
+) -> Result<()> {
+    let Some(original) = remote.input["start_before_ms"].as_i64() else { return Ok(()) };
+    // Running can mean that the host is still materializing the workspace.
+    // Its first CommandStarted event is the acknowledgment of actual start.
+    if remote.timed_command_started || remote.deadline_retry_at.is_some_and(|at| at > tokio::time::Instant::now()) {
+        return Ok(());
+    }
+    let Some(deadline) = server.store.extended_deadline(job, original)? else { return Ok(()) };
+    if remote.request != job.id || remote.confirmed_start_before_ms == Some(deadline) {
+        return Ok(());
+    }
+    let call = json!({"op":"extend_agent_deadline", "request":remote.request, "job":remote_id,
+        "original_ms":original, "deadline_ms":deadline});
+    match route.agent(call, "agent_deadline_extended").await {
+        Ok(_) => {
+            remote.confirmed_start_before_ms = Some(deadline);
+            save(server, job, remote, &[])?;
+            server.announce_work();
+        }
+        // The host retains its stricter fence. Keep following the original
+        // job even on an old host or if the job finished during this call.
+        Err(error) => {
+            let delay = if bridge_unavailable(&error) { 3 } else { 60 };
+            remote.deadline_retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(delay));
+            eprintln!("fuzukue-server worker {} deadline update: {error}", job.id);
+        }
+    }
+    Ok(())
 }
 
 async fn follow_stream(
@@ -1646,6 +1735,7 @@ async fn follow_stream(
                             cancellation_sent = true;
                             continue;
                         }
+                        sync_deadline(server, job, remote, route, remote_id).await?;
                         if inputs_closed {
                             continue;
                         }
@@ -1886,6 +1976,12 @@ struct Remote {
     request: String,
     input: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_start_before_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    timed_command_started: bool,
+    #[serde(skip)]
+    deadline_retry_at: Option<tokio::time::Instant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     directory: Option<directory::Automatic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timed_directory: Option<TimedDirectory>,
@@ -2078,6 +2174,9 @@ async fn prepare(
         })
         .collect::<Result<_>>()?;
     let mut developer = WORKER.to_owned();
+    if server.store.hourly_report_job(&turn.thread_id, request).unwrap_or(false) {
+        developer.push_str("\nFor Book progress, only if existing records verify the source PDF SHA-256, physical page range and reading status against prior coverage, use a milestone message exactly 'book_verified_new SHA256:FIRST-LAST' or 'book_verified_reviewed SHA256:FIRST-LAST' (replace placeholders), or the same kind and ID in outcome evidence. Cite only verified ranges. Citation coverage alone proves neither reading nor review. Do no extra work for reporting.");
+    }
     if !snapshots.is_empty() {
         developer.push_str("\nSelected skill snapshots (relative paths and contents)\n");
         developer.push_str(&serde_json::to_string(&snapshots)?);
@@ -2189,6 +2288,9 @@ async fn prepare(
         timed_directory: None,
         request: request.to_owned(),
         input,
+        confirmed_start_before_ms: None,
+        timed_command_started: false,
+        deadline_retry_at: None,
         job: None,
         after: None,
         started: false,
@@ -2421,6 +2523,7 @@ fn project_event(remote: &mut Remote, job: &str, event: &Value) -> Result<Vec<Ev
             .and_then(|id| remote.input_delivery(job, id, &event["delivery"]))
             .into_iter().collect()),
         Some("command_started") => {
+            remote.timed_command_started = remote.input["start_before_ms"].is_number();
             // A follow-up must never inherit a previous command's final reply
             // or test verdict. Keep the long-running progress journal intact.
             remote.output.clear();

@@ -2,7 +2,8 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
 use std::time::Instant;
 
 use serde_json::json;
@@ -265,14 +266,26 @@ later-section:
     }
 
     fn method(&self, args: &[&str]) -> Output {
+        self.method_command(args).output().unwrap()
+    }
+
+    fn method_command(&self, args: &[&str]) -> Command {
         // No Python, Pandoc, shell helpers or project executables on PATH.
-        Command::new(env!("CARGO_BIN_EXE_fuzukue-server"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fuzukue-server"));
+        command
             .args(["research-harness", "method", "--root"])
             .arg(&self.root)
             .args(args)
-            .env("PATH", "")
-            .output()
-            .unwrap()
+            .env("PATH", "");
+        command
+    }
+
+    fn method_input(&self, args: &[&str], input: &str) -> Output {
+        let mut child = self.method_command(args)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
     }
 
     fn reader(&self) -> Output {
@@ -1383,4 +1396,265 @@ fn selected_run_preserves_records_replaced_while_it_executes() {
     std::os::unix::fs::symlink(fx.root.join("not-created"), &record).unwrap();
     assert_failure(fx.method(&["run", "run-toy", "--preview"]), "Unsafe Method record target");
     assert!(record.is_symlink());
+}
+
+const AUTHORED_ROUTE: &str = "route/paper/route.yaml";
+const AUTHORED_RUN: &str = "route/paper/card/paper-run.md";
+const AUTHORED_COMPUTE: &str = "route/paper/card/paper-computation.md";
+const AUTHORED_SOURCE: &str = "route/paper/source/example.txt";
+const AUTHORED_REVIEWS: &str = "route/paper/reviews.json";
+
+fn authored_route() -> Fixture {
+    let fx = Fixture::empty();
+    assert_success(fx.method(&["init"]));
+    assert_success(fx.method(&["scaffold", "--route", "paper", "--title", "Toy Method",
+        "--purpose", "How do two equal counts combine?"]));
+    fx
+}
+
+fn output_json(output: &Output) -> serde_json::Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!(
+        "{error}\n{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr),
+    ))
+}
+
+fn verify(fx: &Fixture, focus: &str, success: bool) -> serde_json::Value {
+    let output = fx.method(&["verify", "--route", "paper", "--focus", focus]);
+    assert_eq!(output.status.success(), success, "{}", String::from_utf8_lossy(&output.stderr));
+    output_json(&output)
+}
+
+fn inspect(fx: &Fixture, node: &str) -> serde_json::Value {
+    let output = fx.method(&["inspect", node, "--route", "paper"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    output_json(&output)
+}
+
+fn save_method_edit(fx: &Fixture, node: &str, revision: &serde_json::Value, draft: &str) -> Output {
+    fx.method_input(&["save-edit", node, "--route", "paper", "--revision", revision.as_str().unwrap()], draft)
+}
+
+fn reorder_method(fx: &Fixture, report: &serde_json::Value, order: serde_json::Value) -> Output {
+    fx.method_input(&["reorder", "--route", "paper", "--revision", report["layout"]["revision"].as_str().unwrap()], &order.to_string())
+}
+
+#[test]
+fn method_authoring_scaffolds_and_edits_many_ranges_with_bidirectional_reader_links() {
+    let fx = authored_route();
+    let route = fx.read(AUTHORED_ROUTE);
+    assert_failure(fx.method(&["scaffold", "--route", "paper", "--purpose", "Replace it"]), "route already exists");
+    assert_eq!(fx.read(AUTHORED_ROUTE), route);
+    let computation = inspect(&fx, "card:paper-computation");
+    let draft = computation["content"].as_str().unwrap().replace("language: text", "language: 'Toy ML <v2>'")
+        .replace("ranges:\n", "ranges:\n- id: explanation\n  src: paper-source\n  file: notes.txt\n  lines: [1, 1]\n  language: '日本語 / C++'\n# Keep this authored comment.\n");
+    fx.write("route/paper/source/notes.txt", "synthetic <explanation>\n");
+    assert_success(save_method_edit(&fx, "card:paper-computation", &computation["revision"], &draft));
+    assert_eq!(fx.read(AUTHORED_COMPUTE), draft);
+    assert_failure(save_method_edit(&fx, "card:paper-computation", &computation["revision"], "obsolete"), "METHOD-CONFLICT");
+    let current = inspect(&fx, "card:paper-computation");
+    let bad_id = draft.replace("id: paper-computation", "id: renamed-computation");
+    assert_failure(save_method_edit(&fx, "card:paper-computation", &current["revision"], &bad_id), "id must stay unchanged");
+    assert_eq!(fx.read(AUTHORED_COMPUTE), draft);
+
+    let range = "range:paper-computation/example";
+    let source = inspect(&fx, range);
+    assert_eq!(source["path"], AUTHORED_SOURCE);
+    let fingerprints = fx.method(&["fingerprints"]).stdout;
+    assert_success(save_method_edit(&fx, range, &source["revision"], "synthetic <trial>\r\n"));
+    assert_eq!(fx.read(AUTHORED_SOURCE), "synthetic <trial>\r\n");
+    assert_ne!(fx.method(&["fingerprints"]).stdout, fingerprints);
+    assert_failure(save_method_edit(&fx, range, &source["revision"], "unfinished\n"), "METHOD-CONFLICT");
+
+    let report = verify(&fx, range, true);
+    assert_eq!(report["nodes"][range]["range"]["language"], "Toy ML <v2>");
+    assert_eq!(report["nodes"][range]["range"]["excerpt"], "synthetic <trial>\r\n");
+    assert_eq!(report["nodes"]["range:paper-computation/explanation"]["range"]["language"], "日本語 / C++");
+    assert_eq!(report["nodes"]["card:paper-purpose"]["role"], "purpose");
+    assert_eq!(report["nodes"]["card:paper-assumption"]["role"], "assumption");
+    assert_eq!(report["nodes"]["card:paper-proof"]["role"], "proof");
+    assert_eq!(report["impact"]["prerequisites"], json!(["card:paper-source"]));
+    assert_eq!(report["impact"]["dependents"], json!([
+        "card:paper-claim", "card:paper-computation", "card:paper-evidence", "card:paper-purpose", "card:paper-run"
+    ]));
+    assert_success(fx.reader());
+    let index = fx.route_page("index");
+    let code = fx.route_page("code");
+    assert!(index.contains("How do two equal counts combine?"));
+    assert!(index.contains("code.html#card:paper-computation"));
+    assert!(code.contains("id=\"range:paper-computation/example\""));
+    assert!(code.contains("href=\"#range:paper-computation/example\""));
+    assert!(code.contains("href=\"#card:paper-computation\""));
+    assert!(code.contains("Toy ML &lt;v2&gt;"));
+    assert!(code.contains("synthetic &lt;trial&gt;"));
+    assert!(code.contains("synthetic &lt;explanation&gt;"));
+    assert!(!fx.root.join("runs/paper-run.json").exists());
+    assert!(!fx.root.join(AUTHORED_REVIEWS).exists());
+    assert_success(fx.method(&["check", "--route", "paper"]));
+}
+
+#[test]
+fn method_authoring_reorders_occurrences_without_rewriting_route_or_dependencies() {
+    let fx = authored_route();
+    let declared = fx.read(AUTHORED_ROUTE)
+        .replace("  - paper-assumption\n", "  - {card: paper-assumption, show: gist}\n  - paper-claim\n");
+    fx.write(AUTHORED_ROUTE, &format!("# Keep this hand-edited route.\n{declared}"));
+    let declared = fx.read(AUTHORED_ROUTE);
+    let before = verify(&fx, "card:paper-claim", true);
+    let invalid = json!([
+        {"section": 1, "items": [1, 2, 2, 4]}, {"section": 2, "items": [1, 2, 3]}, {"section": 3, "items": [1, 2]}
+    ]);
+    assert_failure(reorder_method(&fx, &before, invalid), "permutation");
+    assert!(!fx.root.join("route/paper/reading-order.json").exists());
+
+    let ordered = json!([
+        {"section": 3, "items": [2, 1]}, {"section": 1, "items": [3, 4, 2, 1]}, {"section": 2, "items": [3, 2, 1]}
+    ]);
+    assert_success(reorder_method(&fx, &before, ordered.clone()));
+    assert_failure(reorder_method(&fx, &before, ordered.clone()), "METHOD-CONFLICT");
+    let after = verify(&fx, "card:paper-claim", true);
+    assert_eq!(after["revision"], before["revision"]);
+    assert_eq!(after["edges"], before["edges"]);
+    assert_eq!(after["layout"]["sections"], ordered);
+    assert!(after["route_diagnostics"].as_array().unwrap().iter().any(|row| row["code"] == "FORWARD-OK"));
+    assert_eq!(fx.read(AUTHORED_ROUTE), declared);
+    assert_success(fx.reader());
+    let index = fx.route_page("index");
+    assert!(index.find("<h3>Run and evidence</h3>") < index.find("<h3>Purpose and claim</h3>"));
+    assert_eq!(index.matches("<h4><a href=\"code.html#c-paper-claim\">Claim</a></h4>").count(), 2);
+
+    fx.write(AUTHORED_ROUTE, &declared.replace("Purpose and claim", "Purpose, revised"));
+    let fallback = verify(&fx, "card:paper-claim", true);
+    assert!(fallback["layout"]["diagnostic"].as_str().unwrap().contains("declared sections or items changed"));
+    assert_eq!(fallback["layout"]["sections"][0]["section"], 1);
+    assert_success(reorder_method(&fx, &fallback, ordered));
+    assert!(verify(&fx, "card:paper-claim", true)["layout"]["diagnostic"].is_null());
+    fx.write(AUTHORED_ROUTE, &fx.read(AUTHORED_ROUTE).replace("order: free", "order: strict"));
+    let strict = verify(&fx, "card:paper-claim", false);
+    assert!(strict["route_diagnostics"].as_array().unwrap().iter().any(|row| row["code"] == "FORWARD"));
+}
+
+#[test]
+fn method_authoring_tracks_saved_runs_and_transitive_staleness_until_reviewed() {
+    let fx = authored_route();
+    let run = "card:paper-run";
+    let range = "range:paper-computation/example";
+    let claim = "card:paper-claim";
+    let proof = "card:paper-proof";
+    let before = inspect(&fx, run);
+    let draft = before["content"].as_str().unwrap().replace("\n---\n",
+        "\ncommand: ['/bin/sh', '-c', 'printf selected > called; printf synthetic-result']\n---\n");
+    assert_success(save_method_edit(&fx, run, &before["revision"], &draft));
+    assert_eq!(fx.read(AUTHORED_RUN), draft);
+    assert_failure(fx.method(&["run", "paper-run"]), "supply --approved-plan");
+    let preview = fx.method(&["run", "paper-run", "--preview"]);
+    let plan = output_json(&preview);
+    assert!(!fx.root.join("route/paper/source/called").exists());
+    let approved = ["run", "paper-run", "--approved-plan", plan["token"].as_str().unwrap()];
+    let original = fx.read(AUTHORED_SOURCE);
+    fx.write(AUTHORED_SOURCE, "changed before approval\n");
+    assert_failure(fx.method(&approved), "changed after confirmation");
+    fx.write(AUTHORED_SOURCE, &original);
+    assert_success(fx.method(&approved));
+    let record: serde_json::Value = serde_json::from_str(&fx.read("runs/paper-run.json")).unwrap();
+    assert_eq!(record["approval"]["token"], plan["token"]);
+    assert_eq!(record["stdout"], "synthetic-result");
+
+    let report = verify(&fx, claim, true);
+    assert_failure(fx.method(&["review", claim, "--route", "paper", "--revision", report["revision"].as_str().unwrap()]),
+        "recheck dependency");
+    let mut args = vec!["review", "--route", "paper", "--revision", report["revision"].as_str().unwrap()];
+    args.extend(report["recheck"].as_array().unwrap().iter().map(|node| node.as_str().unwrap()).rev());
+    assert_success(fx.method(&args));
+    let current = verify(&fx, claim, true);
+    assert_eq!(current["recheck"], json!([]));
+    let saved_reviews = fx.read(AUTHORED_REVIEWS);
+
+    fx.write(AUTHORED_SOURCE, &format!("{original}An unselected line.\n"));
+    let stale = verify(&fx, range, true);
+    assert_eq!(stale["nodes"][range]["state"], "current");
+    assert_eq!(stale["nodes"][proof]["state"], "current");
+    assert_eq!(stale["nodes"][run]["run_state"], "stale");
+    assert_eq!(stale["nodes"][run]["action"], "preview_and_approve_run");
+    assert_eq!(stale["nodes"][claim]["freshness"], "stale");
+    assert_eq!(fx.read(AUTHORED_REVIEWS), saved_reviews);
+
+    fx.write(AUTHORED_SOURCE, "A changed selected line.\n");
+    let stale = verify(&fx, range, true);
+    assert_eq!(stale["nodes"][range]["state"], "stale");
+    assert_eq!(stale["nodes"][range]["reasons"], json!(["Changed source_text."]));
+    let approval = fx.method(&["run", "paper-run", "--preview"]);
+    let latest = output_json(&approval);
+    assert_success(fx.method(&["run", "paper-run", "--approved-plan", latest["token"].as_str().unwrap()]));
+    assert_failure(fx.method(&["review", range, "--route", "paper", "--revision", stale["revision"].as_str().unwrap()]),
+        "METHOD-CONFLICT");
+    let rerun = verify(&fx, range, true);
+    assert_success(fx.method(&["review", range, "--route", "paper", "--revision", rerun["revision"].as_str().unwrap()]));
+    let partially_reviewed = verify(&fx, range, true);
+    assert_eq!(partially_reviewed["nodes"][range]["state"], "current");
+    assert_eq!(partially_reviewed["nodes"][claim]["freshness"], "stale");
+    assert_success(fx.reader());
+    assert!(fx.route_page("code").contains("synthetic-result"));
+
+    let saved_run = fx.read("runs/paper-run.json");
+    fx.write(AUTHORED_RUN, &draft.replace("printf selected > called; printf synthetic-result",
+        "printf changed > example.txt"));
+    let changed_plan = output_json(&fx.method(&["run", "paper-run", "--preview"]));
+    assert_failure(fx.method(&["run", "paper-run", "--approved-plan", changed_plan["token"].as_str().unwrap()]),
+        "inputs changed during execution");
+    assert_eq!(fx.read("runs/paper-run.json"), saved_run);
+}
+
+#[test]
+fn method_authoring_diagnoses_broken_anchors_and_dependency_cycles_without_execution() {
+    let fx = authored_route();
+    let range = "range:paper-computation/example";
+    let computation = fx.read(AUTHORED_COMPUTE);
+    fx.write(AUTHORED_COMPUTE, &computation.replace("  - 1\n  - 1", "  - 2\n  - 42"));
+    let broken = verify(&fx, range, false);
+    assert_eq!(broken["nodes"][range]["state"], "broken");
+    assert!(broken["diagnostics"].as_array().unwrap().iter().any(|row| row["code"] == "BROKEN-RANGE"));
+    assert_success(fx.reader());
+    assert!(fx.route_page("code").contains("Repair the locator or restore the source"));
+    fx.write(AUTHORED_COMPUTE, &computation);
+    fs::remove_file(fx.root.join(AUTHORED_SOURCE)).unwrap();
+    assert_eq!(verify(&fx, range, false)["nodes"][range]["state"], "broken");
+    fx.write(AUTHORED_SOURCE, "restored\n");
+
+    let proof = "route/paper/card/paper-proof.md";
+    let original = fx.read(proof);
+    fx.write(proof, &original.replace("- paper-assumption", "- absent-assumption"));
+    let missing = verify(&fx, "card:paper-proof", false);
+    assert_eq!(missing["nodes"]["card:absent-assumption"]["kind"], "missing");
+    assert_eq!(missing["nodes"]["card:paper-proof"]["state"], "broken");
+    fx.write(proof, &original.replace("- paper-assumption", "- paper-claim"));
+    let cycle = verify(&fx, "card:paper-proof", false);
+    assert_eq!(cycle["nodes"]["card:paper-proof"]["state"], "broken");
+    assert_eq!(cycle["nodes"]["card:paper-claim"]["state"], "broken");
+    assert_eq!(cycle["nodes"]["card:paper-purpose"]["state"], "blocked");
+    assert!(cycle["diagnostics"].as_array().unwrap().iter().any(|row| row["code"] == "DEPENDENCY-CYCLE"));
+    assert_failure(fx.method(&["review", "card:paper-proof", "--route", "paper", "--revision", cycle["revision"].as_str().unwrap()]),
+        "repair card:paper-proof");
+    assert_success(fx.reader());
+    assert!(fx.route_page("index").contains("DEPENDENCY-CYCLE"));
+    assert!(!fx.root.join(AUTHORED_REVIEWS).exists());
+    assert!(!fx.root.join("runs/paper-run.json").exists());
+
+    let route = fx.read(AUTHORED_ROUTE);
+    fx.write(AUTHORED_ROUTE, &format!("includes: [paper]\n{route}"));
+    assert_failure(fx.method(&["verify", "--route", "paper"]), "route inclusion cycle");
+    assert_failure(fx.reader(), "route inclusion cycle");
+}
+
+#[test]
+fn method_authoring_legacy_routes_keep_their_reader_and_manual_order() {
+    let fx = legacy_route();
+    assert_success(fx.reader());
+    let before = fx.route_page("index");
+    let declared = fx.read(AUTHORED_ROUTE);
+    fx.write("route/paper/reading-order.json", "{}");
+    assert_failure(fx.method(&["verify", "--route", "paper"]), "route must declare authoring: 1");
+    assert_success(fx.reader());
+    assert_eq!(fx.read(AUTHORED_ROUTE), declared);
+    assert_eq!(fx.route_page("index"), before);
+    assert!(!before.contains("method-verification"));
 }

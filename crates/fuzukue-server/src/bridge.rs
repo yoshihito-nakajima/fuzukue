@@ -111,6 +111,7 @@ impl Session {
             let offer = Hello::local(&[
                 DURABLE_REPLAY, JOB_ORCHESTRATION, INTEGRATION_QUEUE, INTEGRATION_PREFLIGHT, INTEGRATION_RETRY, CONFLICT_RESOLUTION,
                 fuzukue_server_protocol::negotiation::AGENT_START_DEADLINE,
+                fuzukue_server_protocol::negotiation::AGENT_DEADLINE_EXTENSION,
                 toryo_core::local::TIMED_DIRECTORY_DEVELOPMENT,
                 FILE_STREAM, SELECTION_STREAM, DIRECTORY_MODE, DIRECTORY_JOB, fuzukue_server_protocol::negotiation::PDF_BATCH,
             ]).with_writing();
@@ -341,6 +342,8 @@ impl Toryo {
         use fuzukue_server_protocol::negotiation::AGENT_START_DEADLINE;
         use toryo_core::local::TIMED_DIRECTORY_DEVELOPMENT;
         let required_capabilities: &[&str] = match call["op"].as_str() {
+            Some("extend_agent_deadline") =>
+                &[AGENT_START_DEADLINE, fuzukue_server_protocol::negotiation::AGENT_DEADLINE_EXTENSION],
             Some("open_directory") if scope == "timed_directory_open" =>
                 &[DIRECTORY_JOB, AGENT_START_DEADLINE, TIMED_DIRECTORY_DEVELOPMENT,
                     DIRECTORY_MODE, INTEGRATION_QUEUE, JOB_ORCHESTRATION],

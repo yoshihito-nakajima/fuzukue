@@ -78,7 +78,7 @@ impl<'a> Preview<'a> {
         self.route_figures?.get(id)
     }
 
-    pub(super) fn evidence_page(&mut self, title: &str, ids: &[&str]) -> Result<String> {
+    pub(super) fn evidence_page(&mut self, title: &str, ids: &[&str], verification: Option<&super::authoring::Graph>) -> Result<String> {
         let title = escape(title);
         let (meta, back) = if self.route_figures.is_some() {
             (super::reader::ROUTE_CSP, "ルート読本に戻る")
@@ -89,7 +89,13 @@ impl<'a> Preview<'a> {
         for &id in ids {
             if let Some(card) = self.root.card(id) {
                 self.card(&mut page, id, card, false)?;
+                if verification.is_some_and(|graph| graph.has_card(id)) {
+                    write!(page, "<p><a href=\"#card:{}\">検証と参照</a></p>", escape(id))?;
+                }
             }
+        }
+        if let Some(graph) = verification {
+            graph.html(&mut page)?;
         }
         page.push_str("</main>");
         page.push_str(&SCRIPTS.trim_end_matches('\n').replace("%COMMENT_LAYER%", COMMENT_LAYER));
@@ -196,7 +202,7 @@ impl<'a> Preview<'a> {
         page.push_str("<div class=\"full\">");
         match kind {
             "figure" => self.figure(page, id, card)?,
-            "step" => self.code(page, id, card)?,
+            "step" if super::authoring::role(card).is_none() || !card.get("code").is_null() => self.code(page, id, card)?,
             _ => {}
         }
         let line_notes = message("line_notes", &[]);
@@ -312,7 +318,13 @@ impl<'a> Preview<'a> {
             write!(page, "<div class=\"meta\">{}</div>", message("html_run_missing", &[]))?;
             return Ok(());
         }
-        let record: Json = serde_json::from_str(&read(&path)?)?;
+        let record: Json = match serde_json::from_str(&read(&path)?) {
+            Err(_) if super::authoring::role(card) == Some("run") => {
+                page.push_str("<p class=\"meta\">保存済みの実行記録を読み取れません。</p>");
+                return Ok(());
+            }
+            other => other?,
+        };
         let state = match record_state(self.root, id)? {
             Some("ok") if self.route_figures.is_some() => "保存記録は現行".to_owned(),
             Some("ok") => message("html_run_valid", &[]),

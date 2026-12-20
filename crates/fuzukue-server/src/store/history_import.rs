@@ -66,7 +66,7 @@ fn source_schema(
         .context("source schema")?;
     // Both versions can reopen with marker 14. Never infer v23 just because
     // github_intake is missing from what could be a damaged v24 database.
-    ensure!(SCHEMA_VERSION == 29, "source schema");
+    ensure!(SCHEMA_VERSION == 32, "source schema");
     let schema = match (marker, source_v23) {
         (23, _) | (14, true) => 23,
         (24 | 14, false) => 24,
@@ -75,8 +75,19 @@ fn source_schema(
         (27, false) => 27,
         (28, false) => 28,
         (29, false) => 29,
+        (30, false) => 30,
+        (31 | 32, false) => marker,
         _ => anyhow::bail!("source schema"),
     };
+    if schema < 32 {
+        expected.retain(|(name, _)| !matches!(name.as_str(), "hourly_reports" | "hourly_todos" | "hourly_scope" | "hourly_active"));
+    }
+    if schema < 31 {
+        expected.retain(|(name, _)| name != "timed_extensions");
+    }
+    if schema < 30 {
+        expected.retain(|(name, _)| !matches!(name.as_str(), "timed_appends" | "timed_cancellations"));
+    }
     if schema < 29 {
         expected.retain(|(name, column)| name != "timed_authorizations"
             && !(name == "timed_work" && column.starts_with(r#"["released","#)));

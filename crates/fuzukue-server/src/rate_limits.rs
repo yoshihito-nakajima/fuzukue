@@ -34,8 +34,19 @@ struct Cache {
 }
 
 impl Usage {
-    pub(crate) fn record(&self, worker_host: Option<&str>, mut limits: RateLimits) {
-        let now = rate_limits::now();
+    // Use only existing observations on the selected worker hosts. No
+    // account lookup, host names, model scopes or unrelated desk caches.
+    pub(crate) fn worker_windows(&self, hosts: &std::collections::BTreeSet<String>, now: i64) -> Vec<RateLimits> {
+        self.live.lock().expect("rate-limit observations").iter()
+            .filter(|r| r.worker_host.as_ref().is_some_and(|h| hosts.contains(h)))
+            .filter_map(|r| active(&r.limits, now)).collect()
+    }
+
+    pub(crate) fn record(&self, worker_host: Option<&str>, limits: RateLimits) {
+        self.record_at(worker_host, limits, rate_limits::now());
+    }
+
+    pub(crate) fn record_at(&self, worker_host: Option<&str>, mut limits: RateLimits, now: i64) {
         limits.windows.retain(|window| window.resets_at > now);
         if limits.windows.is_empty() {
             return;

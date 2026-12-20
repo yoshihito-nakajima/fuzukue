@@ -44,7 +44,7 @@ pub(super) fn waiting(conn: &Connection, thread: &str) -> Result<Option<Value>> 
 pub(super) fn revoke(tx: &Transaction<'_>, thread: &str, todo: Option<i64>) -> Result<()> {
     tx.execute(
         "UPDATE timed_authorizations SET state='revoked'
-         WHERE thread_id=?1 AND state IN ('offered','reserved','waiting')
+         WHERE thread_id=?1 AND state IN ('offered','ordered','reserved','waiting')
            AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(targets) WHERE json_extract(value,'$.id')=?2))",
         params![thread, todo],
     )?;
@@ -52,9 +52,16 @@ pub(super) fn revoke(tx: &Transaction<'_>, thread: &str, todo: Option<i64>) -> R
 }
 
 pub(crate) fn cancel_allocation(tx: &Transaction<'_>, thread: &str, cursor: i64) -> Result<()> {
+    continuation::cancel(tx, thread, cursor)?;
+    if let Some(origin) = tx.query_row(
+        "SELECT origin FROM timed_extensions WHERE thread_id=?1 AND cursor=?2 AND used",
+        params![thread, cursor], |r| r.get::<_, i64>(0),
+    ).optional()? {
+        stop_origin(tx, thread, origin, "延長の依頼が取り消された", true)?;
+    }
     tx.execute(
         "UPDATE timed_authorizations SET state='revoked'
-                WHERE thread_id=?1 AND state IN ('offered','reserved','waiting')
+                WHERE thread_id=?1 AND state IN ('offered','ordered','reserved','waiting')
                 AND (origin=?2 OR json_extract(plan,'$.scheduled_by')=?2)",
         params![thread, cursor],
     )?;
@@ -79,7 +86,8 @@ pub(crate) fn check_ordinary(tx: &Transaction<'_>, thread: &str, cursor: i64, sp
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     ensure!(
-        !is_start(&text) && (!crate::service::valid_request_id(&request) || !timed_message(&text)),
+        !is_start(&text) && !is_append(&text) && !is_cancel(&text) && !is_extension(&text)
+            && (!crate::service::valid_request_id(&request) || !timed_message(&text)),
         "時間指定の依頼には start_timed_work を使う"
     );
     ensure!(

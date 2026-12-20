@@ -720,7 +720,7 @@ impl Inner {
             .filter(|entry| entry.job.state == JobState::Queued)
         {
             let job = &entry.job;
-            if entry.agent.as_ref().is_some_and(|a| a.request.start_expired_at(now())) {
+            if entry.agent.as_ref().is_some_and(|a| a.start_expired_at(now())) {
                 return Some(Next::Changed(job.id.clone()));
             }
             let Some(workspace) = state.workspaces.get(&job.ws) else {
@@ -906,7 +906,10 @@ impl Inner {
             RunOutcome::Stopped { started: false }
         } else if self.backend.materialize(&input, &work, mode).is_err()
             // Slot allocation and materialization can themselves cross the deadline.
-            || entry.agent.as_ref().is_some_and(|a| a.request.start_expired_at(now()))
+            // The dispatch copy can predate an extension committed during materialization.
+            || (entry.agent.as_ref().is_some_and(|a| a.start_expired_at(now()))
+                && self.lock().map_or(true, |runtime| runtime.state.jobs.get(&entry.job.id)
+                    .and_then(|job| job.agent.as_ref()).is_none_or(|a| a.start_expired_at(now()))))
         {
             RunOutcome::StartFailed
         } else if let Some(agent) = &entry.agent {
