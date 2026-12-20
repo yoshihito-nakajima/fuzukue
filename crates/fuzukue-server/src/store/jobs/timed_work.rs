@@ -1114,17 +1114,8 @@ pub(crate) fn deliver(tx: &Transaction<'_>, thread: &str) -> Result<bool> {
         return Ok(false);
     }
     for (origin, report, job) in ready {
-        let body = EventBody::WorkerEvent {
-            job_id: job,
-            status: "timed_work_report".into(),
-            text: String::new(),
-            prompt_id: None,
-        };
-        let cursor = append(tx, thread, &body)?;
-        store::record_turn(tx, thread, cursor, &format!("worker:timed-work-{origin}"), &serde_json::to_string(&body)?)?;
-        tx.execute("UPDATE turns SET finished=1 WHERE thread_id=?1 AND cursor=?2", params![thread, cursor])?;
-        let sent = append(tx, thread, &EventBody::ReplyDelta { text: report, document_edit: None })?;
-        append(tx, thread, &EventBody::TurnFinished { outcome: "completed".into() })?;
+        let sent = super::post_report(tx, thread, job, "timed_work_report",
+            &format!("worker:timed-work-{origin}"), report)?;
         tx.execute(
             "UPDATE timed_work SET reported_cursor=?3 WHERE thread_id=?1 AND origin=?2",
             params![thread, origin, sent],
@@ -1134,7 +1125,18 @@ pub(crate) fn deliver(tx: &Transaction<'_>, thread: &str) -> Result<bool> {
 }
 
 impl Store {
+    #[cfg(test)]
     pub(crate) fn tick_timed_work(&self, now: i64) -> Result<bool> {
+        self.tick_reports(now, &Default::default())
+    }
+
+    pub(crate) fn tick_reports(&self, now: i64, usage: &crate::rate_limits::Usage) -> Result<bool> {
+        // A colliding final report has first claim on the same evidence.
+        let finals = self.tick_deadlines(now, usage)?;
+        Ok(self.tick_hourly_reports(now, usage)? || finals)
+    }
+
+    fn tick_deadlines(&self, now: i64, usage: &crate::rate_limits::Usage) -> Result<bool> {
         // The service already has a periodic clock. A busy desk with a frozen
         // report does not trigger writes or wake itself.
         let due = self.read(|conn| Ok(conn.prepare_cached(
@@ -1155,7 +1157,11 @@ impl Store {
                     continue;
                 }
                 if status["report_pending"] == false {
-                    let report = render(&status, true);
+                    let mut report = render(&status, true);
+                    if let Some(hourly) = hourly_report::deadline(tx, &thread, origin, now, usage)? {
+                        report.push_str("\n\n");
+                        report.push_str(&hourly);
+                    }
                     if status["released"] == false {
                         retire_queued(tx, &thread, origin, "期限に到達")?;
                     }

@@ -12,6 +12,7 @@ use toryo_core::AgentOutcome;
 mod compact;
 pub(super) mod inputs;
 mod orchestration;
+pub(crate) mod hourly_report;
 pub(crate) mod timed_work;
 #[cfg(test)]
 mod timed_work_tests;
@@ -160,6 +161,21 @@ pub(crate) struct WorkerJob {
     pub spec: String,
     pub remote: Option<String>,
     pub resolves_job: Option<String>,
+}
+
+// One finished local reply. The caller commits the receipt in the same transaction.
+fn post_report(
+    tx: &Transaction<'_>, thread: &str, job_id: String, status: &str, request: &str, text: String,
+) -> Result<i64> {
+    let body = EventBody::WorkerEvent {
+        job_id, status: status.into(), text: String::new(), prompt_id: None,
+    };
+    let cursor = append(tx, thread, &body)?;
+    super::record_turn(tx, thread, cursor, request, &serde_json::to_string(&body)?)?;
+    tx.execute("UPDATE turns SET finished=1 WHERE thread_id=?1 AND cursor=?2", params![thread, cursor])?;
+    let sent = append(tx, thread, &EventBody::ReplyDelta { text, document_edit: None })?;
+    append(tx, thread, &EventBody::TurnFinished { outcome: "completed".into() })?;
+    Ok(sent)
 }
 
 fn append_worker(

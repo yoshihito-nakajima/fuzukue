@@ -102,6 +102,11 @@ pub async fn run_desk(server: &Arc<Server>, mut turn: Turn) -> Result<()> {
     if turn.cancel {
         return finish_desk(server, &turn, "cancelled", Vec::new());
     }
+    if turn.source() == "user" && crate::store::hourly_report::is_command(&turn.text) {
+        let text = crate::store::hourly_report::command(&server.store, &turn, overview::now_ms())
+            .unwrap_or_else(|error| format!("毎時報告の設定は変更しなかった。{error}"));
+        return finish_desk(server, &turn, "completed", vec![Event::ReplyDelta { text, document_edit: None }]);
+    }
     // Deterministic local desk path. Do not let a model turn malformed
     // commands, regenerations or failed registration into ordinary jobs.
     let appending = crate::store::timed_work::is_append(&turn.text);
@@ -233,6 +238,7 @@ pub(crate) fn front_instructions(cwd: &std::path::Path) -> Result<String> {
     developer.push_str(desk::memory::INSTRUCTIONS);
     developer.push_str("\n\n");
     developer.push_str(THREAD_WORK);
+    developer.push_str("\nOn an explicit request for hourly Book reports, use hourly_report_status and dispatch to identify only the requested Book jobs and TODOs in this thread. Call set_hourly_report with origin=post_cursor and the full scope, including already running ordinary jobs. Use enabled=false with no targets to stop reporting. The cadence grants no work or time. Never delegate, reserve, start, extend or cancel work for a reporting request. Never infer account quota from price, tokens or context.");
     developer.push_str(r#"
 時間指定の依頼は以下を優先する。利用者が「Book Harnessを1時間進めて」「1時間渡すから、また改善しながら進めて欲しい」などと直接頼んだら、timed_authorization を確認する。許可そのものを作らない。利用者にコマンド、番号、パス、テスト JSON の入力を求めない。
 「今の時間枠を5分延長して」「Book Harnessをあと30分延長して」や /timed-work extend 5 の直接指示だけをローカル窓口が extend_timed_work で一度処理する。今回の origin だけを渡す。現在の期限に指定分を足し、延長後の期限に一度報告する。段階の追加、新しい依頼、予約、再開には使わない。
@@ -355,6 +361,9 @@ async fn desk_reply(server: &Server, turn: &mut Turn) -> Result<Option<String>> 
         }
     }
     input["request_source"] = json!(turn.source());
+    if turn.source() == "user" {
+        input["post_cursor"] = json!(turn.cursor);
+    }
     prompt_context::add_chat_context(&mut input, &server.store, &turn.thread_id, &scopes, memory_query)?;
     input["permission_mode"] = json!(turn.permission_mode);
     input["workspaces"] = json!(workspaces);
@@ -2165,6 +2174,9 @@ async fn prepare(
         })
         .collect::<Result<_>>()?;
     let mut developer = WORKER.to_owned();
+    if server.store.hourly_report_job(&turn.thread_id, request).unwrap_or(false) {
+        developer.push_str("\nFor Book progress, only if existing records verify the source PDF SHA-256, physical page range and reading status against prior coverage, use a milestone message exactly 'book_verified_new SHA256:FIRST-LAST' or 'book_verified_reviewed SHA256:FIRST-LAST' (replace placeholders), or the same kind and ID in outcome evidence. Cite only verified ranges. Citation coverage alone proves neither reading nor review. Do no extra work for reporting.");
+    }
     if !snapshots.is_empty() {
         developer.push_str("\nSelected skill snapshots (relative paths and contents)\n");
         developer.push_str(&serde_json::to_string(&snapshots)?);

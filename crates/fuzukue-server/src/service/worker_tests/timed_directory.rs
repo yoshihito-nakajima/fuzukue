@@ -836,6 +836,48 @@ fn allocation(fixture: &Fixture, cursor: i64, minutes: i64, todo: i64) -> Value 
 }
 
 #[tokio::test]
+async fn hourly_report_desk_mcp_and_local_stop_do_not_require_timed_work() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut server = fixture.server(CAPS, "")?;
+    Arc::get_mut(&mut server).unwrap().memory_mcp.bearer = "fixture".into();
+    let db = &server.store;
+    let thread = db.create_with_permission("Synthetic", PermissionMode::AcceptEdits)?.id;
+    let original = user_turn(&server, &thread, "work", "Synthetic job")?;
+    let (job, _) = db.delegate(&thread, "local", &json!({"instruction":"Synthetic"}), 1)?;
+    close_desk(&server, &original)?;
+    let turn = user_turn(&server, &thread, "reports", "Book の進捗を1時間ごとに報告して")?;
+    assert!(db.timed_authorization(&turn)?.is_none());
+    let mcp = |method, params| memory::test_request(&server, &thread, method, params);
+    let list = mcp("tools/list", json!({})).await?;
+    for name in ["set_hourly_report", "hourly_report_status"] {
+        assert!(list["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == name));
+    }
+    let call = |args| mcp("tools/call", json!({"name":"set_hourly_report","arguments":args}));
+    for args in [
+        json!({"origin":original.cursor,"enabled":true,"job_ids":[job]}),
+        json!({"origin":turn.cursor,"enabled":true,"thread_id":"other","job_ids":[job]}),
+        json!({"origin":turn.cursor,"enabled":true}),
+        json!({"origin":turn.cursor,"enabled":true,"job_ids":[job],"minutes":60}),
+    ] {
+        assert_eq!(call(args).await?["result"]["isError"], true);
+    }
+    let reply = call(json!({"origin": turn.cursor,"enabled":true,"job_ids":[job]})).await?;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let due = db.hourly_report_status(&thread)?["next_ms"].as_i64().unwrap();
+    close_desk(&server, &turn)?;
+    let stop = user_turn(&server, &thread, "stop", "/hourly-report stop")?;
+    assert!(!db.tick_timed_work(due)?);
+    assert_eq!(db.hourly_report_status(&thread)?["pending"], true);
+    jobs::run_desk(&server, stop).await?;
+    assert_eq!(db.hourly_report_status(&thread)?["enabled"], false);
+    assert!(!db.tick_timed_work(due + 3_600_000)?);
+    assert_eq!(next(&server)?.id, job);
+    assert!(db.timed_work_status(&thread)?.is_none());
+    assert_eq!(replies(&server, &thread)?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn timed_work_extend_japanese_desk_and_mcp_preserve_directory_grant_and_recover_receipt() -> Result<()> {
     let fixture = Fixture::new()?;
     fixture.flag("lose-receipt", "")?;

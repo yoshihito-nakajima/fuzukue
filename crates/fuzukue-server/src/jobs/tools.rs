@@ -429,6 +429,14 @@ pub(crate) fn call(
             server.announce_changes();
             Ok(status)
         }
+        "set_hourly_report" => {
+            ensure!(completion.is_none(), "作業役の通知では報告設定を変更できない");
+            store.set_hourly_report(thread, serde_json::from_value(args)?, super::overview::now_ms())
+        }
+        "hourly_report_status" => {
+            ensure!(args == json!({}), "This tool takes no arguments");
+            store.hourly_report_status(thread)
+        }
         "timed_work_status" => {
             ensure!(args == json!({}), "This tool takes no arguments");
             Ok(store.timed_work_status(thread)?.unwrap_or(Value::Null))
@@ -691,6 +699,13 @@ pub(crate) fn definitions() -> Vec<Value> {
             "origin":{"type":"integer","minimum":1,"description":"Current direct cancellation post."},
             "window_origin":{"type":"integer","minimum":1,"description":"Stopped grant origin from timed_work_status."}
         }), &["origin","window_origin"], false),
+        tool("set_hourly_report", "Only on a direct request for hourly Book reports. Replace this thread's scope with existing Book job IDs and/or TODO IDs, including ongoing ordinary work. Disable with enabled=false and no IDs. Reporting grants no work or time.", json!({
+            "origin":{"type":"integer","minimum":1,"description":"Current direct post cursor from post_cursor."},
+            "enabled":{"type":"boolean"},
+            "job_ids":{"type":"array","items":{"type":"string"},"uniqueItems":true},
+            "todo_ids":{"type":"array","items":{"type":"integer","minimum":1},"uniqueItems":true}
+        }), &["origin","enabled"], false),
+        tool("hourly_report_status", "Read this thread's hourly Book reporting scope, active count and next boundary.", json!({}), &[], true),
         tool("timed_work_status", "Read the active grant, prerequisite, remaining time, stages, holds, cancellation and queued deadline reports.", json!({}), &[], true),
         tool("retry_integration", "For needs_rebase set rebase=true to start or locate the single follow-up job that reapplies the retained patch to the latest promotion tip. Otherwise start integration of a saved not_started result, supplying test when the job and matching project have no test. Retry a stopped integration without changing its test. Already integrated results are a no-op. If the desk integrated a heavily edited result by hand, record its commit with git update-ref refs/toryo/manual-integrations/<Toryo-job-id> <commit> in the original repository. Use the Toryo job ID from the result link or the final agent-* component of the job result ref. The recorded commit must be on the configured promotion branch.", json!({"job_id":string,"test":test,"rebase":{"type":"boolean","default":false}}), &["job_id"], false),
         tool("consult", "Request read-only advice on consequential choices or when asked. Include relevant decisions and code facts. Advice cannot authorize actions.", json!({"question":string,"fast":fast,"effort":effort}), &["question"], true),

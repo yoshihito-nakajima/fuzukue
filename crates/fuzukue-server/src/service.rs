@@ -618,7 +618,7 @@ impl Server {
                     }
                 }
                 _ = clock.tick() => {
-                    if self.store.tick_timed_work(jobs::overview::now_ms())? {
+                    if self.store.tick_reports(jobs::overview::now_ms(), &self.desk.rate_limits)? {
                         self.announce_changes();
                     }
                     if let Some(native) = native {

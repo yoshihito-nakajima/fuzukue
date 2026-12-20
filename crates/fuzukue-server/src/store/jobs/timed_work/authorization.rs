@@ -65,6 +65,9 @@ fn ceiling(text: &str) -> Option<(i64, String)> {
         || before.ends_with(['.', '-', '+', '〜', '~', '～', '約', '・', '/'])
         || after.starts_with(['半', '後', '前', '程', '〜', '~', '～'])
         || after.starts_with("以内に")
+        // A reporting interval is never a ceiling on work.
+        || ["ごと", "毎", "おき"].iter().any(|suffix| after.starts_with(suffix))
+        || before.ends_with("every")
         || after.starts_with("で終")
         || after.starts_with("か")
     {
@@ -246,7 +249,9 @@ pub(crate) fn capture_budget(tx: &Transaction<'_>, thread: &str, cursor: i64, te
                 ],
             )?;
         }
-    } else if !timed_message(text) && !ambiguous(&normalize(text)) {
+    } else if !timed_message(text) && !ambiguous(&normalize(text))
+        && !(text.contains("毎時") && text.contains("報告"))
+        && !normalize(text).contains("hourly report") {
         // Never open an old grant for a different named project. This only
         // exposes a pre-existing reservation, not a new offer or extension.
         let previous = tx.query_row(
